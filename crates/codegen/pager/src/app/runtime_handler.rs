@@ -514,6 +514,19 @@ fn ensure_child_subagent(
     conversation_id: &str,
     entry_hint: Option<&SubagentEntry>,
 ) {
+    ensure_child_subagent_inner(root, conversation_id, entry_hint, false);
+}
+
+fn hydrate_child_subagent_from_snapshot(root: &mut AgentView, entry: &SubagentEntry) {
+    ensure_child_subagent_inner(root, &entry.conversation_id, Some(entry), true);
+}
+
+fn ensure_child_subagent_inner(
+    root: &mut AgentView,
+    conversation_id: &str,
+    entry_hint: Option<&SubagentEntry>,
+    authoritative_snapshot: bool,
+) {
     let mut updated_scrollback_meta: Option<(
         crate::scrollback::entry::EntryId,
         String,
@@ -554,6 +567,9 @@ fn ensure_child_subagent(
                 tools_used: Vec::new(),
                 error_count: None,
                 activity_label: None,
+                active_headline: None,
+                task_board_counts: crate::views::todo_pane::TodoCounts::default(),
+                task_board_rev: None,
                 is_background: false,
                 pending_kill: false,
                 kill_requested_at: None,
@@ -640,18 +656,22 @@ fn ensure_child_subagent(
             } else {
                 info.finished = false;
                 info.status = None;
-                if let Some(headline) = entry
-                    .active_headline
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    info.activity_label = Some(headline.to_owned());
-                } else if info.activity_label.is_none()
+                if info.activity_label.is_none()
                     && let Some(label) = refreshed.activity_label
                 {
                     info.activity_label = Some(label);
                 }
+            }
+            if authoritative_snapshot {
+                info.active_headline = refreshed.active_headline;
+                info.task_board_counts = refreshed.task_board_counts;
+                info.task_board_rev = refreshed.task_board_rev;
+            } else if let Some(entry_rev) = entry.task_board_rev {
+                if info.task_board_rev.is_none_or(|cur| entry_rev > cur) {
+                    info.active_headline = refreshed.active_headline;
+                }
+            } else if info.task_board_rev.is_none() && info.active_headline.is_none() {
+                info.active_headline = refreshed.active_headline;
             }
             if meta_changed
                 && let Some(entry_id) = info.scrollback_entry_id
@@ -778,6 +798,25 @@ fn ensure_child_subagent(
                 prompt,
             );
         }
+        if let Some(entry) = entry_hint {
+            if authoritative_snapshot {
+                child_view
+                    .todo
+                    .hydrate_todos(entry.todos.clone(), entry.task_board_rev);
+            } else if let Some(entry_rev) = entry.task_board_rev
+                && !entry.todos.is_empty()
+                && child_view.todo.rev().is_none_or(|cur| entry_rev > cur)
+            {
+                child_view
+                    .todo
+                    .hydrate_todos(entry.todos.clone(), Some(entry_rev));
+                if let Some(info) = root.session.subagent_sessions.get_mut(conversation_id) {
+                    info.task_board_counts =
+                        crate::views::todo_pane::TodoCounts::from_items(&entry.todos);
+                    info.task_board_rev = Some(entry_rev);
+                }
+            }
+        }
     }
 }
 
@@ -848,7 +887,9 @@ pub(crate) fn apply_snapshot_to_agent(
 
     agent.apply_full_context_info(snap.context.clone());
     agent.session.session_usage = Some(snap.usage.clone());
-    agent.todo.update_todos(snap.todos.clone());
+    agent
+        .todo
+        .hydrate_todos(snap.todos.clone(), snap.task_board_rev);
 
     let prev_floor = agent
         .session
@@ -869,7 +910,7 @@ pub(crate) fn apply_snapshot_to_agent(
     sync_bg_tasks(agent, &snap.background_tasks);
 
     for sub in &snap.subagents {
-        ensure_child_subagent(agent, &sub.conversation_id, Some(sub));
+        hydrate_child_subagent_from_snapshot(agent, sub);
     }
 
     agent.update_history_meta(snap.history.clone());
@@ -2568,19 +2609,9 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             false
         }
 
-        RuntimeEvent::TodosUpdated(items) => {
-            let Some(root_id) = resolve_target_root_agent_id(app, target_sid) else {
-                return false;
-            };
-            if let Some(root) = app.agents.get_mut(&root_id) {
-                root.todo.update_todos(items);
-                return true;
-            }
-            false
-        }
-
         RuntimeEvent::TaskBoardUpdated {
             conversation_id,
+            rev,
             active_headline,
             todos,
         } => {
@@ -2591,29 +2622,28 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 return false;
             };
             if conversation_id == "main" {
-                root.todo.update_todos(todos);
+                root.todo.update_todos_with_rev(todos, rev);
             } else {
                 ensure_child_subagent(root, &conversation_id, None);
-                if let Some(info) = root.session.subagent_sessions.get_mut(&conversation_id) {
-                    if let Some(headline) = active_headline {
-                        info.activity_label = Some(headline);
+                let applied = root
+                    .subagent_views
+                    .get_mut(&conversation_id)
+                    .is_none_or(|child| child.todo.update_todos_with_rev(todos.clone(), rev));
+                if applied
+                    && let Some(info) = root.session.subagent_sessions.get_mut(&conversation_id)
+                {
+                    info.active_headline = active_headline
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    info.task_board_counts =
+                        crate::views::todo_pane::TodoCounts::from_items(&todos);
+                    if let Some(r) = rev {
+                        info.task_board_rev = Some(r);
                     }
                     info.last_progress_at = Instant::now();
                 }
-                let child_label = root
-                    .session
-                    .subagent_sessions
-                    .get(&conversation_id)
-                    .map(|info| {
-                        let (ty, _) = crate::app::subagent::format_subagent_label(info);
-                        ty
-                    })
-                    .unwrap_or_else(|| conversation_id.clone());
-                if let Some(child) = root.subagent_views.get_mut(&conversation_id) {
-                    child.todo.update_todos(todos.clone());
-                }
-                root.todo
-                    .update_child_todos(&conversation_id, &child_label, todos);
             }
             true
         }
@@ -3232,6 +3262,7 @@ mod tests {
             context: grow_runtime::types::ContextInfo::default(),
             usage: grow_runtime::types::PromptUsage::default(),
             active_headline: None,
+            task_board_rev: None,
             todos: Vec::new(),
             goal: None,
             draft_queue: Vec::new(),
@@ -3477,6 +3508,8 @@ mod tests {
             description: None,
             initial_prompt: None,
             model: None,
+            task_board_rev: None,
+            todos: Vec::new(),
         });
         assert!(idle_info.finished);
         assert_eq!(idle_info.status.as_deref(), Some("completed"));
@@ -3711,6 +3744,7 @@ mod tests {
             context: grow_runtime::types::ContextInfo::default(),
             usage: grow_runtime::types::PromptUsage::default(),
             active_headline: None,
+            task_board_rev: None,
             todos: Vec::new(),
             goal: None,
             draft_queue: Vec::new(),
@@ -3837,6 +3871,8 @@ mod tests {
             description: Some("排查 Antigravity 用量同步失败".into()),
             initial_prompt: Some("你负责只读检查仓库代码并追踪同步入口。".into()),
             model: Some("deepseek/deepseek-flash".into()),
+            task_board_rev: None,
+            todos: Vec::new(),
         };
         assert!(handle_runtime_event(
             RuntimeEventEnvelope::session(
@@ -4169,6 +4205,8 @@ mod tests {
             description: Some("核对 OpenSpec 规格和实现状态".into()),
             initial_prompt: None,
             model: Some("deepseek/deepseek-flash".into()),
+            task_board_rev: None,
+            todos: Vec::new(),
         };
         let arch2_initial = grow_runtime::SubagentEntry {
             conversation_id: "conv_arch_2".into(),
@@ -4181,6 +4219,8 @@ mod tests {
             description: None,
             initial_prompt: None,
             model: Some("magpie/glm-5.4".into()),
+            task_board_rev: None,
+            todos: Vec::new(),
         };
         assert!(handle_runtime_event(
             RuntimeEventEnvelope::session(sid.0.to_string(), RuntimeEvent::SubagentUpdated(arch1)),
@@ -4258,6 +4298,8 @@ mod tests {
             description: Some("核对 OpenSpec 优先级和实施边界".into()),
             initial_prompt: None,
             model: Some("magpie/glm-5.4".into()),
+            task_board_rev: None,
+            todos: Vec::new(),
         };
         assert!(handle_runtime_event(
             RuntimeEventEnvelope::session(
@@ -4367,6 +4409,8 @@ label = "X-High"
                     description: Some("Verify record constructor".into()),
                     initial_prompt: Some("Check record constructor".into()),
                     model: None,
+                    task_board_rev: None,
+                    todos: Vec::new(),
                 }),
             ),
             &mut app,
@@ -4428,6 +4472,8 @@ label = "X-High"
                     description: Some("Verify record constructor".into()),
                     initial_prompt: Some("Check record constructor".into()),
                     model: None,
+                    task_board_rev: None,
+                    todos: Vec::new(),
                 }),
             ),
             &mut app,
@@ -4556,6 +4602,8 @@ label = "X-High"
                     description: None,
                     initial_prompt: None,
                     model: None,
+                    task_board_rev: None,
+                    todos: Vec::new(),
                 }),
             ),
             &mut app,
@@ -4574,6 +4622,8 @@ label = "X-High"
                     description: Some("Scan bytecode reader".into()),
                     initial_prompt: Some("Inspect reader".into()),
                     model: None,
+                    task_board_rev: None,
+                    todos: Vec::new(),
                 }),
             ),
             &mut app,
@@ -4616,6 +4666,8 @@ label = "X-High"
                     description: Some("Design Java 17 record recovery".into()),
                     initial_prompt: None,
                     model: None,
+                    task_board_rev: None,
+                    todos: Vec::new(),
                 }),
             ),
             &mut app,
@@ -5075,5 +5127,233 @@ label = "X-High"
         assert!(task_mut.truncated);
         assert!(task_mut.stdout.len() <= crate::app::session::BG_TASK_MAX_STDOUT);
         assert!(task_mut.stdout.ends_with("中文尾部输出-TAIL_MARKER\n"));
+    }
+
+    #[test]
+    fn child_task_board_updates_stay_isolated_from_root_and_respect_rev_precedence() {
+        use tools::implementations::grow_build::todo::{TodoItem, TodoPriority, TodoStatus};
+
+        let mk = |content: &str, status: TodoStatus| TodoItem {
+            content: content.into(),
+            priority: TodoPriority::Medium,
+            status,
+            meta: None,
+        };
+
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        // 1. Root sets its own 2-item TaskBoard.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TaskBoardUpdated {
+                    conversation_id: "main".into(),
+                    rev: Some(1),
+                    active_headline: Some("Root goal".into()),
+                    todos: vec![
+                        mk("Root A", TodoStatus::Completed),
+                        mk("Root B", TodoStatus::InProgress),
+                    ],
+                },
+            ),
+            &mut app,
+        ));
+        assert_eq!(app.agents[&id].todo.counts().total(), 2);
+
+        // 2. Child emits a 5-state TaskBoard update at rev=5.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TaskBoardUpdated {
+                    conversation_id: "conv_coder".into(),
+                    rev: Some(5),
+                    active_headline: Some("Patching parser".into()),
+                    todos: vec![
+                        mk("Done 1", TodoStatus::Completed),
+                        mk("Done 2", TodoStatus::Completed),
+                        mk("Active", TodoStatus::InProgress),
+                        mk("Blocked", TodoStatus::Blocked),
+                        mk("Pending", TodoStatus::Pending),
+                    ],
+                },
+            ),
+            &mut app,
+        ));
+
+        // Root TodoPane MUST remain completely isolated (still only its 2 items).
+        assert_eq!(app.agents[&id].todo.todos().len(), 2);
+        assert_eq!(app.agents[&id].todo.counts().total(), 2);
+
+        // Child TodoPane & SubagentInfo reflect all 5 items + blocked count + headline.
+        let child_counts = app.agents[&id].subagent_views["conv_coder"].todo.counts();
+        assert_eq!(child_counts.completed, 2);
+        assert_eq!(child_counts.in_progress, 1);
+        assert_eq!(child_counts.blocked, 1);
+        assert_eq!(child_counts.pending, 1);
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_coder"].task_board_counts,
+            child_counts
+        );
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_coder"]
+                .active_headline
+                .as_deref(),
+            Some("Patching parser")
+        );
+
+        // 3. Generic streaming TextDelta / PhaseChanged must NOT clobber `active_headline`.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TextDelta {
+                    conversation_id: "conv_coder".into(),
+                    turn_id: "t1".into(),
+                    request_ref: None,
+                    attempt: None,
+                    delta: "working...".into(),
+                },
+            ),
+            &mut app,
+        ));
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_coder"]
+                .active_headline
+                .as_deref(),
+            Some("Patching parser")
+        );
+
+        // 4. Live empty clear at rev=6 clears child todos and clears active_headline on None.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TaskBoardUpdated {
+                    conversation_id: "conv_coder".into(),
+                    rev: Some(6),
+                    active_headline: None,
+                    todos: Vec::new(),
+                },
+            ),
+            &mut app,
+        ));
+        assert!(app.agents[&id].subagent_views["conv_coder"].todo.todos().is_empty());
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_coder"].active_headline,
+            None
+        );
+
+        // 5. Stale incremental SubagentUpdated (rev <= 6 or None) MUST NOT overwrite live rev=6 clear.
+        for stale_rev in [Some(5), Some(6), None] {
+            assert!(handle_runtime_event(
+                RuntimeEventEnvelope::session(
+                    sid.0.to_string(),
+                    RuntimeEvent::SubagentUpdated(SubagentEntry {
+                        conversation_id: "conv_coder".into(),
+                        parent_id: Some("main".into()),
+                        profile_id: "coder".into(),
+                        lifecycle: "active".into(),
+                        phase: Some("Sampling".into()),
+                        worktree_path: None,
+                        active_headline: Some("Stale headline".into()),
+                        description: Some("Coder worker".into()),
+                        initial_prompt: None,
+                        model: None,
+                        task_board_rev: stale_rev,
+                        todos: vec![mk("Stale item", TodoStatus::Pending)],
+                    }),
+                ),
+                &mut app,
+            ));
+            assert!(
+                app.agents[&id].subagent_views["conv_coder"].todo.todos().is_empty(),
+                "stale SubagentUpdated rev={stale_rev:?} must not revive cleared TaskBoard"
+            );
+            assert_eq!(
+                app.agents[&id].session.subagent_sessions["conv_coder"].active_headline,
+                None,
+                "stale SubagentUpdated rev={stale_rev:?} must not clobber live-cleared active_headline"
+            );
+        }
+
+        // 6. Authoritative snapshot (e.g. /resume or /rewind lowering rev to 2) converges both root and child without flash.
+        let snap = grow_runtime::SessionRuntimeSnapshot {
+            session_id: sid.0.to_string(),
+            title: "Rewound session".into(),
+            cwd: PathBuf::from("/tmp"),
+            worktree_path: None,
+            behavior: tools::types::BehaviorId::Normal,
+            behavior_availability: None,
+            permission_mode: grow_runtime::PermissionMode::Ask,
+            agent_name: "grow".into(),
+            model_state: grow_runtime::types::SessionModelState::new("test-model", Vec::new()),
+            context: grow_runtime::types::ContextInfo::default(),
+            usage: grow_runtime::types::PromptUsage::default(),
+            task_board_rev: Some(1),
+            active_headline: None,
+            todos: vec![mk("Rewound root", TodoStatus::Pending)],
+            goal: None,
+            draft_queue: Vec::new(),
+            scheduled_tasks: Vec::new(),
+            background_tasks: Vec::new(),
+            subagents: vec![SubagentEntry {
+                conversation_id: "conv_coder".into(),
+                parent_id: Some("main".into()),
+                profile_id: "coder".into(),
+                lifecycle: "active".into(),
+                phase: Some("Sampling".into()),
+                worktree_path: None,
+                active_headline: Some("Rewound child step".into()),
+                description: Some("Coder worker".into()),
+                initial_prompt: None,
+                model: None,
+                task_board_rev: Some(2),
+                todos: vec![
+                    mk("Child rewound 1", TodoStatus::Completed),
+                    mk("Child rewound 2", TodoStatus::Blocked),
+                ],
+            }],
+            available_tools: Vec::new(),
+            safe_points: Vec::new(),
+            history: grow_runtime::HistoryMeta::default(),
+        };
+        apply_snapshot_to_agent(app.agents.get_mut(&id).unwrap(), &snap, false);
+        assert_eq!(app.agents[&id].todo.todos().len(), 1);
+        assert_eq!(app.agents[&id].todo.rev(), Some(1));
+        assert!(!app.agents[&id].todo.badge_flash_active_at(Instant::now()));
+
+        let child_view = &app.agents[&id].subagent_views["conv_coder"];
+        assert_eq!(child_view.todo.rev(), Some(2));
+        assert_eq!(child_view.todo.todos().len(), 2);
+        assert!(!child_view.todo.badge_flash_active_at(Instant::now()));
+        let child_info = &app.agents[&id].session.subagent_sessions["conv_coder"];
+        assert_eq!(child_info.task_board_counts.completed, 1);
+        assert_eq!(child_info.task_board_counts.blocked, 1);
+        assert_eq!(child_info.active_headline.as_deref(), Some("Rewound child step"));
+
+        // 7. Subsequent live TaskBoardUpdated at rev=3 after /rewind to rev=2 continues updating normally.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TaskBoardUpdated {
+                    conversation_id: "conv_coder".into(),
+                    rev: Some(3),
+                    active_headline: Some("Post-rewind live step".into()),
+                    todos: vec![
+                        mk("Child rewound 1", TodoStatus::Completed),
+                        mk("Child rewound 2", TodoStatus::Completed),
+                    ],
+                },
+            ),
+            &mut app,
+        ));
+        let child_view = &app.agents[&id].subagent_views["conv_coder"];
+        assert_eq!(child_view.todo.rev(), Some(3));
+        assert_eq!(child_view.todo.counts().completed, 2);
+        assert_eq!(child_view.todo.counts().blocked, 0);
+        let child_info = &app.agents[&id].session.subagent_sessions["conv_coder"];
+        assert_eq!(child_info.active_headline.as_deref(), Some("Post-rewind live step"));
+        assert_eq!(child_info.task_board_counts.completed, 2);
+        assert_eq!(child_info.task_board_counts.blocked, 0);
     }
 }

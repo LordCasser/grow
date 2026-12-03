@@ -1,0 +1,25 @@
+# Change: redesign-task-panel-for-solaris
+
+## Why
+
+The current TUI task UI (`TodoPane` + `TasksPane`) fragments Solaris SDK v0.16's per-conversation `TaskBoard` model into a noisy flat wall:
+1. Root `TodoPane` (`Ctrl+T`) dumps every child conversation's raw `TaskBoard` items flatly with `└ [Coder]` prefixes (`update_child_todos`), stripping semantic titles, losing `parent_id` nesting, never collapsing finished/closed children, and summing all child items into the root top-bar badge (`70/71 ✓`). This contradicts `openspec/specs/task-planning/spec.md` ("SHALL NOT update the root session's Todo pane") and `client-surfaces/spec.md` (semantic titles over raw role prefixes).
+2. Solaris's 5th task status (`blocked`) is collapsed into `TodoStatus::Pending` + an ignored `meta["blocked"]` flag, making blocked items indistinguishable from pending items in full TUI (`TodoPane`), `/tasks`, and `pager-minimal`.
+3. `grow-runtime` double-emits `RuntimeEvent::TodosUpdated` alongside `RuntimeEvent::TaskBoardUpdated` for `"main"`, drops Solaris's monotonic `TaskBoard.rev` (leaving live-vs-snapshot/rewind ordering vulnerable to races), and discards per-child `TaskBoard` items in `build_subagent_entry_from_conv` so child `TodoPane`s and progress counters stay blank after `/resume`.
+4. `TasksPane` (`Ctrl+Shift+T`) lists subagents flatly without `parent_id` tree nesting, shows no per-child `TaskBoard` progress badge, lets `TextDelta`/`PhaseChanged` clobber `active_headline`, and misaligns right-aligned overlays/selection when filtered (`f`).
+
+## What Changes
+
+- **Typed 5-state `TodoStatus::Blocked` & `blocked_mark()` glyph**: Add `TodoStatus::Blocked` to `tools::implementations::grow_build::todo::TodoStatus` (updating `TodoStatus::tag()`), add `blocked_mark()` (`⊘` with `"!"` legacy ConHost fallback) in `crates/codegen/pager-render/src/glyphs.rs`, map Solaris `"blocked"` directly to `TodoStatus::Blocked` in `parse_task_board_items`, and render `Blocked` distinctly across `TodoPane`, `TodoCounts`, `render_todo_badge_spans` (`Default`, `Colon`, and `Comma`), `status_blocks.rs`, `todo_pane_playground.rs`, and `pager-minimal/src/todo.rs`.
+- **Single canonical event & `rev`-safe snapshot hydration**: Remove duplicate `RuntimeEvent::TodosUpdated`; propagate Solaris `task_board_rev: Option<u64>` in `parse_task_board_items`, `RuntimeEvent::TaskBoardUpdated`, `SessionRuntimeSnapshot`, and `SubagentEntry` alongside `#[serde(default)] pub todos: Vec<TodoItem>` (populated in `build_runtime_snapshot` and first-seen child emission, omitted on routine phase-change `SubagentUpdated` broadcasts). Hydrate via non-flashing `hydrate_todos` on authoritative snapshots (`/rewind`/initial bind/resync) and monotonic `rev` checks on live/incremental events; retire dead `child_todo_plan_received_live`.
+- **Decouple root `TodoPane` from child task dumps**: Remove `child_todos` and `update_child_todos` from `TodoPane` so every conversation's `TodoPane` and top-bar badge reflect **only** that conversation's own Solaris `TaskBoard`; store `active_headline: Option<String>` separately on `SubagentInfo` (cleared on `None`, not clobbered by `"Thinking"`/`"Responding"`).
+- **Solaris-aligned conversation tree + progress in `TasksPane`**:
+  - Maintain `task_board_counts: TodoCounts` and `task_board_rev: Option<u64>` on `SubagentInfo`.
+  - Render subagents in `TasksPane` in cycle-safe `parent_id` DFS tree order (sorted separately from `bg_tasks`/`scheduled`, with fallback pass for pure cycles, retaining finished ancestors of running descendants when `show_done == false`, depth visual cap at 4, `├ `/`└ `/`│ ` connectors in `styled` only, status icon attached to indented row).
+  - Display compact per-child `TaskBoard` progress badge (`done/total` or `done/total !blocked` when `blocked > 0`) with progressive width-budget elision protecting `area.x..area.x + 2`, fix `ListPane` visual→physical index mapping in `selected_entry` and `render_overlay`, suppress duplicate `description — activity`, and surface `Ctrl+T:todos` hint in child fullscreen view when tasks exist.
+- **Reconcile OpenSpec `task-planning` contract & runtime README**: Align both `Child TODO projections follow live and replayed Plans` and `Subagent lifecycle retention and read-only tree task visibility` (retaining `Ephemeral` auto-close scenario) and update `crates/grow-runtime/README.md`.
+
+## Impact
+
+- Affected specs: `task-planning` (MODIFIED requirements for per-conversation `TaskBoard` projection, `rev`-safe hydration, 5-state `blocked` rendering, and `TasksPane` conversation-tree progress visibility).
+- Affected code: `crates/codegen/tools/src/implementations/grow_build/todo/mod.rs`, `crates/grow-runtime/{README.md,src/events.rs,src/controller.rs}`, `crates/codegen/pager-render/src/glyphs.rs`, `crates/codegen/pager/src/{views/todo_pane.rs,views/agent.rs,views/tasks_pane.rs,app/subagent.rs,app/runtime_handler.rs,app/status_blocks.rs,app/agent_view/{mod.rs,session.rs},transcript_projection/surfaces.rs,bin/todo_pane_playground.rs}`, `crates/codegen/pager-minimal/src/todo.rs`.

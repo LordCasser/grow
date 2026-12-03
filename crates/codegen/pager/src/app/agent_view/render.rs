@@ -443,6 +443,13 @@ impl AgentView {
             crate::terminal::terminal_context().shift_enter_unavailable(),
             self.scrollback_search.as_ref(),
         );
+        if self.is_subagent_view
+            && self.active_pane != ActivePane::Todo
+            && self.todo.counts().total() > 0
+            && let Some(def) = registry.find(ActionId::ToggleTodos)
+        {
+            hints.push(def.hint());
+        }
         if (self.queue.is_visible() || !self.visible_queue_is_empty())
             && self.active_pane != ActivePane::Queue
             && !matches!(self.prompt_mode, PromptMode::EditingQueued { .. })
@@ -558,11 +565,17 @@ impl AgentView {
             .unwrap_or_default();
         let badge = info.map(format_context_badge).unwrap_or("");
         let activity_label: Option<String> = if is_running {
-            self.subagent_views.get(child_sid).and_then(|cv| {
-                cv.resolve_turn_activity()
-                    .map(|a| crate::app::subagent::format_activity_label(&a))
-                    .or_else(|| cv.session.state.is_busy().then(|| "Waiting".to_string()))
-            })
+            info.and_then(|s| s.active_headline.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    self.subagent_views.get(child_sid).and_then(|cv| {
+                        cv.resolve_turn_activity()
+                            .map(|a| crate::app::subagent::format_activity_label(&a))
+                            .or_else(|| cv.session.state.is_busy().then(|| "Waiting".to_string()))
+                    })
+                })
         } else {
             None
         };
@@ -5528,6 +5541,46 @@ mod empty_state_logo_tests {
         assert!(
             rendered_failed.contains("Failed") && rendered_failed.contains("exit 2"),
             "modal must reflect failed exit code live:\n{rendered_failed}"
+        );
+    }
+
+    #[test]
+    fn subagent_view_bottom_hints_show_ctrl_t_todos_only_when_child_has_todos() {
+        use std::path::PathBuf;
+        use tools::implementations::grow_build::todo::{TodoItem, TodoPriority, TodoStatus};
+
+        let mut child =
+            crate::app::agent_view::test_agent_view(Some("conv_child"), PathBuf::from("/tmp"));
+        child.mark_as_subagent_view();
+        child.active_pane = ActivePane::Scrollback;
+        let registry = ActionRegistry::defaults();
+
+        // Empty TodoPane -> omit `todos` hint.
+        let empty_hints = child.normal_pane_hints(&registry, false);
+        assert!(
+            !empty_hints.iter().any(|h| h.label == "todos"),
+            "empty child view must not show todos hint: {empty_hints:?}"
+        );
+
+        // Non-empty child TodoPane -> include `Ctrl+T:todos` hint while in scrollback.
+        child.todo.update_todos(vec![TodoItem {
+            content: "Audit parser".into(),
+            priority: TodoPriority::Medium,
+            status: TodoStatus::InProgress,
+            meta: None,
+        }]);
+        let populated_hints = child.normal_pane_hints(&registry, false);
+        assert!(
+            populated_hints.iter().any(|h| h.label == "todos"),
+            "child view with todos must advertise Ctrl+T:todos hint: {populated_hints:?}"
+        );
+
+        // When TodoPane is already active, omit redundant `todos` toggle hint.
+        child.active_pane = ActivePane::Todo;
+        let in_todo_hints = child.normal_pane_hints(&registry, false);
+        assert!(
+            !in_todo_hints.iter().any(|h| h.label == "todos"),
+            "active TodoPane must not duplicate todos hint: {in_todo_hints:?}"
         );
     }
 }

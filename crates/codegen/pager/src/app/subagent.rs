@@ -63,6 +63,12 @@ pub struct SubagentInfo {
     pub error_count: Option<u32>,
     /// Live activity label ("Thinking", "Running: cargo build").
     pub activity_label: Option<String>,
+    /// Current Solaris `TaskBoard` active headline (kept distinct from generic streaming labels).
+    pub active_headline: Option<String>,
+    /// Aggregated Solaris `TaskBoard` counts for this conversation (rendered in `TasksPane`).
+    pub task_board_counts: crate::views::todo_pane::TodoCounts,
+    /// Last applied Solaris `TaskBoard.rev` for monotonic live-event ordering.
+    pub task_board_rev: Option<u64>,
     /// Affects scrollback rendering (background shows "started:"/"completed:").
     pub is_background: bool,
     /// Set on kill request, cleared on finish.
@@ -99,15 +105,14 @@ impl SubagentInfo {
         } else {
             None
         };
-        let activity_label = if finished {
-            None
-        } else if let Some(headline) = entry
+        let active_headline = entry
             .active_headline
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            Some(headline.to_owned())
+            .map(str::to_owned);
+        let activity_label = if finished {
+            None
         } else {
             entry.phase.as_deref().and_then(|phase| match phase {
                 "idle" | "Idle" | "" => None,
@@ -116,6 +121,8 @@ impl SubagentInfo {
                 other => Some(other.to_owned()),
             })
         };
+        let task_board_counts = crate::views::todo_pane::TodoCounts::from_items(&entry.todos);
+        let task_board_rev = entry.task_board_rev;
         let normalized_profile = entry
             .profile_id
             .trim()
@@ -195,6 +202,9 @@ impl SubagentInfo {
             tools_used: Vec::new(),
             error_count: None,
             activity_label,
+            active_headline,
+            task_board_counts,
+            task_board_rev,
             is_background: false,
             pending_kill: false,
             kill_requested_at: None,
@@ -841,6 +851,9 @@ mod tests {
             tools_used: Vec::new(),
             error_count: None,
             activity_label: None,
+            active_headline: None,
+            task_board_counts: crate::views::todo_pane::TodoCounts::default(),
+            task_board_rev: None,
             is_background: false,
             pending_kill: false,
             kill_requested_at: None,

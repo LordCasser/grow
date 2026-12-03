@@ -55,6 +55,19 @@ pub fn ballot_x() -> &'static str {
     }
 }
 
+/// `"⊘"` (U+2298 CIRCLED DIVISION SLASH) normally, `"!"` on legacy
+/// ConHost. Always 1 column wide.
+///
+/// Marks a Solaris `TaskBoard` item in `blocked` status across `TodoPane`,
+/// `/tasks`, top-bar badges (`Colon`/`Comma`), and `pager-minimal`.
+pub fn blocked_mark() -> &'static str {
+    if is_legacy_windows_console() {
+        "!"
+    } else {
+        "\u{2298}"
+    }
+}
+
 /// `"✓"` (U+2713 CHECK MARK) normally, `"√"` (U+221A SQUARE ROOT) on legacy
 /// ConHost. Always 1 column wide.
 ///
@@ -619,6 +632,7 @@ mod tests {
     fn icon_fallback_variants_are_one_column() {
         for (fancy, fallback) in [
             ("\u{2717}", "x"),        // ballot_x
+            ("\u{2298}", "!"),        // blocked_mark
             ("\u{2713}", "\u{221A}"), // check_mark
             ("\u{2197}", "o"),        // enlarge
             ("\u{29C9}", "c"),        // copy_icon

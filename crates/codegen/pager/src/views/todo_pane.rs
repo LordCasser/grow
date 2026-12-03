@@ -27,6 +27,7 @@ pub struct TodoStatusStyle {
 pub struct TodoPaneStyle {
     pub pending: TodoStatusStyle,
     pub in_progress: TodoStatusStyle,
+    pub blocked: TodoStatusStyle,
     pub completed: TodoStatusStyle,
     pub cancelled: TodoStatusStyle,
 }
@@ -46,6 +47,10 @@ impl Default for TodoPaneStyle {
                 text_style: Style::default()
                     .fg(theme.text_primary)
                     .add_modifier(Modifier::BOLD),
+            },
+            blocked: TodoStatusStyle {
+                icon_fg: theme.accent_error,
+                text_style: Style::default().fg(theme.accent_error),
             },
             completed: TodoStatusStyle {
                 icon_fg: theme.accent_success,
@@ -87,6 +92,7 @@ impl TodoListEntry {
         let status_style = match item.status {
             TodoStatus::Pending => style.pending,
             TodoStatus::InProgress => style.in_progress,
+            TodoStatus::Blocked => style.blocked,
             TodoStatus::Completed => style.completed,
             TodoStatus::Cancelled => style.cancelled,
         };
@@ -104,6 +110,7 @@ impl TodoListEntry {
         match self.item.status {
             TodoStatus::Pending => "□",
             TodoStatus::InProgress => "▶",
+            TodoStatus::Blocked => crate::glyphs::blocked_mark(),
             TodoStatus::Completed => crate::glyphs::check_mark(),
             TodoStatus::Cancelled => crate::glyphs::ballot_x(),
         }
@@ -161,21 +168,37 @@ use super::overlay::OverlayState;
 pub struct TodoCounts {
     pub in_progress: usize,
     pub pending: usize,
+    pub blocked: usize,
     pub completed: usize,
     pub cancelled: usize,
 }
 
 impl TodoCounts {
+    /// Compute status counts from a slice of todo items.
+    pub fn from_items(items: &[TodoItem]) -> Self {
+        let mut c = Self::default();
+        for item in items {
+            match item.status {
+                TodoStatus::InProgress => c.in_progress += 1,
+                TodoStatus::Pending => c.pending += 1,
+                TodoStatus::Blocked => c.blocked += 1,
+                TodoStatus::Completed => c.completed += 1,
+                TodoStatus::Cancelled => c.cancelled += 1,
+            }
+        }
+        c
+    }
+
     /// Total number of items across all statuses.
     pub fn total(&self) -> usize {
-        self.in_progress + self.pending + self.completed + self.cancelled
+        self.in_progress + self.pending + self.blocked + self.completed + self.cancelled
     }
 
     /// Tasks that count toward completion progress — every status except
     /// cancelled. Used as the denominator of the status-bar `done/total`
     /// badge so cancelled tasks don't keep it from reaching `N/N`.
     pub fn total_excluding_cancelled(&self) -> usize {
-        self.in_progress + self.pending + self.completed
+        self.in_progress + self.pending + self.blocked + self.completed
     }
 }
 
@@ -205,11 +228,10 @@ const MAX_TODO_FRACTION: f32 = 0.15;
 /// `ListPaneState`, and style config. `AgentView` holds a single
 /// `TodoPane` and delegates input/render to it.
 pub struct TodoPane {
-    /// Raw todo items from ACP Plan updates.
+    /// Raw todo items for this conversation's own Solaris `TaskBoard`.
     todos: Vec<TodoItem>,
-    /// Read-only child subagent task boards `(conversation_id, label, items)`
-    /// aggregated beneath root todos in tree order.
-    child_todos: Vec<(String, String, Vec<TodoItem>)>,
+    /// Last applied Solaris `TaskBoard.rev` for monotonic live-event ordering.
+    rev: Option<u64>,
     /// Filtered + styled entries for `ListPane` rendering.
     /// Rebuilt from `todos` at the start of each `render()` call.
     entries: Vec<TodoListEntry>,
@@ -254,7 +276,7 @@ impl TodoPane {
         list_state.set_clipboard_provider(Box::new(crate::clipboard::SystemClipboard));
         Self {
             todos: Vec::new(),
-            child_todos: Vec::new(),
+            rev: None,
             entries: Vec::new(),
             list_state,
             style: TodoPaneStyle::default(),
@@ -275,7 +297,43 @@ impl TodoPane {
         &self.todos
     }
 
-    /// Replace all todo items (called from ACP Plan handler).
+    /// Last applied Solaris `TaskBoard` revision, if known.
+    pub fn rev(&self) -> Option<u64> {
+        self.rev
+    }
+
+    /// Authoritatively hydrate todo items from a full `SessionRuntimeSnapshot`
+    /// (initial bind, `/resume`, `/rewind`, or watch-lag resync).
+    ///
+    /// Resets `rev` unconditionally (so `/rewind` lowering `rev` converges) and
+    /// does NOT arm the transient badge flash animation.
+    pub fn hydrate_todos(&mut self, items: Vec<TodoItem>, rev: Option<u64>) {
+        self.todos = items;
+        self.rev = rev;
+        self.prev_counts = TodoCounts::from_items(&self.todos);
+        self.badge_flash_until = None;
+    }
+
+    /// Apply a live `TaskBoard` update with monotonic `rev` protection.
+    ///
+    /// Returns `false` and leaves state untouched if `rev` is strictly older
+    /// than `self.rev`. When `rev` is `None` or `>= self.rev`, replaces `todos`
+    /// and flashes the badge when counts change.
+    pub fn update_todos_with_rev(&mut self, items: Vec<TodoItem>, rev: Option<u64>) -> bool {
+        if let (Some(incoming), Some(current)) = (rev, self.rev)
+            && incoming < current
+        {
+            return false;
+        }
+        self.todos = items;
+        if let Some(incoming) = rev {
+            self.rev = Some(incoming);
+        }
+        self.recompute_counts_and_flash();
+        true
+    }
+
+    /// Replace all todo items without a revision tag.
     ///
     /// Does NOT auto-show the todo pane — the badge in the status bar is
     /// the primary indicator. Users toggle the pane with Ctrl-T or by
@@ -287,47 +345,12 @@ impl TodoPane {
         self.recompute_counts_and_flash();
     }
 
-    /// Update read-only child subagent task board items for tree aggregation on the root pane.
-    pub fn update_child_todos(&mut self, child_id: &str, label: &str, items: Vec<TodoItem>) {
-        if items.is_empty() {
-            self.child_todos.retain(|(id, _, _)| id != child_id);
-        } else if let Some(entry) = self.child_todos.iter_mut().find(|(id, _, _)| id == child_id) {
-            entry.1 = label.to_owned();
-            entry.2 = items;
-        } else {
-            self.child_todos
-                .push((child_id.to_owned(), label.to_owned(), items));
-        }
-        self.recompute_counts_and_flash();
-    }
-
     fn recompute_counts_and_flash(&mut self) {
-        let mut new_counts = Self::compute_counts(&self.todos);
-        for (_, _, items) in &self.child_todos {
-            let child = Self::compute_counts(items);
-            new_counts.in_progress += child.in_progress;
-            new_counts.pending += child.pending;
-            new_counts.completed += child.completed;
-            new_counts.cancelled += child.cancelled;
-        }
+        let new_counts = TodoCounts::from_items(&self.todos);
         if new_counts != self.prev_counts {
             self.badge_flash_until = Some(Instant::now() + BADGE_FLASH_DURATION);
         }
         self.prev_counts = new_counts;
-    }
-
-    /// Compute status counts from a list of items.
-    fn compute_counts(items: &[TodoItem]) -> TodoCounts {
-        let mut c = TodoCounts::default();
-        for item in items {
-            match item.status {
-                TodoStatus::InProgress => c.in_progress += 1,
-                TodoStatus::Pending => c.pending += 1,
-                TodoStatus::Completed => c.completed += 1,
-                TodoStatus::Cancelled => c.cancelled += 1,
-            }
-        }
-        c
     }
 
     /// Current status counts (across ALL items, ignoring `show_done`).
@@ -413,20 +436,15 @@ impl TodoPane {
 
     /// Number of items that pass the `show_done` filter.
     fn visible_count(&self) -> usize {
-        let filter_item = |t: &&TodoItem| {
-            self.show_done || !matches!(t.status, TodoStatus::Completed | TodoStatus::Cancelled)
-        };
-        let root_count = self.todos.iter().filter(filter_item).count();
-        let child_count: usize = self
-            .child_todos
+        self.todos
             .iter()
-            .map(|(_, _, items)| items.iter().filter(filter_item).count())
-            .sum();
-        root_count + child_count
+            .filter(|t| {
+                self.show_done || !matches!(t.status, TodoStatus::Completed | TodoStatus::Cancelled)
+            })
+            .count()
     }
 
-    /// Rebuild `entries` from `todos` plus read-only child subagent task boards,
-    /// filtered by `show_done`.
+    /// Rebuild `entries` from `todos`, filtered by `show_done`.
     ///
     /// Items preserve their original order from the agent (no status-based
     /// reordering). IDs are based on the original index in `todos` so that
@@ -441,20 +459,6 @@ impl TodoPane {
             }
             self.entries
                 .push(TodoListEntry::new(idx as u64, item.clone(), &self.style));
-        }
-        for (child_idx, (_, label, items)) in self.child_todos.iter().enumerate() {
-            for (item_idx, item) in items.iter().enumerate() {
-                if !self.show_done
-                    && matches!(item.status, TodoStatus::Completed | TodoStatus::Cancelled)
-                {
-                    continue;
-                }
-                let mut prefixed = item.clone();
-                prefixed.content = format!("└ [{label}] {}", item.content);
-                let id = 1_000_000u64 + (child_idx as u64) * 10_000 + (item_idx as u64);
-                self.entries
-                    .push(TodoListEntry::new(id, prefixed, &self.style));
-            }
         }
     }
 
@@ -547,10 +551,7 @@ impl TodoPane {
         if self.entries.is_empty() {
             // Empty state: placeholder message in muted style.
             if inner.height > 0 && inner.width > 0 {
-                let msg = empty_placeholder_message(
-                    self.todos.is_empty() && self.child_todos.is_empty(),
-                    self.counts(),
-                );
+                let msg = empty_placeholder_message(self.todos.is_empty(), self.counts());
                 let theme = crate::theme::Theme::current();
                 let span = ratatui::text::Span::styled(
                     msg,
@@ -608,5 +609,74 @@ mod tests {
             empty_placeholder_message(false, counts(0, 2)),
             "2 cancelled."
         );
+    }
+
+    #[test]
+    fn blocked_status_counts_and_survives_hide_done() {
+        use tools::implementations::grow_build::todo::TodoPriority;
+        let mk = |content: &str, status: TodoStatus| TodoItem {
+            content: content.into(),
+            priority: TodoPriority::Medium,
+            status,
+            meta: None,
+        };
+        let mut pane = TodoPane::new();
+        pane.hydrate_todos(
+            vec![
+                mk("done", TodoStatus::Completed),
+                mk("blocked task", TodoStatus::Blocked),
+                mk("skip", TodoStatus::Cancelled),
+            ],
+            Some(3),
+        );
+        assert_eq!(pane.rev(), Some(3));
+        assert!(
+            !pane.badge_flash_active_at(Instant::now()),
+            "hydrate_todos must not arm badge flash"
+        );
+        let c = pane.counts();
+        assert_eq!(c.completed, 1);
+        assert_eq!(c.blocked, 1);
+        assert_eq!(c.cancelled, 1);
+        assert_eq!(c.total(), 3);
+        assert_eq!(c.total_excluding_cancelled(), 2);
+
+        pane.toggle_show_done();
+        assert!(!pane.show_done());
+        pane.rebuild_entries();
+        assert_eq!(pane.entries.len(), 1);
+        assert_eq!(pane.entries[0].item.content, "blocked task");
+        assert_eq!(pane.entries[0].icon(), crate::glyphs::blocked_mark());
+    }
+
+    #[test]
+    fn update_todos_with_rev_is_monotonic_and_allows_empty_clear() {
+        use tools::implementations::grow_build::todo::TodoPriority;
+        let mk = |content: &str| TodoItem {
+            content: content.into(),
+            priority: TodoPriority::Medium,
+            status: TodoStatus::Pending,
+            meta: None,
+        };
+        let mut pane = TodoPane::new();
+        assert!(pane.update_todos_with_rev(vec![mk("step 1")], Some(5)));
+        assert_eq!(pane.rev(), Some(5));
+        assert_eq!(pane.todos().len(), 1);
+
+        // Strictly older rev is rejected.
+        assert!(!pane.update_todos_with_rev(vec![mk("stale")], Some(4)));
+        assert_eq!(pane.todos().len(), 1);
+        assert_eq!(pane.todos()[0].content, "step 1");
+
+        // Newer rev empty clear succeeds.
+        assert!(pane.update_todos_with_rev(Vec::new(), Some(6)));
+        assert_eq!(pane.rev(), Some(6));
+        assert!(pane.todos().is_empty());
+
+        // Authoritative hydrate converges even when rev decreases (e.g. /rewind).
+        pane.hydrate_todos(vec![mk("rewound")], Some(2));
+        assert_eq!(pane.rev(), Some(2));
+        assert_eq!(pane.todos().len(), 1);
+        assert!(!pane.badge_flash_active_at(Instant::now()));
     }
 }

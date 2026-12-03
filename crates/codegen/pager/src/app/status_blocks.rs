@@ -81,10 +81,17 @@ pub(crate) fn tasks_block_text(agent: &AgentView) -> String {
             for (idx, item) in child_todos.iter().enumerate() {
                 let branch = if idx == last_idx { "└─" } else { "├─" };
                 let icon = match item.status {
-                    tools::implementations::grow_build::todo::TodoStatus::Completed => "✓",
+                    tools::implementations::grow_build::todo::TodoStatus::Completed => {
+                        crate::glyphs::check_mark()
+                    }
                     tools::implementations::grow_build::todo::TodoStatus::InProgress => "→",
+                    tools::implementations::grow_build::todo::TodoStatus::Blocked => {
+                        crate::glyphs::blocked_mark()
+                    }
                     tools::implementations::grow_build::todo::TodoStatus::Pending => "○",
-                    tools::implementations::grow_build::todo::TodoStatus::Cancelled => "×",
+                    tools::implementations::grow_build::todo::TodoStatus::Cancelled => {
+                        crate::glyphs::ballot_x()
+                    }
                 };
                 rows.push(format!("           {branch} [{icon}] {}", item.content));
             }
@@ -697,5 +704,53 @@ mod tests {
         assert!(text.contains("sub-coder: 350 total"), "{text}");
         assert!(text.contains("By purpose:"), "{text}");
         assert!(text.contains("probe: 350 total"), "{text}");
+    }
+
+    #[test]
+    fn tasks_block_text_renders_blocked_child_todo_with_blocked_mark() {
+        use tools::implementations::grow_build::todo::{TodoItem, TodoPriority, TodoStatus};
+
+        let mut root = crate::app::agent_view::test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
+        let entry = grow_runtime::events::SubagentEntry {
+            conversation_id: "conv_worker".into(),
+            parent_id: Some("main".into()),
+            profile_id: "coder".into(),
+            lifecycle: "active".into(),
+            phase: Some("Sampling".into()),
+            worktree_path: None,
+            active_headline: Some("Check schema".into()),
+            description: Some("Worker".into()),
+            initial_prompt: None,
+            model: None,
+            task_board_rev: Some(1),
+            todos: Vec::new(),
+        };
+        root.session.subagent_sessions.insert(
+            "conv_worker".into(),
+            crate::app::subagent::SubagentInfo::from_runtime_entry(&entry),
+        );
+        let mut child =
+            crate::app::agent_view::test_agent_view(Some("conv_worker"), std::path::PathBuf::from("/tmp"));
+        child.todo.update_todos(vec![
+            TodoItem {
+                content: "Done step".into(),
+                priority: TodoPriority::Medium,
+                status: TodoStatus::Completed,
+                meta: None,
+            },
+            TodoItem {
+                content: "Blocked on API".into(),
+                priority: TodoPriority::Medium,
+                status: TodoStatus::Blocked,
+                meta: None,
+            },
+        ]);
+        root.insert_subagent_view("conv_worker".into(), Box::new(child));
+
+        let text = tasks_block_text(&root);
+        assert!(
+            text.contains(&format!("[{}] Blocked on API", crate::glyphs::blocked_mark())),
+            "expected blocked_mark() in /tasks output:\n{text}"
+        );
     }
 }

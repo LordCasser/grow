@@ -6204,8 +6204,6 @@ fn build_runtime_profiles(
     Ok(profiles)
 }
 
-/// Convert a Solaris `TaskBoard` JSON payload (`conv:<cid>:board` or `WatchStream` `task_board`
-/// event) into `(active_headline, Vec<TodoItem>)` for `TodoPane` and `SubagentPane`.
 /// Parse a Solaris call record's structured input (`prepared` object or `rawArguments`/`arguments` JSON).
 ///
 /// Native Solaris reserved tools (`conversation_*`, `task_board`, `ask_user`, `load_skill`,
@@ -6597,7 +6595,10 @@ fn format_turn_failed_watch_message(ev: &Value, code: &str) -> String {
     }
 }
 
-pub(crate) fn parse_task_board_items(board: &Value) -> (Option<String>, Vec<TodoItem>) {
+pub(crate) fn parse_task_board_items(
+    board: &Value,
+) -> (Option<u64>, Option<String>, Vec<TodoItem>) {
+    let rev = board.get("rev").and_then(Value::as_u64);
     let active_headline = board
         .get("activeHeadline")
         .and_then(Value::as_str)
@@ -6618,9 +6619,9 @@ pub(crate) fn parse_task_board_items(board: &Value) -> (Option<String>, Vec<Todo
                         .filter(|s| !s.is_empty())?;
                     let status = match item.get("status").and_then(Value::as_str) {
                         Some("in_progress") => TodoStatus::InProgress,
+                        Some("blocked") => TodoStatus::Blocked,
                         Some("done") => TodoStatus::Completed,
                         Some("skipped") => TodoStatus::Cancelled,
-                        Some("blocked") => TodoStatus::Pending,
                         _ => TodoStatus::Pending,
                     };
                     let mut meta_obj = serde_json::Map::new();
@@ -6631,9 +6632,6 @@ pub(crate) fn parse_task_board_items(board: &Value) -> (Option<String>, Vec<Todo
                         && !note.trim().is_empty()
                     {
                         meta_obj.insert("note".to_owned(), Value::String(note.to_owned()));
-                    }
-                    if item.get("status").and_then(Value::as_str) == Some("blocked") {
-                        meta_obj.insert("blocked".to_owned(), Value::Bool(true));
                     }
                     Some(TodoItem {
                         content: title.to_owned(),
@@ -6646,7 +6644,7 @@ pub(crate) fn parse_task_board_items(board: &Value) -> (Option<String>, Vec<Todo
         })
         .unwrap_or_default();
 
-    (active_headline, items)
+    (rev, active_headline, items)
 }
 
 fn has_pending_main_interaction(session: &Session) -> bool {
@@ -7375,63 +7373,64 @@ async fn project_watch_event(
         .unwrap_or_default()
         .to_owned();
 
-    if cid != "main"
-        && (!seen_subagents.contains(&cid)
-            || matches!(ev_type, "turn_started" | "conversation_state"))
-        && let Some(entry) = build_subagent_entry_by_id(session, gate, &cid)
-    {
-        if entry.initial_prompt.is_some() || !entry.profile_id.is_empty() {
-            seen_subagents.insert(cid.clone());
-        }
-        if let Some(ref prompt) = entry.initial_prompt {
-            if let Some(explicit) = extract_explicit_child_title(prompt) {
-                if gate.get_child_title(&cid).as_deref() != Some(explicit.as_str()) {
-                    gate.record_child_title(cid.clone(), explicit.clone());
-                    if let Some(state) = state_weak.upgrade() {
-                        let meta_snap = {
-                            let mut m = state.meta.write();
-                            m.child_titles.insert(cid.clone(), explicit);
-                            m.clone()
-                        };
-                        persist_session_metadata(session, &meta_snap).await;
-                    }
-                }
-            } else if gate.get_child_title(&cid).is_none()
-                && gate.claim_child_title_generation(&cid)
-            {
-                let bg_session = Arc::clone(session);
-                let bg_gate = Arc::clone(gate);
-                let bg_state_weak = Weak::clone(state_weak);
-                let bg_event_tx = event_tx.clone();
-                let bg_cid = cid.clone();
-                let bg_prompt = prompt.clone();
-                let bg_title_model = controller_weak
-                    .upgrade()
-                    .and_then(|ctrl| ctrl.config.read().session_title_model.clone());
-                tokio::spawn(async move {
-                    if let Ok(generated) =
-                        run_child_conversation_title(&bg_session, &bg_cid, &bg_prompt, bg_title_model)
-                            .await
-                    {
-                        bg_gate.record_child_title(bg_cid.clone(), generated.clone());
-                        if let Some(st) = bg_state_weak.upgrade() {
+    if cid != "main" {
+        let first_seen = !seen_subagents.contains(&cid);
+        if (first_seen || matches!(ev_type, "turn_started" | "conversation_state"))
+            && let Some(entry) = build_subagent_entry_by_id(session, gate, &cid, first_seen)
+        {
+            if entry.initial_prompt.is_some() || !entry.profile_id.is_empty() {
+                seen_subagents.insert(cid.clone());
+            }
+            if let Some(ref prompt) = entry.initial_prompt {
+                if let Some(explicit) = extract_explicit_child_title(prompt) {
+                    if gate.get_child_title(&cid).as_deref() != Some(explicit.as_str()) {
+                        gate.record_child_title(cid.clone(), explicit.clone());
+                        if let Some(state) = state_weak.upgrade() {
                             let meta_snap = {
-                                let mut m = st.meta.write();
-                                m.child_titles.insert(bg_cid.clone(), generated);
+                                let mut m = state.meta.write();
+                                m.child_titles.insert(cid.clone(), explicit);
                                 m.clone()
                             };
-                            persist_session_metadata(&bg_session, &meta_snap).await;
-                        }
-                        if let Some(updated_entry) =
-                            build_subagent_entry_by_id(&bg_session, &bg_gate, &bg_cid)
-                        {
-                            let _ = bg_event_tx.send(RuntimeEvent::SubagentUpdated(updated_entry));
+                            persist_session_metadata(session, &meta_snap).await;
                         }
                     }
-                });
+                } else if gate.get_child_title(&cid).is_none()
+                    && gate.claim_child_title_generation(&cid)
+                {
+                    let bg_session = Arc::clone(session);
+                    let bg_gate = Arc::clone(gate);
+                    let bg_state_weak = Weak::clone(state_weak);
+                    let bg_event_tx = event_tx.clone();
+                    let bg_cid = cid.clone();
+                    let bg_prompt = prompt.clone();
+                    let bg_title_model = controller_weak
+                        .upgrade()
+                        .and_then(|ctrl| ctrl.config.read().session_title_model.clone());
+                    tokio::spawn(async move {
+                        if let Ok(generated) =
+                            run_child_conversation_title(&bg_session, &bg_cid, &bg_prompt, bg_title_model)
+                                .await
+                        {
+                            bg_gate.record_child_title(bg_cid.clone(), generated.clone());
+                            if let Some(st) = bg_state_weak.upgrade() {
+                                let meta_snap = {
+                                    let mut m = st.meta.write();
+                                    m.child_titles.insert(bg_cid.clone(), generated);
+                                    m.clone()
+                                };
+                                persist_session_metadata(&bg_session, &meta_snap).await;
+                            }
+                            if let Some(updated_entry) =
+                                build_subagent_entry_by_id(&bg_session, &bg_gate, &bg_cid, false)
+                            {
+                                let _ = bg_event_tx.send(RuntimeEvent::SubagentUpdated(updated_entry));
+                            }
+                        }
+                    });
+                }
             }
+            let _ = event_tx.send(RuntimeEvent::SubagentUpdated(entry));
         }
-        let _ = event_tx.send(RuntimeEvent::SubagentUpdated(entry));
     }
 
     match ev_type {
@@ -7783,12 +7782,10 @@ async fn project_watch_event(
             });
         }
         "task_board" => {
-            let (active_headline, todos) = parse_task_board_items(ev);
-            if cid == "main" {
-                let _ = event_tx.send(RuntimeEvent::TodosUpdated(todos.clone()));
-            }
+            let (rev, active_headline, todos) = parse_task_board_items(ev);
             let _ = event_tx.send(RuntimeEvent::TaskBoardUpdated {
                 conversation_id: cid,
+                rev,
                 active_headline,
                 todos,
             });
@@ -9122,6 +9119,7 @@ fn build_subagent_entry_from_conv(
     session: &Session,
     gate: &LiveToolGateState,
     c: &Value,
+    include_todos: bool,
 ) -> SubagentEntry {
     let cid = c["conversationId"]
         .as_str()
@@ -9132,17 +9130,37 @@ fn build_subagent_entry_from_conv(
         .as_ref()
         .and_then(|a| a.get("phase").and_then(Value::as_str))
         .map(str::to_owned);
-    let sub_headline = session
+    let (task_board_rev, board_headline, todos) = session
         .task_board(Some(&cid))
         .ok()
         .flatten()
-        .and_then(|b| parse_task_board_items(&b).0)
-        .or_else(|| {
-            activity
-                .as_ref()
-                .and_then(|a| a.pointer("/taskBoard/activeHeadline").and_then(Value::as_str))
-                .map(str::to_owned)
-        });
+        .map(|b| {
+            if include_todos {
+                parse_task_board_items(&b)
+            } else {
+                let rev = b.get("rev").and_then(Value::as_u64);
+                let headline = b
+                    .get("activeHeadline")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                (rev, headline, Vec::new())
+            }
+        })
+        .unwrap_or((None, None, Vec::new()));
+    let sub_headline = board_headline.or_else(|| {
+        activity
+            .as_ref()
+            .and_then(|a| {
+                a.pointer("/activeHeadline")
+                    .or_else(|| a.pointer("/taskBoard/activeHeadline"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
     let profile_id = c
         .pointer("/metadata/agentName")
         .or_else(|| c.get("profileKey"))
@@ -9193,6 +9211,8 @@ fn build_subagent_entry_from_conv(
         description,
         initial_prompt,
         model,
+        task_board_rev,
+        todos,
     }
 }
 
@@ -9200,6 +9220,7 @@ fn build_subagent_entry_by_id(
     session: &Arc<Session>,
     gate: &LiveToolGateState,
     cid: &str,
+    include_todos: bool,
 ) -> Option<SubagentEntry> {
     let conv = session
         .conversations()
@@ -9207,7 +9228,12 @@ fn build_subagent_entry_by_id(
         .ok()?
         .into_iter()
         .find(|c| c.get("conversationId").and_then(Value::as_str) == Some(cid))?;
-    Some(build_subagent_entry_from_conv(session, gate, &conv))
+    Some(build_subagent_entry_from_conv(
+        session,
+        gate,
+        &conv,
+        include_todos,
+    ))
 }
 
 fn read_history_meta_indexed<R: IndexedHistoryReader>(
@@ -9309,13 +9335,13 @@ fn build_runtime_snapshot(
         })
         .collect();
 
-    let (active_headline, todos) = state
+    let (task_board_rev, active_headline, todos) = state
         .session
         .task_board(Some("main"))
         .ok()
         .flatten()
         .map(|board| parse_task_board_items(&board))
-        .unwrap_or((None, Vec::new()));
+        .unwrap_or((None, None, Vec::new()));
 
     let subagents: Vec<SubagentEntry> = state
         .session
@@ -9324,7 +9350,7 @@ fn build_runtime_snapshot(
         .unwrap_or_default()
         .into_iter()
         .filter(|c| c["conversationId"].as_str() != Some("main"))
-        .map(|c| build_subagent_entry_from_conv(&state.session, &state.gate, &c))
+        .map(|c| build_subagent_entry_from_conv(&state.session, &state.gate, &c, true))
         .collect();
 
     let available_tools: Vec<String> = state
@@ -9372,6 +9398,7 @@ fn build_runtime_snapshot(
         history,
         safe_points,
         goal: live_goal,
+        task_board_rev,
         todos,
         active_headline,
         draft_queue: state.draft_queue.read().snapshot().items,
@@ -11105,7 +11132,7 @@ display_name = "Flash"
 
         let entry = {
             let st = ctrl.session_state(Some(&sid)).await.unwrap();
-            build_subagent_entry_by_id(&st.session, &st.gate, &child_cid)
+            build_subagent_entry_by_id(&st.session, &st.gate, &child_cid, true)
                 .expect("subagent entry")
         };
         assert_eq!(entry.conversation_id, child_cid);
@@ -11864,9 +11891,9 @@ context_window = 128000
         let (grok_entry, claude_entry) = {
             let st = ctrl.session_state(Some(&sid)).await.unwrap();
             (
-                build_subagent_entry_by_id(&st.session, &st.gate, &grok_cid)
+                build_subagent_entry_by_id(&st.session, &st.gate, &grok_cid, true)
                     .expect("grok child entry"),
-                build_subagent_entry_by_id(&st.session, &st.gate, &claude_cid)
+                build_subagent_entry_by_id(&st.session, &st.gate, &claude_cid, true)
                     .expect("claude child entry"),
             )
         };
@@ -12729,6 +12756,248 @@ context_window = 200000
         let (code, message) = failed.expect("expected RuntimeEvent::TurnFailed from Solaris v0.16.0");
         assert_eq!(code, "invalid-stream");
         assert_eq!(message, "empty-tool-stop");
+
+        ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn parse_task_board_items_extracts_rev_and_five_native_statuses() {
+        let board = serde_json::json!({
+            "rev": 7,
+            "activeHeadline": "  Verify blocked task status  ",
+            "items": [
+                {"id": "t1", "title": "Pending step", "status": "pending"},
+                {"id": "t2", "title": "Active step", "status": "in_progress"},
+                {"id": "t3", "title": "Blocked step", "status": "blocked", "note": "waiting on API"},
+                {"id": "t4", "title": "Done step", "status": "done"},
+                {"id": "t5", "title": "Skipped step", "status": "skipped"}
+            ]
+        });
+        let (rev, headline, items) = parse_task_board_items(&board);
+        assert_eq!(rev, Some(7));
+        assert_eq!(headline.as_deref(), Some("Verify blocked task status"));
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].status, TodoStatus::Pending);
+        assert_eq!(items[1].status, TodoStatus::InProgress);
+        assert_eq!(items[2].status, TodoStatus::Blocked);
+        assert_eq!(items[2].status.tag(), "[blocked]");
+        assert!(
+            items[2]
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("blocked"))
+                .is_none(),
+            "native TodoStatus::Blocked replaces the legacy meta.blocked flag"
+        );
+        assert_eq!(
+            items[2]
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("note"))
+                .and_then(Value::as_str),
+            Some("waiting on API")
+        );
+        assert_eq!(items[3].status, TodoStatus::Completed);
+        assert_eq!(items[4].status, TodoStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_watch_project_per_conversation_task_boards_with_rev() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("grow-home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[models]
+default = "openai/gpt-5"
+
+[provider.openai]
+api_backend = "responses"
+
+[provider.openai.options]
+base_url = "http://127.0.0.1:1/v1"
+api_key = "sk-test"
+
+[provider.openai.models."gpt-5"]
+model = "gpt-5"
+context_window = 200000
+"#,
+        )
+        .unwrap();
+
+        struct TaskBoardMockProtocol;
+        #[async_trait::async_trait]
+        impl solaris_agent::Protocol for TaskBoardMockProtocol {
+            async fn stream(
+                &self,
+                request: Value,
+            ) -> solaris_agent::Result<solaris_agent::ModelStream> {
+                let raw = request.to_string();
+                if raw.contains("generating the session title")
+                    || raw.contains("short title")
+                {
+                    let txt = r#"{"session_title":"TaskBoard Snapshot Test"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![Ok(serde_json::json!({
+                        "type": "result",
+                        "text": txt,
+                        "stop": "stop",
+                        "usage": {"input": 1, "output": 1}
+                    }))])));
+                }
+                if !raw.contains("Inspect schema") {
+                    let args = serde_json::json!({
+                        "action": "update",
+                        "items": [
+                            {"id": "1", "title": "Inspect schema", "status": "in_progress"},
+                            {"id": "2", "title": "Waiting on upstream", "status": "blocked"}
+                        ]
+                    })
+                    .to_string();
+                    return Ok(Box::pin(futures::stream::iter(vec![Ok(serde_json::json!({
+                        "type": "result",
+                        "stop": "tools",
+                        "text": "",
+                        "toolCalls": [{
+                            "id": "call_tb_1",
+                            "name": "task_board",
+                            "arguments": args
+                        }],
+                        "usage": {"input": 10, "output": 10}
+                    }))])));
+                }
+                Ok(Box::pin(futures::stream::iter(vec![Ok(serde_json::json!({
+                    "type": "result",
+                    "stop": "stop",
+                    "text": "updated board",
+                    "usage": {"input": 10, "output": 5}
+                }))])))
+            }
+        }
+
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let ctrl = RuntimeController::new(
+            ws.clone(),
+            Some(home.clone()),
+            cfg,
+            Some(Arc::new(TaskBoardMockProtocol)),
+        );
+        let snap0 = ctrl
+            .new_session(NewSessionParams {
+                session_id: Some("sess-tb-snap".to_owned()),
+                permission_mode: Some(PermissionMode::AlwaysApprove),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap0.session_id.clone();
+
+        // 1. Verify project_watch_event emits a single canonical TaskBoardUpdated carrying `rev`
+        //    and native TodoStatus::Blocked.
+        let mut rx = ctrl.subscribe();
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let mut seen = std::collections::HashSet::new();
+            let ev = serde_json::json!({
+                "type": "task_board",
+                "conversationId": "main",
+                "rev": 4,
+                "activeHeadline": "Check blocked item",
+                "items": [
+                    {"id": "1", "title": "Root blocked", "status": "blocked"}
+                ]
+            });
+            project_watch_event(
+                &ev,
+                &Arc::downgrade(&st),
+                &Weak::new(),
+                &st.session,
+                &st.draft_queue,
+                &st.goal,
+                &st.gate,
+                &st.recap_gate,
+                &ctrl.event_tx.scoped(&sid),
+                &mut seen,
+            )
+            .await;
+        }
+        let env = rx.try_recv().expect("expected single TaskBoardUpdated event");
+        match env.event {
+            RuntimeEvent::TaskBoardUpdated {
+                conversation_id,
+                rev,
+                active_headline,
+                todos,
+            } => {
+                assert_eq!(conversation_id, "main");
+                assert_eq!(rev, Some(4));
+                assert_eq!(active_headline.as_deref(), Some("Check blocked item"));
+                assert_eq!(todos.len(), 1);
+                assert_eq!(todos[0].status, TodoStatus::Blocked);
+            }
+            other => panic!("expected TaskBoardUpdated, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "task_board watch event must not emit a duplicate TodosUpdated event"
+        );
+
+        // 2. Drive real Solaris `task_board` commits on both root and a writable child conversation,
+        //    then verify `build_runtime_snapshot` carries `task_board_rev` + `todos` while
+        //    `build_subagent_entry_by_id(..., false)` omits `todos` yet retains `task_board_rev`
+        //    and `active_headline`.
+        ctrl.submit_prompt(vec![ContentPart::text("update root board")], false)
+            .await
+            .unwrap();
+        ctrl.wait_until_idle(Some(std::time::Duration::from_secs(5)))
+            .await
+            .unwrap();
+
+        let child_cid = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let mut opts = solaris_agent::CreateConversationOptions::new("general-purpose");
+            opts.parent_id = Some("main".to_owned());
+            let conv = st.session.conversations().create(opts).await.unwrap();
+            let cid = conv.id().to_owned();
+            conv.submit("update child board", None).await.unwrap();
+            cid
+        };
+        ctrl.wait_until_idle(Some(std::time::Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let (entry_no_todos, snap_with_child) = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let cfg_snap = ctrl.config.read().clone();
+            let partial = build_subagent_entry_by_id(&st.session, &st.gate, &child_cid, false)
+                .expect("child entry");
+            let full_snap = build_runtime_snapshot(&st, &cfg_snap);
+            (partial, full_snap)
+        };
+        assert_eq!(snap_with_child.task_board_rev, Some(1));
+        assert_eq!(snap_with_child.todos.len(), 2);
+        assert_eq!(snap_with_child.todos[1].status, TodoStatus::Blocked);
+
+        assert!(
+            entry_no_todos.todos.is_empty(),
+            "include_todos=false must omit todos payload"
+        );
+        assert_eq!(entry_no_todos.task_board_rev, Some(1));
+        assert_eq!(
+            entry_no_todos.active_headline.as_deref(),
+            Some("Inspect schema")
+        );
+
+        let child_snap = snap_with_child
+            .subagents
+            .iter()
+            .find(|s| s.conversation_id == child_cid)
+            .expect("snapshot must include child subagent");
+        assert_eq!(child_snap.task_board_rev, Some(1));
+        assert_eq!(child_snap.active_headline.as_deref(), Some("Inspect schema"));
+        assert_eq!(child_snap.todos.len(), 2);
+        assert_eq!(child_snap.todos[1].status, TodoStatus::Blocked);
 
         ctrl.shutdown().await;
     }

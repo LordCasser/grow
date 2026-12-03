@@ -33,9 +33,12 @@ pub(super) fn todo_panel_visible(agent: &pager::app::agent_view::AgentView, forc
     if force {
         return true;
     }
-    todos
-        .iter()
-        .any(|t| matches!(t.status, TodoStatus::Pending | TodoStatus::InProgress))
+    todos.iter().any(|t| {
+        matches!(
+            t.status,
+            TodoStatus::Pending | TodoStatus::InProgress | TodoStatus::Blocked
+        )
+    })
 }
 
 /// Rows the todo panel will occupy (0 when hidden — see [`todo_panel_visible`] —
@@ -94,9 +97,41 @@ pub(super) fn todo_panel_lines(
         todos.len()
     };
 
-    let mut lines: Vec<Line<'static>> = todos
-        .iter()
-        .take(shown)
+    let selected: Vec<&tools::implementations::grow_build::todo::TodoItem> = if overflow && !force {
+        // When collapsed and overflowing, prioritize high-signal active rows in
+        // two tiers: `Blocked | InProgress` first, then `Pending`, then finished
+        // rows — so a blocked or in-progress item past row 8 is never buried
+        // behind either completed items or a long backlog of pending items.
+        let mut picked: Vec<&tools::implementations::grow_build::todo::TodoItem> = todos
+            .iter()
+            .filter(|t| matches!(t.status, TodoStatus::Blocked | TodoStatus::InProgress))
+            .take(shown)
+            .collect();
+        if picked.len() < shown {
+            let need = shown - picked.len();
+            picked.extend(
+                todos
+                    .iter()
+                    .filter(|t| matches!(t.status, TodoStatus::Pending))
+                    .take(need),
+            );
+        }
+        if picked.len() < shown {
+            let need = shown - picked.len();
+            picked.extend(
+                todos
+                    .iter()
+                    .filter(|t| matches!(t.status, TodoStatus::Completed | TodoStatus::Cancelled))
+                    .take(need),
+            );
+        }
+        picked
+    } else {
+        todos.iter().take(shown).collect()
+    };
+
+    let mut lines: Vec<Line<'static>> = selected
+        .into_iter()
         .map(|t| {
             let (glyph, style) = match t.status {
                 TodoStatus::Pending => ("\u{25a1}", Style::default().fg(theme.text_primary)),
@@ -105,6 +140,10 @@ pub(super) fn todo_panel_lines(
                     Style::default()
                         .fg(theme.warning)
                         .add_modifier(Modifier::BOLD),
+                ),
+                TodoStatus::Blocked => (
+                    pager::glyphs::blocked_mark(),
+                    Style::default().fg(theme.accent_error),
                 ),
                 TodoStatus::Completed => (pager::glyphs::check_mark(), theme.muted()),
                 TodoStatus::Cancelled => (
@@ -269,5 +308,43 @@ mod tests {
     fn truncate_chars_adds_ellipsis_only_when_needed() {
         assert_eq!(truncate_chars("hello", 10), "hello");
         assert_eq!(truncate_chars("hello world", 5), "hell…");
+    }
+
+    #[test]
+    fn blocked_todo_stays_visible_and_surfaces_past_overflow_cap() {
+        let mut a = agent();
+        let mut items: Vec<TodoItem> = (0..9)
+            .map(|i| todo(&format!("completed {i}"), TodoStatus::Completed))
+            .collect();
+        items.push(todo("blocked on schema", TodoStatus::Blocked));
+        minimal_api::agent_todo_mut(&mut a).update_todos(items);
+
+        assert!(
+            todo_panel_visible(&a, false),
+            "blocked task counts as active and keeps minimal todo panel visible"
+        );
+
+        let lines = todo_panel_lines(&a, 4, false);
+        assert_eq!(lines.len(), 4);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(
+            texts[0].contains(pager::glyphs::blocked_mark())
+                && texts[0].contains("blocked on schema"),
+            "overflowing collapsed panel must prioritize active/blocked row, got {texts:?}"
+        );
+        assert!(texts[3].contains("+7 more"), "got {texts:?}");
+
+        // Even behind 9 Pending items, Blocked / InProgress still surface first.
+        let mut pending_heavy: Vec<TodoItem> = (0..9)
+            .map(|i| todo(&format!("pending {i}"), TodoStatus::Pending))
+            .collect();
+        pending_heavy.push(todo("late blocked", TodoStatus::Blocked));
+        minimal_api::agent_todo_mut(&mut a).update_todos(pending_heavy);
+        let lines2 = todo_panel_lines(&a, 4, false);
+        let texts2: Vec<String> = lines2.iter().map(line_text).collect();
+        assert!(
+            texts2[0].contains("late blocked"),
+            "blocked item must outrank earlier pending items on overflow, got {texts2:?}"
+        );
     }
 }

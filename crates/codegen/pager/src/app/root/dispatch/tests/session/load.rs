@@ -2402,6 +2402,7 @@ fn session_loaded_with_lightweight_snapshot_triggers_off_thread_paging_and_skips
         },
         safe_points: Vec::new(),
         goal: None,
+        task_board_rev: None,
         todos: Vec::new(),
         active_headline: None,
         draft_queue: Vec::new(),

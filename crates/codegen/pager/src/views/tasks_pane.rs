@@ -225,6 +225,11 @@ pub enum TaskEntry {
         child_session_id: String,
         label: String,
         styled: Line<'static>,
+        /// Visual tree connector prefix (`"├ "`, `"└ "`, `"│ └ "`, or `""` for depth-0).
+        /// Rendered via `ListItem::prefix` only — never included in `label` / `search_text`.
+        tree_prefix: String,
+        /// Display width in cells of `tree_prefix` (0, 2, 4, 6, or 8).
+        indent_width: u16,
         running: bool,
         started_at: Instant,
         /// Capitalized agent-type label (e.g. `Explore`, `Plan`,
@@ -342,7 +347,23 @@ impl TaskEntry {
         }
     }
 
+    #[cfg(test)]
     fn from_subagent(info: &SubagentInfo) -> Self {
+        Self::from_subagent_with_tree(info, String::new(), 0)
+    }
+
+    fn agent_stable_id(child_session_id: &str) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "agent:".hash(&mut hasher);
+        child_session_id.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn from_subagent_with_tree(
+        info: &SubagentInfo,
+        tree_prefix: String,
+        indent_width: u16,
+    ) -> Self {
         let theme = Theme::current();
 
         // Single consolidated label (subagent_type > tag > "general") plus
@@ -379,17 +400,28 @@ impl TaskEntry {
             Style::default().fg(theme.gray_bright)
         };
 
-        // Live activity suffix, running rows only. The description is capped
-        // so the live part survives typical pane widths (the right overlay's
-        // end-truncation remains the final safety net); the suffix stays out
-        // of `label` so filter matches don't flicker as activity changes.
+        // Live activity suffix, running rows only. Prefer the conversation's
+        // Solaris `TaskBoard` activeHeadline over generic phase/streaming
+        // labels so `Thinking`/`Responding` never clobbers the active task,
+        // and suppress the suffix when it duplicates the row description.
         const ACTIVITY_DESC_MAX_WIDTH: usize = 40;
+        let desc_trimmed = description.trim();
         let activity = info
             .is_running()
-            .then_some(info.activity_label.as_deref())
+            .then(|| {
+                info.active_headline
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        info.activity_label
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
             .flatten()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|act| desc_trimmed.is_empty() || !act.eq_ignore_ascii_case(desc_trimmed));
         let shown_desc = match activity {
             Some(_) => {
                 crate::render::line_utils::truncate_str(&description, ACTIVITY_DESC_MAX_WIDTH)
@@ -425,10 +457,7 @@ impl TaskEntry {
         let styled = Line::from(spans);
 
         // Use a different hash namespace to avoid collisions with bg tasks
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        "agent:".hash(&mut hasher);
-        info.child_session_id.hash(&mut hasher);
-        let id = hasher.finish();
+        let id = Self::agent_stable_id(&info.child_session_id);
 
         TaskEntry::Agent {
             id,
@@ -436,6 +465,8 @@ impl TaskEntry {
             child_session_id: info.child_session_id.to_string(),
             label,
             styled,
+            tree_prefix,
+            indent_width,
             running: info.is_running(),
             started_at: info.started_at,
             type_label,
@@ -618,6 +649,13 @@ impl ListItem for TaskEntry {
             // Headers sit flush-left; their chevron occupies the same two
             // columns as an item's indent, so labels still line up.
             TaskEntry::Header { .. } => None,
+            TaskEntry::Agent { tree_prefix, .. } if !tree_prefix.is_empty() => {
+                let theme = Theme::current();
+                Some(Line::from(vec![
+                    Span::styled(tree_prefix.as_str(), Style::default().fg(theme.gray_dim)),
+                    Span::raw("  "),
+                ]))
+            }
             _ => Some(Line::from(Span::raw("  "))),
         }
     }
@@ -657,8 +695,209 @@ impl ListItem for TaskEntry {
 /// Temporary data for the overlay pass (avoids borrowing entries during mutation).
 enum OverlayEntryData {
     BgTask(String),
-    Agent(String, String),
+    Agent(String, String, u16),
     Scheduled(String, Option<String>),
+}
+
+/// Visual depth cap for nested subagent tree connectors (Solaris `max_depth = 3` + 1 headroom).
+const MAX_SUBAGENT_TREE_DEPTH: usize = 4;
+
+fn sort_subagent_siblings(bucket: &mut [&SubagentInfo]) {
+    bucket.sort_by(|a, b| {
+        b.is_running()
+            .cmp(&a.is_running())
+            .then_with(|| format_subagent_label(a).0.cmp(&format_subagent_label(b).0))
+            .then_with(|| b.started_at.cmp(&a.started_at))
+            .then_with(|| {
+                TaskEntry::agent_stable_id(&a.child_session_id)
+                    .cmp(&TaskEntry::agent_stable_id(&b.child_session_id))
+            })
+    });
+}
+
+fn build_subagent_tree_entries(
+    subagents: &HashMap<String, SubagentInfo>,
+    show_done: bool,
+) -> Vec<TaskEntry> {
+    use std::collections::HashSet;
+
+    // Select visible subagents. When `show_done == false`, keep finished
+    // ancestors of any running descendant (cycle-guarded) so a running
+    // grandchild under an idle persistent parent remains nested in context.
+    let mut visible_ids: HashSet<&str> = HashSet::new();
+    if show_done {
+        for cid in subagents.keys() {
+            visible_ids.insert(cid.as_str());
+        }
+    } else {
+        for (cid, info) in subagents {
+            if info.is_running() {
+                visible_ids.insert(cid.as_str());
+                let mut cur = info.parent_id.as_deref();
+                let mut guard = HashSet::new();
+                guard.insert(cid.as_str());
+                while let Some(pid) = cur.map(str::trim).filter(|p| !p.is_empty() && *p != "main") {
+                    if !guard.insert(pid) {
+                        break;
+                    }
+                    let Some(parent_info) = subagents.get(pid) else {
+                        break;
+                    };
+                    visible_ids.insert(pid);
+                    cur = parent_info.parent_id.as_deref();
+                }
+            }
+        }
+    }
+
+    let mut roots: Vec<&SubagentInfo> = Vec::new();
+    let mut children_map: HashMap<&str, Vec<&SubagentInfo>> = HashMap::new();
+    for &cid in &visible_ids {
+        let Some(info) = subagents.get(cid) else {
+            continue;
+        };
+        let parent_key = info
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "main" && *p != cid && visible_ids.contains(*p));
+        if let Some(pid) = parent_key {
+            children_map.entry(pid).or_default().push(info);
+        } else {
+            roots.push(info);
+        }
+    }
+    sort_subagent_siblings(&mut roots);
+    for kids in children_map.values_mut() {
+        sort_subagent_siblings(kids);
+    }
+
+    fn visit<'a>(
+        info: &'a SubagentInfo,
+        depth: usize,
+        ancestors_have_more: &mut Vec<bool>,
+        is_last: bool,
+        children_map: &HashMap<&str, Vec<&'a SubagentInfo>>,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<TaskEntry>,
+    ) {
+        if !visited.insert(info.child_session_id.as_ref()) {
+            return;
+        }
+        let (tree_prefix, indent_width) = if depth == 0 {
+            (String::new(), 0u16)
+        } else {
+            let visual_depth = depth.min(MAX_SUBAGENT_TREE_DEPTH);
+            let mut prefix = String::with_capacity(visual_depth * 4);
+            for &has_more in ancestors_have_more.iter().take(visual_depth - 1) {
+                if has_more {
+                    prefix.push_str("\u{2502} ");
+                } else {
+                    prefix.push_str("  ");
+                }
+            }
+            if is_last {
+                prefix.push_str("\u{2514} ");
+            } else {
+                prefix.push_str("\u{251C} ");
+            }
+            (prefix, (visual_depth as u16) * 2)
+        };
+        out.push(TaskEntry::from_subagent_with_tree(
+            info,
+            tree_prefix,
+            indent_width,
+        ));
+
+        if let Some(kids) = children_map.get(info.child_session_id.as_ref()) {
+            let unvisited_kids: Vec<&SubagentInfo> = kids
+                .iter()
+                .copied()
+                .filter(|k| !visited.contains(k.child_session_id.as_ref()))
+                .collect();
+            let pushed_guide = depth > 0 && depth < MAX_SUBAGENT_TREE_DEPTH;
+            if pushed_guide {
+                ancestors_have_more.push(!is_last);
+            }
+            for (idx, kid) in unvisited_kids.iter().enumerate() {
+                let kid_is_last = idx + 1 == unvisited_kids.len();
+                visit(
+                    kid,
+                    depth + 1,
+                    ancestors_have_more,
+                    kid_is_last,
+                    children_map,
+                    visited,
+                    out,
+                );
+            }
+            if pushed_guide {
+                ancestors_have_more.pop();
+            }
+        }
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut out = Vec::with_capacity(visible_ids.len());
+    let mut ancestors = Vec::new();
+    for root in roots {
+        visit(
+            root,
+            0,
+            &mut ancestors,
+            true,
+            &children_map,
+            &mut visited,
+            &mut out,
+        );
+    }
+
+    // Second pass: surface any remaining unvisited visible nodes (e.g. pure
+    // `parent_id` cycles like `A <-> B`) as depth-0 roots so no subagent ever
+    // vanishes silently.
+    if visited.len() < visible_ids.len() {
+        let mut fallback_roots: Vec<&SubagentInfo> = visible_ids
+            .iter()
+            .filter(|cid| !visited.contains(**cid))
+            .filter_map(|cid| subagents.get(*cid))
+            .collect();
+        sort_subagent_siblings(&mut fallback_roots);
+        for root in fallback_roots {
+            if !visited.contains(root.child_session_id.as_ref()) {
+                visit(
+                    root,
+                    0,
+                    &mut ancestors,
+                    true,
+                    &children_map,
+                    &mut visited,
+                    &mut out,
+                );
+            }
+        }
+    }
+
+    out
+}
+
+fn format_subagent_task_badge(
+    counts: &crate::views::todo_pane::TodoCounts,
+    theme: &Theme,
+) -> Option<(String, Color)> {
+    let total = counts.total_excluding_cancelled();
+    if total == 0 {
+        return None;
+    }
+    if counts.blocked > 0 {
+        Some((
+            format!("{}/{} !{}", counts.completed, total, counts.blocked),
+            theme.accent_error,
+        ))
+    } else if counts.completed == total {
+        Some((format!("{}/{}", counts.completed, total), theme.accent_success))
+    } else {
+        Some((format!("{}/{}", counts.completed, total), theme.text_secondary))
+    }
 }
 
 const MAX_TASKS_HEIGHT: u16 = 8;
@@ -703,34 +942,74 @@ impl Default for TasksPane {
 /// The ellipsis inherits the style of the cell it lands on so it blends with
 /// the surrounding label text.
 fn clear_overlay_area(buf: &mut Buffer, area: Rect, y: u16, overlay_w: u16) {
-    let clamped = overlay_w.min(area.width);
+    clear_overlay_area_protected(buf, area, y, overlay_w, area.x);
+}
+
+fn clear_overlay_area_protected(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    overlay_w: u16,
+    left_protected: u16,
+) {
+    let area_right = area.x.saturating_add(area.width);
+    let min_x = left_protected.clamp(area.x, area_right);
+    let max_clear = area_right.saturating_sub(min_x);
+    let clamped = overlay_w.min(max_clear);
     if clamped == 0 {
         return;
     }
-    let clear_x = area.x + area.width - clamped;
+    let clear_x = area_right - clamped;
 
-    // Detect truncation BEFORE clearing: if the cell at `clear_x` contains
-    // non-blank label content, the label is wider than the row minus the
-    // overlay reservation. Capture the style at `clear_x - 1` (the cell that
-    // will host the ellipsis) so the inserted `…` matches the label color.
-    let needs_ellipsis = clear_x > area.x
+    // Detect truncation BEFORE clearing: either `clear_x` holds visible label
+    // text OR `clear_x` lands on the continuation cell of a 2-cell wide glyph
+    // (e.g. CJK) anchored at `clear_x - 1`.
+    let splits_wide_at_clear = clear_x > min_x
         && buf
-            .cell((clear_x, y))
-            .map(|c| !c.symbol().trim().is_empty())
-            .unwrap_or(false);
-    let ellipsis_style = if needs_ellipsis {
-        buf.cell((clear_x - 1, y))
-            .map(|c| c.style())
-            .unwrap_or_default()
+            .cell((clear_x - 1, y))
+            .is_some_and(|c| c.symbol().width() > 1);
+    let has_content_at_clear = buf
+        .cell((clear_x, y))
+        .is_some_and(|c| !c.symbol().trim().is_empty());
+    let needs_ellipsis = clear_x > min_x && (has_content_at_clear || splits_wide_at_clear);
+
+    // Choose ellipsis host cell without leaving an orphaned 2-cell glyph:
+    // - If `clear_x` split a wide glyph at `clear_x - 1`, overwrite `clear_x - 1`
+    //   directly (clearing its continuation at `clear_x`).
+    // - Otherwise, if `clear_x - 1` is the continuation cell of a wide glyph at
+    //   `clear_x - 2` (within `min_x..`), place `…` at `clear_x - 2` and blank
+    //   `clear_x - 1`.
+    let (ell_x, blank_after_ell, ellipsis_style) = if needs_ellipsis {
+        let host = clear_x - 1;
+        if splits_wide_at_clear {
+            let st = buf.cell((host, y)).map(|c| c.style()).unwrap_or_default();
+            (Some(host), false, st)
+        } else if host > min_x
+            && buf
+                .cell((host - 1, y))
+                .is_some_and(|c| c.symbol().width() > 1)
+        {
+            let st = buf
+                .cell((host - 1, y))
+                .map(|c| c.style())
+                .unwrap_or_default();
+            (Some(host - 1), true, st)
+        } else {
+            let st = buf.cell((host, y)).map(|c| c.style()).unwrap_or_default();
+            (Some(host), false, st)
+        }
     } else {
-        Style::default()
+        (None, false, Style::default())
     };
 
     let blanks = " ".repeat(clamped as usize);
     buf.set_span(clear_x, y, &Span::raw(blanks), clamped);
 
-    if needs_ellipsis {
-        buf.set_span(clear_x - 1, y, &Span::styled("\u{2026}", ellipsis_style), 1);
+    if let Some(ex) = ell_x {
+        buf.set_span(ex, y, &Span::styled("\u{2026}", ellipsis_style), 1);
+        if blank_after_ell {
+            buf.set_span(ex + 1, y, &Span::raw(" "), 1);
+        }
     }
 }
 
@@ -839,17 +1118,16 @@ impl TasksPane {
 
         self.items.clear();
 
-        // Add bg task items
+        // Build subagents separately in cycle-safe `parent_id` DFS tree order
+        // so nested conversations stay grouped beneath their parent instead of
+        // being flattened by a global sort.
+        let agent_items = build_subagent_tree_entries(subagents, self.show_done);
+
+        // Add non-agent items (bg tasks + scheduled loops) and sort only them.
+        let mut other_items: Vec<TaskEntry> = Vec::new();
         for task in bg_tasks.values() {
             if self.show_done || task.status == BgTaskStatus::Running {
-                self.items
-                    .push(TaskEntry::from_bg_task(task, &mut self.highlight_cache));
-            }
-        }
-
-        for info in subagents.values() {
-            if self.show_done || info.is_running() {
-                self.items.push(TaskEntry::from_subagent(info));
+                other_items.push(TaskEntry::from_bg_task(task, &mut self.highlight_cache));
             }
         }
 
@@ -861,39 +1139,16 @@ impl TasksPane {
                     .find(|s| s.subagent_id.as_ref() == sid)
                     .map(|s| (sid.to_string(), s.is_running()))
             });
-            self.items
-                .push(TaskEntry::from_scheduled(info, linked, frame));
+            other_items.push(TaskEntry::from_scheduled(info, linked, frame));
         }
 
-        // Sort: group by type first (subagents → tasks → monitors →
-        // scheduled) so each kind is one contiguous block, then running
-        // before done within each group, then newest-first, then a stable
-        // id tiebreak. Monitors and scheduled/loops render under one shared
-        // "Watchers" header but keep distinct ranks (monitors first).
-        self.items.sort_by(|a, b| {
-            // 1. Group by type so each kind is one contiguous block:
-            //    subagents → tasks → monitors → scheduled.
+        // Sort non-agent items: tasks → monitors → scheduled, running before
+        // done within each group, then newest-first, then stable id tiebreak.
+        other_items.sort_by(|a, b| {
             a.type_order()
                 .cmp(&b.type_order())
-                // 2. Running before done *within* each group.
                 .then_with(|| b.is_running().cmp(&a.is_running()))
-                // 3. Within a (group, run-state): subagents order by agent
-                //    type (alphabetical) then newest-first; tasks/monitors/
-                //    loops order newest-first. Avoids mixing SystemTime and
-                //    Instant across types.
                 .then_with(|| match (a, b) {
-                    (
-                        TaskEntry::Agent {
-                            type_label: ta,
-                            started_at: sa,
-                            ..
-                        },
-                        TaskEntry::Agent {
-                            type_label: tb,
-                            started_at: sb,
-                            ..
-                        },
-                    ) => ta.cmp(tb).then_with(|| sb.cmp(sa)),
                     (
                         TaskEntry::Scheduled { started_at: a, .. },
                         TaskEntry::Scheduled { started_at: b, .. },
@@ -904,10 +1159,11 @@ impl TasksPane {
                     ) => b.cmp(a),
                     _ => std::cmp::Ordering::Equal,
                 })
-                // 4. Stable tiebreak so equal-timestamp rows don't reshuffle
-                //    frame-to-frame.
                 .then_with(|| a.stable_id().cmp(&b.stable_id()))
         });
+
+        self.items = agent_items;
+        self.items.extend(other_items);
 
         // Auto-expand: forget the collapse state of any group that no longer
         // has items, so when items later return (e.g. a new subagent spawns
@@ -1126,10 +1382,11 @@ impl TasksPane {
             .handle_mouse_event(kind, col, row, area, &self.entries)
     }
 
-    /// Get the selected entry (if any).
+    /// Get the selected entry (if any), mapping visual filter indices to physical indices.
     pub fn selected_entry(&self) -> Option<&TaskEntry> {
-        let sel = self.list_state.selected_index()?;
-        self.entries.get(sel)
+        let vi = self.list_state.selected_index()?;
+        let pi = self.list_state.try_to_physical(vi)?;
+        self.entries.get(pi)
     }
 
     /// Get the task_id if the selected entry is a BgTask.
@@ -1184,6 +1441,11 @@ impl TasksPane {
         frame: crate::motion::FrameStamp,
     ) {
         let inner = Self::content_area(area, layout_cfg);
+        if inner.width == 0 || inner.height == 0 {
+            self.kill_button_rects.clear();
+            self.view_button_rects.clear();
+            return;
+        }
         if self.entries.is_empty() {
             if inner.height > 0 && inner.width > 0 {
                 let theme = Theme::current();
@@ -1209,14 +1471,14 @@ impl TasksPane {
             return;
         }
 
-        // Decide the reserved indicator rows from the CURRENT scroll offset
-        // (NoWrap ⇒ one row per entry, so the total is the entry count), then
-        // prepare the layout exactly once with the final viewport. Preparing
-        // first with the full `inner` height would clamp the offset to that
-        // larger viewport's max, leaving the offset short of the smaller
-        // viewport's bottom — so ▼ could never turn off at the end.
-        let total = self.entries.len();
-        let scrollable = total > inner.height as usize && inner.height >= 3;
+        // Decide the reserved indicator rows from the EFFECTIVE filtered count
+        // (NoWrap ⇒ one row per visible entry) and available content rows
+        // (excluding any open search/filter bottom bar), then prepare layout
+        // once with the final viewport.
+        let total = self.list_state.effective_visible_count(&self.entries);
+        let inner_bar_h = self.list_state.bottom_bar_height(inner.height);
+        let content_rows = inner.height.saturating_sub(inner_bar_h);
+        let scrollable = total > content_rows as usize && content_rows >= 3;
         let scroll = self.list_state.scroll_offset();
 
         // Reserve a row for a centered ▲ / ▼ indicator ONLY when that indicator
@@ -1225,7 +1487,7 @@ impl TasksPane {
         // reservation, content still extends past the viewport.
         let reserve_top = scrollable && scroll > 0;
         let top = u16::from(reserve_top);
-        let rows_without_bottom = inner.height.saturating_sub(top) as usize;
+        let rows_without_bottom = content_rows.saturating_sub(top) as usize;
         let reserve_bottom = scrollable && scroll + rows_without_bottom < total;
         let bottom = u16::from(reserve_bottom);
 
@@ -1244,14 +1506,12 @@ impl TasksPane {
         // extended one column into the right padding so the scrollbar lands
         // just past the overlay's right edge.
         //
-        // Only widen when the list will *actually* draw a scrollbar there
-        // (content overflows the viewport). When it won't, ListPane gives the
-        // full area to content — so the extra column would be filled with
-        // label text that bleeds one cell past the overlay's `[✗]` button
-        // (the overlay only clears within `list_area`). Keeping `lp_area ==
-        // list_area` in that case lets the overlay truncate the label cleanly
-        // before the button, with nothing rendered to its right.
-        let needs_scrollbar = total > list_area.height as usize;
+        // Derive `needs_scrollbar` from the laid-out height vs the actual list
+        // viewport (excluding the bottom bar) to stay 100% in lockstep with
+        // `ListPane::render` under both filtered and unfiltered views.
+        let bar_height = self.list_state.bottom_bar_height(list_area.height);
+        let list_vp = list_area.height.saturating_sub(bar_height) as usize;
+        let needs_scrollbar = self.list_state.total_height() > list_vp;
         let lp_area = if needs_scrollbar && list_area.right() < area.right() {
             Rect {
                 width: list_area.width + 1,
@@ -1289,7 +1549,6 @@ impl TasksPane {
         // so shrink the overlay area to match — otherwise the spinner icons
         // and kill/view buttons paint over the input bar (e.g. the `⸬` spinner
         // corrupting `search:` into `⸬earch:`).
-        let bar_height = self.list_state.bottom_bar_height(list_area.height);
         let overlay_area = Rect {
             height: list_area.height.saturating_sub(bar_height),
             ..list_area
@@ -1307,26 +1566,35 @@ impl TasksPane {
         frame: crate::motion::FrameStamp,
     ) {
         let theme = Theme::current();
-        let scroll_offset = self.list_state.scroll_offset();
         self.kill_button_rects.clear();
         self.view_button_rects.clear();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
 
-        // Collect entry data first to avoid borrowing self.entries during mutation.
+        // Collect entry data via `ListPaneState::visible_range()` + `try_to_physical()`
+        // so filtered (`f`) views align overlays with the actual rendered rows.
         let visible: Vec<(u16, OverlayEntryData)> = self
-            .entries
-            .iter()
-            .skip(scroll_offset)
+            .list_state
+            .visible_range()
             .enumerate()
             .take_while(|(vis_row, _)| area.y + (*vis_row as u16) < area.y + area.height)
-            .filter_map(|(vis_row, entry)| {
+            .filter_map(|(vis_row, vi)| {
+                let pi = self.list_state.try_to_physical(vi)?;
+                let entry = self.entries.get(pi)?;
                 let y = area.y + vis_row as u16;
                 let data = match entry {
                     TaskEntry::BgTask { task_id, .. } => OverlayEntryData::BgTask(task_id.clone()),
                     TaskEntry::Agent {
                         subagent_id,
                         child_session_id,
+                        indent_width,
                         ..
-                    } => OverlayEntryData::Agent(subagent_id.clone(), child_session_id.clone()),
+                    } => OverlayEntryData::Agent(
+                        subagent_id.clone(),
+                        child_session_id.clone(),
+                        *indent_width,
+                    ),
                     TaskEntry::Scheduled {
                         task_id,
                         linked_subagent,
@@ -1349,11 +1617,20 @@ impl TasksPane {
                     };
                     self.render_bg_task_overlay(area, buf, y, task_id, task, &theme, frame);
                 }
-                OverlayEntryData::Agent(ref subagent_id, ref child_session_id) => {
+                OverlayEntryData::Agent(ref subagent_id, ref child_session_id, indent_width) => {
                     let Some(info) = subagents.get(child_session_id) else {
                         continue;
                     };
-                    self.render_agent_overlay(area, buf, y, subagent_id, info, &theme, frame);
+                    self.render_agent_overlay(
+                        area,
+                        buf,
+                        y,
+                        subagent_id,
+                        info,
+                        indent_width,
+                        &theme,
+                        frame,
+                    );
                 }
                 OverlayEntryData::Scheduled(ref task_id, ref linked_subagent) => {
                     self.render_scheduled_overlay(
@@ -1517,6 +1794,7 @@ impl TasksPane {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_agent_overlay(
         &mut self,
         area: Rect,
@@ -1524,6 +1802,7 @@ impl TasksPane {
         y: u16,
         subagent_id: &str,
         info: &SubagentInfo,
+        indent_width: u16,
         theme: &Theme,
         frame: crate::motion::FrameStamp,
     ) {
@@ -1562,20 +1841,33 @@ impl TasksPane {
             )
         };
 
-        buf.set_span(area.x, y, &Span::styled(icon, icon_style), 2);
+        // Paint status icon right after the tree connector so nested children
+        // keep their spinner/check visually attached to the child node.
+        let area_right = area.x.saturating_add(area.width);
+        let icon_x = area.x.saturating_add(indent_width);
+        if icon_x < area_right {
+            let icon_w = area_right.saturating_sub(icon_x).min(2);
+            buf.set_span(icon_x, y, &Span::styled(icon, icon_style), icon_w);
+        }
+        let left_protected = icon_x.saturating_add(2).min(area_right);
+        let max_overlay_w = area_right.saturating_sub(left_protected);
+        // Preserve readable room for tree connector + status icon + type/title.
+        const MIN_LABEL_WIDTH: u16 = 12;
+        let soft_budget = max_overlay_w.saturating_sub(MIN_LABEL_WIDTH);
 
-        // Clear overlay area to prevent label text bleeding through.
         let badge = format_context_badge(info);
         let model_text = crate::app::subagent::format_subagent_model(
             info.model.as_deref(),
             info.reasoning_effort,
         );
+        let task_badge = format_subagent_task_badge(&info.task_board_counts, theme);
         let right_text_w = right_text.width() as u16;
         let kill_w: u16 = if info.is_running() && !self.read_only {
             3
         } else {
             0
         };
+        let view_w: u16 = if info.history_unavailable { 0 } else { 3 };
         let badge_w: u16 = if badge.is_empty() {
             0
         } else {
@@ -1586,15 +1878,74 @@ impl TasksPane {
         } else {
             model_text.width() as u16 + 1
         };
-        let view_w = if info.history_unavailable { 0 } else { 3 };
-        let overlay_w = kill_w + view_w + right_text_w + model_w + badge_w + 1;
-        clear_overlay_area(buf, area, y, overlay_w);
+        let task_w: u16 = task_badge
+            .as_ref()
+            .map(|(text, _)| text.width() as u16 + 1)
+            .unwrap_or(0);
 
-        let mut rx = area.x + area.width;
+        // Progressively elide lower-priority right badges when horizontal space
+        // is tight: drop `context_badge` first, then `model_text`, then
+        // `task_badge`, preserving elapsed time and `[↗][✗]` controls.
+        let mut show_context = badge_w > 0;
+        let mut show_model = model_w > 0;
+        let mut show_task = task_w > 0;
+        let calc_w = |sc: bool, sm: bool, st: bool| -> u16 {
+            kill_w
+                + view_w
+                + right_text_w
+                + if st { task_w } else { 0 }
+                + if sm { model_w } else { 0 }
+                + if sc { badge_w } else { 0 }
+                + 1
+        };
+        if calc_w(show_context, show_model, show_task) > soft_budget {
+            show_context = false;
+        }
+        if calc_w(show_context, show_model, show_task) > soft_budget {
+            show_model = false;
+        }
+        if calc_w(show_context, show_model, show_task) > soft_budget {
+            show_task = false;
+        }
+
+        // Compute exact non-underflowing fit flags before clearing so skipped
+        // items never erase label cells and narrow widths can never underflow.
+        let mut rem = max_overlay_w;
+        let draw_kill = kill_w > 0 && rem >= kill_w;
+        if draw_kill {
+            rem -= kill_w;
+        }
+        let draw_view = view_w > 0 && rem >= view_w;
+        if draw_view {
+            rem -= view_w;
+        }
+        let draw_elapsed = right_text_w > 0 && rem >= right_text_w;
+        if draw_elapsed {
+            rem -= right_text_w;
+        }
+        let draw_task = show_task && task_w > 0 && rem >= task_w;
+        if draw_task {
+            rem -= task_w;
+        }
+        let draw_model = show_model && model_w > 0 && rem >= model_w;
+        if draw_model {
+            rem -= model_w;
+        }
+        let draw_context = show_context && badge_w > 0 && rem >= badge_w;
+        if draw_context {
+            rem -= badge_w;
+        }
+
+        let painted_w = max_overlay_w - rem;
+        let spacer_w = u16::from(painted_w > 0 && rem >= 1);
+        let clear_w = painted_w + spacer_w;
+        clear_overlay_area_protected(buf, area, y, clear_w, left_protected);
+
+        let mut rx = area_right;
 
         // Kill button (visible even during pending_kill so the user can retry)
-        if info.is_running() && !self.read_only {
-            rx = rx.saturating_sub(3);
+        if draw_kill {
+            rx -= kill_w;
             let is_hovered = matches!(
                 &self.hovered_kill,
                 Some(TaskEntryId::Agent(sid)) if sid == subagent_id
@@ -1608,16 +1959,16 @@ impl TasksPane {
                 rx,
                 y,
                 &Span::styled(crate::glyphs::ballot_x_button(), kill_style),
-                3,
+                kill_w,
             );
             self.kill_button_rects.push((
                 TaskEntryId::Agent(subagent_id.to_string()),
-                Rect::new(rx, y, 3, 1),
+                Rect::new(rx, y, kill_w, 1),
             ));
         }
 
-        if view_w > 0 {
-            rx = rx.saturating_sub(view_w);
+        if draw_view {
+            rx -= view_w;
             let is_view_hovered = matches!(
                 &self.hovered_view,
                 Some(TaskEntryId::Agent(sid)) if sid == subagent_id
@@ -1640,14 +1991,25 @@ impl TasksPane {
         }
 
         // Time/status text
-        let right_width = right_text.width() as u16;
-        rx = rx.saturating_sub(right_width);
-        buf.set_span(rx, y, &Span::styled(right_text, right_style), right_width);
+        if draw_elapsed {
+            rx -= right_text_w;
+            buf.set_span(rx, y, &Span::styled(right_text, right_style), right_text_w);
+        }
 
-        // Model (right-aligned, just to the left of elapsed). Pre-computed
-        // above for overlay clearing.
-        if !model_text.is_empty() {
-            rx = rx.saturating_sub(model_w);
+        // Per-child TaskBoard progress badge (`done/total` or `done/total !blocked`)
+        if draw_task && let Some((ref task_text, task_color)) = task_badge {
+            rx -= task_w;
+            buf.set_span(
+                rx,
+                y,
+                &Span::styled(format!("{task_text} "), Style::default().fg(task_color)),
+                task_w,
+            );
+        }
+
+        // Model (right-aligned, to the left of progress/elapsed)
+        if draw_model {
+            rx -= model_w;
             let mstyle = Style::default().fg(theme.gray);
             buf.set_span(
                 rx,
@@ -1657,14 +2019,14 @@ impl TasksPane {
             );
         }
 
-        // Context badge (pre-computed above for overlay clearing)
-        if !badge.is_empty() {
-            rx = rx.saturating_sub(badge_w);
+        // Context badge (lowest priority — dropped first on narrow panes)
+        if draw_context {
+            rx -= badge_w;
             let bstyle = Style::default().fg(theme.gray).add_modifier(Modifier::DIM);
             buf.set_span(rx, y, &Span::styled(format!("{badge} "), bstyle), badge_w);
         }
 
-        if rx > area.x {
+        if spacer_w > 0 && rx > left_protected {
             buf.set_span(rx - 1, y, &Span::raw(" "), 1);
         }
     }
@@ -1787,6 +2149,9 @@ mod tests {
             tools_used: Vec::new(),
             error_count: None,
             activity_label: None,
+            active_headline: None,
+            task_board_counts: crate::views::todo_pane::TodoCounts::default(),
+            task_board_rev: None,
             is_background: false,
             pending_kill: false,
             kill_requested_at: None,
@@ -3105,5 +3470,476 @@ mod tests {
             !label.contains("(next") && !label.contains("(running") && !label.contains("(queued"),
             "unknown schedule should have no status suffix: {label}"
         );
+    }
+
+    #[test]
+    fn subagents_render_in_parent_id_tree_order_and_keep_idle_parent_of_running_grandchild() {
+        let mut parent = make_info();
+        parent.subagent_id = Arc::from("parent");
+        parent.child_session_id = Arc::from("parent");
+        parent.parent_id = Some(Arc::from("main"));
+        parent.subagent_type = Arc::from("coder");
+        parent.description = Arc::from("Parent coder");
+        parent.finished = true;
+        parent.status = Some(Arc::from("completed"));
+
+        let mut grand = make_info();
+        grand.subagent_id = Arc::from("grand");
+        grand.child_session_id = Arc::from("grand");
+        grand.parent_id = Some(Arc::from("parent"));
+        grand.subagent_type = Arc::from("explore");
+        grand.description = Arc::from("Running grandchild");
+        grand.finished = false;
+
+        let mut sibling = make_info();
+        sibling.subagent_id = Arc::from("sib");
+        sibling.child_session_id = Arc::from("sib");
+        sibling.parent_id = Some(Arc::from("main"));
+        sibling.subagent_type = Arc::from("explore");
+        sibling.description = Arc::from("Root sibling");
+        sibling.finished = false;
+
+        let subagents = HashMap::from([
+            ("parent".to_owned(), parent),
+            ("grand".to_owned(), grand),
+            ("sib".to_owned(), sibling),
+        ]);
+
+        let mut pane = TasksPane::new();
+        assert!(!pane.show_done(), "default show_done is false");
+        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new());
+
+        // `running_count` stays strictly `info.is_running()` (2: sib + grand).
+        assert_eq!(pane.running_count(&BTreeMap::new(), &subagents, &HashMap::new()), 2);
+
+        // `parent` (idle) is retained above `grand` (running), nested with connector in prefix only!
+        let ordered: Vec<(&str, &str, u16, &str)> = pane
+            .items
+            .iter()
+            .filter_map(|e| match e {
+                TaskEntry::Agent {
+                    child_session_id,
+                    tree_prefix,
+                    indent_width,
+                    label,
+                    ..
+                } => Some((
+                    child_session_id.as_str(),
+                    tree_prefix.as_str(),
+                    *indent_width,
+                    label.as_str(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ordered.len(), 3);
+        // Running root `sib` comes before finished root `parent`, and `grand` stays immediately beneath `parent`.
+        assert_eq!(ordered[0].0, "sib");
+        assert_eq!(ordered[0].1, "");
+        assert_eq!(ordered[1].0, "parent");
+        assert_eq!(ordered[1].1, "");
+        assert_eq!(ordered[2].0, "grand");
+        assert_eq!(ordered[2].1, "\u{2514} ");
+        assert_eq!(ordered[2].2, 2);
+        assert!(
+            !ordered[2].3.contains('\u{2514}'),
+            "tree connector must not pollute searchable label: {}",
+            ordered[2].3
+        );
+    }
+
+    #[test]
+    fn cyclic_parent_ids_never_drop_subagents_and_depth_is_capped() {
+        let mut a = make_info();
+        a.subagent_id = Arc::from("a");
+        a.child_session_id = Arc::from("a");
+        a.parent_id = Some(Arc::from("b"));
+        a.description = Arc::from("Cycle A");
+
+        let mut b = make_info();
+        b.subagent_id = Arc::from("b");
+        b.child_session_id = Arc::from("b");
+        b.parent_id = Some(Arc::from("a"));
+        b.description = Arc::from("Cycle B");
+
+        let subagents = HashMap::from([("a".to_owned(), a), ("b".to_owned(), b)]);
+        let mut pane = TasksPane::new();
+        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new());
+        assert_eq!(
+            pane.items.len(),
+            2,
+            "pure parent_id cycle must still emit both nodes"
+        );
+
+        // Deep chain (6 levels) caps visual indent at MAX_SUBAGENT_TREE_DEPTH (4 -> 8 cells).
+        let mut chain = HashMap::new();
+        for depth in 0..6 {
+            let mut node = make_info();
+            let cid = format!("n{depth}");
+            node.subagent_id = Arc::from(cid.as_str());
+            node.child_session_id = Arc::from(cid.as_str());
+            node.parent_id = if depth == 0 {
+                Some(Arc::from("main"))
+            } else {
+                Some(Arc::from(format!("n{}", depth - 1)))
+            };
+            node.description = Arc::from(format!("Node {depth}"));
+            chain.insert(cid, node);
+        }
+        pane.sync(&BTreeMap::new(), &chain, &HashMap::new());
+        assert_eq!(pane.items.len(), 6);
+        let max_indent = pane
+            .items
+            .iter()
+            .filter_map(|e| match e {
+                TaskEntry::Agent { indent_width, .. } => Some(*indent_width),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        assert_eq!(max_indent, (MAX_SUBAGENT_TREE_DEPTH as u16) * 2);
+    }
+
+    #[test]
+    fn active_headline_beats_activity_label_and_suppresses_duplicate_description() {
+        let mut info = make_info();
+        info.description = Arc::from("Audit auth");
+        info.activity_label = Some("Thinking".into());
+        info.active_headline = Some("Verify JWT signature".into());
+        let entry = TaskEntry::from_subagent(&info);
+        let rendered: String = entry
+            .content()
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            rendered.contains("Audit auth \u{2014} Verify JWT signature"),
+            "active_headline must win over generic Thinking label, got {rendered:?}"
+        );
+
+        // Duplicate headline == description is suppressed.
+        info.active_headline = Some("Audit auth".into());
+        let dup_entry = TaskEntry::from_subagent(&info);
+        let dup_rendered: String = dup_entry
+            .content()
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            !dup_rendered.contains('\u{2014}'),
+            "duplicate headline must not render 'Audit auth — Audit auth', got {dup_rendered:?}"
+        );
+    }
+
+    #[test]
+    fn task_progress_badge_renders_and_elides_cleanly_on_narrow_width() {
+        let mut info = make_info();
+        info.model = Some(Arc::from("provider/super-long-model-name"));
+        info.context_source = Some(Arc::from("resumed"));
+        info.task_board_counts = crate::views::todo_pane::TodoCounts {
+            in_progress: 1,
+            pending: 1,
+            blocked: 1,
+            completed: 2,
+            cancelled: 0,
+        };
+        let subagents = HashMap::from([("cs-1".to_owned(), info)]);
+        let mut pane = TasksPane::new();
+        pane.overlay.show();
+        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new());
+
+        // Wide render shows task badge `2/5 !1`, model, and context badge.
+        let wide_area = Rect::new(0, 0, 120, 6);
+        let mut wide_buf = Buffer::empty(wide_area);
+        pane.render(
+            wide_area,
+            &mut wide_buf,
+            false,
+            &crate::appearance::LayoutConfig::default(),
+            &BTreeMap::new(),
+            &subagents,
+            &HashMap::new(),
+            crate::motion::FrameStamp::default(),
+        );
+        let wide_text: String = (0..wide_area.height)
+            .flat_map(|y| (0..wide_area.width).map(move |x| (x, y)))
+            .filter_map(|p| wide_buf.cell(p).map(|c| c.symbol().to_owned()))
+            .collect();
+        assert!(wide_text.contains("2/5 !1"), "wide: {wide_text}");
+        assert!(wide_text.contains("provider/super-long-model-name"), "wide: {wide_text}");
+        assert!(wide_text.contains("resumed"), "wide: {wide_text}");
+
+        // Narrow render drops context badge & model while keeping task badge and never corrupting left icon.
+        let narrow_area = Rect::new(0, 0, 44, 6);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        pane.render(
+            narrow_area,
+            &mut narrow_buf,
+            false,
+            &crate::appearance::LayoutConfig::default(),
+            &BTreeMap::new(),
+            &subagents,
+            &HashMap::new(),
+            crate::motion::FrameStamp::default(),
+        );
+        let narrow_text: String = (0..narrow_area.height)
+            .flat_map(|y| (0..narrow_area.width).map(move |x| (x, y)))
+            .filter_map(|p| narrow_buf.cell(p).map(|c| c.symbol().to_owned()))
+            .collect();
+        assert!(!narrow_text.contains("resumed"), "narrow should elide context badge: {narrow_text}");
+        assert!(
+            !narrow_text.contains("provider/super-long-model-name"),
+            "narrow should elide long model name: {narrow_text}"
+        );
+        assert!(narrow_text.contains("2/5 !1"), "narrow keeps higher-priority task badge: {narrow_text}");
+    }
+
+    #[test]
+    fn filtered_tasks_pane_maps_selected_entry_and_overlays_to_physical_indices() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut a = make_info();
+        a.subagent_id = Arc::from("sa-alpha");
+        a.child_session_id = Arc::from("cs-alpha");
+        a.description = Arc::from("Alpha parser task");
+        a.task_board_counts.completed = 1;
+        a.task_board_counts.pending = 1;
+
+        let mut b = make_info();
+        b.subagent_id = Arc::from("sa-zeta");
+        b.child_session_id = Arc::from("cs-zeta");
+        b.description = Arc::from("Zeta unique target");
+        b.task_board_counts.completed = 4;
+        b.task_board_counts.blocked = 2;
+
+        let subagents = HashMap::from([
+            ("cs-alpha".to_owned(), a),
+            ("cs-zeta".to_owned(), b),
+        ]);
+        let mut pane = TasksPane::new();
+        pane.overlay.show();
+        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new());
+
+        let area = Rect::new(0, 0, 100, 8);
+        let mut buf = Buffer::empty(area);
+        let layout = crate::appearance::LayoutConfig::default();
+        pane.render(
+            area,
+            &mut buf,
+            true,
+            &layout,
+            &BTreeMap::new(),
+            &subagents,
+            &HashMap::new(),
+            crate::motion::FrameStamp::default(),
+        );
+
+        // Enter filter mode (`f`), type "Zeta", press Enter.
+        pane.handle_key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        for ch in "Zeta".chars() {
+            pane.handle_key(&KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        pane.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let mut filtered_buf = Buffer::empty(area);
+        pane.render(
+            area,
+            &mut filtered_buf,
+            true,
+            &layout,
+            &BTreeMap::new(),
+            &subagents,
+            &HashMap::new(),
+            crate::motion::FrameStamp::default(),
+        );
+
+        assert_eq!(
+            pane.selected_child_session_id(),
+            Some("cs-zeta"),
+            "selected_entry must map filtered visual index to physical index"
+        );
+        let rendered: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .filter_map(|p| filtered_buf.cell(p).map(|c| c.symbol().to_owned()))
+            .collect();
+        assert!(
+            rendered.contains("4/6 !2"),
+            "render_overlay must paint Zeta's own 4/6 !2 badge on the filtered row, got {rendered}"
+        );
+    }
+
+    #[test]
+    fn zero_and_ultra_narrow_widths_never_panic_and_elide_task_badge() {
+        let mut chain = HashMap::new();
+        for depth in 0..5 {
+            let mut node = make_info();
+            let cid = format!("d{depth}");
+            node.subagent_id = Arc::from(cid.as_str());
+            node.child_session_id = Arc::from(cid.as_str());
+            node.parent_id = if depth == 0 {
+                Some(Arc::from("main"))
+            } else {
+                Some(Arc::from(format!("d{}", depth - 1)))
+            };
+            node.description = Arc::from("Deep nested worker task");
+            node.model = Some(Arc::from("provider/model-x"));
+            node.context_source = Some(Arc::from("resumed"));
+            node.task_board_counts.completed = 2;
+            node.task_board_counts.blocked = 1;
+            chain.insert(cid, node);
+        }
+        let mut bg = BTreeMap::new();
+        bg.insert(
+            "bg-1".to_owned(),
+            make_bg_task("bg-1", "cargo test", BgTaskStatus::Running),
+        );
+
+        let mut pane = TasksPane::new();
+        pane.overlay.show();
+        pane.sync(&bg, &chain, &HashMap::new());
+        let layout = crate::appearance::LayoutConfig::default();
+
+        for width in [0u16, 1, 2, 4, 8, 14, 24, 30] {
+            let area = Rect::new(0, 0, width, 8);
+            let mut buf = Buffer::empty(area);
+            pane.render(
+                area,
+                &mut buf,
+                false,
+                &layout,
+                &bg,
+                &chain,
+                &HashMap::new(),
+                crate::motion::FrameStamp::default(),
+            );
+            if width == 24 {
+                // At width=24 with depth-4 indent=8 + icon=2, task_badge (`2/3 !1`) must elide cleanly
+                // without overwriting the left connector / status icon.
+                let row5: String = (0..width)
+                    .filter_map(|x| buf.cell((x, 5)).map(|c| c.symbol().to_owned()))
+                    .collect();
+                assert!(
+                    !row5.contains("2/3 !1"),
+                    "ultra-narrow depth-4 row should elide task badge cleanly: {row5:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_long_list_omits_spurious_down_arrow_and_right_bleed() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut subagents = HashMap::new();
+        for i in 0..10 {
+            let mut info = make_info();
+            let cid = format!("c{i}");
+            info.subagent_id = Arc::from(cid.as_str());
+            info.child_session_id = Arc::from(cid.as_str());
+            info.description = if i == 7 {
+                Arc::from("UniqueNeedle match with very long trailing description text to test bleed")
+            } else {
+                Arc::from(format!("Other worker {i}"))
+            };
+            subagents.insert(cid, info);
+        }
+
+        let mut pane = TasksPane::new();
+        pane.overlay.show();
+        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new());
+
+        let area = Rect::new(0, 0, 60, 6);
+        let layout = crate::appearance::LayoutConfig::default();
+        let mut buf = Buffer::empty(area);
+        pane.render(
+            area,
+            &mut buf,
+            true,
+            &layout,
+            &BTreeMap::new(),
+            &subagents,
+            &HashMap::new(),
+            crate::motion::FrameStamp::default(),
+        );
+
+        // Filter down from 10 rows to 1 matching row.
+        pane.handle_key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        for ch in "UniqueNeedle".chars() {
+            pane.handle_key(&KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        pane.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let mut filtered_buf = Buffer::empty(area);
+        pane.render(
+            area,
+            &mut filtered_buf,
+            true,
+            &layout,
+            &BTreeMap::new(),
+            &subagents,
+            &HashMap::new(),
+            crate::motion::FrameStamp::default(),
+        );
+        let full_text: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .filter_map(|p| filtered_buf.cell(p).map(|c| c.symbol().to_owned()))
+            .collect();
+        assert!(
+            !full_text.contains('\u{25BC}'),
+            "1-row filtered result must not paint a spurious ▼ scroll arrow: {full_text:?}"
+        );
+        // Right padding column (just past `inner.right()`) must remain blank (no 1-col text bleed).
+        let inner = TasksPane::content_area(area, &layout);
+        if inner.right() < area.right() {
+            let pad_cell = filtered_buf.cell((inner.right(), inner.y)).unwrap().symbol();
+            assert_eq!(
+                pad_cell, " ",
+                "unscrolled filtered row must not bleed into right padding: {pad_cell:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_overlay_truncation_never_leaves_orphaned_double_width_cells() {
+        let mut info = make_info();
+        info.description = Arc::from("核对 OpenSpec 规格和实现状态以及边界条件校验");
+        info.model = Some(Arc::from("deepseek/deepseek-flash"));
+        info.task_board_counts.completed = 2;
+        info.task_board_counts.blocked = 1;
+        let subagents = HashMap::from([("cs-1".to_owned(), info)]);
+
+        let mut pane = TasksPane::new();
+        pane.overlay.show();
+        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new());
+        let layout = crate::appearance::LayoutConfig::default();
+
+        for width in 20u16..=80 {
+            let area = Rect::new(0, 0, width, 4);
+            let mut buf = Buffer::empty(area);
+            pane.render(
+                area,
+                &mut buf,
+                false,
+                &layout,
+                &BTreeMap::new(),
+                &subagents,
+                &HashMap::new(),
+                crate::motion::FrameStamp::default(),
+            );
+            for y in 0..area.height {
+                for x in 0..area.width.saturating_sub(1) {
+                    let sym = buf.cell((x, y)).unwrap().symbol();
+                    if sym.width() > 1 {
+                        let next = buf.cell((x + 1, y)).unwrap().symbol();
+                        assert_eq!(
+                            next, " ",
+                            "orphaned wide glyph {sym:?} at ({x},{y}) followed by {next:?} at width={width}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

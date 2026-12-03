@@ -207,9 +207,13 @@ impl<T: ListItem> ListPane<'_, T> {
         };
         let prefix_w = prefix.as_ref().map(|p| line_display_width(p)).unwrap_or(0) as u16;
 
-        // Paint prefix on row 0.
+        // Paint prefix on row 0, clamped to `area.width` so wide prefixes
+        // (e.g., nested tree connectors) never paint past `area.right()`.
         if let Some(ref pfx) = prefix {
-            buf.set_line_safe(area.x, area.y, pfx, prefix_w);
+            let clamped_w = prefix_w.min(area.width);
+            if clamped_w > 0 {
+                buf.set_line_safe(area.x, area.y, pfx, clamped_w);
+            }
         }
 
         if area.height == 1 || wrap_mode == WrapMode::NoWrap {

@@ -122,9 +122,11 @@ impl App {
         let c = self.pane.counts();
         let (_, hint, _) = &self.scenarios[self.active];
         self.status = format!(
-            "{hint}  |  counts: ▶{} □{} ✓{} ✗{}  show_done={}  visible_hint={}",
+            "{hint}  |  counts: ▶{} □{} {}{} ✓{} ✗{}  show_done={}  visible_hint={}",
             c.in_progress,
             c.pending,
+            pager::glyphs::blocked_mark(),
+            c.blocked,
             c.completed,
             c.cancelled,
             self.pane.show_done(),

@@ -104,7 +104,6 @@ impl AgentView {
             self.session.last_seen_event_id = None;
             self.session.last_applied_event_seq = None;
             self.session.last_applied_grow_event_seq = None;
-            self.child_todo_plan_received_live = false;
             self.clear_minimal_btw_lifecycle();
         }
         self.session.session_id = Some(session_id);
@@ -126,7 +125,6 @@ impl AgentView {
             self.descendant_restore_pending = false;
             self.descendant_model_control_generation = 0;
             self.descendant_agent_control_generation = 0;
-            self.child_todo_plan_received_live = false;
             self.clear_minimal_btw_lifecycle();
         }
     }
@@ -227,7 +225,6 @@ impl AgentView {
             prompt,
             tip_typing_dismissed: false,
             todo: TodoPane::new(),
-            child_todo_plan_received_live: false,
             tasks: TasksPane::new(),
             catalog: SubagentCatalogPane::new(),
             queue: QueuePane::new(),
@@ -561,10 +558,6 @@ impl AgentView {
     }
     fn rearm_controls_for_reconnect_recursively(&mut self) {
         self.session.rearm_controls_for_reconnect();
-        // A prior live Plan only outranks transcript history within the
-        // current connection. Reconnect may have persisted newer child
-        // planning facts while this view was detached.
-        self.child_todo_plan_received_live = false;
         for child in self.subagent_views.values_mut() {
             child.rearm_controls_for_reconnect_recursively();
         }
@@ -1887,6 +1880,9 @@ mod resolve_turn_activity_tests {
                 tools_used: vec![],
                 error_count: None,
                 activity_label: None,
+                active_headline: None,
+                task_board_counts: crate::views::todo_pane::TodoCounts::default(),
+                task_board_rev: None,
                 is_background: false,
                 pending_kill: false,
                 kill_requested_at: None,

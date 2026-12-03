@@ -106,6 +106,10 @@ pub struct SubagentEntry {
     pub initial_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_board_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<TodoItem>,
 }
 
 pub const DEFAULT_HISTORY_PAGE_LIMIT: usize = 60;
@@ -192,6 +196,8 @@ pub struct SessionRuntimeSnapshot {
     pub history: HistoryMeta,
     pub safe_points: Vec<SafePointEntry>,
     pub goal: Option<GoalState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_board_rev: Option<u64>,
     pub todos: Vec<TodoItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_headline: Option<String>,
@@ -362,9 +368,9 @@ pub enum RuntimeEvent {
     },
     ContextUpdated(ContextInfo),
     UsageUpdated(PromptUsage),
-    TodosUpdated(Vec<TodoItem>),
     TaskBoardUpdated {
         conversation_id: String,
+        rev: Option<u64>,
         active_headline: Option<String>,
         todos: Vec<TodoItem>,
     },

@@ -20,6 +20,7 @@ pub enum TodoPriority {
 pub enum TodoStatus {
     Pending,
     InProgress,
+    Blocked,
     Completed,
     Cancelled,
 }
@@ -29,6 +30,7 @@ impl TodoStatus {
         match self {
             Self::Pending => "[pending]",
             Self::InProgress => "[in_progress]",
+            Self::Blocked => "[blocked]",
             Self::Completed => "[completed]",
             Self::Cancelled => "[cancelled]",
         }

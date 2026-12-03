@@ -132,6 +132,15 @@ impl ListPaneState {
         }
     }
 
+    /// Bounds-checked variant of [`Self::to_physical`].
+    #[inline]
+    pub fn try_to_physical(&self, vi: usize) -> Option<usize> {
+        match &self.vis_map {
+            Some(v) => v.get(vi).copied(),
+            None => Some(vi),
+        }
+    }
+
     /// Total height in visual lines (from the layout cache).
     pub fn total_height(&self) -> usize {
         self.layout.total_height()
@@ -140,6 +149,26 @@ impl ListPaneState {
     /// Number of visible items (from the layout cache).
     pub fn visible_count(&self) -> usize {
         self.layout.item_count()
+    }
+
+    /// Effective number of visible items for `items` under the active filter
+    /// without mutating layout or scroll state.
+    pub fn effective_visible_count<T: ListItem>(&self, items: &[T]) -> usize {
+        match &self.matcher {
+            Some(m) if m.mode == MatchMode::Filter => {
+                if !self.filter_dirty
+                    && items.len() == self.last_item_count
+                    && let Some(ref v) = self.vis_map
+                {
+                    return v.len();
+                }
+                items
+                    .iter()
+                    .filter(|item| m.text.is_match(item.search_text()))
+                    .count()
+            }
+            _ => items.len(),
+        }
     }
 
     /// The scrollbar's screen area from the last render.

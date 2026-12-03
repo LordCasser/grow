@@ -926,24 +926,37 @@ pub fn render_todo_badge_spans(
         if total == 0 {
             return None;
         }
-        return Some(vec![
+        let mut spans = vec![
             Span::styled(counts.completed.to_string(), count_style),
             Span::styled("/", dim_style),
             Span::styled(total.to_string(), count_style),
-            Span::styled(
-                format!(" {}", crate::glyphs::check_mark()),
-                Style::default().fg(theme.text_secondary).bg(theme.bg_base),
-            ),
-        ]);
+        ];
+        if counts.blocked > 0 {
+            let mut blocked_style = Style::default().fg(theme.accent_error).bg(theme.bg_base);
+            if highlighted {
+                blocked_style = blocked_style.add_modifier(Modifier::BOLD);
+            }
+            spans.push(Span::styled(format!(" !{}", counts.blocked), blocked_style));
+        }
+        spans.push(Span::styled(
+            format!(" {}", crate::glyphs::check_mark()),
+            Style::default().fg(theme.text_secondary).bg(theme.bg_base),
+        ));
+        return Some(spans);
     }
     let icon_mod = if highlighted {
         Modifier::BOLD
     } else {
         Modifier::empty()
     };
-    let statuses: [(usize, &str, ratatui::style::Color); 4] = [
+    let statuses: [(usize, &str, ratatui::style::Color); 5] = [
         (counts.in_progress, "▶", theme.warning),
         (counts.pending, "□", theme.text_secondary),
+        (
+            counts.blocked,
+            crate::glyphs::blocked_mark(),
+            theme.accent_error,
+        ),
         (
             counts.completed,
             crate::glyphs::check_mark(),
@@ -2375,6 +2388,7 @@ mod tests {
         let counts = super::super::todo_pane::TodoCounts {
             in_progress: 1,
             pending: 2,
+            blocked: 0,
             completed: 2,
             cancelled: 0,
         };
@@ -2389,6 +2403,7 @@ mod tests {
         let with_cancelled = super::super::todo_pane::TodoCounts {
             in_progress: 0,
             pending: 1,
+            blocked: 0,
             completed: 2,
             cancelled: 1,
         };
@@ -2404,6 +2419,48 @@ mod tests {
         assert!(
             text.starts_with("2/3"),
             "cancelled tasks are excluded from the total, got {text:?}"
+        );
+    }
+    /// Blocked tasks appear in Default (`!N`), Colon (`⊘:N`), and Comma (`N ⊘`) badges.
+    #[test]
+    fn todo_badge_renders_blocked_counts_across_all_formats() {
+        let theme = Theme::current();
+        let counts = super::super::todo_pane::TodoCounts {
+            in_progress: 1,
+            pending: 1,
+            blocked: 2,
+            completed: 1,
+            cancelled: 0,
+        };
+        let default_text: String =
+            render_todo_badge_spans(&counts, false, false, TodoBadgeFormat::Default, &theme)
+                .expect("default badge")
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect();
+        assert!(
+            default_text.starts_with("1/5 !2 "),
+            "expected 1/5 !2 prefix, got {default_text:?}"
+        );
+        let colon_text: String =
+            render_todo_badge_spans(&counts, false, false, TodoBadgeFormat::Colon, &theme)
+                .expect("colon badge")
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect();
+        assert!(
+            colon_text.contains(&format!("{}:2", crate::glyphs::blocked_mark())),
+            "expected blocked count in colon badge, got {colon_text:?}"
+        );
+        let comma_text: String =
+            render_todo_badge_spans(&counts, false, false, TodoBadgeFormat::Comma, &theme)
+                .expect("comma badge")
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect();
+        assert!(
+            comma_text.contains(&format!("2 {}", crate::glyphs::blocked_mark())),
+            "expected blocked count in comma badge, got {comma_text:?}"
         );
     }
     /// No todos → no badge.
@@ -2423,6 +2480,7 @@ mod tests {
         let all_cancelled = super::super::todo_pane::TodoCounts {
             in_progress: 0,
             pending: 0,
+            blocked: 0,
             completed: 0,
             cancelled: 3,
         };

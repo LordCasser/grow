@@ -883,10 +883,16 @@ fn top_level_activity(agent: &AgentView, state: RowState) -> Option<String> {
 fn subagent_activity(info: &SubagentInfo, state: RowState) -> Option<String> {
     if state == RowState::Working {
         if let Some(label) = info
-            .activity_label
+            .active_headline
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                info.activity_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
         {
             return Some(sanitize(label));
         }
@@ -1186,6 +1192,9 @@ mod tests {
             tools_used: Vec::new(),
             error_count: None,
             activity_label: None,
+            active_headline: None,
+            task_board_counts: crate::views::todo_pane::TodoCounts::default(),
+            task_board_rev: None,
             is_background: false,
             pending_kill: false,
             kill_requested_at: None,
