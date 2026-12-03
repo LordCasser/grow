@@ -90,7 +90,7 @@ Usage:
 - Optionally specify ${{ params.read.offset }} and ${{ params.read.limit }} for large files
 - Can read images (PNG, JPG, etc.)
 - Office, OpenDocument, RTF, EPUB, CSV, and PDF content is returned as ordinary line-numbered Markdown because converted binary documents have no editable source-line anchors
-- PDF raster images are extracted without page rendering and sent through the image-description/OCR or multimodal pipeline
+- Embedded raster images from Office/OpenDocument/EPUB/RTF documents (on initial reads) and PDF raster images are extracted without page rendering and sent through the image-description/OCR or multimodal pipeline
 - You can call multiple tools in a single response
 - If you read a file that exists but has empty contents you will receive a system reminder warning in place of file contents."#;
 
@@ -897,6 +897,80 @@ mod tests {
                 assert_eq!(fc.limit, Some(2000));
             }
             other => panic!("Expected FileContent, got {:?}", other),
+        }
+    }
+
+    /// Converted Office documents bypass hashline anchor rewriting and preserve
+    /// their extracted embedded images untouched.
+    #[tokio::test]
+    async fn hashline_read_preserves_docx_embedded_images() {
+        let tmp = TempDir::new().unwrap();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            200,
+            150,
+            image::Rgb([80, 160, 240]),
+        ));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let img_bytes = png.into_inner();
+        let docx = crate::implementations::read_file::document::make_test_docx(
+            &["Hashline DOCX body"],
+            &[("diagram.png", &img_bytes)],
+        );
+        std::fs::write(tmp.path().join("spec.docx"), &docx).unwrap();
+        let img_only_docx = crate::implementations::read_file::document::make_test_docx(
+            &[],
+            &[("only.png", &img_bytes)],
+        );
+        std::fs::write(tmp.path().join("img_only.docx"), &img_only_docx).unwrap();
+
+        let tool = HashlineReadTool;
+        let resources = test_resources(tmp.path());
+        let result = tool_runtime::Tool::run(
+            &tool,
+            test_ctx(resources.into_shared()),
+            ReadFileInput {
+                path: "spec.docx".to_string(),
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        match result {
+            ReadFileOutput::FileContent(fc) => {
+                assert!(fc.content.contains("Hashline DOCX body"));
+                assert_eq!(fc.extracted_images.len(), 1);
+                assert_eq!(fc.extracted_images[0].mime_type, "image/png");
+            }
+            other => panic!("Expected FileContent, got {:?}", other),
+        }
+
+        // Image-only DOCX also passes through untouched with extracted images intact.
+        let resources = test_resources(tmp.path());
+        let img_only_result = tool_runtime::Tool::run(
+            &tool,
+            test_ctx(resources.into_shared()),
+            ReadFileInput {
+                path: "img_only.docx".to_string(),
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            },
+        )
+        .await
+        .unwrap();
+        match img_only_result {
+            ReadFileOutput::FileContent(fc) => {
+                assert!(fc.content.contains("1 embedded image(s) extracted"));
+                assert_eq!(fc.extracted_images.len(), 1);
+                assert_eq!(fc.extracted_images[0].mime_type, "image/png");
+            }
+            other => panic!("Expected FileContent for image-only DOCX, got {:?}", other),
         }
     }
 }

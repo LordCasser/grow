@@ -1,0 +1,7 @@
+# Tasks: extract-office-embedded-images
+
+- [x] 1. Fix `crates/codegen/tools/src/implementations/read_file/image.rs` pass-through fast path to return sniffed `format.to_mime_type()` instead of `original_mime`.
+- [x] 2. Add `sha2 = { workspace = true }` to `crates/codegen/tools/Cargo.toml` and implement zero-copy `Arc<[u8]>` `supports_embedded_images` + `extract_embedded_images` in `crates/codegen/tools/src/implementations/read_file/document.rs` with pre-compression pixel bounds (`16_384..=MAX_DECODE_PIXELS`), SHA-256 content-hash dedup, attempt/deadline bounds, and 20-image cap.
+- [x] 3. Wire embedded image extraction into `crates/codegen/tools/src/implementations/grow_build/read_file/mod.rs` gated on initial slices (`offset` omitted/`0`/`1`, `limit != Some(0)`) after the `MAX_NUM_TOKENS` check (plus empty-Markdown image-only handling), and update `read_file`, concise `read_file`, and `hashline_read` descriptions.
+- [x] 4. Add unit tests covering pass-through MIME sniffing (`.png` containing JPEG), `16×16` PNG/GIF tiny-icon rejection, corrupt-asset resilience, DOCX image extraction + dedup + cap, initial offsets (`None`/`0`/`1`), skipped slices (`offset > 1`, `offset < 0`, `limit == 0`), `FileTooLarge` skipping, image-only DOCX (streaming & `hashline_read`), and clean no-image DOCX.
+- [x] 5. Run `tools` tests, `cli` check, independent code review, write `verification.md`, run `openspec validate --all --strict --no-interactive`, and archive.

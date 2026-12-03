@@ -49,6 +49,7 @@ tool-types = { workspace = true }
 tool-protocol = { workspace = true }
 
 futures = { workspace = true }
+sha2 = { workspace = true }
 similar = { workspace = true }
 strum = { workspace = true }
 strip-ansi-escapes = { workspace = true }

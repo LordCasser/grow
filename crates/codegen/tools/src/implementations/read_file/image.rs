@@ -47,7 +47,7 @@ const READFILE_QUALITY_STEPS: &[u8] = &[85, 70, 50, 40];
 /// `MAX_VISION_TOTAL_PX`) so any photo the API would accept can be read and
 /// downscaled — a 20-48 Mpx camera photo must not fail `read_file`. Images
 /// above this are rejected by the API regardless.
-const MAX_DECODE_PIXELS: u64 = 178_956_970;
+pub(crate) const MAX_DECODE_PIXELS: u64 = 178_956_970;
 
 /// Resize and compress an image so its base64 form stays under
 /// [`MAX_IMAGE_PAYLOAD_BYTES`].
@@ -108,7 +108,7 @@ pub async fn image_read_output(
 /// `PayloadCapExceeded` branch deterministically.
 fn compress_image_for_conversation_with_caps(
     raw_bytes: Vec<u8>,
-    original_mime: String,
+    _original_mime: String,
     max_raw_bytes: usize,
     max_payload_bytes: usize,
 ) -> Result<(Vec<u8>, String), CompressImageError> {
@@ -118,20 +118,19 @@ fn compress_image_for_conversation_with_caps(
 
     // Engines only sample JPEG/PNG/WebP; PNG ICO/GIF/BMP/TIFF here. Before the
     // small-image early return so we keep the converted bytes.
-    let (raw_bytes, original_mime) =
-        match crate::util::image_validate::transcode_to_endpoint_png(&raw_bytes) {
-            Some(Ok(png)) => (png, "image/png".to_string()),
-            Some(Err(e)) => {
-                tracing::warn!(
-                    error = %e,
-                    "non-native image format transcode to PNG failed; cannot embed image"
-                );
-                return Err(CompressImageError::DecodeFailed(format!(
-                    "non-native image format transcode failed: {e}"
-                )));
-            }
-            None => (raw_bytes, original_mime),
-        };
+    let raw_bytes = match crate::util::image_validate::transcode_to_endpoint_png(&raw_bytes) {
+        Some(Ok(png)) => png,
+        Some(Err(e)) => {
+            tracing::warn!(
+                error = %e,
+                "non-native image format transcode to PNG failed; cannot embed image"
+            );
+            return Err(CompressImageError::DecodeFailed(format!(
+                "non-native image format transcode failed: {e}"
+            )));
+        }
+        None => raw_bytes,
+    };
 
     let params = ReEncodeParams {
         max_bytes: max_raw_bytes,
@@ -152,24 +151,27 @@ fn compress_image_for_conversation_with_caps(
         .is_none_or(|(w, h)| !params.exceeds_dimension_caps(w, h));
 
     // Pass through untouched only if the bytes are a structurally complete
-    // JPEG/PNG/WebP — the formats the API accepts on the wire. Anything
-    // else (truncated container, HEIC/PSD/unsniffable bytes) falls through
-    // to the re-encode chain, which either emits valid endpoint bytes or
-    // fails this call — never embedding a payload that would 400 on this
+    // JPEG/PNG/WebP — the formats the API accepts on the wire — and always
+    // report the magic-byte-sniffed MIME rather than trusting `original_mime`.
+    // Anything else (truncated container, HEIC/PSD/unsniffable bytes) falls
+    // through to the re-encode chain, which either emits valid endpoint bytes
+    // or fails this call — never embedding a payload that would 400 on this
     // and every following turn.
-    let passthrough_sendable = match image::guess_format(&raw_bytes) {
+    let passthrough_mime = match image::guess_format(&raw_bytes) {
         Ok(
             format
             @ (image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP),
-        ) => crate::util::image_validate::format_structurally_complete(format, &raw_bytes),
-        _ => false,
+        ) if crate::util::image_validate::format_structurally_complete(format, &raw_bytes) => {
+            Some(format.to_mime_type().to_string())
+        }
+        _ => None,
     };
 
     if (raw_bytes.len() * 4).div_ceil(3) <= max_payload_bytes
         && within_pixel_budget
-        && passthrough_sendable
+        && let Some(mime) = passthrough_mime
     {
-        return Ok((raw_bytes, original_mime));
+        return Ok((raw_bytes, mime));
     }
 
     let reader = match ImageReader::new(Cursor::new(&raw_bytes)).with_guessed_format() {
@@ -513,5 +515,24 @@ mod tests {
             }
             other => panic!("expected PayloadCapExceeded, got {other:?}"),
         }
+    }
+
+    /// Mismatched container/extension MIME (e.g. `.png` containing valid JPEG bytes)
+    /// must return the magic-byte-sniffed MIME (`image/jpeg`) on the pass-through fast path.
+    #[test]
+    fn compress_passthrough_returns_sniffed_mime_on_mismatch() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            200,
+            200,
+            image::Rgb([40, 120, 200]),
+        ));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg_bytes = jpeg.into_inner();
+
+        let (out_bytes, mime) =
+            compress_image_for_conversation(jpeg_bytes.clone(), "image/png".to_string()).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(out_bytes, jpeg_bytes);
     }
 }

@@ -6,7 +6,10 @@
 //! - Notifications emitted via `NotificationHandle` from Resources.
 //!
 //! Reminders are NOT implemented here (Phase 5).
-use crate::implementations::read_file::document::{convert_to_markdown, detect_format};
+use crate::implementations::read_file::document::{
+    MAX_DOCUMENT_BYTES, convert_to_markdown, detect_format, extract_embedded_images, format_label,
+    supports_embedded_images,
+};
 use crate::implementations::read_file::pdf::extract_pdf;
 use crate::types::context::TruncationConfig;
 use crate::types::output::{FileContent, ReadFileOutput};
@@ -50,7 +53,7 @@ Usage:
 - By default, it reads up to {max_lines_read} lines starting from the beginning of the file
 - Line numbers (1-based) appear as anchors in the format LINE_NUMBER→LINE_CONTENT on the first returned line and on every 10th line of the file; the lines in between show content only. Count from the nearest anchor when referring to a specific line
 - Office documents, OpenDocument files, RTF, EPUB, CSV, and text-based PDFs are converted to GitHub-Flavored Markdown before line ranges are applied
-- PDF text is extracted as Markdown; raster images from scanned or mixed pages are extracted without rendering and sent through the configured image-description/OCR model or the active multimodal model
+- Embedded raster images from Office/OpenDocument/EPUB/RTF documents (on initial reads) and raster images from scanned or mixed PDF pages are extracted without rendering and sent through the configured image-description/OCR model or the active multimodal model
 - For PDFs, ${{ params.read.pages }} selects pages and ${{ params.read.format }}="image" requests image extraction only
 - This tool also reads Jupyter notebooks (.ipynb files) and image files (e.g. PNG, JPG, etc).
 - When reading an image file the contents are presented visually as this tool uses multimodal LLMs."#;
@@ -339,6 +342,8 @@ pub(crate) async fn run_read_file(
         ));
     }
     let mut document_images = Vec::new();
+    let is_initial_slice = input.offset.is_none_or(|o| o == 0 || o == 1) && input.limit != Some(0);
+    let mut deferred_doc_images: Option<(std::sync::Arc<[u8]>, anydoc::Format)> = None;
     let file_content = if is_pdf {
         let pdf = match extract_pdf(
             file_bytes,
@@ -379,7 +384,14 @@ pub(crate) async fn run_read_file(
             ),
         }
     } else if let Some(format) = detected_format {
-        match convert_to_markdown(file_bytes, &path, format).await {
+        let shared_bytes: std::sync::Arc<[u8]> = file_bytes.into();
+        if is_initial_slice
+            && supports_embedded_images(format)
+            && shared_bytes.len() <= MAX_DOCUMENT_BYTES
+        {
+            deferred_doc_images = Some((std::sync::Arc::clone(&shared_bytes), format));
+        }
+        match convert_to_markdown(shared_bytes, &path, format).await {
             Ok(markdown) => markdown,
             Err(error) => return Ok(ReadFileOutput::FileReadError(error)),
         }
@@ -399,6 +411,38 @@ pub(crate) async fn run_read_file(
         }
         String::from_utf8_lossy(&file_bytes).into_owned()
     };
+    if file_content.trim().is_empty()
+        && let Some((doc_bytes, format)) = deferred_doc_images.take()
+    {
+        match extract_embedded_images(doc_bytes, &path, format).await {
+            Ok(images) if !images.is_empty() => {
+                let notice = format!(
+                    "[{} embedded image(s) extracted from {} are provided separately for visual analysis.]",
+                    images.len(),
+                    format_label(format),
+                );
+                let stored_offset = stored_read_offset(input.offset);
+                if let Some(flag) = streamable_out {
+                    *flag = true;
+                }
+                return Ok(ReadFileOutput::FileContent(FileContent {
+                    content: format!("1→{notice}"),
+                    absolute_path: path,
+                    offset: stored_offset,
+                    limit: input.limit,
+                    raw_output: notice,
+                    total_lines: 1,
+                    extracted_images: images,
+                }));
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to extract embedded images from empty-text document"
+            ),
+        }
+    }
     if file_content.is_empty() {
         let stored_offset = stored_read_offset(input.offset);
         return Ok(ReadFileOutput::FileContent(FileContent {
@@ -477,11 +521,38 @@ pub(crate) async fn run_read_file(
         return Ok(ReadFileOutput::FileTooLarge(msg));
     }
     let (stored_offset, stored_limit) = (stored_read_offset(input.offset), input.limit);
+    let mut content = extracted.content;
+    let mut extracted_images = extracted.extracted_images;
+    if let Some((doc_bytes, format)) = deferred_doc_images {
+        match extract_embedded_images(doc_bytes, &path, format).await {
+            Ok(images) if !images.is_empty() => {
+                let notice = format!(
+                    "[{} embedded image(s) extracted from {} are provided separately for visual analysis.]",
+                    images.len(),
+                    format_label(format),
+                );
+                if content.is_empty() {
+                    content = notice;
+                } else if content.ends_with('\n') {
+                    content.push('\n');
+                    content.push_str(&notice);
+                } else {
+                    content.push_str("\n\n");
+                    content.push_str(&notice);
+                }
+                extracted_images.extend(images);
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to extract embedded images from document"
+            ),
+        }
+    }
     if let Some(flag) = streamable_out {
         *flag = true;
     }
-    let content = extracted.content;
-    let extracted_images = extracted.extracted_images;
     Ok(ReadFileOutput::FileContent(FileContent {
         content,
         absolute_path: path,
@@ -2396,5 +2467,188 @@ pub fn verify(req: &HttpRequest) -> Result<Claims, Error> {
         assert_eq!(stored_read_offset(Some(0)), Some(0));
         assert_eq!(stored_read_offset(Some(4)), Some(4));
         assert_eq!(stored_read_offset(None), None);
+    }
+
+    fn make_test_png_bytes(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            width,
+            height,
+            image::Rgb(color),
+        ));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    #[tokio::test]
+    async fn read_file_docx_extracts_images_only_on_initial_slice_and_skips_oversized() {
+        let tmp = TempDir::new().unwrap();
+        let big_img = make_test_png_bytes(200, 150, [20, 140, 220]);
+        let docx = crate::implementations::read_file::document::make_test_docx(
+            &["Line one heading", "Line two details", "Line three tail"],
+            &[("fig1.png", &big_img)],
+        );
+        std::fs::write(tmp.path().join("report.docx"), &docx).unwrap();
+
+        // 1. Initial read (offset=None) extracts embedded image + notice.
+        let resources = test_resources(tmp.path());
+        let (deltas, terminal) = execute_collect(
+            test_ctx(resources.into_shared()),
+            ReadFileInput {
+                path: "report.docx".to_string(),
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            },
+        )
+        .await;
+        let ReadFileOutput::FileContent(fc) = terminal else {
+            panic!("expected FileContent, got {terminal:?}");
+        };
+        assert_eq!(deltas.concat(), fc.content);
+        assert!(fc.content.contains("Line one heading"));
+        assert!(fc.content.contains("1 embedded image(s) extracted"));
+        assert_eq!(fc.extracted_images.len(), 1);
+        assert_eq!(fc.extracted_images[0].mime_type, "image/png");
+
+        // 1b. Explicit offset=0 and offset=1 are also initial slices and extract images.
+        for initial_offset in [Some(0), Some(1)] {
+            let resources = test_resources(tmp.path());
+            let (_, terminal) = execute_collect(
+                test_ctx(resources.into_shared()),
+                ReadFileInput {
+                    path: "report.docx".to_string(),
+                    offset: initial_offset,
+                    limit: None,
+                    pages: None,
+                    format: None,
+                },
+            )
+            .await;
+            let ReadFileOutput::FileContent(fc_init) = terminal else {
+                panic!("expected FileContent for offset={initial_offset:?}, got {terminal:?}");
+            };
+            assert_eq!(fc_init.extracted_images.len(), 1);
+            assert!(!fc_init.content.contains("\n\n\n[1 embedded"));
+        }
+
+        // 2. Paginated continuation read (offset=2), tail read (offset=-5), and zero-line
+        //    read (limit=0) all skip embedded image extraction.
+        for (off, lim) in [(Some(2), None), (Some(-5), None), (None, Some(0))] {
+            let resources = test_resources(tmp.path());
+            let (_, terminal) = execute_collect(
+                test_ctx(resources.into_shared()),
+                ReadFileInput {
+                    path: "report.docx".to_string(),
+                    offset: off,
+                    limit: lim,
+                    pages: None,
+                    format: None,
+                },
+            )
+            .await;
+            let ReadFileOutput::FileContent(fc_skip) = terminal else {
+                panic!("expected FileContent for offset={off:?}, limit={lim:?}, got {terminal:?}");
+            };
+            assert!(
+                fc_skip.extracted_images.is_empty(),
+                "expected no extracted images for offset={off:?}, limit={lim:?}"
+            );
+            assert!(!fc_skip.content.contains("embedded image(s) extracted"));
+        }
+
+        // 3. Oversized DOCX (> MAX_NUM_TOKENS) returns FileTooLarge cleanly without attaching images.
+        let huge_line = "word ".repeat(30_000);
+        let huge_docx = crate::implementations::read_file::document::make_test_docx(
+            &[&huge_line],
+            &[("fig1.png", &big_img)],
+        );
+        std::fs::write(tmp.path().join("huge.docx"), &huge_docx).unwrap();
+        let mut resources = test_resources(tmp.path());
+        resources.insert(TemplateRenderer::new(
+            [(ToolKind::Search, "Grep".to_string())].into(),
+            Default::default(),
+        ));
+        let (_, terminal) = execute_collect(
+            test_ctx(resources.into_shared()),
+            ReadFileInput {
+                path: "huge.docx".to_string(),
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            },
+        )
+        .await;
+        assert!(matches!(terminal, ReadFileOutput::FileTooLarge(_)));
+
+        // 4. Image-only DOCX (no text paragraphs) returns extracted image instead of empty file.
+        let img_only = crate::implementations::read_file::document::make_test_docx(
+            &[],
+            &[("only.png", &big_img)],
+        );
+        std::fs::write(tmp.path().join("img_only.docx"), &img_only).unwrap();
+        let resources = test_resources(tmp.path());
+        let (img_only_deltas, terminal) = execute_collect(
+            test_ctx(resources.into_shared()),
+            ReadFileInput {
+                path: "img_only.docx".to_string(),
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            },
+        )
+        .await;
+        let ReadFileOutput::FileContent(fc_img_only) = terminal else {
+            panic!("expected FileContent for image-only DOCX, got {terminal:?}");
+        };
+        assert_eq!(img_only_deltas.concat(), fc_img_only.content);
+        assert_eq!(fc_img_only.extracted_images.len(), 1);
+        assert!(fc_img_only.content.contains("1 embedded image(s) extracted"));
+
+        // 4b. Image-only DOCX with limit=0 respects zero-line read without extracting images.
+        let resources = test_resources(tmp.path());
+        let (_, terminal) = execute_collect(
+            test_ctx(resources.into_shared()),
+            ReadFileInput {
+                path: "img_only.docx".to_string(),
+                offset: None,
+                limit: Some(0),
+                pages: None,
+                format: None,
+            },
+        )
+        .await;
+        let ReadFileOutput::FileContent(fc_img_only_zero) = terminal else {
+            panic!("expected FileContent for limit=0 image-only DOCX, got {terminal:?}");
+        };
+        assert!(fc_img_only_zero.extracted_images.is_empty());
+        assert!(fc_img_only_zero.content.is_empty());
+
+        // 5. Clean no-image DOCX emits no extraction notice and no images.
+        let plain_docx = crate::implementations::read_file::document::make_test_docx(
+            &["Just text"],
+            &[],
+        );
+        std::fs::write(tmp.path().join("plain.docx"), &plain_docx).unwrap();
+        let resources = test_resources(tmp.path());
+        let (_, terminal) = execute_collect(
+            test_ctx(resources.into_shared()),
+            ReadFileInput {
+                path: "plain.docx".to_string(),
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            },
+        )
+        .await;
+        let ReadFileOutput::FileContent(fc_plain) = terminal else {
+            panic!("expected FileContent for plain DOCX, got {terminal:?}");
+        };
+        assert!(fc_plain.extracted_images.is_empty());
+        assert!(!fc_plain.content.contains("embedded image(s) extracted"));
     }
 }
