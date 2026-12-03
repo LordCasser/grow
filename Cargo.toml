@@ -62,7 +62,7 @@ anstyle = "1.0"
 anstyle-lossy = "1.1.4"
 anstyle-parse = "0.2"
 anstyle-syntect = "1.0.4"
-anyhow = { version = "1", features = ["backtrace"] }
+anyhow = "1"
 arboard = "3.6"
 arc-swap = "1.7"
 async-lsp = { version = "0.2.3", features = ["tokio", "tracing"] }
@@ -213,20 +213,20 @@ panic = "abort"
 
 # Hardened release profile for shipping to end users (alpha + stable).
 # Use `cargo build --profile release-dist --features release-dist` for distribution builds.
-# Not used by default `--release` to avoid slowing down local dev builds (~2.2x).
+# Not used by default `--release` to avoid slowing down local dev builds.
 #
-# Hardening: thin LTO for cross-crate optimization with reasonable link times,
-# codegen-units=1 maximizes optimization (whole-program analysis, no CGU boundaries).
-# Distribution archives never include debug companions: Unix executables are
-# stripped by the workflow and Windows PDBs are not shipped. Disable debug-info
-# generation up front to avoid paying LLVM and MSVC linker/PDB I/O for data that
-# the release then discards. Linker flags (RELRO, NX stack) are set per-target in
+# Size & hardening: opt-level="s" + fat LTO + codegen-units=1 + incremental=false
+# maximizes dead-code elimination and cross-crate inlining control; strip="symbols"
+# removes local symbol tables up front; debug=0 avoids generating discarded DWARF/PDB.
+# Linker flags (RELRO, NX stack, frame pointers, +crt-static) are set per-target in
 # .cargo/config.toml.
 [profile.release-dist]
 inherits = "release"
-lto = "thin"
+incremental = false
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
-strip = false
+strip = "symbols"
 debug = 0
 split-debuginfo = "off"
 

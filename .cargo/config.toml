@@ -1,88 +1,65 @@
-# link-arg
-# https://pyo3.rs/v0.17.1/building_and_distribution.html#macos
-
-# force-unwind-tables
-# https://github.com/rust-lang/backtrace-rs/issues/397
-
-# rustflags are not additive. we have differing flags per arch,
-# so we must repeat flags in each target section
+# Per-target rustflags are not additive; repeat shared flags in each section.
+#
+# Crash backtraces (`crates/codegen/crash-handler/src/handler.rs`) walk frame
+# pointers (Rbp / x29) rather than DWARF unwind tables, and all workspace
+# release/dev profiles use `panic = "abort"`. Keep `-C force-frame-pointers=yes`
+# only on architectures actually walked by `crash-handler` (`aarch64-apple-darwin`
+# preserves the frame pointer by ABI default; `riscv64` and `aarch64-windows`
+# do not walk frame pointers). Never disable Windows SEH `.pdata` unwind tables.
 
 [target.x86_64-apple-darwin]
 rustflags = [
-    "-C",
-    "link-arg=-undefined",
-    "-C",
-    "link-arg=dynamic_lookup",
-    "-C",
-    "force-unwind-tables=yes",
-    "-C",
-    "link-args=-ObjC",
+    "-C", "force-frame-pointers=yes",
 ]
 
 [target.aarch64-apple-darwin]
-rustflags = [
-    "-C",
-    "link-arg=-undefined",
-    "-C",
-    "link-arg=dynamic_lookup",
-    "-C",
-    "force-unwind-tables=yes",
-    "-C",
-    "link-args=-ObjC",
-]
+rustflags = []
 
 [target.x86_64-unknown-linux-gnu]
 rustflags = [
-    "-C", "force-unwind-tables=yes",
+    "-C", "force-frame-pointers=yes",
     # Binary hardening (SECURITY): Full RELRO + non-executable stack
-    # These flags prevent: GOT overwrite attacks, lazy binding exploits, stack shellcode
-    # IMPORTANT: If changing build system (e.g. from cargo to Bazel-only),
-    # ensure equivalent linker hardening is applied to production binaries.
     "-C", "link-arg=-Wl,-z,relro,-z,now,-z,noexecstack",
 ]
 
 [target.aarch64-unknown-linux-gnu]
 rustflags = [
     "-C", "target-cpu=generic",
-    "-C", "force-unwind-tables=yes",
+    "-C", "force-frame-pointers=yes",
     # Binary hardening (SECURITY): Full RELRO + non-executable stack
-    # These flags prevent: GOT overwrite attacks, lazy binding exploits, stack shellcode
-    # IMPORTANT: If changing build system (e.g. from cargo to Bazel-only),
-    # ensure equivalent linker hardening is applied to production binaries.
     "-C", "link-arg=-Wl,-z,relro,-z,now,-z,noexecstack",
 ]
 
 [target.aarch64-unknown-linux-ohos]
 rustflags = [
-    "-C", "force-unwind-tables=yes",
+    "-C", "force-frame-pointers=yes",
     "-C", "link-arg=-Wl,-z,relro,-z,now,-z,noexecstack",
 ]
 
 [target.riscv64gc-unknown-linux-gnu]
 rustflags = [
     "-C", "target-cpu=generic-rv64",
-    "-C", "force-unwind-tables=yes",
     "-C", "link-arg=-Wl,-z,relro,-z,now,-z,noexecstack",
 ]
 
 [target.x86_64-unknown-linux-musl]
 rustflags = [
-    "-C", "force-unwind-tables=yes",
+    "-C", "force-frame-pointers=yes",
     "-C", "link-arg=-Wl,-z,relro,-z,now,-z,noexecstack",
 ]
 
 [target.aarch64-unknown-linux-musl]
 rustflags = [
     "-C", "target-cpu=generic",
-    "-C", "force-unwind-tables=yes",
+    "-C", "force-frame-pointers=yes",
     "-C", "link-arg=-Wl,-z,relro,-z,now,-z,noexecstack",
 ]
 
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "force-unwind-tables=yes", "-C", "target-feature=+crt-static"]
+rustflags = ["-C", "force-frame-pointers=yes", "-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
-rustflags = ["-C", "force-unwind-tables=yes", "-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static"]
 
 
 # jemalloc page size for Apple Silicon (macOS aarch64 uses 16KB pages = 2^14).

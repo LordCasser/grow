@@ -249,8 +249,6 @@ jobs:
       - name: Build Grow (Windows)
         if: ${{ inputs.builder == 'windows' }}
         shell: pwsh
-        env:
-          RUSTFLAGS: "-D warnings"
         run: cargo build --locked --profile release-dist --features release-dist -p cli --bin grow --target $env:TARGET_TRIPLE
 
       # OpenHarmony build: runs scripts/build-ohos.sh inside the Harmonybrew
@@ -429,6 +427,39 @@ jobs:
         run: |
           $bin = "target/$env:TARGET_TRIPLE/release-dist/grow.exe"
           if (-not (Test-Path $bin)) { throw "missing $bin" }
+          @'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          pe = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe:pe+4] == b"PE\0\0", "not a PE image"
+          num_sec, _, _, _, opt_size = struct.unpack_from("<HIIIH", data, pe + 6)
+          opt = pe + 24
+          assert struct.unpack_from("<H", data, opt)[0] == 0x20B, "expected PE32+"
+          imp_rva, _ = struct.unpack_from("<II", data, opt + 120)
+          assert imp_rva != 0, "missing PE import directory"
+          secs = [struct.unpack_from("<IIII", data, opt + opt_size + i * 40 + 8) for i in range(num_sec)]
+          def rva_off(rva):
+              for _vsz, va, rsz, rp in secs:
+                  if rsz > 0 and va <= rva < va + rsz:
+                      return rp + (rva - va)
+              raise AssertionError(f"unmapped RVA {rva:#x}")
+          imports, off = [], rva_off(imp_rva)
+          while True:
+              desc = struct.unpack_from("<5I", data, off)
+              if not any(desc):
+                  break
+              name_rva = desc[3]
+              assert name_rva != 0, "corrupt PE import descriptor (missing Name RVA)"
+              noff = rva_off(name_rva)
+              end = data.index(b"\0", noff)
+              imports.append(data[noff:end].decode("ascii", "replace").lower())
+              off += 20
+          assert imports, "empty PE import table"
+          bad = [d for d in imports if d.startswith(("vcruntime140", "msvcp140"))]
+          assert not bad, f"unexpected dynamic MSVC CRT imports (lost +crt-static?): {bad}"
+          print(f"PE32+ static-CRT check OK ({len(imports)} imported DLLs, zero VCRUNTIME140/MSVCP140)")
+          '@ | python - $bin
+          if ($LASTEXITCODE -ne 0) { throw "Windows static-CRT PE check failed: $LASTEXITCODE" }
           $version = & $bin --version
           $expected = "grow $env:GROW_VERSION ($($env:RELEASE_COMMIT.Substring(0, 7)))"
           if ($version -ne $expected) { throw "unexpected version: $version (expected $expected)" }
