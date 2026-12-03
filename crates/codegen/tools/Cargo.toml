@@ -19,7 +19,7 @@ version = { workspace = true }
 async-lsp = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
-anydoc = "0.2.4"
+anydoc = "0.2.5"
 base64 = { workspace = true }
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
@@ -28,13 +28,15 @@ ignore = { workspace = true }
 infer = { workspace = true }
 globset = { workspace = true }
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
-pdf = { workspace = true }
+flate2 = { workspace = true }
+lopdf = { workspace = true }
 pdf-inspector = { workspace = true }
+weezl = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 minijinja = { version = "2", features = ["custom_syntax"] }
 parking_lot = { workspace = true }
 htmd = { workspace = true }
-scraper = { workspace = true }
+markup5ever_rcdom = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider", "json", "gzip", "brotli", "deflate"] }
 pulldown-cmark = { workspace = true }
 regex = { workspace = true }

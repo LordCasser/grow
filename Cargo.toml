@@ -103,7 +103,7 @@ futures-util = "0.3"
 fuzzy-matcher = "0.3.7"
 gix = { version = "0.86", default-features = false, features = ["sha1"] }
 globset = "0.4"
-htmd = "0.5.4"
+htmd = "0.5.5"
 html-escape = "0.2"
 http = "1"
 ignore = "0.4"
@@ -117,6 +117,8 @@ libc = "0.2"
 linkify = "0.10"
 lipsum = "0.9"
 log = { version = "0.4", features = ["kv", "kv_unstable"] }
+lopdf = { version = "0.42", default-features = false }
+markup5ever_rcdom = "0.38"
 mermaid-to-svg = { path = "third_party/mermaid-to-svg" }
 minijinja = "2.9"
 nix = { version = "0.31", features = ["poll", "process", "signal", "sched", "term", "mount", "fs", "dir", "ioctl", "mman", "reboot", "user"] }
@@ -124,7 +126,6 @@ notify = "8"
 nucleo = { git = "https://github.com/helix-editor/nucleo.git", rev = "5b74652" }
 num_cpus = "1"
 parking_lot = "0.12.4"
-pdf = { version = "0.10.0", default-features = false }
 pdf-inspector = "1.17.0"
 portable-pty = "0.9"
 pretty_assertions = "1"
@@ -138,7 +139,6 @@ reqwest = { version = "0.13", features = ["rustls-no-provider", "stream", "json"
 resvg = { version = "0.48.1", default-features = false, features = ["text"] }
 rustc-hash = "2"
 schemars = "1"
-scraper = "0.27"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -179,6 +179,7 @@ urlencoding = "2"
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 vte = "0.15.0"
 wait-timeout = "0.2"
+weezl = "0.1"
 which = "8"
 wildmatch = "2"
 windows = { version = "0.62", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp"] }

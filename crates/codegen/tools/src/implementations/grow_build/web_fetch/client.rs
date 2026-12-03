@@ -2,8 +2,10 @@
 //! conversion, URL validation, and SSRF protection.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
+use markup5ever_rcdom::{Node, NodeData};
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, USER_AGENT};
 use url::Url;
 
@@ -15,7 +17,6 @@ use super::overflow::{OverflowHandler, RecoveryTools, inline_budget};
 use super::ssrf;
 use crate::implementations::grow_build::storage::SessionFileWriter;
 use crate::types::output::{WebFetchContent, WebFetchOutput, WebFetchSourceArtifact};
-use scraper::{Html, Selector};
 
 const DEFAULT_DOWNLOAD_DIR: &str = "downloads";
 
@@ -717,62 +718,68 @@ async fn save_video(
 }
 
 fn html_to_markdown(converter: &htmd::HtmlToMarkdown, html: &str) -> String {
-    let cleaned = clean_html(html);
-    converter
-        .convert(&cleaned)
-        .unwrap_or_else(|_| html.to_string())
+    match converter.html_to_tree(html) {
+        Ok(tree) => {
+            prune_noisy_dom(&tree);
+            converter.tree_to_markdown(&tree)
+        }
+        Err(_) => html.to_string(),
+    }
 }
 
-/// Remove common noisy elements from HTML before markdown conversion.
-fn clean_html(html: &str) -> String {
-    let mut document = Html::parse_document(html);
+/// Tags always stripped as boilerplate before HTML-to-Markdown conversion.
+const NOISY_TAGS: &[&str] = &["nav", "header", "footer"];
 
-    // Never detach the root element itself - the broad selectors below can match
-    // attributes on <html> (e.g. class="...advert..."), which would leave the
-    // tree with no root element. Looked up fallibly so we never assume one exists.
-    let root_id = document
-        .tree
-        .root()
-        .children()
-        .find(|child| child.value().is_element())
-        .map(|node| node.id());
+/// Case-sensitive `class`/`id` substrings stripped as boilerplate (matching
+/// the previous CSS `[class*='...']` / `[id*='...']` selectors).
+const NOISY_ATTR_SUBSTRINGS: &[&str] = &["cookie", "sidebar", "ad-", "advert"];
 
-    let selectors: Vec<Selector> = [
-        "nav",
-        "header",
-        "footer",
-        "[class*='cookie']",
-        "[class*='sidebar']",
-        "[class*='ad-']",
-        "[class*='advert']",
-        "[id*='cookie']",
-        "[id*='sidebar']",
-        "[id*='ad-']",
-        "[id*='advert']",
-    ]
-    .iter()
-    .filter_map(|s| Selector::parse(s).ok())
-    .collect();
+fn is_noisy_element(node: &Node) -> bool {
+    let NodeData::Element { name, attrs, .. } = &node.data else {
+        return false;
+    };
+    let tag: &str = &name.local;
+    if NOISY_TAGS.contains(&tag) {
+        return true;
+    }
+    attrs.borrow().iter().any(|attr| {
+        let attr_name: &str = &attr.name.local;
+        if attr_name != "class" && attr_name != "id" {
+            return false;
+        }
+        let val: &str = &attr.value;
+        NOISY_ATTR_SUBSTRINGS.iter().any(|needle| val.contains(needle))
+    })
+}
 
-    selectors.iter().for_each(|selector| {
-        document
-            .select(selector)
-            .map(|e| e.id())
-            .collect::<Vec<_>>()
-            .into_iter()
-            .for_each(|id| {
-                if Some(id) == root_id {
-                    return;
-                }
-                if let Some(mut node) = document.tree.get_mut(id) {
-                    node.detach();
-                }
-            });
-    });
+/// Remove common noisy elements in place from an `htmd`/`markup5ever_rcdom` DOM
+/// tree before Markdown conversion.
+fn prune_noisy_dom(document: &Rc<Node>) {
+    // Never detach the root element itself (<html>) — broad attribute checks
+    // can match attributes on <html> (e.g. class="...advert..."), which would
+    // wipe the entire document.
+    let root_element = document
+        .children
+        .borrow()
+        .iter()
+        .find(|child| matches!(child.data, NodeData::Element { .. }))
+        .cloned();
+    prune_children(document, root_element.as_ref());
+}
 
-    // Serialize the whole document rather than `root_element()`, which panics if
-    // the tree somehow has no root element.
-    document.html()
+fn prune_children(parent: &Rc<Node>, protected_root: Option<&Rc<Node>>) {
+    let surviving: Vec<Rc<Node>> = {
+        let mut children = parent.children.borrow_mut();
+        children.retain(|child| {
+            let is_protected = protected_root.is_some_and(|root| Rc::ptr_eq(child, root));
+            is_protected || !is_noisy_element(child)
+        });
+        children.clone()
+    };
+    // `RefMut` borrow is dropped before recursing into children.
+    for child in surviving {
+        prune_children(&child, protected_root);
+    }
 }
 
 /// Strip base64 data URIs from content to prevent token bloat.
@@ -1592,34 +1599,52 @@ mod tests {
         assert!(params.proxy_endpoint.is_none());
     }
 
-    // ── HTML cleaning (scraper-based) ─────────────────────────────────
+    // ── HTML cleaning (markup5ever_rcdom in-place DOM pruning) ────────
 
     #[test]
     fn clean_html_removes_boilerplate_tags() {
         let html = r#"<body><nav>Menu</nav><header>Header</header><main>Content</main><footer>Footer</footer></body>"#;
-        let cleaned = clean_html(html);
-        assert!(cleaned.contains("Content"));
-        assert!(!cleaned.contains("Menu"));
-        assert!(!cleaned.contains("Header"));
-        assert!(!cleaned.contains("Footer"));
+        let md = html_to_markdown(&test_converter(), html);
+        assert!(md.contains("Content"));
+        assert!(!md.contains("Menu"));
+        assert!(!md.contains("Header"));
+        assert!(!md.contains("Footer"));
     }
 
     #[test]
     fn clean_html_removes_noisy_classes_and_ids() {
-        let html = r#"<div class="cookie-banner">cookies</div><aside id="sidebar">side</aside><div class="ad-banner">ad</div>"#;
-        let cleaned = clean_html(html);
-        assert!(!cleaned.contains("cookie-banner"));
-        assert!(!cleaned.contains("sidebar"));
-        assert!(!cleaned.contains("ad-banner"));
+        let html = r#"<p>Keep</p><div class="cookie-banner">cookies</div><aside id="sidebar">side</aside><div class="ad-banner">ad</div><section id="promo-advert-1">promo</section>"#;
+        let md = html_to_markdown(&test_converter(), html);
+        assert!(md.contains("Keep"));
+        assert!(!md.contains("cookies"));
+        assert!(!md.contains("side"));
+        assert!(!md.contains("ad"));
+        assert!(!md.contains("promo"));
     }
 
     #[test]
     fn clean_html_keeps_root_when_it_matches_selector() {
         let html =
             r#"<html class="advert"><body><nav>Menu</nav><main>Content</main></body></html>"#;
-        let cleaned = clean_html(html);
-        assert!(cleaned.contains("Content"));
-        assert!(!cleaned.contains("Menu"));
+        let md = html_to_markdown(&test_converter(), html);
+        assert!(md.contains("Content"));
+        assert!(!md.contains("Menu"));
+    }
+
+    #[test]
+    fn clean_html_preserves_case_sensitive_class_id_matching_and_handles_nested_noise() {
+        let html = r#"<html><body>
+            <div class="CookieBanner">UppercaseClassKept</div>
+            <div class="outer-ad-slot"><nav><div id="sidebar-inner">NestedNoise</div></nav></div>
+            <main><article>VisibleArticle</article></main>
+        </body></html>"#;
+        let md = html_to_markdown(&test_converter(), html);
+        assert!(
+            md.contains("UppercaseClassKept"),
+            "CSS substring selectors are case-sensitive; uppercase class should remain"
+        );
+        assert!(!md.contains("NestedNoise"));
+        assert!(md.contains("VisibleArticle"));
     }
 
     // ── Image content type detection ──────────────────────────────────

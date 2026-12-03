@@ -1,0 +1,7 @@
+# Tasks: consolidate-pdf-and-html-parsers
+
+- [x] 1. Remove `pdf` and `scraper` from root `Cargo.toml` and `crates/codegen/tools/Cargo.toml`; add `lopdf` (`default-features = false`), `flate2`, `weezl`, and `markup5ever_rcdom` to `tools`; bump `htmd` to `"0.5.5"` and `anydoc` to `"0.2.5"`.
+- [x] 2. Rewrite `crates/codegen/tools/src/implementations/read_file/pdf.rs` image extraction on `lopdf 0.42` with bounded decompression, single-pass `LoadOptions::with_password("")`, manual `/Parent` `/Resources` walk, monotonic Form XObject DAG/cycle guards & lazy decoding, strict indirect/array `/Filter` & `/DecodeParms`, TIFF Predictor 2 & PNG predictors, abbreviated filter names, and `ICCBased`/`Indexed` support.
+- [x] 3. Rewrite `crates/codegen/tools/src/implementations/grow_build/web_fetch/client.rs` HTML noise pruning on `htmd::HtmlToMarkdown::html_to_tree` + `markup5ever_rcdom` single-pass DOM pruning.
+- [x] 4. Add adversarial unit tests for PDF image extraction (LZW large stream/EarlyChange/bomb, ASCII85/ASCIIHex/RunLength, PNG predictors 0–4, ICCBased/CMYK/Indexed stream lookup + output cap, user/owner encryption, Form XObject DAG/cycles, dangling filter/parms refs) and HTML DOM pruning.
+- [x] 5. Verify `cargo tree -p cli` contains zero `pdf`, `scraper`, `selectors`, `cssparser`, or `html5ever 0.39`, run `tools` tests, independent code review, `openspec validate --all --strict --no-interactive`, write `verification.md`, and archive.
