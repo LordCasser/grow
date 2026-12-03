@@ -6,8 +6,12 @@ releases, toolchain bumps, fork rebases).
 
 ## 1. `rustls-no-provider` on reqwest 0.13 (mcp crate)
 
-**Where**: `crates/codegen/mcp/Cargo.toml` — `reqwest = { version = "0.13",
-default-features = false, features = ["rustls-no-provider", ...] }`.
+**Where**: `crates/codegen/mcp/Cargo.toml` and root `Cargo.toml` — `reqwest = { version = "0.13",
+default-features = false, features = ["rustls-no-provider", ...] }`, and
+`solaris-agent = { git = "https://github.com/LordCasser/solaris-agent.git", rev = "...", default-features = false }`
+(so `solaris-agent`'s opt-in `default-tls` feature stays off in Grow).
+`crates/codegen/update/Cargo.toml` explicitly enables `reqwest` feature `system-proxy`
+so OS-level proxy discovery stays intact without pulling `default-tls`.
 
 **Why it exists**: reqwest 0.13's `rustls` feature is hardcoded to
 `__rustls-aws-lc-rs` (verified in reqwest 0.13.4's `Cargo.toml`:
@@ -24,13 +28,13 @@ cross-compilation for the OpenHarmony target. `Cargo.lock` currently contains
 zero aws-lc-rs packages.
 
 **Mitigation**: one shared helper, `diagnostics::tls::install_ring_provider_once`
-(single definition; idempotent). Called from: CLI startup
-(`cli/src/main.rs`), pager leader-cluster tests
-(`pager/src/app/leader_cluster/mod.rs`), mcp test binaries (lib + integration
-`repro_sse_flood.rs`), and the shell e2e tests
-(`tests/{git_contention_e2e,session_load_perf,test_leader_soak,
-test_registry_churn,test_session_load_memory}.rs`). There is no other
-`install_default()` call site in the tree.
+(single definition; idempotent). Called from CLI startup (`cli/src/main.rs`) and
+test `#[ctor::ctor]` installers in test binaries that construct `reqwest` clients
+without going through `cli` (`grow-runtime/src/lib.rs`,
+`grow-runtime/tests/e2e_runtime.rs`, `grow-runtime/src/trajectory.rs`, `update`
+integration tests, `hooks`, `tools/web_fetch`, `agent`, `cli/tests/update_notice_pty.rs`,
+`test-support`, and `pager-pty-harness`). There is no other `install_default()`
+call site in the tree.
 
 **Unblock condition**: a future reqwest/rmcp release exposing a ring-based TLS
 feature, or a decision to accept aws-lc-rs (re-evaluate the OHOS constraint).

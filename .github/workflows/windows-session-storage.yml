@@ -7,10 +7,18 @@ on:
         description: Immutable commit to test
         required: true
         type: string
+    secrets:
+      SOLARIS_AGENT_DEPLOY_KEY:
+        description: Read-only Ed25519 deploy key for LordCasser/solaris-agent
+        required: false
+      SOLARIS_AGENT_TOKEN:
+        description: Optional HTTPS token fallback for LordCasser/solaris-agent
+        required: false
   workflow_dispatch:
   pull_request:
     paths:
       - ".github/workflows/windows-session-storage.yml"
+      - "scripts/fetch-cargo-deps.sh"
       - "scripts/run_exact_cargo_test.py"
       - "scripts/tests/**"
       - "crates/codegen/shell/src/session/storage/**"
@@ -24,6 +32,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/windows-session-storage.yml"
+      - "scripts/fetch-cargo-deps.sh"
       - "scripts/run_exact_cargo_test.py"
       - "scripts/tests/**"
       - "crates/codegen/shell/src/session/storage/**"
@@ -82,6 +91,13 @@ jobs:
           shared-key: windows-session-storage
           cache-on-failure: true
 
+      - name: Fetch cargo dependencies
+        shell: bash
+        env:
+          SOLARIS_AGENT_DEPLOY_KEY: ${{ secrets.SOLARIS_AGENT_DEPLOY_KEY }}
+          SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
+        run: bash scripts/fetch-cargo-deps.sh
+
       - name: Exercise the complete session creation boundary
         shell: bash
         run: |
@@ -96,3 +112,8 @@ jobs:
           python scripts/run_exact_cargo_test.py --package shell --lib session::input_inbox::tests::long_profile_payload_round_trip_preserves_immutable_artifacts
           python scripts/run_exact_cargo_test.py --package shell --lib session::storage::tests::publication_preserves_exact_names_across_buffer_alignments
           python scripts/run_exact_cargo_test.py --package shell --lib coordination::manifest::tests::windows_long_home_supports_private_manifests_and_replacement
+
+      - name: Scrub private solaris-agent cache before cache save
+        if: always()
+        shell: bash
+        run: bash scripts/fetch-cargo-deps.sh --scrub-cache

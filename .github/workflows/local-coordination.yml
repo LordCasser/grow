@@ -7,6 +7,13 @@ on:
         description: Immutable commit to test
         required: true
         type: string
+    secrets:
+      SOLARIS_AGENT_DEPLOY_KEY:
+        description: Read-only Ed25519 deploy key for LordCasser/solaris-agent
+        required: false
+      SOLARIS_AGENT_TOKEN:
+        description: Optional HTTPS token fallback for LordCasser/solaris-agent
+        required: false
   workflow_dispatch:
     inputs:
       process_only:
@@ -85,6 +92,12 @@ jobs:
         with:
           shared-key: local-coordination
           cache-on-failure: true
+      - name: Fetch cargo dependencies
+        shell: bash
+        env:
+          SOLARIS_AGENT_DEPLOY_KEY: ${{ secrets.SOLARIS_AGENT_DEPLOY_KEY }}
+          SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
+        run: bash scripts/fetch-cargo-deps.sh
       - if: ${{ !inputs.process_only }}
         run: cargo test --locked -p shell --lib local_ipc -- --nocapture
       - if: ${{ !inputs.process_only }}
@@ -126,3 +139,7 @@ jobs:
           binary=target/debug/grow
           if [[ "$RUNNER_OS" == "Windows" ]]; then binary=target/debug/grow.exe; fi
           python scripts/test_local_coordination.py --binary "$binary"
+      - name: Scrub private solaris-agent cache before cache save
+        if: always()
+        shell: bash
+        run: bash scripts/fetch-cargo-deps.sh --scrub-cache

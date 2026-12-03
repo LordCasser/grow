@@ -56,3 +56,9 @@ pub use storage::StorageError;
 pub use tool_types::{BehaviorId, ReasoningEffort};
 pub use types::SessionLimitsPatch;
 pub use ::tools::implementations::grow_build::scheduler::types::ScheduledTask;
+
+#[cfg(test)]
+#[ctor::ctor]
+fn install_rustls_provider() {
+    diagnostics::tls::install_ring_provider_once();
+}

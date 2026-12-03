@@ -21,6 +21,11 @@ use serde_json::{Value, json};
 use solaris_agent::{ModelStream, Protocol};
 use tokio::sync::Notify;
 
+#[ctor::ctor]
+fn install_rustls_provider() {
+    diagnostics::tls::install_ring_provider_once();
+}
+
 struct ScriptedProtocol {
     queue: Mutex<VecDeque<Value>>,
     probe_reply: String,

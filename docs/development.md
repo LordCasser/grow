@@ -44,3 +44,7 @@ cargo build -p cli --bin grow
 
 - **会话轨迹检视**：在 TUI 中执行 `/trajectory` 或在命令行执行 `grow trajectory <session_id>`，在本地浏览器查看 Solaris `$GROW_HOME/sessions/<sid>/journal.jsonl` 的完整因果记录。
 - **调试日志**：通过 `--debug` 或 `--debug-file <path>`（或环境变量 `GROW_DEBUG_LOG=1`）开启本地诊断日志；所有会话与诊断数据仅保存在 `$GROW_HOME`（默认 `~/.grow`）本地目录。
+- **本地联动调试私有依赖 `solaris-agent`**：主仓 `Cargo.toml` 锁定了私有仓库 `LordCasser/solaris-agent` 的 commit（CI 通过只读 Deploy Key `SOLARIS_AGENT_DEPLOY_KEY` 配合 [scripts/fetch-cargo-deps.sh](../scripts/fetch-cargo-deps.sh) 拉取，并在缓存保存前清理私有依赖）。本地需联动修改同级目录 `../solaris-agent/rust` 时，可在命令中临时叠加 Cargo patch 覆写（无需修改已跟踪的 `Cargo.toml`；注意该命令会改写工作区 `Cargo.lock`，提交前请还原 `Cargo.lock`）：
+  ```sh
+  cargo check --config 'patch."https://github.com/LordCasser/solaris-agent.git".solaris-agent.path="../solaris-agent/rust"'
+  ```
