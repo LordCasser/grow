@@ -4,8 +4,7 @@
 use super::test_agent_view;
 use super::{
     ActivePane, AgentView, ChildSamplingReload, InlineMediaHitAreas, InputMode, PaneAreas,
-    PluginCtaState, PromptInputMode, PromptMode, REWOUND_PROMPT_ID_CAP, SELF_ORIGINATED_PROMPT_CAP,
-    SessionReload,
+    PromptInputMode, PromptMode, REWOUND_PROMPT_ID_CAP, SELF_ORIGINATED_PROMPT_CAP, SessionReload,
 };
 use crate::app::root::InputOutcome;
 use crate::app::session::AgentSession;
@@ -27,16 +26,6 @@ impl AgentView {
     /// first structured projection arrives; callers must not derive their own
     /// capability rules from the slash-command registry.
     pub(crate) fn behavior_supported(&self, behavior: tools::types::BehaviorId) -> bool {
-        if !matches!(
-            behavior,
-            tools::types::BehaviorId::Normal
-                | tools::types::BehaviorId::Clarify
-                | tools::types::BehaviorId::Plan
-                | tools::types::BehaviorId::Workflow
-                | tools::types::BehaviorId::Goal
-        ) {
-            return false;
-        }
         if let Some(availability) = self.session.tracker.behavior_availability() {
             return availability
                 .choice(behavior)
@@ -44,18 +33,13 @@ impl AgentView {
         }
 
         match behavior {
-            tools::types::BehaviorId::Workflow => AgentSession::bootstrap_workflow_support(
-                self.session.available_tools.as_ref(),
-                &self.session.available_commands,
-                !self.session.workflow_runs.is_empty(),
-            ),
             tools::types::BehaviorId::Goal => self
                 .session
                 .available_commands
                 .iter()
                 .any(|command| command.name == "goal"),
             tools::types::BehaviorId::Normal
-            | tools::types::BehaviorId::Clarify
+            | tools::types::BehaviorId::Orchestrator
             | tools::types::BehaviorId::Plan => true,
         }
     }
@@ -67,16 +51,6 @@ impl AgentView {
         &self,
         behavior: tools::types::BehaviorId,
     ) -> Option<String> {
-        if !matches!(
-            behavior,
-            tools::types::BehaviorId::Normal
-                | tools::types::BehaviorId::Clarify
-                | tools::types::BehaviorId::Plan
-                | tools::types::BehaviorId::Workflow
-                | tools::types::BehaviorId::Goal
-        ) {
-            return Some("Behavior is unavailable".to_string());
-        }
         if let Some(availability) = self.session.tracker.behavior_availability() {
             let Some(choice) = availability.choice(behavior) else {
                 return Some(format!(
@@ -104,10 +78,7 @@ impl AgentView {
     /// event-id history (a stale cursor relies on exact-match failure for
     /// safety; a stale highwater could dedup-drop the new session's events
     /// outright).
-    pub(crate) fn bind_session_id(
-        &mut self,
-        session_id: agent_client_protocol::schema::v1::SessionId,
-    ) {
+    pub(crate) fn bind_session_id(&mut self, session_id: crate::event_model::SessionId) {
         if self.session.session_id.as_ref() != Some(&session_id) {
             self.retire_history_window();
             self.child_seed_history = None;
@@ -244,6 +215,7 @@ impl AgentView {
             history_cut: None,
             history_generation: 0,
             history_window: super::history_window::HistoryWindow::default(),
+            history_conversation_id: "main".to_owned(),
             history_latest_pending: false,
             history_is_partial: false,
             history_page_request: None,
@@ -275,9 +247,6 @@ impl AgentView {
             modal_buttons: Vec::new(),
             modal_hovered_key: None,
             goal_detail_renderer: crate::views::goal_detail::GoalDetailRenderer::default(),
-            workflow_blocks: std::collections::HashMap::new(),
-            show_workflows: false,
-            workflows_view: crate::views::workflows::WorkflowsViewState::default(),
             pending_stop_hooks: None,
             show_goal_detail: false,
             current_branch: None,
@@ -331,6 +300,8 @@ impl AgentView {
             hit_goal_status: Default::default(),
             hit_usage_status: Default::default(),
             hit_goal_close: Default::default(),
+            hit_goal_copy_objective: Default::default(),
+            hit_goal_copy_report: Default::default(),
             hit_bg_button: Default::default(),
             last_bg_click: None,
             hit_queue_close: Default::default(),
@@ -342,9 +313,6 @@ impl AgentView {
             hit_cancel_button: Default::default(),
             hit_watching_cue: Default::default(),
             watching_cue_toast_shown: false,
-            hit_announcement_hide: Default::default(),
-            hit_announcement_cta: Default::default(),
-            hit_promo_cta: Default::default(),
             hit_scrollbar: Default::default(),
             scrollbar_dragging: false,
             dropdown_items_area: None,
@@ -384,12 +352,12 @@ impl AgentView {
             mode_switch_banner: None,
             behavior_switch_target: None,
             session_banner_active: false,
-            pinned_promo_cta_live: false,
             block_viewer: None,
             scrollback_search: None,
             hit_sb_copy: Default::default(),
             hit_sb_view: Default::default(),
             question_view: None,
+            question_queue: VecDeque::new(),
             pending_project_create: None,
             hit_question_scrollbar: Default::default(),
             hovered_question_item: None,
@@ -400,7 +368,7 @@ impl AgentView {
             hovered_question_button: None,
             question_scroll_region: None,
             in_dashboard_overlay: false,
-            acp_synced_generation: 0,
+            host_commands_synced_generation: 0,
             hovered_permission_item: None,
             last_permission_click: None,
             permission_queue: VecDeque::new(),
@@ -448,7 +416,6 @@ impl AgentView {
             generated_session_title: None,
             paste_probe_in_flight: 0,
             deferred_send: None,
-            plugin_cta: PluginCtaState::default(),
             follow_ups: None,
             follow_up_shown_prompt_id: None,
             follow_up_chips: Vec::new(),
@@ -522,7 +489,6 @@ impl AgentView {
             child.reset_edit_hl_runtime();
             child.scrollback = child.scrollback.fresh_continuation();
             child.session.tracker = child.session.tracker.fresh_transcript();
-            child.workflow_blocks.clear();
             child.scrollback_search = None;
             child.visible_link_map = Default::default();
             child.timeline_rail = None;
@@ -592,26 +558,7 @@ impl AgentView {
         self.session.last_prompt_event_at = None;
         self.session.last_status_observed_at = None;
         self.session.clear_queue_echo_state();
-        self.workflow_blocks.clear();
-        self.session.workflow_run_revisions.clear();
-        self.session.cleared_workflow_runs.clear();
-        self.session.workflow_runs.clear();
     }
-    /// Open a reconnect reload window: stash the current transcript/tracker
-    /// and point the live fields at fresh state for the incoming
-    /// `session/load` replay. The transcript is NOT cleared — it stays
-    /// recoverable until [`finish_session_reload`](Self::finish_session_reload)
-    /// decides the outcome.
-    pub(crate) fn apply_child_todo_plan(&mut self, plan: acp_transport::protocol::Plan) {
-        self.todo.update_todos(
-            plan.entries
-                .into_iter()
-                .map(shell::tools::todo::todo_item_from_plan_entry)
-                .collect(),
-        );
-        self.mark_reload_todo_update();
-    }
-
     fn rearm_controls_for_reconnect_recursively(&mut self) {
         self.session.rearm_controls_for_reconnect();
         // A prior live Plan only outranks transcript history within the
@@ -649,7 +596,7 @@ impl AgentView {
                     let old_scrollback = std::mem::replace(&mut child.scrollback, fresh);
                     let old_tracker = std::mem::replace(
                         &mut child.session.tracker,
-                        crate::acp::tracker::AcpUpdateTracker::new(),
+                        crate::stream::tracker::StreamUpdateTracker::new(),
                     );
                     (
                         own_preview,
@@ -752,13 +699,9 @@ impl AgentView {
             scrollback: std::mem::replace(&mut self.scrollback, fresh),
             tracker: std::mem::replace(
                 &mut self.session.tracker,
-                crate::acp::tracker::AcpUpdateTracker::new(),
+                crate::stream::tracker::StreamUpdateTracker::new(),
             ),
             todo: std::mem::take(&mut self.todo),
-            workflow_blocks: std::mem::take(&mut self.workflow_blocks),
-            workflow_runs: std::mem::take(&mut self.session.workflow_runs),
-            workflow_run_revisions: std::mem::take(&mut self.session.workflow_run_revisions),
-            cleared_workflow_runs: std::mem::take(&mut self.session.cleared_workflow_runs),
             last_seen_event_id: self.session.last_seen_event_id.clone(),
             last_applied_event_seq: self.session.last_applied_event_seq,
             last_applied_grow_event_seq: self.session.last_applied_grow_event_seq,
@@ -805,33 +748,15 @@ impl AgentView {
     }
     /// Record that an `isReplay` update applied while a reload window is open.
     /// No-op otherwise.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn mark_reload_replay_seen(&mut self) {
         if let Some(reload) = self.session_reload.as_mut() {
             reload.saw_replay = true;
         }
     }
 
-    /// Advance the reconnect cursor for an applied update.
-    ///
-    /// During a reload, replay and live updates may be delivered in either
-    /// order. Event IDs are opaque across resume generations, so they cannot
-    /// be compared or merged with a string/numeric max. Keep the immediately
-    /// observed replay cursor for replay-only loads, but once a live cursor has
-    /// been observed, never let a later historical replay overwrite it.
-    pub(crate) fn advance_reconnect_cursor(&mut self, event_id: String, is_replay: bool) {
-        if !self.session.loading_replay {
-            self.session.last_seen_event_id = Some(event_id);
-            return;
-        }
-        if !is_replay {
-            self.session.replay_live_cursor_seen = true;
-            self.session.last_seen_event_id = Some(event_id);
-        } else if !self.session.replay_live_cursor_seen {
-            self.session.last_seen_event_id = Some(event_id);
-        }
-    }
-
     /// Attribute an applied historical source without changing replay gates.
+    #[cfg(test)]
     pub(crate) fn note_history_applied(&mut self, cursor: Option<&str>) {
         if self.session.loading_replay
             && self.session.replay_first_applied.is_none()
@@ -849,13 +774,6 @@ impl AgentView {
         }
     }
 
-    /// Record that a Plan update applied while a reload window is open.
-    /// No-op otherwise.
-    pub(crate) fn mark_reload_todo_update(&mut self) {
-        if let Some(reload) = self.session_reload.as_mut() {
-            reload.saw_todo_update = true;
-        }
-    }
     /// Start a locally-tracked turn: enter TurnRunning with the turn-scoped
     /// bookkeeping every real turn start must apply, so no caller can miss
     /// it. Deliberately NOT used by server-initiated synthetic turns
@@ -948,17 +866,10 @@ impl AgentView {
     ) -> bool {
         let finalized = self.finish_session_reload(generation, ok);
         if finalized {
-            let preserve = running_prompt_id
-                .as_deref()
-                .filter(|pid| ok && self.should_adopt_running_prompt(pid));
-            crate::app::acp_handler::settle_stale_image_recovery(
+            crate::app::runtime_handler::settle_stale_image_recovery(
                 &mut self.scrollback,
-                preserve,
-                if ok {
-                    "Image recovery interrupted"
-                } else {
-                    "Image recovery status unavailable"
-                },
+                running_prompt_id.as_deref(),
+                "Image recovery interrupted",
             );
         }
         if finalized
@@ -1006,37 +917,6 @@ impl AgentView {
         } else if success {
             let tail = std::mem::replace(&mut self.scrollback, reload.scrollback);
             self.scrollback.append_entries_from(tail);
-            self.workflow_blocks.extend(reload.workflow_blocks);
-            {
-                let mut live_by_id: HashMap<String, _> =
-                    std::mem::take(&mut self.session.workflow_runs)
-                        .into_iter()
-                        .map(|run| (run.run_id.clone(), run))
-                        .collect();
-                let mut merged = Vec::with_capacity(reload.workflow_runs.len() + live_by_id.len());
-                for run in reload.workflow_runs {
-                    if let Some(live) = live_by_id.remove(&run.run_id) {
-                        merged.push(live);
-                    } else {
-                        merged.push(run);
-                    }
-                }
-                let mut live_only: Vec<_> = live_by_id.into_values().collect();
-                live_only.sort_by_key(|run| run.received_at);
-                merged.extend(live_only);
-                self.session
-                    .cleared_workflow_runs
-                    .extend(reload.cleared_workflow_runs);
-                merged.retain(|run| !self.session.cleared_workflow_runs.contains(&run.run_id));
-                self.session.workflow_runs = merged;
-            }
-            for (run_id, rev) in reload.workflow_run_revisions {
-                self.session
-                    .workflow_run_revisions
-                    .entry(run_id)
-                    .and_modify(|live| *live = (*live).max(rev))
-                    .or_insert(rev);
-            }
             if !reload.saw_todo_update {
                 self.todo = reload.todo;
             }
@@ -1050,10 +930,6 @@ impl AgentView {
                 .raise_invalidation_floor(staging_generations);
             restored_tracker = Some(reload.tracker);
             self.todo = reload.todo;
-            self.workflow_blocks = reload.workflow_blocks;
-            self.session.workflow_runs = reload.workflow_runs;
-            self.session.workflow_run_revisions = reload.workflow_run_revisions;
-            self.session.cleared_workflow_runs = reload.cleared_workflow_runs;
             self.session.last_seen_event_id = reload.last_seen_event_id;
             self.session.last_applied_event_seq = reload.last_applied_event_seq;
             self.session.last_applied_grow_event_seq = reload.last_applied_grow_event_seq;
@@ -1068,7 +944,7 @@ impl AgentView {
             // completion event. Their ownership must survive reload cleanup.
             restored_tracker = Some(std::mem::replace(
                 &mut self.session.tracker,
-                crate::acp::tracker::AcpUpdateTracker::new(),
+                crate::stream::tracker::StreamUpdateTracker::new(),
             ));
         }
         self.session.finish_turn(&mut self.scrollback);
@@ -1125,8 +1001,8 @@ impl AgentView {
     /// For `Waiting(TaskOutput { task_ids, .. })`, also resolves a display
     /// `subject` from live bg-task / subagent state (description preferred,
     /// else command) so the spinner can read `{description}…`.
-    pub(crate) fn resolve_turn_activity(&self) -> Option<crate::acp::tracker::TurnActivity> {
-        use crate::acp::tracker::{TurnActivity, WaitingReason};
+    pub(crate) fn resolve_turn_activity(&self) -> Option<crate::stream::tracker::TurnActivity> {
+        use crate::stream::tracker::{TurnActivity, WaitingReason};
         use crate::app::session::AgentState;
         if matches!(
             self.session.state,
@@ -1147,12 +1023,7 @@ impl AgentView {
         if self.bash_turn {
             return None;
         }
-        let reason = if self.has_running_foreground_subagent() {
-            WaitingReason::Subagent
-        } else {
-            WaitingReason::Model
-        };
-        Some(TurnActivity::Waiting(reason))
+        Some(TurnActivity::Waiting(WaitingReason::Model))
     }
 
     /// Reconcile the derived activity phase outside rendering.
@@ -1181,13 +1052,26 @@ impl AgentView {
         self.session.activity_started_at = activity.as_ref().map(|_| now);
         self.session.last_activity = activity;
     }
-    /// Fill in a `TaskOutput` wait's display subject from live task state.
+    /// Fill in a `ConversationObserve` or `TaskOutput` wait's display subject
+    /// from live conversation / background-task state.
     fn enrich_waiting_activity(
         &self,
-        activity: crate::acp::tracker::TurnActivity,
-    ) -> crate::acp::tracker::TurnActivity {
-        use crate::acp::tracker::{TurnActivity, WaitingReason};
+        activity: crate::stream::tracker::TurnActivity,
+    ) -> crate::stream::tracker::TurnActivity {
+        use crate::stream::tracker::{TurnActivity, WaitingReason};
         match activity {
+            TurnActivity::Waiting(WaitingReason::ConversationObserve {
+                conversation_ids,
+                waits,
+                ..
+            }) => {
+                let subject = self.subject_for_conversations(&conversation_ids);
+                TurnActivity::Waiting(WaitingReason::ConversationObserve {
+                    conversation_ids,
+                    subject,
+                    waits,
+                })
+            }
             TurnActivity::Waiting(WaitingReason::TaskOutput {
                 task_ids, waits, ..
             }) => {
@@ -1201,6 +1085,45 @@ impl AgentView {
             other => other,
         }
     }
+    /// Best user-facing label for target child conversations observed via
+    /// `conversation_observe(wait: true)`.
+    fn subject_for_conversations(&self, conversation_ids: &[String]) -> Option<String> {
+        use crate::stream::tracker::{MAX_ACTIVITY_SUBJECT_CHARS, clamp_activity_subject};
+        if conversation_ids.is_empty() {
+            return None;
+        }
+        let first = conversation_ids
+            .iter()
+            .find_map(|id| self.lookup_conversation_subject(id))?;
+        if conversation_ids.len() == 1 {
+            let first = clamp_activity_subject(&first);
+            return (!first.is_empty()).then_some(first);
+        }
+        let n = conversation_ids.len() - 1;
+        let suffix = format!(" + {n} more");
+        let budget = MAX_ACTIVITY_SUBJECT_CHARS
+            .saturating_sub(suffix.chars().count())
+            .max(8);
+        let base: String = first
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(first.trim())
+            .chars()
+            .take(budget)
+            .collect();
+        if base.is_empty() {
+            None
+        } else {
+            Some(format!("{base}{suffix}"))
+        }
+    }
+    pub(in crate::app) fn lookup_conversation_subject(&self, conversation_id: &str) -> Option<String> {
+        crate::app::subagent::lookup_conversation_target_label(
+            &self.session.subagent_sessions,
+            conversation_id,
+        )
+    }
     /// Best user-facing name for the tasks being waited on.
     ///
     /// Uses the first resolvable subject. Multi-id waits always reflect the
@@ -1208,7 +1131,7 @@ impl AgentView {
     /// so partial resolution still reads as multi-task. Unknown ids → `None`
     /// (spinner falls back to the generic label).
     fn subject_for_task_output(&self, task_ids: &[String]) -> Option<String> {
-        use crate::acp::tracker::{MAX_ACTIVITY_SUBJECT_CHARS, clamp_activity_subject};
+        use crate::stream::tracker::{MAX_ACTIVITY_SUBJECT_CHARS, clamp_activity_subject};
         if task_ids.is_empty() {
             return None;
         }
@@ -1246,7 +1169,7 @@ impl AgentView {
     /// stuffing a wall of shell into the status line. Descriptions are kept
     /// but clamped by the caller via [`clamp_activity_subject`].
     fn lookup_task_subject(&self, task_id: &str) -> Option<String> {
-        use crate::acp::tracker::MAX_ACTIVITY_SUBJECT_CHARS;
+        use crate::stream::tracker::MAX_ACTIVITY_SUBJECT_CHARS;
         fn first_nonempty_line(s: &str) -> &str {
             s.lines()
                 .map(str::trim)
@@ -1286,18 +1209,9 @@ impl AgentView {
                 }
             })
     }
-    /// Whether a foreground subagent (`task`/`spawn_subagent`, not
-    /// `run_in_background`) is currently running. The parent turn is blocked on
-    /// it, so the spinner should read "Waiting on subagent…".
-    fn has_running_foreground_subagent(&self) -> bool {
-        self.session
-            .subagent_sessions
-            .values()
-            .any(|s| s.is_running() && !s.is_background && s.workflow_run_id.is_none())
-    }
     /// Update context state with a full snapshot from live callers.
     ///
-    pub fn apply_full_context_info(&mut self, next: shell::session::ContextInfo) {
+    pub fn apply_full_context_info(&mut self, next: grow_runtime::types::ContextInfo) {
         self.session.apply_full_context_info(next);
     }
     /// Update context state from a streaming notification carrying only
@@ -1362,48 +1276,30 @@ impl AgentView {
             .registry_mut()
             .set_dashboard_visible(visible);
     }
-    /// Offer `/announcements` when session announcements (critical or promo) exist.
-    pub fn set_has_session_announcements(&mut self, has: bool) {
-        self.prompt
-            .slash_controller
-            .set_has_session_announcements(has);
-    }
     /// One place for the app-scoped gates a new/adopted session inherits so the session-creation sites cannot drift.
-    pub(crate) fn apply_app_scoped_gates(
-        &mut self,
-        screen_mode: crate::app::ScreenMode,
-        announcements: &[announcements::Announcement],
-    ) {
+    pub(crate) fn apply_app_scoped_gates(&mut self, screen_mode: crate::app::ScreenMode) {
         self.prompt.set_screen_mode(screen_mode);
         self.set_dashboard_visible(crate::views::dashboard::dashboard_enabled());
-        self.set_has_session_announcements(crate::views::announcements::has_session_announcements(
-            announcements,
-        ));
-    }
-    /// Show or hide the `/recap` slash command in this agent's registry.
-    pub fn set_session_recap_available(&mut self, available: bool) {
-        self.prompt.set_recap_visible(available);
     }
 }
 
 #[cfg(test)]
 mod behavior_capability_tests {
     use super::*;
-    use crate::acp::meta::NotificationMeta;
-    use agent_client_protocol::schema::v1 as acp;
+    use crate::stream::meta::NotificationMeta;
+    use crate::event_model;
 
     #[test]
     fn structured_projection_replaces_bootstrap_command_inference() {
         let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
-        agent.session.available_commands = vec![acp::AvailableCommand::new(
+        agent.session.available_commands = vec![event_model::AvailableCommand::new(
             "goal".to_owned(),
             "Manage Goal".to_owned(),
         )];
         assert!(agent.behavior_supported(tools::types::BehaviorId::Goal));
-        assert!(!agent.behavior_supported(tools::types::BehaviorId::Workflow));
 
-        let update = acp::SessionUpdate::AvailableCommandsUpdate(
-            acp::AvailableCommandsUpdate::new(vec![]).meta(
+        let update = event_model::SessionUpdate::AvailableCommandsUpdate(
+            event_model::AvailableCommandsUpdate::new(vec![]).meta(
                 serde_json::json!({
                     "grow/behaviorAvailability": {
                         "current": "normal",
@@ -1415,7 +1311,7 @@ mod behavior_capability_tests {
                                 "reason": "Goal tools are unavailable"
                             },
                             {
-                                "behavior": "workflow",
+                                "behavior": "plan",
                                 "supported": true,
                                 "disposition": "available"
                             }
@@ -1437,7 +1333,7 @@ mod behavior_capability_tests {
                 .as_deref(),
             Some("Goal tools are unavailable")
         );
-        assert!(agent.behavior_supported(tools::types::BehaviorId::Workflow));
+        assert!(agent.behavior_supported(tools::types::BehaviorId::Plan));
     }
 }
 /// Inputs for [`honest_turn_elapsed`]: the turn span and pause total measured
@@ -1605,7 +1501,7 @@ mod honest_turn_elapsed_tests {
 #[cfg(test)]
 mod resolve_turn_activity_tests {
     use super::*;
-    use crate::acp::tracker::{TurnActivity, WaitingReason};
+    use crate::stream::tracker::{TurnActivity, WaitingReason};
     use crate::app::session::AgentState;
     fn running_view() -> AgentView {
         let mut view = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
@@ -1684,9 +1580,9 @@ mod resolve_turn_activity_tests {
     /// description (preferred over the raw command).
     #[test]
     fn task_output_wait_uses_bg_task_description() {
-        use crate::acp::meta::NotificationMeta;
+        use crate::stream::meta::NotificationMeta;
         use crate::app::session::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
         use std::time::SystemTime;
         let mut view = running_view();
@@ -1716,13 +1612,13 @@ mod resolve_turn_activity_tests {
         );
         let meta = NotificationMeta::default();
         view.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(
-                    acp::ToolCallId::new(Arc::from("wait-1")),
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(
+                    event_model::ToolCallId::new(Arc::from("wait-1")),
                     "get_command_output",
                 )
-                .kind(acp::ToolKind::Other)
-                .status(acp::ToolCallStatus::Pending)
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Pending)
                 .content(vec![])
                 .locations(vec![]),
             ),
@@ -1730,9 +1626,9 @@ mod resolve_turn_activity_tests {
             &mut view.scrollback,
         );
         view.session.handle_update(
-            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                acp::ToolCallId::new(Arc::from("wait-1")),
-                acp::ToolCallUpdateFields::new().raw_input(Some(serde_json::json!({
+            event_model::SessionUpdate::ToolCallUpdate(event_model::ToolCallUpdate::new(
+                event_model::ToolCallId::new(Arc::from("wait-1")),
+                event_model::ToolCallUpdateFields::new().raw_input(Some(serde_json::json!({
                     "task_ids": ["bg-1"],
                     "timeout_ms": 30_000,
                 }))),
@@ -1758,9 +1654,9 @@ mod resolve_turn_activity_tests {
     /// Without a description, a short command is used as the subject.
     #[test]
     fn task_output_wait_falls_back_to_short_command() {
-        use crate::acp::meta::NotificationMeta;
+        use crate::stream::meta::NotificationMeta;
         use crate::app::session::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
         use std::time::SystemTime;
         let mut view = running_view();
@@ -1790,13 +1686,13 @@ mod resolve_turn_activity_tests {
         );
         let meta = NotificationMeta::default();
         view.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(
-                    acp::ToolCallId::new(Arc::from("wait-2")),
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(
+                    event_model::ToolCallId::new(Arc::from("wait-2")),
                     "get_command_output",
                 )
-                .kind(acp::ToolKind::Other)
-                .status(acp::ToolCallStatus::Pending)
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Pending)
                 .content(vec![])
                 .raw_input(Some(serde_json::json!({
                     "task_ids": ["bg-2"],
@@ -1816,9 +1712,9 @@ mod resolve_turn_activity_tests {
     /// Multi-id waits use full task_ids.len() for "+ N more", not just resolved count.
     #[test]
     fn task_output_wait_multi_id_uses_full_task_count() {
-        use crate::acp::meta::NotificationMeta;
+        use crate::stream::meta::NotificationMeta;
         use crate::app::session::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
         use std::time::SystemTime;
         let mut view = running_view();
@@ -1848,13 +1744,13 @@ mod resolve_turn_activity_tests {
         );
         let meta = NotificationMeta::default();
         view.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(
-                    acp::ToolCallId::new(Arc::from("wait-multi")),
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(
+                    event_model::ToolCallId::new(Arc::from("wait-multi")),
                     "get_command_output",
                 )
-                .kind(acp::ToolKind::Other)
-                .status(acp::ToolCallStatus::Pending)
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Pending)
                 .content(vec![])
                 .raw_input(Some(serde_json::json!({
                     "task_ids": ["bg-a", "missing-b", "missing-c"],
@@ -1878,10 +1774,10 @@ mod resolve_turn_activity_tests {
     /// Long first subjects still keep the multi-task suffix after clamping.
     #[test]
     fn task_output_wait_multi_id_preserves_suffix_when_first_is_long() {
-        use crate::acp::meta::NotificationMeta;
-        use crate::acp::tracker::MAX_ACTIVITY_SUBJECT_CHARS;
+        use crate::stream::meta::NotificationMeta;
+        use crate::stream::tracker::MAX_ACTIVITY_SUBJECT_CHARS;
         use crate::app::session::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
         use std::time::SystemTime;
         let long_desc = "L".repeat(80);
@@ -1912,13 +1808,13 @@ mod resolve_turn_activity_tests {
         );
         let meta = NotificationMeta::default();
         view.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(
-                    acp::ToolCallId::new(Arc::from("wait-long-multi")),
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(
+                    event_model::ToolCallId::new(Arc::from("wait-long-multi")),
                     "get_command_output",
                 )
-                .kind(acp::ToolKind::Other)
-                .status(acp::ToolCallStatus::Pending)
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Pending)
                 .content(vec![])
                 .raw_input(Some(serde_json::json!({
                     "task_ids": ["bg-long", "missing-b"],
@@ -1945,21 +1841,25 @@ mod resolve_turn_activity_tests {
             "unexpectedly long body: {body}"
         );
     }
-    /// wait_subagent passes its own id, not the child_session_id map key.
+    /// Blocking `conversation_observe(wait=true)` resolves the observed child's
+    /// display label, while running children without a blocking observe fall
+    /// back to `WaitingReason::Model` (no legacy foreground-subagent ghost).
     #[test]
-    fn task_output_wait_resolves_subagent_by_subagent_id() {
-        use crate::acp::meta::NotificationMeta;
+    fn conversation_observe_wait_resolves_child_conversation_subject() {
+        use crate::stream::meta::NotificationMeta;
+        use crate::stream::tracker::{TurnActivity, WaitingReason};
         use crate::app::subagent::SubagentInfo;
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
         use std::time::Instant;
         let mut view = running_view();
         let now = Instant::now();
         view.session.subagent_sessions.insert(
-            "child-session-xyz".into(),
+            "conv_auth_42".into(),
             SubagentInfo {
-                subagent_id: Arc::from("sub-id-42"),
-                child_session_id: Arc::from("child-session-xyz"),
+                subagent_id: Arc::from("conv_auth_42"),
+                child_session_id: Arc::from("conv_auth_42"),
+                parent_id: None,
                 description: Arc::from("explore the auth module"),
                 subagent_type: Arc::from("explore"),
                 model: None,
@@ -1969,7 +1869,6 @@ mod resolve_turn_activity_tests {
                 capability_mode: None,
                 permission_mode: None,
                 effective_permission_mode: None,
-                workflow_run_id: None,
                 context_normalized: false,
                 parent_prompt_id: None,
                 started_at: now,
@@ -1988,7 +1887,7 @@ mod resolve_turn_activity_tests {
                 tools_used: vec![],
                 error_count: None,
                 activity_label: None,
-                is_background: true,
+                is_background: false,
                 pending_kill: false,
                 kill_requested_at: None,
                 scrollback_entry_id: None,
@@ -1997,19 +1896,31 @@ mod resolve_turn_activity_tests {
                 worktree_path: None,
                 child_updates_replayed: false,
                 history_unavailable: false,
+                last_finalized_turn_id: None,
             },
         );
+        // Without an active blocking `conversation_observe`, a running child
+        // must NOT trigger a legacy foreground subagent wait.
+        assert_eq!(
+            view.resolve_turn_activity(),
+            Some(TurnActivity::Waiting(WaitingReason::Model))
+        );
+
         let meta = NotificationMeta::default();
         view.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(acp::ToolCallId::new(Arc::from("wait-sub")), "wait_subagent")
-                    .kind(acp::ToolKind::Other)
-                    .status(acp::ToolCallStatus::Pending)
-                    .content(vec![])
-                    .raw_input(Some(serde_json::json!({
-                        "subagent_ids": ["sub-id-42"],
-                    })))
-                    .locations(vec![]),
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(
+                    event_model::ToolCallId::new(Arc::from("obs-1")),
+                    "conversation_observe",
+                )
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Pending)
+                .content(vec![])
+                .raw_input(Some(serde_json::json!({
+                    "conversationIds": ["conv_auth_42"],
+                    "wait": true,
+                })))
+                .locations(vec![]),
             ),
             &meta,
             &mut view.scrollback,
@@ -2018,14 +1929,14 @@ mod resolve_turn_activity_tests {
         let TurnActivity::Waiting(reason) = activity else {
             panic!("expected waiting: {activity:?}");
         };
-        assert_eq!(reason.label(), "explore the auth module…");
+        assert_eq!(reason.label(), "Waiting on explore the auth module…");
     }
     /// Long bare commands are not used as subjects — keep the original label.
     #[test]
     fn task_output_wait_long_command_keeps_generic_label() {
-        use crate::acp::meta::NotificationMeta;
+        use crate::stream::meta::NotificationMeta;
         use crate::app::session::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
         use std::time::SystemTime;
         let long_cmd = "cargo test --release --workspace --all-features -- --nocapture".to_string();
@@ -2060,13 +1971,13 @@ mod resolve_turn_activity_tests {
         );
         let meta = NotificationMeta::default();
         view.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(
-                    acp::ToolCallId::new(Arc::from("wait-3")),
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(
+                    event_model::ToolCallId::new(Arc::from("wait-3")),
                     "get_command_output",
                 )
-                .kind(acp::ToolKind::Other)
-                .status(acp::ToolCallStatus::Pending)
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Pending)
                 .content(vec![])
                 .raw_input(Some(serde_json::json!({
                     "task_ids": ["bg-3"],
@@ -2104,10 +2015,10 @@ mod status_window_tests {
         let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
         agent.session.plan_completed = true;
         agent.plan_preview_request_id = 7;
-        agent.bind_session_id(agent_client_protocol::schema::v1::SessionId::new("s1"));
+        agent.bind_session_id(crate::event_model::SessionId::new("s1"));
         assert!(agent.session.plan_completed);
         assert_eq!(agent.plan_preview_request_id, 7);
-        agent.bind_session_id(agent_client_protocol::schema::v1::SessionId::new("s2"));
+        agent.bind_session_id(crate::event_model::SessionId::new("s2"));
         assert!(!agent.session.plan_completed);
         assert_ne!(agent.plan_preview_request_id, 7);
     }
@@ -2145,7 +2056,7 @@ mod status_window_tests {
     fn session_rebind_and_replay_invalidate_minimal_btw() {
         let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
         let old_request = crate::minimal_api::start_minimal_btw(&mut agent, "old question".into());
-        agent.bind_session_id(agent_client_protocol::schema::v1::SessionId::new("s2"));
+        agent.bind_session_id(crate::event_model::SessionId::new("s2"));
         assert!(agent.btw_state.is_none());
         assert!(agent.minimal_btw_lifecycle.is_none());
         assert!(!crate::minimal_api::finish_minimal_btw(
@@ -2167,238 +2078,13 @@ mod status_window_tests {
         assert!(agent.btw_state.is_none());
     }
 }
-#[cfg(test)]
-mod reconnect_workflow_maps_tests {
-    use super::super::test_agent_view;
-    use crate::app::session::WorkflowRunSnapshot;
-    fn wf_snapshot(run_id: &str, status: &str) -> WorkflowRunSnapshot {
-        WorkflowRunSnapshot {
-            run_id: run_id.to_string(),
-            definition_id: None,
-            definition_scope: None,
-            definition_hash: None,
-            name: "deep-research".to_string(),
-            objective: "obj".to_string(),
-            status: status.to_string(),
-            management_available: true,
-            phases: Vec::new(),
-            current_phase: None,
-            agents: Vec::new(),
-            agent_budget: None,
-            agents_used: 0,
-            agents_remaining: None,
-            agent_usage_incomplete: false,
-            active_agents: 0,
-            elapsed_ms: 1_000,
-            received_at: std::time::Instant::now(),
-            pause_message: None,
-            result_summary: None,
-        }
-    }
-    #[test]
-    fn cursor_reconnect_restores_stashed_workflow_run_maps() {
-        let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-1", "active"));
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-1".to_string(), 4);
-        agent
-            .session
-            .cleared_workflow_runs
-            .insert("wf-old".to_string());
-        agent.begin_session_reload(1);
-        assert!(
-            agent.session.workflow_runs.is_empty()
-                && agent.session.workflow_run_revisions.is_empty()
-                && agent.session.cleared_workflow_runs.is_empty(),
-            "staging starts empty for all three maps"
-        );
-        assert!(agent.finish_session_reload(1, true));
-        assert_eq!(
-            agent.session.workflow_runs.len(),
-            1,
-            "run list must be restored from the stash on cursor reconnect"
-        );
-        assert_eq!(agent.session.workflow_runs[0].run_id, "wf-1");
-        assert_eq!(agent.session.workflow_runs[0].status, "active");
-        assert_eq!(
-            agent.session.workflow_run_revisions.get("wf-1").copied(),
-            Some(4),
-            "revision highwater must survive so stale re-deliveries still dedupe"
-        );
-        assert!(
-            agent.session.cleared_workflow_runs.contains("wf-old"),
-            "clear tombstones must survive cursor reconnect"
-        );
-    }
-    #[test]
-    fn cursor_reconnect_prefers_live_workflow_maps_over_stash() {
-        let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-1", "active"));
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-stash-only", "active"));
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-1".to_string(), 3);
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-stash-only".to_string(), 1);
-        agent
-            .session
-            .cleared_workflow_runs
-            .insert("wf-old".to_string());
-        agent.begin_session_reload(1);
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-1", "complete"));
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-live-only", "active"));
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-1".to_string(), 5);
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-live-only".to_string(), 2);
-        agent
-            .session
-            .cleared_workflow_runs
-            .insert("wf-new".to_string());
-        assert!(agent.finish_session_reload(1, true));
-        let by_id: std::collections::HashMap<_, _> = agent
-            .session
-            .workflow_runs
-            .iter()
-            .map(|r| (r.run_id.as_str(), r.status.as_str()))
-            .collect();
-        assert_eq!(
-            by_id.get("wf-1").copied(),
-            Some("complete"),
-            "live staging snapshot wins for a shared run_id"
-        );
-        assert_eq!(
-            by_id.get("wf-stash-only").copied(),
-            Some("active"),
-            "stash-only runs are restored"
-        );
-        assert_eq!(
-            by_id.get("wf-live-only").copied(),
-            Some("active"),
-            "live-only runs are kept"
-        );
-        assert_eq!(
-            agent.session.workflow_run_revisions.get("wf-1").copied(),
-            Some(5),
-            "max revision per run_id"
-        );
-        assert_eq!(
-            agent
-                .session
-                .workflow_run_revisions
-                .get("wf-stash-only")
-                .copied(),
-            Some(1)
-        );
-        assert_eq!(
-            agent
-                .session
-                .workflow_run_revisions
-                .get("wf-live-only")
-                .copied(),
-            Some(2)
-        );
-        assert!(agent.session.cleared_workflow_runs.contains("wf-old"));
-        assert!(agent.session.cleared_workflow_runs.contains("wf-new"));
-    }
-    #[test]
-    fn cursor_reconnect_does_not_resurrect_cleared_runs() {
-        let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-1", "active"));
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-keep", "active"));
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-stash-survivor", "active"));
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-1".to_string(), 2);
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-keep".to_string(), 1);
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-stash-survivor".to_string(), 1);
-        agent.begin_session_reload(1);
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-keep", "complete"));
-        agent
-            .session
-            .cleared_workflow_runs
-            .insert("wf-1".to_string());
-        assert!(agent.finish_session_reload(1, true));
-        assert!(
-            agent
-                .session
-                .workflow_runs
-                .iter()
-                .all(|r| r.run_id != "wf-1"),
-            "cleared-during-window runs must not reappear from the stash"
-        );
-        assert!(agent.session.cleared_workflow_runs.contains("wf-1"));
-        assert_eq!(
-            agent
-                .session
-                .workflow_runs
-                .iter()
-                .find(|r| r.run_id == "wf-stash-survivor")
-                .map(|r| r.status.as_str()),
-            Some("active"),
-            "a stash-only run not cleared during the window must be restored by the merge"
-        );
-        assert_eq!(
-            agent
-                .session
-                .workflow_runs
-                .iter()
-                .find(|r| r.run_id == "wf-keep")
-                .map(|r| r.status.as_str()),
-            Some("complete")
-        );
-    }
-}
 
 #[cfg(test)]
 mod reconnect_sampling_tests {
     use super::super::test_agent_view;
-    use crate::acp::meta::NotificationMeta;
+    use crate::stream::meta::NotificationMeta;
+    use crate::event_model;
     use crate::scrollback::block::RenderBlock;
-    use acp_transport::protocol as acp;
 
     fn pending_preview(agent: &mut super::super::AgentView) {
         let meta = NotificationMeta {
@@ -2407,8 +2093,8 @@ mod reconnect_sampling_tests {
             ..Default::default()
         };
         assert!(agent.session.tracker.handle_update(
-            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
-                acp::TextContent::new("pending preview")
+            event_model::SessionUpdate::AgentMessageChunk(event_model::ContentChunk::new(event_model::ContentBlock::Text(
+                event_model::TextContent::new("pending preview")
             ),)),
             &meta,
             &mut agent.scrollback,
@@ -2477,18 +2163,6 @@ mod reconnect_sampling_tests {
         assert!(agent.finish_session_reload(1, true));
         assert!(agent.has_unconfirmed_sampling_preview());
         assert_eq!(agent.scrollback.len(), 2);
-        agent.session.tracker.handle_sampling_attempt(
-            "request".into(),
-            1,
-            shell::extensions::notification::SamplingAttemptState::Discarded,
-            &mut agent.scrollback,
-        );
-        assert_eq!(
-            agent.scrollback.len(),
-            1,
-            "late discard removes only the live candidate"
-        );
-        assert!(!agent.has_unconfirmed_sampling_preview());
     }
 
     #[test]
@@ -2500,14 +2174,8 @@ mod reconnect_sampling_tests {
         pending_preview(&mut agent);
         agent.begin_session_reload(1);
         assert!(agent.finish_session_reload(1, false));
-        agent.session.tracker.handle_sampling_attempt(
-            "request".into(),
-            1,
-            shell::extensions::notification::SamplingAttemptState::Discarded,
-            &mut agent.scrollback,
-        );
-        assert_eq!(agent.scrollback.len(), 1);
-        assert!(!agent.has_unconfirmed_sampling_preview());
+        assert_eq!(agent.scrollback.len(), 2);
+        assert!(agent.has_unconfirmed_sampling_preview());
     }
 
     #[test]

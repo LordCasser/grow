@@ -33,22 +33,16 @@ pub fn scaled(base: std::time::Duration) -> std::time::Duration {
         .unwrap_or(1);
     base * scale
 }
-pub mod acp_client;
 pub mod counting_server;
 pub mod env;
 pub mod headless;
 mod inference_override;
-#[cfg(unix)]
-pub mod leader;
 pub mod mock_server;
 pub mod process;
 pub mod resources;
 pub mod sandbox;
 pub mod scripted;
 pub mod sse;
-#[cfg(unix)]
-pub mod uds_proxy;
-pub use acp_client::{GrowStdioClient, RawStdioClient};
 pub use counting_server::spawn_counting_server;
 pub use env::{EnvGuard, git_workdir, grow_binary};
 pub use headless::{
@@ -58,8 +52,6 @@ pub use headless::{
     run_headless_with_env, stderr_tail,
 };
 pub use inference_override::{InferenceEndpoint, InferenceExpectation, InferenceRequestMatcher};
-#[cfg(unix)]
-pub use leader::LeaderFixture;
 pub use mock_server::{MockInferenceServer, MockModelEntry, ScriptedResponse, SseEvent};
 #[cfg(unix)]
 pub use process::process_has_exited_without_reap;

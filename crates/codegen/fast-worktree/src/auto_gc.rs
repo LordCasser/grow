@@ -1684,7 +1684,7 @@ mod tests {
         let fx = crate::db::GrowHomeFixture::new();
         let db = WorktreeDb::open(&fx.home).unwrap();
 
-        let wt = fx.home.join("worktrees/repo/untracked-sess");
+        let wt = fx.home.join("state/worktrees/sessions/repo/untracked-sess");
         std::fs::create_dir_all(wt.join(".git")).unwrap();
 
         let report = maybe_auto_gc(
@@ -1718,7 +1718,7 @@ mod tests {
         let fx = crate::db::GrowHomeFixture::new();
         let db = WorktreeDb::open(&fx.home).unwrap();
 
-        let wt = fx.home.join("worktrees/repo/untracked-sess");
+        let wt = fx.home.join("state/worktrees/sessions/repo/untracked-sess");
         std::fs::create_dir_all(wt.join(".git")).unwrap();
 
         let report = maybe_auto_gc(
@@ -1808,7 +1808,7 @@ mod tests {
         ))
         .unwrap();
 
-        let untracked = fx.home.join("worktrees/repo/untracked-for-fail");
+        let untracked = fx.home.join("state/worktrees/sessions/repo/untracked-for-fail");
         std::fs::create_dir_all(untracked.join(".git")).unwrap();
 
         db.execute_batch_for_test(
@@ -1856,7 +1856,7 @@ mod tests {
         clear_auto_gc_env();
         let fx = crate::db::GrowHomeFixture::new();
         let db = WorktreeDb::open(&fx.home).unwrap();
-        let wt = fx.home.join("worktrees/repo/dry-sess");
+        let wt = fx.home.join("state/worktrees/sessions/repo/dry-sess");
         std::fs::create_dir_all(wt.join(".git")).unwrap();
 
         let report = maybe_auto_gc(
@@ -2125,7 +2125,7 @@ mod tests {
         let db = WorktreeDb::open(&fx.home).unwrap();
         db.set_meta(META_LAST_AUTO_REBUILD_AT, "not-a-number")
             .unwrap();
-        let wt = fx.home.join("worktrees/repo/reparse-sess");
+        let wt = fx.home.join("state/worktrees/sessions/repo/reparse-sess");
         std::fs::create_dir_all(wt.join(".git")).unwrap();
 
         let report = maybe_auto_gc(
@@ -2208,7 +2208,7 @@ mod tests {
             100,
         ))
         .unwrap();
-        let untracked = fx.home.join("worktrees/repo/rebuild-then-gc-fail");
+        let untracked = fx.home.join("state/worktrees/sessions/repo/rebuild-then-gc-fail");
         std::fs::create_dir_all(untracked.join(".git")).unwrap();
 
         db.execute_batch_for_test(
@@ -2277,7 +2277,7 @@ mod tests {
         unsafe { std::env::set_var(ENV_AUTO_GC_REBUILD, "1") };
         let fx = crate::db::GrowHomeFixture::new();
         let db = WorktreeDb::open(&fx.home).unwrap();
-        let wt = fx.home.join("worktrees/repo/env-rebuild-sess");
+        let wt = fx.home.join("state/worktrees/sessions/repo/env-rebuild-sess");
         std::fs::create_dir_all(wt.join(".git")).unwrap();
 
         // opts.include_rebuild false — env must still enable.
@@ -2308,7 +2308,7 @@ mod tests {
         // GC recently stamped; rebuild never stamped and would be due.
         db.set_meta(META_LAST_AUTO_GC_AT, &now_epoch_secs().to_string())
             .unwrap();
-        let wt = fx.home.join("worktrees/repo/throttle-rebuild");
+        let wt = fx.home.join("state/worktrees/sessions/repo/throttle-rebuild");
         std::fs::create_dir_all(wt.join(".git")).unwrap();
 
         let report = maybe_auto_gc(
@@ -2338,7 +2338,7 @@ mod tests {
         clear_auto_gc_env();
         let fx = crate::db::GrowHomeFixture::new();
         let db = WorktreeDb::open(&fx.home).unwrap();
-        let wt = fx.home.join("worktrees/repo/fresh-rebuild");
+        let wt = fx.home.join("state/worktrees/sessions/repo/fresh-rebuild");
         std::fs::create_dir_all(wt.join(".git")).unwrap();
         // Old directory mtime would look expired under max_age=0 without touch.
         let report = maybe_auto_gc(
@@ -2372,7 +2372,7 @@ mod tests {
         let db = WorktreeDb::open(&fx.home).unwrap();
         let outside = fx.home.join("outside-escape");
         std::fs::create_dir_all(outside.join(".git")).unwrap();
-        let parent = fx.home.join("worktrees/repo");
+        let parent = fx.home.join("state/worktrees/sessions/repo");
         std::fs::create_dir_all(&parent).unwrap();
         std::os::unix::fs::symlink(&outside, parent.join("escaped")).unwrap();
 

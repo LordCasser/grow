@@ -5,7 +5,7 @@ use super::session::lifecycle::skip_picker_and_create_session;
 use super::settings::ui::{refresh_open_settings_modals, save_success_toast};
 use crate::app::actions::Effect;
 use crate::app::root::{ActiveView, AppView};
-use acp_transport::protocol as acp;
+use crate::event_model;
 
 /// Show the current plan through the Shell's canonical immutable artifact query.
 pub(super) fn dispatch_show_plan(app: &mut AppView) -> Vec<Effect> {
@@ -178,8 +178,8 @@ pub(super) fn dispatch_set_behavior_then_prompt(
 }
 
 /// Select one mutually exclusive primary Agent Behavior. Permission policy is
-/// deliberately untouched; the shell remains authoritative for transition
-/// guards such as an active Workflow run blocking entry into Plan.
+/// deliberately untouched; the runtime remains authoritative for transition
+/// guards such as a pending Plan approval blocking behavior changes.
 pub(super) fn dispatch_set_behavior_mode(
     app: &mut AppView,
     mode: tools::types::BehaviorId,
@@ -266,7 +266,7 @@ pub(crate) fn downgrade_displayed_auto_if_gated(app: &mut AppView) {
     }
     for agent in app.agents.values_mut() {
         if agent.session.is_auto() {
-            agent.session.permission_mode = shell::util::config::PermissionMode::Ask;
+            agent.session.permission_mode = grow_runtime::PermissionMode::Ask;
         }
     }
     if app.current_ui.permission_mode.as_deref() == Some("auto") {
@@ -274,18 +274,26 @@ pub(crate) fn downgrade_displayed_auto_if_gated(app: &mut AppView) {
     }
 }
 
-/// Canonical mode inherited by a newly created session. The auto feature gate
-/// clamps stale settings projections at this boundary.
-pub(crate) fn inherit_permission_mode(app: &AppView) -> shell::util::config::PermissionMode {
+pub(crate) fn inherit_permission_mode(app: &AppView) -> grow_runtime::PermissionMode {
     match app.default_permission_mode {
-        shell::util::config::PermissionMode::Auto if !app.auto_mode_gate => {
-            shell::util::config::PermissionMode::Ask
+        grow_runtime::PermissionMode::Auto if !app.auto_mode_gate => {
+            grow_runtime::PermissionMode::Ask
         }
         mode => mode,
     }
 }
 
-fn set_permission_mode_inner_scoped(app: &mut AppView, mode: shell::util::config::PermissionMode) {
+fn to_diag_permission_mode(mode: grow_runtime::PermissionMode) -> diagnostics::enums::PermissionMode {
+    match mode {
+        grow_runtime::PermissionMode::Ask => diagnostics::enums::PermissionMode::Ask,
+        grow_runtime::PermissionMode::Auto => diagnostics::enums::PermissionMode::Auto,
+        grow_runtime::PermissionMode::AlwaysApprove => {
+            diagnostics::enums::PermissionMode::AlwaysApprove
+        }
+    }
+}
+
+fn set_permission_mode_inner_scoped(app: &mut AppView, mode: grow_runtime::PermissionMode) {
     let ActiveView::Agent(id) = app.active_view else {
         return;
     };
@@ -301,11 +309,6 @@ fn set_permission_mode_inner_scoped(app: &mut AppView, mode: shell::util::config
     agent.session.permission_mode = mode;
 
     if mode.is_always_approve() {
-        // always-approve ON: auto-approve only permissions owned by this root session.
-        // Child asks share the visual queue but follow an independent mode and
-        // must survive a later parent mode switch. The root drain runs even on
-        // idempotent re-dispatch, prefers `AllowOnce`, and never selects
-        // `AllowAlways`.
         let original_front = agent.permission_queue.front().map(|permission| {
             (
                 permission.request.request.session_id.clone(),
@@ -324,13 +327,13 @@ fn set_permission_mode_inner_scoped(app: &mut AppView, mode: shell::util::config
                 let response = if let Some(allow) = perm
                     .options
                     .iter()
-                    .find(|o| o.kind == acp::PermissionOptionKind::AllowOnce)
+                    .find(|o| o.kind == event_model::PermissionOptionKind::AllowOnce)
                 {
-                    acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Selected(
-                        acp::SelectedPermissionOutcome::new(allow.option_id.clone()),
+                    event_model::RequestPermissionResponse::new(event_model::RequestPermissionOutcome::Selected(
+                        event_model::SelectedPermissionOutcome::new(allow.option_id.clone()),
                     ))
                 } else {
-                    acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Cancelled)
+                    event_model::RequestPermissionResponse::new(event_model::RequestPermissionOutcome::Cancelled)
                 };
                 super::permissions::respond_permission(agent, perm.request, response);
             } else {
@@ -353,8 +356,8 @@ fn set_permission_mode_inner_scoped(app: &mut AppView, mode: shell::util::config
     // Diagnostic + tracing guarded on real state change only.
     if previous_mode != mode {
         diagnostics::session_ctx::log_event(diagnostics::events::PermissionModeChanged {
-            mode,
-            previous_mode,
+            mode: to_diag_permission_mode(mode),
+            previous_mode: to_diag_permission_mode(previous_mode),
             trigger: diagnostics::events::PermissionModeTrigger::Pager,
         });
         tracing::info!(target: "settings", key = "permission_mode", value = ?mode, "setting changed");
@@ -424,7 +427,7 @@ pub(super) fn set_default_permission_mode(
         app.show_toast("Auto permission mode is unavailable");
         return vec![];
     }
-    let previous = shell::util::config::permission_mode_canonical_str(app.default_permission_mode);
+    let previous = app.default_permission_mode.as_str();
     if previous == kind.as_canonical() {
         return vec![];
     }

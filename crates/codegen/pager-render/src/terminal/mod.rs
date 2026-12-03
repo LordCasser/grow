@@ -32,7 +32,8 @@ pub use keyboard::{
 };
 pub use kitty_keyboard::{
     kitty_event_types_withheld, kitty_flags_pushed, kitty_releases_reported,
-    negotiated_kitty_flags, set_pushed_kitty_flags, take_kitty_flags_pushed,
+    negotiated_kitty_flags, probe_keyboard_enhancement_support, set_pushed_kitty_flags,
+    take_kitty_flags_pushed,
 };
 pub use term_version::{TermVersion, TermVersionSource};
 
@@ -557,13 +558,13 @@ impl TerminalContext {
     }
 
     /// Extract a flat snapshot of terminal details for diagnostics.
-    pub fn diagnostics_snapshot(&self) -> diagnostics::events::TerminalDiagnostic {
+    pub fn diagnostics_snapshot(&self) -> TerminalDiagnostic {
         let os = crate::host::HostOs::current();
         let server = crate::host::DisplayServer::current();
         let kb = self.keyboard_capabilities();
         let route = crate::clipboard::clipboard_route();
         let (term_version, term_version_source) = self.term_version();
-        diagnostics::events::TerminalDiagnostic {
+        TerminalDiagnostic {
             brand: self.brand.to_string(),
             multiplexer: self.multiplexer.to_string(),
             is_ssh: self.is_ssh,
@@ -586,6 +587,31 @@ impl TerminalContext {
             clipboard_data_control: crate::clipboard::wayland_data_control_label().to_owned(),
         }
     }
+}
+
+/// Flat snapshot of terminal environment and negotiated capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TerminalDiagnostic {
+    pub brand: String,
+    pub multiplexer: String,
+    pub is_ssh: bool,
+    pub is_byobu: bool,
+    pub term_var: String,
+    pub tmux_version: String,
+    pub xtversion: String,
+    pub term_version: String,
+    pub term_version_source: String,
+    pub host_os: String,
+    pub display_server: String,
+    pub modifier_cmd_fate: String,
+    pub modifier_opt_fate: String,
+    pub enter_modifier_fate: String,
+    pub hyperlink_osc8: String,
+    pub hyperlink_skip_reason: String,
+    pub clipboard_route: String,
+    pub clipboard_native_tool: String,
+    pub kitty_event_types_withheld: bool,
+    pub clipboard_data_control: String,
 }
 
 static TERMINAL_CONTEXT: OnceLock<TerminalContext> = OnceLock::new();

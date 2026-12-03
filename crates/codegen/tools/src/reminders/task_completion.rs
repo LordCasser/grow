@@ -277,14 +277,6 @@ pub fn consumed_completion_ids(output: &ToolOutput) -> Vec<&str> {
         ids.push(id);
     }
     match output {
-        ToolOutput::SubagentWait(wait) => {
-            ids.extend(
-                wait.subagents
-                    .iter()
-                    .filter(|row| row.status.is_terminal())
-                    .map(|row| row.subagent_id.as_str()),
-            );
-        }
         ToolOutput::TaskOutput(TaskOutputOutput::Result(result))
             if crate::implementations::grow_build::task_output::is_terminal_status(
                 &result.status,
@@ -319,42 +311,24 @@ pub fn consumed_completion_ids(output: &ToolOutput) -> Vec<&str> {
                 ids.push(id);
             }
         }
-        ToolOutput::SubagentResult(result)
-            if result.status == tool_types::SubagentStatus::Completed
-                && result.output.is_some() =>
-        {
-            ids.push(result.subagent_id.as_str());
-        }
-        ToolOutput::SubagentList(_)
-        | ToolOutput::SubagentStatus(_)
-        | ToolOutput::SubagentResult(_)
-        | ToolOutput::Bash(_)
+        ToolOutput::Bash(_)
         | ToolOutput::BackgroundTaskStarted(_)
         | ToolOutput::GrepSearch(_)
         | ToolOutput::ReadFile(_)
         | ToolOutput::ListDir(_)
         | ToolOutput::SearchReplace(_)
-        | ToolOutput::Todo(_)
-        | ToolOutput::TodoRead(_)
         | ToolOutput::WebFetch(_)
         | ToolOutput::MCP(_)
         | ToolOutput::SearchTool(_)
         | ToolOutput::PlanControl(_)
-        | ToolOutput::SetSubagentModel(_)
         | ToolOutput::AskUserQuestion(_)
         | ToolOutput::Monitor(_)
         | ToolOutput::SchedulerCreate(_)
         | ToolOutput::SchedulerDelete(_)
         | ToolOutput::SchedulerList(_)
-        | ToolOutput::ListActiveSessions(_)
-        | ToolOutput::AgentInteraction(_)
-        | ToolOutput::CoordinationInquiry(_)
-        | ToolOutput::CoordinationInquiryState(_)
         | ToolOutput::CreateGoal(_)
         | ToolOutput::UpdateGoal(_)
         | ToolOutput::GetGoal(_)
-        | ToolOutput::ContextRecall(_)
-        | ToolOutput::Workflow(_)
         | ToolOutput::Dynamic(_) => {}
     }
     ids
@@ -407,31 +381,6 @@ mod tests {
             consumed_completion_task_id: None,
         });
         assert_eq!(consumed_completion_ids(&output), vec!["subagent-1"]);
-    }
-
-    #[test]
-    fn subagent_result_acknowledges_only_a_completed_answer() {
-        use tool_types::{SubagentStatus, SubagentWaitResult};
-
-        let result = |status, output| {
-            ToolOutput::SubagentResult(SubagentWaitResult {
-                subagent_id: "child-1".into(),
-                status,
-                started_at_epoch_ms: Some(1),
-                duration_ms: Some(2),
-                output,
-                error: None,
-            })
-        };
-
-        let completed = result(SubagentStatus::Completed, Some("answer".into()));
-        assert_eq!(consumed_completion_ids(&completed), ["child-1"]);
-        let unavailable = result(SubagentStatus::OutputUnavailable, None);
-        assert!(consumed_completion_ids(&unavailable).is_empty());
-        let running = result(SubagentStatus::Running, None);
-        assert!(consumed_completion_ids(&running).is_empty());
-        let malformed_completed = result(SubagentStatus::Completed, None);
-        assert!(consumed_completion_ids(&malformed_completed).is_empty());
     }
 
     #[test]

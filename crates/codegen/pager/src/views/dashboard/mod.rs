@@ -32,7 +32,7 @@ pub mod row;
 pub mod state;
 
 pub use render::render_dashboard;
-pub use render::{DashboardOverlayChrome, HeaderPromoCta, render_dashboard_session_header};
+pub use render::{DashboardOverlayChrome, render_dashboard_session_header};
 pub use row::{
     DashboardRow, RowBadge, build_rows, build_rows_with_roster, classify_subagent,
     classify_top_level, roster_activity_to_state, sort_rows,
@@ -77,14 +77,14 @@ pub fn dashboard_enabled() -> bool {
 /// Minimal mode has no dashboard — `/agents` is refused there — but the
 /// `/resume` session picker still works, so point at it instead (regardless
 /// of the dashboard flag, which gates a surface minimal doesn't have).
-/// Outside minimal, `/agents` when the feature is enabled; `None` when it
+/// Outside minimal, `/dashboard` when the feature is enabled; `None` when it
 /// is off — the tip would point at a refused command, so callers fall back
 /// to a plain session-id banner.
 pub(crate) fn session_switch_hint_command(minimal: bool) -> Option<&'static str> {
     if minimal {
         Some("/resume")
     } else if dashboard_enabled() {
-        Some("/agents")
+        Some("/dashboard")
     } else {
         None
     }
@@ -123,7 +123,7 @@ mod tests {
         unsafe { std::env::remove_var("GROW_AGENT_DASHBOARD") };
         assert_eq!(
             session_switch_hint_command(false),
-            dashboard_enabled().then_some("/agents")
+            dashboard_enabled().then_some("/dashboard")
         );
     }
 }

@@ -178,22 +178,20 @@ impl AgentView {
 #[cfg(test)]
 mod sync_rewind_anchor_to_picker_tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::session::{AgentId, AgentSession};
     use crate::scrollback::block::RenderBlock;
     use crate::scrollback::blocks::UserPromptBlock;
     use crate::scrollback::state::ScrollbackState;
     fn make_agent() -> AgentView {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AgentView::new(
             {
                 AgentSession::new(
                     AgentId(0),
-                    tx,
                     None,
                     ModelState::default(),
                     std::path::PathBuf::from("/tmp"),
-                    shell::util::config::PermissionMode::Ask,
+                    grow_runtime::PermissionMode::Ask,
                 )
             },
             ScrollbackState::new(),

@@ -7,7 +7,7 @@ use crate::app::root::dispatch::ctx::{SwitchCause, show_welcome, switch_to_agent
 use crate::app::root::dispatch::task_result::unregister_session_effect;
 use crate::app::root::{ActiveView, AppView};
 use crate::app::session::AgentId;
-use acp_transport::protocol as acp;
+use crate::event_model;
 /// Scope async deletion outcomes to the views that initiated this request.
 pub(in crate::app::root::dispatch) fn session_delete_bindings(
     app: &AppView,
@@ -82,7 +82,7 @@ pub(in crate::app::root::dispatch) fn dispatch_sessions_confirm_close(
 pub(in crate::app::root::dispatch) fn handle_session_close_resolved(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     binding_epoch: u32,
     result: Result<(), String>,
 ) -> Vec<Effect> {

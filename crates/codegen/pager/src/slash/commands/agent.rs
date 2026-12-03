@@ -18,7 +18,6 @@ pub(crate) fn agent_scope_label(scope: &str) -> &'static str {
         "user" => "user",
         "project" => "project",
         "bundled" => "bundled",
-        "workflow" => "workflow",
         _ => "user",
     }
 }
@@ -96,7 +95,7 @@ impl SlashCommand for AgentCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
     use crate::slash::command::AgentArg;
     use std::sync::LazyLock;
@@ -176,8 +175,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         let items = AgentCommand.suggest_args(&ctx, "").expect("items");

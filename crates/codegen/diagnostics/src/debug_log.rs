@@ -15,7 +15,6 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
 use crate::session_ctx::SESSION_ID_FIELD;
-use config::grow_home;
 
 mod stream_firehose;
 use stream_firehose::{Firehose, MAX_RECORD_BYTES};
@@ -327,7 +326,7 @@ pub(crate) fn resolve_debug_target() -> Option<DebugTarget> {
     resolve_debug_target_inner(
         grow_log_file.as_deref(),
         grow_debug_log.as_deref(),
-        &grow_home().join("debug"),
+        &config::grow_paths().debug_logs_dir(),
     )
 }
 
@@ -383,7 +382,7 @@ const LOG_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24
 /// Prune old per-session files and orphaned latest-link temporaries. The live
 /// firehose stream has its own byte ceiling and is never age-pruned.
 pub(crate) fn sweep_old_logs() {
-    prune_old_logs(&grow_home().join("debug"), LOG_RETENTION);
+    prune_old_logs(&config::grow_paths().debug_logs_dir(), LOG_RETENTION);
 }
 
 // Best-effort legacy cleanup. Cooperating old writers hold shared locks;

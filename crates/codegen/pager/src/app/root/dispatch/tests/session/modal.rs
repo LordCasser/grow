@@ -33,7 +33,7 @@ fn open_extensions_modal_with_session_emits_fetches_no_flag() {
         },
         &mut app,
     );
-    assert_eq!(count_extension_fetches(&effects), 5);
+    assert_eq!(count_extension_fetches(&effects), 3);
     assert!(!app.agents[&id].session.pending_extensions_fetch());
 }
 
@@ -54,7 +54,7 @@ fn open_extensions_modal_with_session_resets_stale_flag() {
         },
         &mut app,
     );
-    assert_eq!(count_extension_fetches(&effects), 5);
+    assert_eq!(count_extension_fetches(&effects), 3);
     assert!(!app.agents[&id].session.pending_extensions_fetch());
 }
 
@@ -71,9 +71,10 @@ fn session_created_with_flag_but_modal_closed_clears_flag_no_fetches() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionCreated {
             agent_id: id,
-            session_id: acp::SessionId::new("s"),
+            session_id: event_model::SessionId::new("s"),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -150,26 +151,26 @@ fn close_inactive_agent_drops_it() {
 
 #[test]
 fn close_agent_releases_retained_memory() {
-    use crate::memory_release::test_support;
-    test_support::install_counting_hook();
+    use crate::memory_release::test_support as mem_test;
+    mem_test::install_counting_hook();
 
     let mut app = three_agent_app();
 
     // Dropping a real AgentView (scrollback + caches + child views) → purge.
-    let before = test_support::calls();
+    let before = mem_test::calls();
     close_session_and_ack(&mut app, AgentId(2));
     assert!(!app.agents.contains_key(&AgentId(2)));
     assert_eq!(
-        test_support::calls(),
+        mem_test::calls(),
         before + 1,
         "dropping the closed AgentView must purge retained pages"
     );
 
     // Closing an unknown agent drops nothing → no purge.
-    let before = test_support::calls();
+    let before = mem_test::calls();
     close_session_and_ack(&mut app, AgentId(999));
     assert_eq!(
-        test_support::calls(),
+        mem_test::calls(),
         before,
         "a no-op close must not purge"
     );
@@ -267,111 +268,6 @@ fn extensions_modal_in_non_project_dir_creates_session() {
         "session-less modal open must create the deferred session"
     );
     assert!(app.agents[&id].session.pending_extensions_fetch());
-}
-
-fn count_marketplace_fetches(effects: &[Effect]) -> usize {
-    effects
-        .iter()
-        .filter(|e| matches!(e, Effect::FetchMarketplaceList { .. }))
-        .count()
-}
-
-fn success_outcome() -> extension_types::ActionOutcome {
-    extension_types::ActionOutcome {
-        status: extension_types::OutcomeStatus::Success,
-        message: "ok".into(),
-        requires_reload: false,
-        requires_restart: false,
-    }
-}
-
-fn empty_marketplace_response() -> extension_types::MarketplaceListResponse {
-    extension_types::MarketplaceListResponse { sources: vec![] }
-}
-
-#[test]
-fn marketplace_fetch_coalesces_while_inflight() {
-    use crate::views::extensions_modal::ExtensionsTab;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-
-    let effects = dispatch(
-        Action::OpenExtensionsModal {
-            tab: ExtensionsTab::Marketplace,
-            trigger: diagnostics::events::ExtensionsModalTrigger::SlashCommand,
-        },
-        &mut app,
-    );
-    assert_eq!(count_marketplace_fetches(&effects), 1);
-
-    // A successful action while the open-fetch is still in flight must not
-    // stack a second scan; it queues one refetch instead.
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::PluginsActionResult {
-            agent_id: id,
-            result: Ok(success_outcome()),
-        }),
-        &mut app,
-    );
-    assert_eq!(count_marketplace_fetches(&effects), 0);
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchHooksList { .. })),
-        "non-marketplace refetches still fire"
-    );
-
-    // When the in-flight fetch lands, the queued refetch fires exactly once.
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::MarketplaceListLoaded {
-            agent_id: id,
-            result: Ok(empty_marketplace_response()),
-        }),
-        &mut app,
-    );
-    assert_eq!(count_marketplace_fetches(&effects), 1);
-
-    // And the queue drains: the refetch landing issues nothing further.
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::MarketplaceListLoaded {
-            agent_id: id,
-            result: Ok(empty_marketplace_response()),
-        }),
-        &mut app,
-    );
-    assert_eq!(count_marketplace_fetches(&effects), 0);
-}
-
-#[test]
-fn marketplace_fetch_fires_immediately_when_idle() {
-    use crate::views::extensions_modal::ExtensionsTab;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-
-    dispatch(
-        Action::OpenExtensionsModal {
-            tab: ExtensionsTab::Marketplace,
-            trigger: diagnostics::events::ExtensionsModalTrigger::SlashCommand,
-        },
-        &mut app,
-    );
-    dispatch(
-        Action::TaskComplete(TaskResult::MarketplaceListLoaded {
-            agent_id: id,
-            result: Ok(empty_marketplace_response()),
-        }),
-        &mut app,
-    );
-
-    // Nothing in flight: an action-triggered refetch goes out immediately.
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::PluginsActionResult {
-            agent_id: id,
-            result: Ok(success_outcome()),
-        }),
-        &mut app,
-    );
-    assert_eq!(count_marketplace_fetches(&effects), 1);
 }
 
 #[test]

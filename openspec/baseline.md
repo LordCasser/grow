@@ -57,6 +57,5 @@ Cargo workspace 的 57 个成员均在下表登记。分组只帮助阅读，不
 | [truncation-recovery.md](../docs/architecture/truncation-recovery.md) | 既有说明或修复历史，保留供开发者查阅；不作为进行中任务表。 |
 | [upstream-borrow-review.md](../docs/architecture/upstream-borrow-review.md) | 既有说明或修复历史，保留供开发者查阅；不作为进行中任务表。 |
 | [v1.0.0-regression-analysis.md](../docs/architecture/v1.0.0-regression-analysis.md) | 既有说明或修复历史，保留供开发者查阅；不作为进行中任务表。 |
-| [workflow-workspace.md](../docs/architecture/workflow-workspace.md) | 既有说明或修复历史，保留供开发者查阅；不作为进行中任务表。 |
 
-产品 README、crate 用户指南、Workflow Rhai 和平台开发说明继续服务开发者，不视为第二套规范。
+产品 README、crate 用户指南和平台开发说明继续服务开发者，不视为第二套规范。

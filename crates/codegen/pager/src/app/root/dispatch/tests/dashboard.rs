@@ -524,11 +524,11 @@ fn dashboard_confirm_worktree_applies_pending_model_and_plan() {
     seed_model(&mut app, "grow-4.5", "Grow 4.5");
     open_dashboard(&mut app);
     app.cwd_has_git_ancestor = true;
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
     if let Some(d) = app.dashboard.as_mut() {
         d.pending_model = Some(crate::views::dashboard::PendingDispatchModel {
             id: model_id.clone(),
-            effort: Some(shell::sampling::types::ReasoningEffort::High),
+            effort: Some(grow_runtime::ReasoningEffort::High),
             display: "grow-4.5".to_string(),
         });
         d.pending_behavior = tools::types::BehaviorId::Plan;
@@ -555,7 +555,7 @@ fn dashboard_confirm_worktree_applies_pending_model_and_plan() {
         agent.session.deferred_model_switch,
         Some((
             model_id,
-            Some(shell::sampling::types::ReasoningEffort::High)
+            Some(grow_runtime::ReasoningEffort::High)
         )),
         "effort must be stashed for the shell",
     );
@@ -652,7 +652,7 @@ fn dashboard_image_dispatch_cancel_rewind_resends_attachment() {
         let queued = agent.session.pending_prompts.front().unwrap();
         assert_eq!(queued.images.len(), 1);
         assert_eq!(queued.chip_elements.len(), 1);
-        agent.session.session_id = Some(acp::SessionId::new("dashboard-image"));
+        agent.session.session_id = Some(event_model::SessionId::new("dashboard-image"));
         agent.session.state = AgentState::Idle;
         assert!(matches!(
             maybe_drain_queue(agent).effects.as_slice(),
@@ -920,10 +920,10 @@ fn dashboard_roster_switches_on_leader_mode() {
 }
 /// Seed a model into the app catalog for `/model` tests.
 fn seed_model(app: &mut AppView, id: &str, name: &str) {
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from(id));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from(id));
     app.models.available.insert(
         model_id.clone(),
-        shell::agent::models::ModelInfo::new(model_id, name.to_string()),
+        grow_runtime::types::ModelInfo::new(model_id, name.to_string()),
     );
 }
 /// `/model <name>` on the dashboard stages the model for the next
@@ -984,14 +984,14 @@ fn dashboard_slash_model_stages_pending_model() {
 #[serial_test::serial(GROW_AGENT_DASHBOARD)]
 #[test]
 fn dashboard_slash_effort_reports_next_session_staging() {
-    use shell::sampling::types::ReasoningEffort;
+    use grow_runtime::ReasoningEffort;
 
     let mut app = test_app();
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("reasoning-model"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("reasoning-model"));
     let mut meta = serde_json::Map::new();
     meta.insert("reasoningEfforts".into(), serde_json::json!(["high"]));
     let info =
-        shell::agent::models::ModelInfo::new(model_id.clone(), "Reasoning Model".to_string())
+        grow_runtime::types::ModelInfo::new(model_id.clone(), "Reasoning Model".to_string())
             .meta(Some(meta));
     app.models.available.insert(model_id.clone(), info);
     app.models.current = Some(model_id);
@@ -1083,20 +1083,20 @@ fn dashboard_behavior_and_permission_are_staged_independently() {
     let mut app = test_app();
     open_dashboard(&mut app);
 
-    let _ = dispatch_dashboard_dispatch_slash(&mut app, "/clarify".into());
-    let _ = dispatch_dashboard_dispatch_slash(&mut app, "/always-approve".into());
+    let _ = dispatch_dashboard_dispatch_slash(&mut app, "/behavior orchestrator".into());
+    let _ = dispatch_dashboard_dispatch_slash(&mut app, "/permission always-approve".into());
     let d = app.dashboard.as_ref().unwrap();
-    assert_eq!(d.pending_behavior, tools::types::BehaviorId::Clarify);
+    assert_eq!(d.pending_behavior, tools::types::BehaviorId::Orchestrator);
     assert_eq!(
         d.pending_permission,
         crate::app::actions::PermissionModeKind::AlwaysApprove
     );
 
-    let _ = dispatch_dashboard_dispatch(&mut app, "clarify this".into(), false);
+    let _ = dispatch_dashboard_dispatch(&mut app, "coordinate this".into(), false);
     let spawned = app.agents.values().next().unwrap();
     assert_eq!(
         spawned.session.deferred_session_mode,
-        Some(tools::types::BehaviorId::Clarify)
+        Some(tools::types::BehaviorId::Orchestrator)
     );
     assert!(spawned.session.is_always_approve());
 }
@@ -1258,7 +1258,7 @@ fn dashboard_open_reseeds_pending_dispatch_config() {
     open_dashboard(&mut app);
     if let Some(d) = app.dashboard.as_mut() {
         d.pending_model = Some(crate::views::dashboard::PendingDispatchModel {
-            id: shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5")),
+            id: grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5")),
             effort: None,
             display: "grow-4.5".to_string(),
         });
@@ -1291,7 +1291,7 @@ fn dashboard_open_reseeds_pending_dispatch_config() {
 /// streaming message (tracker `Responding`) reads "Response".
 #[test]
 fn extract_response_type_running_no_activity_is_working() {
-    use crate::acp::meta::NotificationMeta;
+    use crate::stream::meta::NotificationMeta;
     use crate::app::session::AgentState;
     use crate::scrollback::block::RenderBlock;
     use crate::views::dashboard::peek::extract_last_response_type;
@@ -1306,8 +1306,8 @@ fn extract_response_type_running_no_activity_is_working() {
     assert_eq!(extract_last_response_type(agent), "Working");
     agent.session.state = AgentState::Idle;
     assert_eq!(extract_last_response_type(agent), "Response");
-    let chunk = acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-        acp::ContentBlock::Text(acp::TextContent::new("streaming…".to_string())),
+    let chunk = event_model::SessionUpdate::AgentMessageChunk(event_model::ContentChunk::new(
+        event_model::ContentBlock::Text(event_model::TextContent::new("streaming…".to_string())),
     ));
     let meta = NotificationMeta::default();
     let (session, scrollback) = (&mut agent.session, &mut agent.scrollback);
@@ -1315,7 +1315,7 @@ fn extract_response_type_running_no_activity_is_working() {
     agent.session.state = AgentState::TurnRunning;
     assert!(matches!(
         agent.session.turn_activity(),
-        Some(crate::acp::tracker::TurnActivity::Responding)
+        Some(crate::stream::tracker::TurnActivity::Responding)
     ));
     assert_eq!(extract_last_response_type(agent), "Response");
 }
@@ -1326,7 +1326,7 @@ fn extract_response_type_running_no_activity_is_working() {
 /// (granted) tool whose own block isn't the newest entry yet.
 #[test]
 fn extract_response_type_tool_running_overrides_stale_response() {
-    use crate::acp::meta::NotificationMeta;
+    use crate::stream::meta::NotificationMeta;
     use crate::app::session::AgentState;
     use crate::scrollback::block::RenderBlock;
     use crate::views::dashboard::peek::extract_last_response_type;
@@ -1334,13 +1334,13 @@ fn extract_response_type_tool_running_overrides_stale_response() {
     let id = AgentId(0);
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.state = AgentState::TurnRunning;
-    let update = acp::SessionUpdate::ToolCall(
-        acp::ToolCall::new(
-            acp::ToolCallId::new(std::sync::Arc::from("t1")),
+    let update = event_model::SessionUpdate::ToolCall(
+        event_model::ToolCall::new(
+            event_model::ToolCallId::new(std::sync::Arc::from("t1")),
             "ls -la".to_string(),
         )
-        .kind(acp::ToolKind::Execute)
-        .status(acp::ToolCallStatus::Pending)
+        .kind(event_model::ToolKind::Execute)
+        .status(event_model::ToolCallStatus::Pending)
         .content(vec![])
         .locations(vec![]),
     );
@@ -1350,7 +1350,7 @@ fn extract_response_type_tool_running_overrides_stale_response() {
     assert!(
         matches!(
             agent.session.turn_activity(),
-            Some(crate::acp::tracker::TurnActivity::ToolRunning { .. })
+            Some(crate::stream::tracker::TurnActivity::ToolRunning { .. })
         ),
         "a pending tool must make turn_activity() ToolRunning",
     );
@@ -1419,11 +1419,11 @@ fn dashboard_dispatch_applies_pending_model_and_plan() {
     let mut app = test_app();
     seed_model(&mut app, "grow-4.5", "Grow 4.5");
     open_dashboard(&mut app);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
     if let Some(d) = app.dashboard.as_mut() {
         d.pending_model = Some(crate::views::dashboard::PendingDispatchModel {
             id: model_id.clone(),
-            effort: Some(shell::sampling::types::ReasoningEffort::High),
+            effort: Some(grow_runtime::ReasoningEffort::High),
             display: "grow-4.5".to_string(),
         });
         d.pending_behavior = tools::types::BehaviorId::Plan;
@@ -1440,7 +1440,7 @@ fn dashboard_dispatch_applies_pending_model_and_plan() {
         agent.session.deferred_model_switch,
         Some((
             model_id,
-            Some(shell::sampling::types::ReasoningEffort::High)
+            Some(grow_runtime::ReasoningEffort::High)
         )),
         "effort must be stashed for the shell"
     );
@@ -1460,11 +1460,11 @@ fn dashboard_new_agent_button_applies_pending_model_and_plan() {
     let mut app = test_app();
     seed_model(&mut app, "grow-4.5", "Grow 4.5");
     open_dashboard(&mut app);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
     if let Some(d) = app.dashboard.as_mut() {
         d.pending_model = Some(crate::views::dashboard::PendingDispatchModel {
             id: model_id.clone(),
-            effort: Some(shell::sampling::types::ReasoningEffort::High),
+            effort: Some(grow_runtime::ReasoningEffort::High),
             display: "grow-4.5".to_string(),
         });
         d.pending_behavior = tools::types::BehaviorId::Plan;
@@ -1481,7 +1481,7 @@ fn dashboard_new_agent_button_applies_pending_model_and_plan() {
         agent.session.deferred_model_switch,
         Some((
             model_id,
-            Some(shell::sampling::types::ReasoningEffort::High)
+            Some(grow_runtime::ReasoningEffort::High)
         )),
         "effort must be stashed for the shell"
     );
@@ -1498,7 +1498,7 @@ fn dashboard_new_agent_button_applies_pending_model_and_plan() {
 fn dashboard_deferred_plan_mode_applied_on_session_created() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let session_id: acp::SessionId = "new-session".into();
+    let session_id: event_model::SessionId = "new-session".into();
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     app.agents
         .get_mut(&id)
@@ -1511,6 +1511,7 @@ fn dashboard_deferred_plan_mode_applied_on_session_created() {
             session_id: session_id.clone(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1535,7 +1536,7 @@ fn dashboard_deferred_plan_mode_applied_on_session_created() {
 fn dashboard_deferred_behavior_parks_first_prompt_until_mode_applies() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let session_id: acp::SessionId = "new-session".into();
+    let session_id: event_model::SessionId = "new-session".into();
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.session_id = None;
     agent.session.enqueue_prompt("plan this first".into());
@@ -1547,6 +1548,7 @@ fn dashboard_deferred_behavior_parks_first_prompt_until_mode_applies() {
             session_id,
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1961,87 +1963,6 @@ fn dashboard_attach_subagent_switches_to_parent_with_subagent_focused() {
         child_tool
     );
     assert_eq!(app.dashboard.as_ref().unwrap().attached_agent, Some(parent),);
-}
-/// Regression: attaching to a subagent from the dashboard must lazily load
-/// its (resume-deferred) transcript, just like `open_subagent_fullscreen`.
-#[serial_test::serial(GROW_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_attach_subagent_lazily_replays_deferred_transcript() {
-    let child_sid = "child-dash-defer".to_string();
-    let home = tempfile::tempdir().unwrap();
-    let session_dir = home
-        .path()
-        .join("sessions")
-        .join(shell::util::grow_home::encode_cwd_dirname("/tmp"))
-        .join(&child_sid);
-    std::fs::create_dir_all(&session_dir).unwrap();
-    let info = shell::session::info::Info {
-        id: acp::SessionId::new(child_sid.clone()),
-        cwd: "/tmp".into(),
-    };
-    let mut summary = shell::session::persistence::Summary::new(
-        &info,
-        shell::agent::models::ModelId::new("test-model"),
-    )
-    .unwrap();
-    summary.session_kind = Some("subagent".into());
-    std::fs::write(
-        session_dir.join("summary.json"),
-        serde_json::to_vec(&summary).unwrap(),
-    )
-    .unwrap();
-    let tool_line = format!(
-        r#"{{"method":"session/update","params":{{"sessionId":"{child_sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"Read foo","kind":"read","locations":[{{"path":"/tmp/foo"}}]}}}}}}"#
-    );
-    let update: shell::session::storage::SessionUpdate = serde_json::from_str(&tool_line).unwrap();
-    shell::session::testkit::write_timeline_history_fixture(&session_dir, &[], &[update]).unwrap();
-    assert!(!session_dir.join("updates.jsonl").exists());
-    crate::app::subagent::set_replay_grow_home_for_tests(Some(home.path().to_path_buf()));
-    let mut app = test_app_with_agent();
-    open_dashboard(&mut app);
-    let parent = AgentId(0);
-    app.agents
-        .get_mut(&parent)
-        .unwrap()
-        .session
-        .subagent_sessions
-        .insert(child_sid.clone(), make_test_subagent(&child_sid, "sa-1"));
-    let child_session = make_test_agent_session(&app, AgentId(1), &child_sid);
-    let child_view = AgentView::new(child_session, ScrollbackState::new());
-    app.agents
-        .get_mut(&parent)
-        .unwrap()
-        .insert_subagent_view(child_sid.clone(), Box::new(child_view));
-    let _ = dispatch_dashboard_attach(
-        &mut app,
-        crate::views::dashboard::DashboardRowId::Subagent {
-            parent,
-            child_session_id: child_sid.clone(),
-        },
-    );
-    let agent = app.agents.get(&parent).unwrap();
-    let child = agent.subagent_views.get(&child_sid).unwrap();
-    let tool_calls = (0..child.scrollback.len())
-        .filter(|i| {
-            child
-                .scrollback
-                .entry(*i)
-                .is_some_and(|e| matches!(e.block, RenderBlock::ToolCall(_)))
-        })
-        .count();
-    assert_eq!(
-        tool_calls, 1,
-        "dashboard attach must lazily replay the deferred subagent transcript"
-    );
-    assert!(
-        agent
-            .session
-            .subagent_sessions
-            .get(&child_sid)
-            .is_some_and(|i| i.child_updates_replayed),
-        "dashboard attach must mark the child as replayed"
-    );
-    crate::app::subagent::set_replay_grow_home_for_tests(None);
 }
 /// `/agents` opens to the dashboard view ONLY.
 /// No auto-attached popup. The user reaches an agent's view by
@@ -2646,7 +2567,7 @@ fn dashboard_overlay_stop_compact_running_cancels() {
         command: crate::app::session::AgentCommand::Compact,
         started_at: std::time::Instant::now(),
     };
-    app.agents.get_mut(&id).unwrap().session.session_id = Some(acp::SessionId::new("sess-compact"));
+    app.agents.get_mut(&id).unwrap().session.session_id = Some(event_model::SessionId::new("sess-compact"));
     let effects = dispatch_stop_session_work(&mut app);
     assert!(
         app.agents.contains_key(&id),
@@ -3003,7 +2924,7 @@ fn dashboard_overlay_cycle_from_unopened_dashboard_configures_state() {
     agent2.generated_session_title = Some("Second".into());
     app.agents.insert(id2, agent2);
     app.active_view = ActiveView::Agent(id1);
-    app.default_permission_mode = shell::util::config::PermissionMode::AlwaysApprove;
+    app.default_permission_mode = grow_runtime::PermissionMode::AlwaysApprove;
     assert!(
         app.dashboard.is_none(),
         "precondition: dashboard never opened"
@@ -3286,179 +3207,6 @@ fn dashboard_rename_esc_keystroke_routes_to_cancel() {
         "Esc in rename mode must produce DashboardCancelRename, got {outcome:?}",
     );
 }
-/// The dashboard header announcement CTA: a pinned promo paints `[label]` (+ its
-/// configured `cta.caption`, bare when none), arms the click rect (→
-/// `AnnouncementsOpenCta`), and lights the `Ctrl+O` override; a
-/// dismissible promo shows the button but keeps Ctrl+O falling through and
-/// suppresses any caption; no promo shows nothing.
-#[serial_test::serial(GROW_AGENT_DASHBOARD)]
-#[test]
-fn dashboard_promo_cta_paints_arms_rect_and_ctrl_o_override() {
-    let mut input_effects: Vec<Effect> = Vec::new();
-    use crate::actions::ActionRegistry;
-    use crate::app::root::InputOutcome;
-    use crate::views::dashboard::HeaderPromoCta;
-    use crate::views::dashboard::render_dashboard;
-    use crate::views::dashboard::state::DashboardState;
-    use crossterm::event::{
-        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    };
-    use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
-    let registry = ActionRegistry::defaults();
-    let mut agents: indexmap::IndexMap<AgentId, crate::app::agent_view::AgentView> =
-        indexmap::IndexMap::new();
-    let area = Rect::new(0, 0, 140, 20);
-    let ctrl_o = || Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-    let header_row = |buf: &Buffer, y: u16| -> String {
-        (0..area.width)
-            .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
-            .collect()
-    };
-    const CAPTION: &str = "or use Ctrl+O";
-    let mut buf = Buffer::empty(area);
-    let mut state = DashboardState::new();
-    let _ = render_dashboard(
-        &mut buf,
-        area,
-        &mut state,
-        &mut agents,
-        &registry,
-        None,
-        &[],
-        false,
-        Some(HeaderPromoCta {
-            label: "Open Docs",
-            pinned: true,
-            caption: Some(CAPTION),
-        }),
-        None,
-    );
-    assert!(
-        state.pinned_promo_cta_live,
-        "pinned promo lights the Ctrl+O override"
-    );
-    let rect = state
-        .promo_cta_hit
-        .rect
-        .expect("pinned promo arms the header CTA rect");
-    let header = header_row(&buf, rect.y);
-    assert!(header.contains("[Open Docs]"), "header={header:?}");
-    assert!(
-        header.contains(CAPTION),
-        "pinned dashboard promo shows its configured caption; header={header:?}"
-    );
-    assert!(matches!(
-        state.handle_input_with_paste_provenance(
-            &ctrl_o(),
-            &registry,
-            PasteProvenance::Terminal,
-            &mut input_effects
-        ),
-        InputOutcome::Action(Action::AnnouncementsOpenCta)
-    ));
-    let click = Event::Mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: rect.x,
-        row: rect.y,
-        modifiers: KeyModifiers::empty(),
-    });
-    assert!(matches!(
-        state.handle_input_with_paste_provenance(
-            &click,
-            &registry,
-            PasteProvenance::Terminal,
-            &mut input_effects
-        ),
-        InputOutcome::Action(Action::AnnouncementsOpenCta)
-    ));
-    let mut buf = Buffer::empty(area);
-    let mut state = DashboardState::new();
-    let _ = render_dashboard(
-        &mut buf,
-        area,
-        &mut state,
-        &mut agents,
-        &registry,
-        None,
-        &[],
-        false,
-        Some(HeaderPromoCta {
-            label: "Open Docs",
-            pinned: true,
-            caption: None,
-        }),
-        None,
-    );
-    assert!(state.pinned_promo_cta_live);
-    let rect = state
-        .promo_cta_hit
-        .rect
-        .expect("caption-less pinned promo still arms the button");
-    let header = header_row(&buf, rect.y);
-    assert!(header.contains("[Open Docs]"), "header={header:?}");
-    assert!(
-        !header.contains(CAPTION),
-        "absent caption paints nothing after the button; header={header:?}"
-    );
-    let mut buf = Buffer::empty(area);
-    let mut state = DashboardState::new();
-    let _ = render_dashboard(
-        &mut buf,
-        area,
-        &mut state,
-        &mut agents,
-        &registry,
-        None,
-        &[],
-        false,
-        Some(HeaderPromoCta {
-            label: "Open Docs",
-            pinned: false,
-            caption: Some(CAPTION),
-        }),
-        None,
-    );
-    assert!(!state.pinned_promo_cta_live);
-    let rect = state
-        .promo_cta_hit
-        .rect
-        .expect("dismissible promo still shows the clickable button");
-    let header = header_row(&buf, rect.y);
-    assert!(header.contains("[Open Docs]"), "header={header:?}");
-    assert!(
-        !header.contains(CAPTION),
-        "dismissible dashboard promo suppresses its configured caption; header={header:?}"
-    );
-    assert!(
-        !matches!(
-            state.handle_input_with_paste_provenance(
-                &ctrl_o(),
-                &registry,
-                PasteProvenance::Terminal,
-                &mut input_effects
-            ),
-            InputOutcome::Action(Action::AnnouncementsOpenCta)
-        ),
-        "dismissible promo must not steal Ctrl+O in the dashboard"
-    );
-    let mut buf = Buffer::empty(area);
-    let mut state = DashboardState::new();
-    let _ = render_dashboard(
-        &mut buf,
-        area,
-        &mut state,
-        &mut agents,
-        &registry,
-        None,
-        &[],
-        false,
-        None,
-        None,
-    );
-    assert!(state.promo_cta_hit.rect.is_none());
-    assert!(!state.pinned_promo_cta_live);
-}
 /// Empty rename draft cancels without emitting an Effect.
 #[serial_test::serial(GROW_AGENT_DASHBOARD)]
 #[test]
@@ -3558,7 +3306,7 @@ fn dashboard_stop_double_press_deletes_top_level() {
     let _ = dispatch_new_session_inner(&mut app, None);
     let _ = dispatch_new_session_inner(&mut app, None);
     for (i, a) in app.agents.values_mut().enumerate() {
-        a.session.session_id = Some(acp::SessionId::new(format!("s{i}")));
+        a.session.session_id = Some(event_model::SessionId::new(format!("s{i}")));
     }
     open_dashboard(&mut app);
     let target = *app.agents.keys().next().unwrap();
@@ -3585,7 +3333,7 @@ fn dashboard_stop_moves_selection_down_one() {
     let _ = dispatch_new_session_inner(&mut app, None);
     for (i, agent) in app.agents.values_mut().enumerate() {
         agent.display_name = Some(format!("agent-{i}"));
-        agent.session.session_id = Some(acp::SessionId::new(format!("s{i}")));
+        agent.session.session_id = Some(event_model::SessionId::new(format!("s{i}")));
     }
     open_dashboard(&mut app);
     let order = dashboard_row_order(&app);
@@ -3635,7 +3383,7 @@ fn dashboard_stop_last_row_falls_back_to_previous() {
     let _ = dispatch_new_session_inner(&mut app, None);
     for (i, agent) in app.agents.values_mut().enumerate() {
         agent.display_name = Some(format!("agent-{i}"));
-        agent.session.session_id = Some(acp::SessionId::new(format!("s{i}")));
+        agent.session.session_id = Some(event_model::SessionId::new(format!("s{i}")));
     }
     open_dashboard(&mut app);
     let order = dashboard_row_order(&app);
@@ -4041,7 +3789,7 @@ fn dashboard_stop_subagent_emits_kill_subagent_effect() {
 fn dashboard_delete_complete_returns_from_foreground_agent() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().session.session_id = Some(acp::SessionId::new("sess-dash"));
+    app.agents.get_mut(&id).unwrap().session.session_id = Some(event_model::SessionId::new("sess-dash"));
     open_dashboard(&mut app);
     app.active_view = ActiveView::Agent(id);
     let _ = dispatch_task_result(
@@ -4085,7 +3833,7 @@ fn dashboard_stop_busy_top_level_cancels_without_arming() {
     let target = *app.agents.keys().next().unwrap();
     {
         let agent = app.agents.get_mut(&target).unwrap();
-        agent.session.session_id = Some(acp::SessionId::new("busy-top"));
+        agent.session.session_id = Some(event_model::SessionId::new("busy-top"));
         agent.session.state = AgentState::TurnRunning;
     }
     open_dashboard(&mut app);
@@ -4185,77 +3933,6 @@ fn dashboard_stop_key_pauses_a_goal_without_a_foreground_turn() {
     );
 }
 
-#[test]
-fn dashboard_stop_key_stops_active_workflow_through_its_run_identity() {
-    let mut app = test_app_with_agent();
-    let target = AgentId(0);
-    app.agents
-        .get_mut(&target)
-        .unwrap()
-        .prompt
-        .set_text("root draft");
-    app.agents
-        .get_mut(&target)
-        .unwrap()
-        .session
-        .workflow_runs
-        .push(crate::app::session::WorkflowRunSnapshot {
-            run_id: "wf-stop-id".into(),
-            definition_id: None,
-            definition_scope: None,
-            definition_hash: None,
-            name: "display-name".into(),
-            objective: "work".into(),
-            status: "active".into(),
-            management_available: true,
-            phases: vec![],
-            current_phase: None,
-            agents: vec![],
-            agent_budget: None,
-            agents_used: 0,
-            agents_remaining: None,
-            agent_usage_incomplete: false,
-            active_agents: 0,
-            elapsed_ms: 0,
-            received_at: Instant::now(),
-            pause_message: None,
-            result_summary: None,
-        });
-    let mut terminal = app.agents[&target].session.workflow_runs[0].clone();
-    terminal.run_id = "wf-terminal".into();
-    terminal.status = "complete".into();
-    app.agents
-        .get_mut(&target)
-        .unwrap()
-        .session
-        .workflow_runs
-        .push(terminal);
-    open_dashboard(&mut app);
-    app.dashboard
-        .as_mut()
-        .unwrap()
-        .focus_row(crate::views::dashboard::DashboardRowId::TopLevel(target));
-    let effects = dashboard_stop_key(&mut app);
-    assert!(
-        matches!(effects.as_slice(), [Effect::ExecuteSlashCommand { agent_id, session_id, request }]
-        if *agent_id == target && session_id.0.as_ref() == "test-session" && request.command == "/workflow-run stop wf-stop-id"),
-        "{effects:?}"
-    );
-    assert_eq!(app.agents[&target].prompt.text(), "root draft");
-    assert_eq!(
-        app.agents[&target].session.workflow_runs[0].status,
-        "active"
-    );
-    app.agents.get_mut(&target).unwrap().session.workflow_runs[0].management_available = false;
-    assert!(dashboard_stop_key(&mut app).is_empty());
-    assert_eq!(
-        app.agents[&target]
-            .toast
-            .as_ref()
-            .map(|(message, _)| message.as_str()),
-        Some("Stop controls are unavailable; open session details")
-    );
-}
 /// A row that's `Working` only due to background work (turn idle, a
 /// scheduled `/loop` live): Ctrl+X stops the background work rather than
 /// toasting, and never arms delete — so the row can settle to idle and
@@ -4269,7 +3946,7 @@ fn dashboard_stop_bg_work_row_stops_without_arming() {
     let target = *app.agents.keys().next().unwrap();
     {
         let agent = app.agents.get_mut(&target).unwrap();
-        agent.session.session_id = Some(acp::SessionId::new("bg-loop"));
+        agent.session.session_id = Some(event_model::SessionId::new("bg-loop"));
         agent.session.state = AgentState::Idle;
         agent.session.scheduled_tasks.insert(
             "loop-1".into(),
@@ -4316,7 +3993,7 @@ fn dashboard_stop_queued_prompt_row_drops_queue_without_arming() {
     let target = *app.agents.keys().next().unwrap();
     {
         let agent = app.agents.get_mut(&target).unwrap();
-        agent.session.session_id = Some(acp::SessionId::new("queued"));
+        agent.session.session_id = Some(event_model::SessionId::new("queued"));
         agent.session.state = AgentState::Idle;
         agent.session.enqueue_prompt("do the thing".into());
     }
@@ -4349,7 +4026,7 @@ fn dashboard_delete_confirm_rechecks_settled_row() {
     let target = *app.agents.keys().next().unwrap();
     {
         let agent = app.agents.get_mut(&target).unwrap();
-        agent.session.session_id = Some(acp::SessionId::new("recheck"));
+        agent.session.session_id = Some(event_model::SessionId::new("recheck"));
         agent.session.state = AgentState::Idle;
     }
     open_dashboard(&mut app);
@@ -4433,7 +4110,6 @@ fn dashboard_peek_auto_opens_for_selected_row() {
         &[],
         false,
         None,
-        None,
     );
     assert!(
         app.dashboard.as_ref().unwrap().peek.is_some(),
@@ -4450,7 +4126,6 @@ fn dashboard_peek_auto_opens_for_selected_row() {
         None,
         &[],
         false,
-        None,
         None,
     );
     assert!(
@@ -4543,6 +4218,7 @@ fn dashboard_attach_roster_focuses_existing_local_agent() {
             session_id: "local-owned".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -4682,7 +4358,6 @@ fn dashboard_readonly_preview_and_new_session_input_are_separate_surfaces() {
         &[],
         false,
         None,
-        None,
     );
     let dashboard = app.dashboard.as_ref().unwrap();
     assert!(dashboard.peek.is_some());
@@ -4721,7 +4396,6 @@ fn dashboard_source_current_and_keyboard_focus_are_distinct_at_eighty_columns() 
         None,
         &[],
         false,
-        None,
         Some(id),
     );
     let text = buf

@@ -2,7 +2,7 @@
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span, Text};
-use workspace::permission::mcp_titleize_segment;
+use grow_runtime::permission::mcp_titleize_segment;
 
 use super::TOOL_HEADER_RANGE;
 use crate::appearance::AppearanceConfig;
@@ -246,14 +246,13 @@ impl BlockContent for SearchToolCallBlock {
                 }
 
                 if let Some(ref err) = self.error {
-                    lines.push(Line::from("").into());
-                    lines.push(
-                        Line::from(Span::styled(
-                            format!("  {err}"),
-                            theme.fg(theme.accent_error),
-                        ))
-                        .into(),
-                    );
+                    lines.push(BlockLine::separator(Line::from("")));
+                    lines.extend(super::structured::render_structured_error_lines(
+                        err,
+                        usize::MAX,
+                        ctx.content_width(),
+                        &theme,
+                    ));
                 }
 
                 BlockOutput { lines }
@@ -299,7 +298,7 @@ impl BlockContent for SearchToolCallBlock {
     }
 
     fn is_foldable(&self) -> bool {
-        self.error.is_none() && !self.results.is_empty()
+        !self.results.is_empty() || self.error.is_some()
     }
 
     fn default_display_mode(&self) -> DisplayMode {

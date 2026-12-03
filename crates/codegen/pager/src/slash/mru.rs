@@ -1,4 +1,4 @@
-//! Slash command MRU / recency (`$GROW_HOME/slash-mru.json`).
+//! Slash command MRU / recency stored under `slash_mru` in `$GROW_HOME/state/ui.json`.
 //!
 //! Flat `command → last_used` map (canonical names). Tiebreaks use recency
 //! decay (7-day half-life, 0.1 floor). Bounded to [`MAX_ENTRIES`].
@@ -12,33 +12,22 @@
 //! Persistence: a `touch` only marks the store dirty (never blocks the UI on
 //! disk). When a command is recorded, the controller hands an owned
 //! [`MruSnapshot`] within the loader's 1 MiB byte allowance to [`persist_async`],
-//! which serializes writes through one long-lived background thread (atomic
-//! temp-file + rename). The `Rc<RefCell>` itself never crosses a thread
-//! boundary; only the `Send` snapshot does.
+//! which serializes writes through one long-lived background thread via
+//! `config::ui_state::mutate_ui_state_at` (locked atomic write preserving
+//! sibling `dashboard` and `hints` sections in `$GROW_HOME/state/ui.json`).
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
-use crate::util::grow_home;
-
 const RECENCY_HALF_LIFE_SECS: f64 = 7.0 * 86_400.0;
 const RECENCY_FLOOR: f64 = 0.1;
 const MAX_ENTRIES: usize = 256;
 const MAX_STORE_BYTES: u64 = 1_048_576;
-
-/// Canonical on-disk format.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MruFile {
-    by_command: HashMap<String, u64>,
-}
 
 #[derive(Debug)]
 pub struct SlashMru {
@@ -83,7 +72,7 @@ impl SlashMru {
         if let Some(path) = &self.store_path_override {
             return path.clone();
         }
-        grow_home().join("slash-mru.json")
+        config::grow_paths().ui_state_file()
     }
 
     fn normalize_command(command_name: &str) -> Option<String> {
@@ -102,10 +91,7 @@ impl SlashMru {
             .unwrap_or(0)
     }
 
-    /// Recency-with-decay tiebreak score. Pure recency (one `last_used`
-    /// timestamp per command, no use-count) scaled by an exponential decay so a
-    /// long-stale entry can't win ties forever; the floor keeps any prior use
-    /// just above never-used.
+    /// Recency-with-decay tiebreak score.
     fn recency_score(last_used: u64, now: u64) -> u64 {
         if last_used == 0 {
             return 0;
@@ -136,23 +122,19 @@ impl SlashMru {
                     error = %e,
                     "slash MRU: read failed; using empty store, persistence disabled for session"
                 );
-                // Mark loaded so we don't re-attempt the read on every
-                // `rank_score` (once per candidate per keystroke on the UI
-                // thread), and disable persistence so we never clobber a file
-                // we couldn't read.
                 self.loaded = true;
                 self.persist_enabled = false;
             }
-            Ok(bytes) => match serde_json::from_slice::<MruFile>(&bytes) {
-                Ok(file) => {
-                    self.by_command = file.by_command;
+            Ok(bytes) => match serde_json::from_slice::<config::ui_state::UiStateDocument>(&bytes) {
+                Ok(doc) => {
+                    self.by_command = doc.slash_mru;
                     self.trim_to_cap();
                     self.loaded = true;
                 }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
-                        "slash MRU: corrupt file ignored"
+                        "slash MRU: corrupt ui.json ignored"
                     );
                     self.loaded = true;
                 }
@@ -204,14 +186,12 @@ impl SlashMru {
         if !self.persist_enabled || !self.dirty {
             return None;
         }
-        let file = MruFile {
-            by_command: self.by_command.clone(),
-        };
-        let bytes = serde_json::to_vec(&file).ok()?;
+        let encoded_len = serde_json::to_vec(&self.by_command).ok()?.len();
         self.dirty = false;
         Some(MruSnapshot {
             path: self.store_path(),
-            bytes,
+            by_command: self.by_command.clone(),
+            encoded_len,
         })
     }
 
@@ -246,7 +226,7 @@ fn read_store(path: &std::path::Path) -> io::Result<Vec<u8>> {
     if !metadata.is_file() || metadata.len() > MAX_STORE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "MRU store is not a regular file within the byte allowance",
+            "UI state store is not a regular file within the byte allowance",
         ));
     }
     read_store_bytes(file, MAX_STORE_BYTES)
@@ -258,52 +238,40 @@ fn read_store_bytes(reader: impl Read, allowance: u64) -> io::Result<Vec<u8>> {
     if bytes.len() as u64 > allowance {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "MRU store exceeds the byte allowance",
+            "UI state store exceeds the byte allowance",
         ));
     }
     Ok(bytes)
 }
 
-/// An owned, `Send` snapshot of the MRU ready to write to disk. Produced on
-/// the UI thread by [`SlashMru::take_persist_snapshot`]; written off-thread.
+/// An owned, `Send` snapshot of the MRU ready to write to `$GROW_HOME/state/ui.json`.
 #[derive(Debug)]
 pub struct MruSnapshot {
     path: PathBuf,
-    bytes: Vec<u8>,
+    by_command: HashMap<String, u64>,
+    encoded_len: usize,
 }
 
 impl MruSnapshot {
     fn within_byte_allowance(&self) -> bool {
-        self.bytes.len() <= MAX_STORE_BYTES as usize
+        self.encoded_len <= MAX_STORE_BYTES as usize
     }
 
-    /// Atomic write (temp file + `fsync` + rename). Returns `true` on success.
-    /// Safe on a worker thread.
+    /// Locked atomic merge into `$GROW_HOME/state/ui.json` (preserving sibling
+    /// `dashboard` and `hints` sections). Returns `true` on success.
     fn write(&self) -> bool {
         if !self.within_byte_allowance() {
             tracing::debug!(
-                size_bytes = self.bytes.len(),
+                size_bytes = self.encoded_len,
                 max_bytes = MAX_STORE_BYTES,
                 "slash MRU: persist failed; snapshot exceeds byte allowance"
             );
             return false;
         }
-        let write_ok = (|| -> io::Result<()> {
-            let parent = self
-                .path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            fs::create_dir_all(parent)?;
-            let mut temp = tempfile::Builder::new()
-                .prefix(".slash-mru-")
-                .tempfile_in(parent)?;
-            temp.write_all(&self.bytes)?;
-            temp.as_file().sync_all()?;
-            temp.persist(&self.path).map_err(|error| error.error)?;
-            Ok(())
-        })();
-        match write_ok {
+        let entries = self.by_command.clone();
+        match config::ui_state::mutate_ui_state_at(&self.path, move |doc| {
+            doc.slash_mru = entries;
+        }) {
             Ok(()) => true,
             Err(e) => {
                 tracing::debug!(error = %e, "slash MRU: persist failed");
@@ -360,14 +328,10 @@ fn write_pending_snapshots(receiver: Receiver<()>, pending: Arc<Mutex<Option<Mru
 }
 
 /// Hand off a complete snapshot without doing file IO on the caller thread.
-/// At most one latest snapshot waits behind the current write. A failed
-/// handoff returns false so the controller can retain dirty state; an accepted
-/// write is best effort, as before. Later command use sends the complete map
-/// again, including entries from any failed write. Process exit does not flush.
 pub fn persist_async(snapshot: MruSnapshot) -> bool {
     if !snapshot.within_byte_allowance() {
         tracing::debug!(
-            size_bytes = snapshot.bytes.len(),
+            size_bytes = snapshot.encoded_len,
             max_bytes = MAX_STORE_BYTES,
             "slash MRU: handoff rejected; snapshot exceeds byte allowance"
         );
@@ -397,21 +361,27 @@ pub fn persist_async(snapshot: MruSnapshot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+
+    fn make_snapshot(path: PathBuf, by_command: HashMap<String, u64>) -> MruSnapshot {
+        let encoded_len = serde_json::to_vec(&by_command).unwrap().len();
+        MruSnapshot {
+            path,
+            by_command,
+            encoded_len,
+        }
+    }
 
     #[test]
     fn pending_snapshots_coalesce_and_worker_publishes_latest() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mru.json");
+        let path = directory.path().join("ui.json");
         let (writer, receiver) = MruWriter::channel();
         for timestamp in 1..=1000 {
-            let bytes = serde_json::to_vec(&MruFile {
-                by_command: HashMap::from([("model".to_string(), timestamp)]),
-            })
-            .unwrap();
-            assert!(writer.submit(MruSnapshot {
-                path: path.clone(),
-                bytes
-            }));
+            assert!(writer.submit(make_snapshot(
+                path.clone(),
+                HashMap::from([("model".to_string(), timestamp)]),
+            )));
         }
         assert!(!path.exists(), "submission must not perform file IO");
         let latest = writer
@@ -420,58 +390,56 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
-            .bytes
-            .clone();
-        assert_eq!(
-            serde_json::from_slice::<MruFile>(&latest)
-                .unwrap()
-                .by_command["model"],
-            1000
-        );
+            .by_command["model"];
+        assert_eq!(latest, 1000);
         let pending = Arc::clone(&writer.pending);
         drop(writer);
         let worker = std::thread::spawn(move || write_pending_snapshots(receiver, pending));
         worker.join().unwrap();
-        assert_eq!(fs::read(&path).unwrap(), latest);
+        let loaded = config::ui_state::load_ui_state_from(&path);
+        assert_eq!(loaded.slash_mru.get("model"), Some(&1000));
     }
 
     #[test]
     fn in_flight_snapshot_does_not_block_or_replace_latest_pending() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mru.json");
+        let path = directory.path().join("ui.json");
         let (writer, receiver) = MruWriter::channel();
-        assert!(writer.submit(MruSnapshot {
-            path: path.clone(),
-            bytes: b"first".to_vec()
-        }));
+        assert!(writer.submit(make_snapshot(
+            path.clone(),
+            HashMap::from([("first".to_string(), 1)]),
+        )));
         receiver.recv().unwrap();
-        // Hold the snapshot as a worker does after taking it, before disk IO.
         let in_flight = writer.pending.lock().unwrap().take().unwrap();
-        for bytes in [b"middle".as_slice(), b"latest".as_slice()] {
-            assert!(writer.submit(MruSnapshot {
-                path: path.clone(),
-                bytes: bytes.to_vec()
-            }));
+        for (cmd, ts) in [("middle", 2), ("latest", 3)] {
+            assert!(writer.submit(make_snapshot(
+                path.clone(),
+                HashMap::from([(cmd.to_string(), ts)]),
+            )));
         }
         assert!(in_flight.write());
-        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(
+            config::ui_state::load_ui_state_from(&path).slash_mru.get("first"),
+            Some(&1)
+        );
         let pending = Arc::clone(&writer.pending);
         drop(writer);
         write_pending_snapshots(receiver, pending);
-        assert_eq!(fs::read(&path).unwrap(), b"latest");
+        let loaded = config::ui_state::load_ui_state_from(&path);
+        assert_eq!(loaded.slash_mru.get("latest"), Some(&3));
     }
 
     #[test]
     fn disconnected_writer_rejects_without_synchronous_write() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mru.json");
+        let path = directory.path().join("ui.json");
         fs::write(&path, b"existing").unwrap();
         let (writer, receiver) = MruWriter::channel();
         drop(receiver);
-        assert!(!writer.submit(MruSnapshot {
-            path: path.clone(),
-            bytes: b"new".to_vec()
-        }));
+        assert!(!writer.submit(make_snapshot(
+            path.clone(),
+            HashMap::from([("new".to_string(), 1)]),
+        )));
         assert!(writer.pending.lock().unwrap().is_none());
         assert_eq!(fs::read(&path).unwrap(), b"existing");
     }
@@ -498,8 +466,8 @@ mod tests {
     #[test]
     fn oversized_store_disables_persistence_without_overwriting() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mru.json");
-        let mut bytes = br#"{"by_command":{"model":42}}"#.to_vec();
+        let path = directory.path().join("ui.json");
+        let mut bytes = br#"{"slash_mru":{"model":42}}"#.to_vec();
         bytes.resize(MAX_STORE_BYTES as usize, b' ');
         fs::write(&path, &bytes).unwrap();
         let mut exact = SlashMru::new();
@@ -518,38 +486,34 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_write_enforces_the_reader_byte_allowance_before_publication() {
+    fn snapshot_write_preserves_sibling_ui_state_and_enforces_allowance() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mru.json");
-        let mut exact = br#"{"by_command":{}}"#.to_vec();
-        exact.resize(MAX_STORE_BYTES as usize, b' ');
+        let path = directory.path().join("ui.json");
+        config::ui_state::set_hint_at(&path, "project_picker_disabled", serde_json::json!(true))
+            .unwrap();
 
-        assert!(
-            MruSnapshot {
-                path: path.clone(),
-                bytes: exact.clone()
-            }
-            .write()
+        assert!(make_snapshot(path.clone(), HashMap::from([("find".into(), 1)])).write());
+        let loaded = config::ui_state::load_ui_state_from(&path);
+        assert_eq!(loaded.slash_mru.get("find"), Some(&1));
+        assert_eq!(
+            loaded.hints.get("project_picker_disabled"),
+            Some(&serde_json::json!(true))
         );
-        assert_eq!(fs::read(&path).unwrap(), exact);
 
-        let mut oversized = exact.clone();
-        oversized.push(b' ');
-        assert!(
-            !MruSnapshot {
-                path: path.clone(),
-                bytes: oversized
-            }
-            .write()
-        );
-        assert_eq!(fs::read(&path).unwrap(), exact);
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        let oversized = MruSnapshot {
+            path: path.clone(),
+            by_command: HashMap::new(),
+            encoded_len: MAX_STORE_BYTES as usize + 1,
+        };
+        assert!(!oversized.write());
+        let after = config::ui_state::load_ui_state_from(&path);
+        assert_eq!(after.slash_mru.get("find"), Some(&1));
     }
 
     #[test]
     fn controller_rejects_oversized_snapshot_and_retains_dirty_state() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mru.json");
+        let path = directory.path().join("ui.json");
         let mut store = SlashMru::new();
         store.loaded = true;
         store.store_path_override = Some(path.clone());
@@ -574,7 +538,7 @@ mod tests {
     #[test]
     fn missing_corrupt_and_large_entry_count_keep_existing_policy() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mru.json");
+        let path = directory.path().join("ui.json");
         for bytes in [None, Some(b"invalid json".as_slice())] {
             if let Some(bytes) = bytes {
                 fs::write(&path, bytes).unwrap();
@@ -585,15 +549,12 @@ mod tests {
             store.touch("", "plan");
             assert!(store.take_persist_snapshot().is_some());
         }
-        let entries = (0..300).map(|i| (format!("command-{i}"), i)).collect();
-        fs::write(
-            &path,
-            serde_json::to_vec(&MruFile {
-                by_command: entries,
-            })
-            .unwrap(),
-        )
-        .unwrap();
+        let entries: HashMap<String, u64> = (0..300).map(|i| (format!("command-{i}"), i)).collect();
+        let doc = config::ui_state::UiStateDocument {
+            slash_mru: entries,
+            ..Default::default()
+        };
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
         let mut store = SlashMru::new();
         store.load_from_path(&path);
         assert_eq!(store.by_command.len(), MAX_ENTRIES);
@@ -607,10 +568,10 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("mru.json");
+        let path = directory.path().join("ui.json");
         let link = directory.path().join("link");
         let fifo = directory.path().join("fifo");
-        fs::write(&path, br#"{"by_command":{"model":42}}"#).unwrap();
+        fs::write(&path, br#"{"slash_mru":{"model":42}}"#).unwrap();
         symlink(&path, &link).unwrap();
         let mut store = SlashMru::new();
         store.load_from_path(&link);
@@ -634,77 +595,31 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_write_leaves_legacy_temporary_path_untouched() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("slash-mru.json");
-        let legacy = path.with_extension("json.tmp");
-        fs::write(&legacy, b"unrelated writer data").unwrap();
-        let snapshot = MruSnapshot {
-            path: path.clone(),
-            bytes: br#"{"by_command":{"find":1}}"#.to_vec(),
-        };
-        assert!(snapshot.write());
-        assert_eq!(fs::read(&path).unwrap(), snapshot.bytes);
-        assert_eq!(fs::read(&legacy).unwrap(), b"unrelated writer data");
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn snapshot_failure_cleans_only_its_owned_temporary_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("slash-mru.json");
-        fs::create_dir(&path).unwrap();
-        fs::write(path.join("keep"), b"keep").unwrap();
-        let legacy = path.with_extension("json.tmp");
-        fs::write(&legacy, b"keep too").unwrap();
-        assert!(
-            !MruSnapshot {
-                path: path.clone(),
-                bytes: b"snapshot".to_vec()
-            }
-            .write()
-        );
-        assert_eq!(fs::read(path.join("keep")).unwrap(), b"keep");
-        assert_eq!(fs::read(legacy).unwrap(), b"keep too");
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-    }
-
-    #[test]
     fn concurrent_snapshot_writers_publish_complete_files() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("slash-mru.json");
-        let snapshots: Vec<Vec<u8>> = (0..4)
+        let path = directory.path().join("ui.json");
+        let maps: Vec<HashMap<String, u64>> = (0..4)
             .map(|index| {
-                serde_json::to_vec(&MruFile {
-                    by_command: HashMap::from([(
-                        format!("command-{index}-{}", "x".repeat(index * 512)),
-                        index as u64 + 1,
-                    )]),
-                })
-                .unwrap()
+                HashMap::from([(
+                    format!("command-{index}-{}", "x".repeat(index * 512)),
+                    index as u64 + 1,
+                )])
             })
             .collect();
         let barrier = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
-            let jobs: Vec<_> = snapshots
+            let jobs: Vec<_> = maps
                 .iter()
-                .map(|bytes| {
+                .map(|entries| {
                     let path = &path;
-                    let snapshots = &snapshots;
+                    let maps = &maps;
                     let barrier = &barrier;
                     scope.spawn(move || {
                         barrier.wait();
                         for _ in 0..12 {
-                            assert!(
-                                MruSnapshot {
-                                    path: path.clone(),
-                                    bytes: bytes.clone()
-                                }
-                                .write()
-                            );
-                            let saved = fs::read(path).unwrap();
-                            assert!(snapshots.contains(&saved), "mixed or partial snapshot");
-                            assert!(serde_json::from_slice::<MruFile>(&saved).is_ok());
+                            assert!(make_snapshot(path.clone(), entries.clone()).write());
+                            let loaded = config::ui_state::load_ui_state_from(path);
+                            assert!(maps.contains(&loaded.slash_mru), "mixed or partial snapshot");
                         }
                     })
                 })
@@ -713,7 +628,6 @@ mod tests {
                 job.join().unwrap();
             }
         });
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -723,7 +637,6 @@ mod tests {
         mru.touch("q", "quit");
         assert!(mru.last_used("anything", "pager-headless") > 0);
         assert!(mru.last_used("x", "quit") > 0);
-        // Flat: prefix does not scope records.
         assert_eq!(mru.last_used("p", "quit"), mru.last_used("q", "quit"));
     }
 
@@ -752,33 +665,29 @@ mod tests {
         let mut mru = SlashMru::new_in_memory();
         mru.touch("p", "plan");
         assert!(!mru.dirty);
-        // In-memory stores never produce a persist snapshot (no disk I/O).
         assert!(mru.take_persist_snapshot().is_none());
     }
 
     #[test]
     fn dirty_store_yields_one_snapshot_then_clears() {
-        let mut mru = SlashMru::new(); // persist-enabled
-        mru.loaded = true; // avoid disk read in test
+        let mut mru = SlashMru::new();
+        mru.loaded = true;
         mru.touch("p", "plan");
         assert!(mru.dirty);
         assert!(mru.take_persist_snapshot().is_some());
-        // Dirty flag cleared; no redundant second write.
         assert!(!mru.dirty);
         assert!(mru.take_persist_snapshot().is_none());
     }
 
     #[test]
     fn mark_dirty_requeues_after_failed_write() {
-        // A snapshot was taken (dirty cleared) but the write could not be
-        // handed off; mark_dirty re-queues it so the next call retries.
         let mut mru = SlashMru::new();
         mru.loaded = true;
         mru.touch("p", "plan");
         assert!(mru.take_persist_snapshot().is_some());
-        assert!(mru.take_persist_snapshot().is_none()); // nothing to retry yet
+        assert!(mru.take_persist_snapshot().is_none());
         mru.mark_dirty();
-        assert!(mru.take_persist_snapshot().is_some()); // retried
+        assert!(mru.take_persist_snapshot().is_some());
     }
 
     #[test]

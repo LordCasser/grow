@@ -106,7 +106,6 @@ Grow has built-in tools for:
 | `web_fetch` | Fetch a known URL |
 | `todo_write` | Create and manage task lists |
 | `spawn_subagent` | Spawn parallel subagent sessions |
-| `memory_search` | Search cross-session memory |
 
 Tools can be extended with [MCP servers](05-configuration.md#mcp-servers) for integrations like
 GitHub, databases, and Web Search. Grow does not require a fixed name for an MCP search tool.
@@ -118,7 +117,7 @@ Type `/` in the prompt to access commands. These provide quick actions without w
 ```
 /model provider/model             # Switch to a configured model
 /compact                          # Compress conversation history
-/always-approve                   # Select Always Approve for this session
+/permission always-approve        # Select Always Approve for this session
 /new                              # Start a new session
 ```
 

@@ -229,27 +229,30 @@ pub fn resolve_initial_theme_no_osc11() -> ThemeKind {
 // friends) via `Effect::PersistSetting`. This module only READS from the
 // shell's layered effective config.
 
-/// Read the theme from the effective global config.
-///
-/// Reads the canonical `[ui].theme` key.
-fn load_from_disk() -> Option<ThemeKind> {
-    let root = config::load_effective_config_disk_only().ok()?;
-    let table = root.as_table()?;
-    let value = table
-        .get("ui")
-        .and_then(|ui| ui.get("theme"))
-        .and_then(|v| v.as_str());
-    value.and_then(ThemeKind::from_name)
+/// Resolve the effective theme from an already-parsed effective config,
+/// avoiding redundant disk reads during startup.
+#[must_use]
+pub fn resolve_initial_theme_from(root: &toml::Value) -> ThemeKind {
+    seed_auto_theme_config_from_toml(root);
+    resolve_from_config(theme_kind_from_toml(root), true)
 }
 
-/// Load auto-theme configuration from the effective config.
-///
-/// Reads `[ui].auto_dark_theme` and `[ui].auto_light_theme`, parsing them
-/// as theme names. Filters out `Auto` to prevent circular reference.
-fn load_auto_theme_config() -> AutoThemeConfig {
-    let Ok(root) = config::load_effective_config_disk_only() else {
-        return AutoThemeConfig::default();
-    };
+/// Variant of [`resolve_initial_theme_from`] without the OSC 11 fallback.
+#[must_use]
+pub fn resolve_initial_theme_no_osc11_from(root: &toml::Value) -> ThemeKind {
+    seed_auto_theme_config_from_toml(root);
+    resolve_from_config(theme_kind_from_toml(root), false)
+}
+
+fn theme_kind_from_toml(root: &toml::Value) -> Option<ThemeKind> {
+    root.as_table()?
+        .get("ui")
+        .and_then(|ui| ui.get("theme"))
+        .and_then(|v| v.as_str())
+        .and_then(ThemeKind::from_name)
+}
+
+fn auto_theme_config_from_toml(root: &toml::Value) -> AutoThemeConfig {
     let Some(table) = root.as_table() else {
         return AutoThemeConfig::default();
     };
@@ -266,6 +269,30 @@ fn load_auto_theme_config() -> AutoThemeConfig {
             .and_then(ThemeKind::from_name)
             .filter(|k| !k.is_auto()),
     }
+}
+
+fn seed_auto_theme_config_from_toml(root: &toml::Value) {
+    let parsed = auto_theme_config_from_toml(root);
+    *AUTO_THEME_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
+}
+
+/// Read the theme from the effective global config.
+///
+/// Reads the canonical `[ui].theme` key.
+fn load_from_disk() -> Option<ThemeKind> {
+    let root = config::load_effective_config_disk_only().ok()?;
+    theme_kind_from_toml(&root)
+}
+
+/// Load auto-theme configuration from the effective config.
+///
+/// Reads `[ui].auto_dark_theme` and `[ui].auto_light_theme`, parsing them
+/// as theme names. Filters out `Auto` to prevent circular reference.
+fn load_auto_theme_config() -> AutoThemeConfig {
+    let Ok(root) = config::load_effective_config_disk_only() else {
+        return AutoThemeConfig::default();
+    };
+    auto_theme_config_from_toml(&root)
 }
 
 // -- Test support ------------------------------------------------------------

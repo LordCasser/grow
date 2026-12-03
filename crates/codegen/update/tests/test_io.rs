@@ -31,7 +31,7 @@ use update::write_version_cache;
 
 /// Path to the version cache file inside the test home.
 fn version_cache_path() -> PathBuf {
-    test_home().join("version.json")
+    config::GrowPaths::from_root(test_home()).version_file()
 }
 
 /// Local alias kept so existing test bodies don't need to change.
@@ -92,7 +92,7 @@ async fn write_version_cache_does_not_leave_tmp_file_behind() {
 
     write_version_cache("0.1.180", None).await;
 
-    let tmp = test_home().join("version.json.tmp");
+    let tmp = version_cache_path().with_extension("json.tmp");
     assert!(
         !tmp.exists(),
         "atomic rename must clean up tmp file: {}",
@@ -154,11 +154,11 @@ fn write_cache_with_timestamp(version: &str, ts: time::OffsetDateTime) {
         "version": version,
         "checked_at": ts_str,
     });
-    std::fs::write(
-        version_cache_path(),
-        serde_json::to_vec_pretty(&body).unwrap(),
-    )
-    .unwrap();
+    let path = version_cache_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
 }
 
 /// Re-implement the cache-freshness check using the public API. We can't
@@ -584,8 +584,9 @@ mod install_pipeline {
         reset();
 
         let home = test_home().clone();
-        let bin_dir = home.join("bin");
-        let downloads = home.join("downloads");
+        let paths = config::GrowPaths::from_root(&home);
+        let bin_dir = paths.bin_dir();
+        let downloads = paths.releases_dir();
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&downloads).unwrap();
 
@@ -593,7 +594,7 @@ mod install_pipeline {
         let old = downloads.join(&old_name);
         std::fs::write(&old, old_grow_script("0.1.180")).unwrap();
         make_executable(&old);
-        let rel_old = format!("../downloads/{old_name}");
+        let rel_old = format!("releases/{old_name}");
         std::os::unix::fs::symlink(&rel_old, bin_dir.join("grow")).unwrap();
         std::os::unix::fs::symlink(&rel_old, bin_dir.join("agent")).unwrap();
 
@@ -610,9 +611,8 @@ mod install_pipeline {
             .unwrap();
         assert_eq!(landed, bin_dir.join("grow"));
 
-        // Both entrypoints swapped to the new versioned binary (agent
-        // reconciled in lockstep).
-        let new_target = format!("../downloads/grow-0.1.181-{}", test_platform());
+        // Entrypoints swapped to the new versioned binary in bin/releases/.
+        let new_target = format!("releases/grow-0.1.181-{}", test_platform());
         assert_eq!(
             std::fs::read_link(bin_dir.join("grow")).unwrap(),
             PathBuf::from(&new_target)
@@ -631,7 +631,7 @@ mod install_pipeline {
             update::version::installed_on_disk_version().as_deref(),
             Some("0.1.181")
         );
-        // The versioned binary landed in downloads.
+        // The versioned binary landed in bin/releases.
         assert!(
             downloads
                 .join(format!("grow-0.1.181-{}", test_platform()))
@@ -669,8 +669,8 @@ mod install_pipeline {
         assert_eq!(landed, link);
         // The link now points at the new versioned binary (absolute target:
         // the link lives outside grow_home, so no relative short form).
-        let expected = test_home()
-            .join("downloads")
+        let expected = config::GrowPaths::from_root(test_home())
+            .releases_dir()
             .join(format!("grow-0.1.181-{}", test_platform()));
         assert_eq!(std::fs::read_link(&link).unwrap(), expected);
         // The old target file is left untouched.

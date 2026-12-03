@@ -1957,7 +1957,7 @@ mod tests {
         let mut state = ScrollbackState::new();
         state.push_block(RenderBlock::read("a.rs", None));
         let block = SubagentBlock::started(
-            "task", "child-A", "explore", None, /*is_background=*/ false,
+            "task", "child-A", "explore", None,
         );
         state.push_block(RenderBlock::Subagent(block));
         let viewport = Rect::new(0, 0, 80, 10);
@@ -1990,8 +1990,8 @@ mod tests {
         );
         let header_row = buffer_row_text(&buf, 0);
         assert!(
-            header_row.contains("Read 1 file, Ran 1 subagent"),
-            "header must aggregate tool and subagent members: {header_row:?}"
+            header_row.contains("Read 1 file, Started 1 conversation"),
+            "header must aggregate tool and conversation members: {header_row:?}"
         );
 
         // Expanded: the immutable subagent-start member surfaces.
@@ -2026,7 +2026,7 @@ mod tests {
         assert!(
             member_rows
                 .iter()
-                .any(|r| r.contains("Subagent") && r.contains("task")),
+                .any(|r| r.contains("Conversation") && r.contains("task")),
             "expanded member row must render the start fact: {member_rows:?}"
         );
     }
@@ -3177,7 +3177,12 @@ mod tests {
         let block = RenderBlock::user_prompt(format!("{} {url}", "x".repeat(66_000)));
         let ctx = link_test_context(80, DisplayMode::Expanded);
         let output = block.output(&ctx);
-        let overlay = links_for_output(&block, &output, 80, output.lines.len() - 1, 1);
+        let url_line_idx = output
+            .lines
+            .iter()
+            .rposition(|l| !matches!(l.selectable, crate::scrollback::Selectable::None))
+            .expect("expanded prompt has selectable body lines");
+        let overlay = links_for_output(&block, &output, 80, url_line_idx, 1);
         assert!(!overlay.is_empty());
         assert!(
             overlay

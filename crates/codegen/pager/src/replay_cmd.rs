@@ -6,7 +6,6 @@ use std::io::stdout;
 use std::time::Duration;
 use std::time::Instant;
 
-use acp_transport::protocol as acp;
 use anyhow::{Result, bail};
 use crossterm::ExecutableCommand;
 use crossterm::event::{
@@ -15,12 +14,10 @@ use crossterm::event::{
 #[cfg(test)]
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use shell::extensions::notification::SessionUpdate as GrowUpdate;
-use shell::session::storage::SessionUpdate;
-use shell::session::storage::transcript::TranscriptEvent;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::transcript_projection::TranscriptProjection;
+use crate::event_model;
+use crate::transcript_projection::{ProjectedUpdate, TranscriptEvent, TranscriptProjection};
 
 mod browser;
 mod idle;
@@ -60,17 +57,11 @@ struct ReplayItem {
 
 fn source_time(event: &TranscriptEvent) -> Option<u64> {
     let agent_time = match &event.update {
-        SessionUpdate::Acp(n) => n
+        ProjectedUpdate::SessionUpdate(n) => n
             .meta
             .as_ref()
             .and_then(|m| m.get("agentTimestampMs"))
             .and_then(|v| v.as_u64()),
-        SessionUpdate::Grow(n) => n
-            .meta
-            .as_ref()
-            .and_then(|m| m.get("agentTimestampMs"))
-            .and_then(|v| v.as_u64()),
-        #[allow(unreachable_patterns)] // Only the test-support legacy oracle adds another variant.
         _ => None,
     };
     // Use the notification's original time, never a synthetic envelope's write time.
@@ -104,8 +95,14 @@ fn schedule(events: Vec<TranscriptEvent>) -> (VecDeque<ReplayItem>, Option<u64>,
         .collect();
     let mut next_dependency: Option<(f64, bool)> = None;
     for item in queue.iter_mut().rev() {
-        let is_text = matches!(&item.event.update, SessionUpdate::Acp(notification)
-            if matches!(&notification.update, acp::SessionUpdate::AgentMessageChunk(_) | acp::SessionUpdate::AgentThoughtChunk(_)));
+        let is_text = matches!(
+            &item.event.update,
+            ProjectedUpdate::SessionUpdate(notification)
+                if matches!(
+                    &notification.update,
+                    event_model::SessionUpdate::AgentMessageChunk(_) | event_model::SessionUpdate::AgentThoughtChunk(_)
+                )
+        );
         if is_text && item.exact_time {
             item.next_dependency_due_ms =
                 next_dependency.and_then(|(due, exact)| exact.then_some(due));
@@ -176,7 +173,7 @@ impl PlaybackClock {
 }
 
 struct Reveal {
-    notification: Box<acp::SessionNotification>,
+    notification: Box<event_model::SessionNotification>,
     text: String,
     sent_bytes: usize,
     sent_graphemes: usize,
@@ -191,14 +188,14 @@ impl Reveal {
         due_ms: f64,
         next_dependency_due_ms: Option<f64>,
     ) -> Option<Self> {
-        let SessionUpdate::Acp(notification) = &event.update else {
+        let ProjectedUpdate::SessionUpdate(notification) = &event.update else {
             return None;
         };
         let mut projection_notification = notification.clone();
         let text = match &mut projection_notification.update {
-            acp::SessionUpdate::AgentMessageChunk(chunk)
-            | acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-                let acp::ContentBlock::Text(text) = &mut chunk.content else {
+            event_model::SessionUpdate::AgentMessageChunk(chunk)
+            | event_model::SessionUpdate::AgentThoughtChunk(chunk) => {
+                let event_model::ContentBlock::Text(text) = &mut chunk.content else {
                     return None;
                 };
                 std::mem::take(&mut text.text)
@@ -244,18 +241,17 @@ impl Reveal {
         let delta = &self.text[self.sent_bytes..self.sent_bytes + added_bytes];
         let mut notification = (*self.notification).clone();
         match &mut notification.update {
-            acp::SessionUpdate::AgentMessageChunk(chunk)
-            | acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-                if let acp::ContentBlock::Text(text) = &mut chunk.content {
+            event_model::SessionUpdate::AgentMessageChunk(chunk)
+            | event_model::SessionUpdate::AgentThoughtChunk(chunk) => {
+                if let event_model::ContentBlock::Text(text) = &mut chunk.content {
                     text.text = delta.to_owned();
                 }
             }
             _ => unreachable!(),
         }
         projection.apply(TranscriptEvent {
-            update: SessionUpdate::Acp(Box::new(notification)),
+            update: ProjectedUpdate::SessionUpdate(Box::new(notification)),
             timestamp_ms: None,
-            simulated_source: true,
         });
         self.sent_bytes += added_bytes;
         self.sent_graphemes = target;
@@ -333,13 +329,15 @@ impl Player {
 }
 
 fn independent_of_text(event: &TranscriptEvent) -> bool {
-    matches!(&event.update, SessionUpdate::Acp(notification) if matches!(&notification.update, acp::SessionUpdate::CurrentModeUpdate(_)))
-        || matches!(&event.update, SessionUpdate::Grow(notification) if matches!(
-            &notification.update,
-            GrowUpdate::UiNotice(_) | GrowUpdate::GoalUpdated { .. }
-                | GrowUpdate::WorkflowUpdated { .. } | GrowUpdate::SubagentProgress { .. }
-                | GrowUpdate::ControlStateUpdate(_)
-        ))
+    match &event.update {
+        ProjectedUpdate::SessionUpdate(notification) => {
+            matches!(&notification.update, event_model::SessionUpdate::CurrentModeUpdate(_))
+        }
+        ProjectedUpdate::Notice { .. } => true,
+        #[cfg(test)]
+        ProjectedUpdate::GoalUpdated { .. } => true,
+        _ => false,
+    }
 }
 
 struct TerminalGuard;
@@ -469,74 +467,37 @@ mod tests {
     }
 
     fn text_event(text: &str, at_ms: Option<u64>) -> TranscriptEvent {
-        let notification = acp::SessionNotification::new(
-            acp::SessionId::new("replay-test"),
-            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
-                acp::TextContent::new(text),
+        let notification = event_model::SessionNotification::new(
+            event_model::SessionId::new("replay-test"),
+            event_model::SessionUpdate::AgentMessageChunk(event_model::ContentChunk::new(event_model::ContentBlock::Text(
+                event_model::TextContent::new(text),
             ))),
         );
         TranscriptEvent {
-            update: SessionUpdate::Acp(Box::new(notification)),
+            update: ProjectedUpdate::SessionUpdate(Box::new(notification)),
             timestamp_ms: at_ms,
-            simulated_source: false,
         }
     }
 
-    fn acp_event(update: acp::SessionUpdate, at_ms: Option<u64>) -> TranscriptEvent {
+    fn acp_event(update: event_model::SessionUpdate, at_ms: Option<u64>) -> TranscriptEvent {
         TranscriptEvent {
-            update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-                acp::SessionId::new("replay-test"),
+            update: ProjectedUpdate::SessionUpdate(Box::new(event_model::SessionNotification::new(
+                event_model::SessionId::new("replay-test"),
                 update,
             ))),
             timestamp_ms: at_ms,
-            simulated_source: false,
         }
     }
 
-    fn grow_event(update: GrowUpdate, at_ms: Option<u64>) -> TranscriptEvent {
+    fn turn_completed_event(prompt_id: &str, stop_reason: &str, at_ms: u64) -> TranscriptEvent {
         TranscriptEvent {
-            update: SessionUpdate::Grow(Box::new(
-                shell::extensions::notification::SessionNotification {
-                    session_id: acp::SessionId::new("replay-test"),
-                    update,
-                    meta: None,
-                },
-            )),
-            timestamp_ms: at_ms,
-            simulated_source: false,
+            update: ProjectedUpdate::TurnCompleted {
+                prompt_id: prompt_id.into(),
+                stop_reason: stop_reason.into(),
+                agent_result: None,
+            },
+            timestamp_ms: Some(at_ms),
         }
-    }
-
-    #[test]
-    fn playback_eof_stops_unfinished_image_recovery_animation() {
-        use shell::extensions::notification::ImageRecoveryOperationState as State;
-        let start = Instant::now();
-        let mut player = Player::new(
-            vec![grow_event(
-                GrowUpdate::ImageRecoveryOperation {
-                    operation_id: "image-op-eof".into(),
-                    prompt_id: Some("prompt-1".into()),
-                    state: State::Vision {
-                        message: "Calling the configured vision model…".into(),
-                    },
-                },
-                Some(0),
-            )],
-            1.0,
-            start,
-        );
-
-        player.tick(start + Duration::from_millis(1));
-
-        assert!(player.is_finished());
-        assert!(!player.projection.scrollback.has_running_entries());
-        let crate::scrollback::RenderBlock::ImageRecovery(block) =
-            &player.projection.scrollback.get(0).unwrap().block
-        else {
-            panic!("expected image recovery operation row");
-        };
-        assert_eq!(block.message, "Image recovery incomplete at snapshot");
-        assert!(!block.running);
     }
 
     fn visible_text(player: &Player) -> String {
@@ -558,6 +519,17 @@ mod tests {
             &[],
         )
     }
+
+    #[test]
+    fn playback_eof_settles_active_turn_at_snapshot() {
+        let start = Instant::now();
+        let mut player = Player::new(vec![text_event("x", Some(0))], 1.0, start);
+        player.tick(start + Duration::from_millis(1));
+        assert!(player.is_finished());
+        assert!(!player.projection.surfaces.turn_active);
+        assert!(!player.projection.scrollback.has_running_entries());
+    }
+
     #[test]
     fn speed_requires_positive_finite_value() {
         for invalid in ["0", "-1", "NaN", "inf", "-inf", "1e308", "nope"] {
@@ -565,6 +537,7 @@ mod tests {
         }
         assert_eq!(parse_speed("4.5").unwrap(), 4.5);
     }
+
     #[test]
     fn virtual_clock_pauses_and_changes_speed_without_drift() {
         let start = Instant::now();
@@ -634,16 +607,7 @@ mod tests {
         let mut player = Player::new(
             vec![
                 text_event("completed before cancellation", Some(1000)),
-                grow_event(
-                    GrowUpdate::TurnCompleted {
-                        prompt_id: "prompt-1".into(),
-                        identity: None,
-                        stop_reason: "cancelled".into(),
-                        agent_result: None,
-                        usage: None,
-                    },
-                    Some(1100),
-                ),
+                turn_completed_event("prompt-1", "cancelled", 1100),
             ],
             1.0,
             start,
@@ -664,8 +628,8 @@ mod tests {
             vec![
                 text_event("prior response", Some(1000)),
                 acp_event(
-                    acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new("next prompt")),
+                    event_model::SessionUpdate::UserMessageChunk(event_model::ContentChunk::new(
+                        event_model::ContentBlock::Text(event_model::TextContent::new("next prompt")),
                     )),
                     Some(1100),
                 ),
@@ -688,7 +652,7 @@ mod tests {
             vec![
                 text_event("before tool boundary", Some(1000)),
                 acp_event(
-                    acp::SessionUpdate::ToolCall(acp::ToolCall::new("tool-1", "Run command")),
+                    event_model::SessionUpdate::ToolCall(event_model::ToolCall::new("tool-1", "Run command")),
                     Some(1100),
                 ),
             ],
@@ -709,16 +673,7 @@ mod tests {
         let mut player = Player::new(
             vec![
                 text_event("paused partial response", Some(1000)),
-                grow_event(
-                    GrowUpdate::TurnCompleted {
-                        prompt_id: "prompt-1".into(),
-                        identity: None,
-                        stop_reason: "cancelled".into(),
-                        agent_result: None,
-                        usage: None,
-                    },
-                    Some(1100),
-                ),
+                turn_completed_event("prompt-1", "cancelled", 1100),
             ],
             1.0,
             start,
@@ -744,16 +699,7 @@ mod tests {
         let mut player = Player::new(
             vec![
                 text_event("speed adjusted response", Some(1000)),
-                grow_event(
-                    GrowUpdate::TurnCompleted {
-                        prompt_id: "prompt-1".into(),
-                        identity: None,
-                        stop_reason: "cancelled".into(),
-                        agent_result: None,
-                        usage: None,
-                    },
-                    Some(1100),
-                ),
+                turn_completed_event("prompt-1", "cancelled", 1100),
             ],
             1.0,
             start,
@@ -791,27 +737,16 @@ mod tests {
     #[test]
     fn independent_notice_arrives_while_text_is_still_revealing() {
         let start = Instant::now();
-        let notice = shell::extensions::notification::SessionNotification {
-            session_id: acp::SessionId::new("replay-test"),
-            update: GrowUpdate::UiNotice(shell::extensions::notification::UiNotice {
-                correlation_id: "notice-1".into(),
-                category: shell::extensions::notification::UiNoticeCategory::Lifecycle,
-                subject: None,
-                description: None,
-                message: "independent state".into(),
-                tone: shell::extensions::notification::UiNoticeTone::Info,
-                details: None,
-            }),
-            meta: None,
-        };
         let mut player = Player::new(
             vec![
                 text_event(&"streaming ".repeat(30), Some(1000)),
                 TranscriptEvent {
-                    update: SessionUpdate::Grow(Box::new(notice)),
+                    update: ProjectedUpdate::Notice {
+                        message: "independent state".into(),
+                        details: None,
+                    },
                     timestamp_ms: Some(1500),
-                    simulated_source: false,
-                },
+                        },
             ],
             1.0,
             start,
@@ -844,10 +779,10 @@ mod tests {
     fn completed_replay_matches_full_export_projection_across_speeds_and_pause() {
         fn events() -> Vec<TranscriptEvent> {
             let mut thought = text_event("Reasoning 🙂", Some(1200));
-            if let SessionUpdate::Acp(notification) = &mut thought.update {
+            if let ProjectedUpdate::SessionUpdate(notification) = &mut thought.update {
                 notification.update =
-                    acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new("Reasoning 🙂")),
+                    event_model::SessionUpdate::AgentThoughtChunk(event_model::ContentChunk::new(
+                        event_model::ContentBlock::Text(event_model::TextContent::new("Reasoning 🙂")),
                     ));
             }
             vec![
@@ -860,6 +795,7 @@ mod tests {
         for event in events() {
             full.apply(event);
         }
+        full.finish_snapshot();
         let expected = projection_markdown(&full);
         assert!(expected.contains("Reasoning 🙂"));
         assert!(expected.contains("Final **answer** and more"));
@@ -880,20 +816,29 @@ mod tests {
 
     fn mode_event(mode: &str, at_ms: u64) -> TranscriptEvent {
         acp_event(
-            acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(
-                acp::SessionModeId::new(mode),
+            event_model::SessionUpdate::CurrentModeUpdate(event_model::CurrentModeUpdate::new(
+                event_model::SessionModeId::new(mode),
             )),
             Some(at_ms),
         )
     }
 
     fn goal_event(status: &str, at_ms: u64) -> TranscriptEvent {
-        grow_event(serde_json::from_value(serde_json::json!({
-            "sessionUpdate": "goal_updated", "goal_id": if status == "cleared" { "" } else { "g1" },
-            "objective": "inspect the workspace", "status": status, "elapsed_ms": at_ms,
-            "tokens_used": 123, "token_budget": null, "created_at": "2026-09-29T00:00:00Z",
-            "updated_at": "2026-09-29T00:00:01Z"
-        })).unwrap(), Some(at_ms))
+        TranscriptEvent {
+            update: ProjectedUpdate::GoalUpdated {
+                goal_id: if status == "cleared" {
+                    String::new()
+                } else {
+                    "g1".into()
+                },
+                objective: "inspect the workspace".into(),
+                status: status.into(),
+                tokens_used: 123,
+                token_budget: None,
+                status_message: None,
+            },
+            timestamp_ms: Some(at_ms),
+        }
     }
 
     #[test]
@@ -909,16 +854,7 @@ mod tests {
                 mode_event("normal", 140),
                 goal_event("paused", 150),
                 goal_event("cleared", 160),
-                grow_event(
-                    GrowUpdate::TurnCompleted {
-                        prompt_id: "p1".into(),
-                        identity: None,
-                        stop_reason: "cancelled".into(),
-                        agent_result: None,
-                        usage: None,
-                    },
-                    Some(1000),
-                ),
+                turn_completed_event("p1", "cancelled", 1000),
             ],
             1.0,
             start,
@@ -948,7 +884,7 @@ mod tests {
     #[test]
     fn recorded_goal_continuation_and_exit_have_export_parity_at_multiple_speeds() {
         fn events() -> Vec<TranscriptEvent> {
-            let internal = acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
+            let internal = event_model::ContentChunk::new(event_model::ContentBlock::Text(event_model::TextContent::new(
                 "private continuation directive",
             )))
             .meta(
@@ -960,34 +896,16 @@ mod tests {
                 mode_event("goal", 0),
                 goal_event("active", 10),
                 text_event("First turn", Some(100)),
-                grow_event(
-                    GrowUpdate::TurnCompleted {
-                        prompt_id: "p1".into(),
-                        identity: None,
-                        stop_reason: "end_turn".into(),
-                        agent_result: None,
-                        usage: None,
-                    },
-                    Some(200),
-                ),
-                acp_event(acp::SessionUpdate::UserMessageChunk(internal), Some(300)),
+                turn_completed_event("p1", "end_turn", 200),
+                acp_event(event_model::SessionUpdate::UserMessageChunk(internal), Some(300)),
                 text_event("Recorded continuation", Some(400)),
-                grow_event(
-                    GrowUpdate::TurnCompleted {
-                        prompt_id: "p2".into(),
-                        identity: None,
-                        stop_reason: "cancelled".into(),
-                        agent_result: None,
-                        usage: None,
-                    },
-                    Some(600),
-                ),
+                turn_completed_event("p2", "cancelled", 600),
                 goal_event("paused", 610),
                 mode_event("normal", 620),
                 goal_event("cleared", 630),
                 acp_event(
-                    acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new("follow-up request")),
+                    event_model::SessionUpdate::UserMessageChunk(event_model::ContentChunk::new(
+                        event_model::ContentBlock::Text(event_model::TextContent::new("follow-up request")),
                     )),
                     Some(700),
                 ),
@@ -998,6 +916,7 @@ mod tests {
         for event in events() {
             full.apply(event);
         }
+        full.finish_snapshot();
         let expected = projection_markdown(&full);
         assert!(!expected.contains("private continuation directive"));
         assert!(!expected.contains("Goal ·"));

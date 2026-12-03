@@ -1107,3 +1107,122 @@ Shared CLI and ACP plugin updates SHALL propagate existing registry load failure
 #### Scenario: No ordinary registry change
 - **WHEN** selected repositories are unchanged, pinned, live-local or handled by their existing transactional publication
 - **THEN** their original outcomes and publication ownership remain, without an unnecessary ordinary registry save.
+
+### Requirement: Live hot-reload of config, MCP, skills, hooks, and agents
+`RuntimeController` SHALL 持续观察用户与已信任项目的配置文件及扩展目录（`$GROW_HOME/{config.toml,mcp.json,skills/,commands/,agents/,hooks/,rules/}` 与 `<cwd>/.grow/{config.toml,skills/,commands/,agents/,hooks/,rules/}`、`<cwd>/.mcp.json`、`AGENTS.md`）：仅对自有配置文件采用 `blake3` 内容哈希以识别同时间戳原子替换，对扩展目录树采用纯元数据指纹（路径、文件类型、大小、修改时间及 Unix `dev`/`ino`）而不读取或内容哈希任意扩展文件内容；差异通过 `AgentServer::update_surface`（含两阶段 `refresh_open_session_skills`）、`McpPool`、`RuntimeHooks` 和权限状态热生效到当前运行会话，且不破坏进行中的对话上下文或会话内存覆盖。所有 `GlobalDisk` 配置写回 SHALL 经统一进程级写锁序列化，并在目标 TOML 文件存在语法错误或不可读时拒绝覆盖。
+
+#### Scenario: 外部编辑配置新增模型或修改权限规则
+- **WHEN** 运行中外部修改 `config.toml` 新增模型或调整权限规则
+- **THEN** 热重载检测内容变化后更新 Solaris providers/profiles 与内存权限状态，并广播更新事件；若配置文件正处于语法错误中间态，保留上一个有效快照且不中断当前会话。
+
+#### Scenario: 外部修改技能文件并原子刷新已打开会话
+- **WHEN** 运行中新增、编辑或删除技能目录中的 `SKILL.md`
+- **THEN** 元数据轮询在不读取扩展目录文件内容的前提下检测到路径/大小/mtime/inode 变化，运行时重新物化技能目录并通过两阶段 `refresh_open_session_skills` 原子刷新当前会话技能快照与可用技能列表，同时保留任何未冲突的会话级技能覆盖。
+
+#### Scenario: 内部落盘写回不触发回声重载风暴
+- **WHEN** 运行时通过全局作用域将配置变更原子写回磁盘
+- **THEN** `ConfigEchoGuard` 记录写入内容哈希并抑制对应文件的自写回声事件，避免重复解析与重连循环；若原子写入失败则回滚对应的回声记录。
+
+#### Scenario: 配置文件存在语法错误时拒绝全局写回
+- **WHEN** 目标 `config.toml` 当前包含未完成编辑导致的 TOML 语法错误，且用户在运行中触发任意 `GlobalDisk` 配置保存（MCP server/tool 开关、Skill 开关、新增/删除 server、UI 设置等）
+- **THEN** 写入路径拒绝以空文档覆盖并向调用方/界面返回明确的语法错误提示，磁盘原文件保持逐字节不变，且不污染 `ConfigEchoGuard`。
+
+### Requirement: All config.toml mutations serialize across processes and preserve file privacy
+Every production writer of `config.toml` (including runtime setting/MCP/skill toggles, CLI flag writers such as `--installer`, agent modal updates, dashboard persistence, and hint persistence) SHALL execute read-modify-write under a single cross-process advisory file lock, refuse to overwrite on any non-`NotFound` read error or TOML syntax error, flush file and directory metadata durably via atomic replacement, default newly created files to `0600` on Unix, and preserve existing Unix permissions without widening them.
+
+#### Scenario: CLI flag writer encounters malformed config.toml
+- **WHEN** `apply_config_writes` runs with `--installer` set and `$GROW_HOME/config.toml` contains invalid TOML syntax
+- **THEN** the malformed file is left byte-for-byte untouched and is not overwritten with a `[cli]`-only document.
+
+#### Scenario: Existing 0600 config.toml updated by any writer
+- **WHEN** a `0600` `config.toml` is mutated by runtime toggles, agent modal, dashboard persistence, or CLI flag writers
+- **THEN** the replaced file retains `0600` permissions and preserves all unrelated tables and comments.
+
+#### Scenario: Concurrent multi-process config.toml updates do not lose writes
+- **WHEN** two threads or processes concurrently update distinct keys in the same `config.toml`
+- **THEN** the cross-process lock serializes their read-modify-write transactions so both updates are present in the final file.
+
+### Requirement: Grow home path resolution uses a single pure-value GrowPaths contract
+All crates resolving user-global Grow locations SHALL use `config::GrowPaths` with one consistent canonicalization rule (`$GROW_HOME` if set and non-empty, else `$HOME/.grow`, canonicalized via `dunce::canonicalize` on the root or deepest existing ancestor). Resolving `GrowPaths` SHALL NOT create directories on disk; startup directory creation SHALL happen explicitly via `GrowPaths::ensure_layout()` prior to sandbox enforcement while read-only subcommands (`grow du`, `grow doctor`) remain side-effect-free.
+
+#### Scenario: User agent and skill discovery honors GROW_HOME
+- **WHEN** `GROW_HOME` points to an isolated directory outside `$HOME/.grow`
+- **THEN** user `agents/` and `skills/` discovery reads exclusively from `$GROW_HOME/agents` and `$GROW_HOME/skills` rather than `$HOME/.grow`.
+
+#### Scenario: Built-in workflows do not write into user workflows directory
+- **WHEN** Grow initializes or discovers workflows for a fresh `$GROW_HOME`
+- **THEN** built-in workflows such as `deep-research` are discovered in memory without creating files in `$GROW_HOME/workflows/`, while user or project workflows of the same name override them cleanly.
+
+### Requirement: Grow home separates user config/extensions, executables, pure session engine state, caches, and logs without engine branding
+`$GROW_HOME` SHALL organize files into brand-neutral semantic tiers without legacy v2 paths or engine vendor names:
+- Root user-authored files and project-symmetrical extensions: `config.toml`, `trust.toml`, `AGENTS.md`, `agents/`, `skills/`, `hooks/`, `workflows/`, `rules/`, `logo/`.
+- High-trust executables: `bin/grow`, `bin/vendor/`, and `bin/releases/` (so clearing `cache/` never dangles managed symlinks).
+- Durable machine state under `state/`: pure engine session volume `state/sessions/` (`sessions_dir = ""`, containing zero Grow host or tool files), separated per-session Grow host/tool artifacts `state/session-files/<session_id>/`, managed worktrees `state/worktrees/{sessions,pool}/` and `state/worktrees.db`, `state/drafts/`, `state/last-copy.txt`, and `state/slash-mru.json`.
+- Rebuildable caches under `cache/`: `cache/completions/`, `cache/version.json`, `cache/docs/`, and fixed-name `cache/bwrap-deny-{file,dir}` placeholders.
+- Unified diagnostics under `logs/`: `logs/unified.jsonl`, `logs/hooks.log`, `logs/debug/`, `logs/traces/`, `logs/memtrace/`, `logs/crash/`, and `logs/sandbox-events.jsonl`.
+
+#### Scenario: Creating and running a session keeps the engine session directory pure
+- **WHEN** a Grow v3 session is created and writes tool outputs, terminal logs, scratch files, images, or file baselines
+- **THEN** `$GROW_HOME/state/sessions/<session_id>/` contains only engine-managed files (`journal.jsonl`, `artifacts/`, `index/`, `skills.json`, `.lock`), while all Grow host and tool artifacts reside under `$GROW_HOME/state/session-files/<session_id>/`.
+
+#### Scenario: Deleting a session removes both engine volume and host session files
+- **WHEN** a quiescent session is deleted via Grow
+- **THEN** the engine removes `$GROW_HOME/state/sessions/<session_id>/` under lock and Grow removes `$GROW_HOME/state/session-files/<session_id>/`, leaving no stale sidecars behind.
+
+#### Scenario: Redundant active_sessions registry is absent
+- **WHEN** Grow sessions open, close, or restart after a crash
+- **THEN** Grow does not create or read `active_sessions.json` or `active_sessions.lock`, relying on the session engine's exclusive per-session lock (`409 session-already-open`) to prevent dual writers.
+
+### Requirement: Single `config.toml` authority across subsystems
+Grow SHALL consolidate user and project configuration into `$GROW_HOME/config.toml` and `<cwd>/.grow/config.toml` under explicit subsystem tables (`[pager]`, `[sandbox.profiles.<name>]`, `[mcp_servers.<name>]`, `[lsp.servers.<name>]`, and `[hooks].disabled`) rather than loading separate `pager.toml`, `sandbox.toml`, `mcp.json`, `lsp.json`, or `disabled-hooks` files.
+
+#### Scenario: User and project subsystems load from config.toml
+- **WHEN** a user configures pager appearance under `[pager]`, custom sandbox profiles under `[sandbox.profiles.<name>]`, MCP servers under `[mcp_servers.<name>]`, LSP servers under `[lsp.servers.<name>]`, or disabled hooks under `[hooks].disabled` in `$GROW_HOME/config.toml` (and project-eligible tables in trusted `<cwd>/.grow/config.toml`)
+- **THEN** each subsystem loads its settings directly from `config.toml` without consulting standalone `pager.toml`, `sandbox.toml`, `mcp.json`, `lsp.json`, or `disabled-hooks` files.
+
+#### Scenario: Hook enable and disable persist atomically to `[hooks].disabled`
+- **WHEN** a user disables or re-enables a hook at global scope
+- **THEN** Grow atomically updates `[hooks].disabled` in `$GROW_HOME/config.toml` behind the cross-process config file lock without creating `$GROW_HOME/disabled-hooks`, and hook TOML parsing accepts `[hooks].disabled` alongside event hook tables.
+
+### Requirement: Explicit per-key layering policy for trusted project config
+Merging a trusted project `<cwd>/.grow/config.toml` over `$GROW_HOME/config.toml` SHALL enforce an explicit per-key layering policy that protects user-only security and terminal settings from project override.
+
+#### Scenario: Trusted project cannot weaken user sandbox, trust, permission mode, or hook disable policy
+- **WHEN** a trusted project `.grow/config.toml` specifies `[sandbox].profile`, `[sandbox].auto_allow_bash`, `[folder_trust]`, `[permissions].mode`, `[hooks].disabled`, or `[ui]`/`[pager]`/`[dashboard]`
+- **THEN** Grow ignores those project-layer keys and retains the user `$GROW_HOME/config.toml` values.
+
+#### Scenario: Trusted project cannot erase user permission deny rules
+- **WHEN** user `$GROW_HOME/config.toml` defines `[permissions].deny = ["Bash(rm *)"]` and a trusted project `.grow/config.toml` defines `[permissions].deny = ["Bash(curl *)"]` (or `[]`)
+- **THEN** the effective `[permissions].deny` list retains every user deny rule and unions any additional project deny rules.
+
+### Requirement: Machine UI state persists exclusively in `$GROW_HOME/state/ui.json`
+Ephemeral machine-written UI state (`slash_mru`, dashboard `grouping`/`pinned`/`reorder`, and dismissed `hints` including `project_picker_disabled` and worktree hint modes) SHALL be persisted atomically in `$GROW_HOME/state/ui.json` behind the cross-process file lock and SHALL NOT mutate `$GROW_HOME/config.toml` or create a standalone `slash-mru.json`.
+
+#### Scenario: Dashboard and hint interactions never rewrite config.toml
+- **WHEN** the user pins or reorders dashboard rows, runs slash commands, or updates worktree/project-picker hint state
+- **THEN** Grow persists those changes to `$GROW_HOME/state/ui.json` without modifying `$GROW_HOME/config.toml`, while `[dashboard].enabled` continues to be read from `$GROW_HOME/config.toml`.
+
+### Requirement: Untrusted project skills are excluded until trusted
+Project-scoped skills under `<cwd>/.grow/skills/` SHALL NOT be loaded into session skill discovery or system prompts unless the project workspace is trusted (`is_folder_trusted(cwd)`).
+
+#### Scenario: Untrusted workspace hides project skills until trust is granted
+- **WHEN** a session opens in an untrusted workspace containing `<cwd>/.grow/skills/`
+- **THEN** only user/global skills under `$GROW_HOME` are discovered; once the user grants project trust, live reconciliation immediately reloads and exposes the project's skills.
+
+### Requirement: Loopback LLM providers do not require an API key at startup
+`RuntimeConfig::validate_llm_configuration` SHALL permit a configured default model without `api_key` or `env_key` when its `base_url` targets a loopback host (`127.0.0.1`, `localhost`, or `::1`), matching runtime provider registration while continuing to require credentials for non-loopback endpoints.
+
+#### Scenario: Local loopback provider omits api_key and env_key
+- **WHEN** the default model's `base_url` is `http://127.0.0.1:3425/v1` (or `localhost` / `[::1]`) with neither `api_key` nor `env_key` configured
+- **THEN** `validate_llm_configuration` succeeds
+
+#### Scenario: Remote provider omits api_key and env_key
+- **WHEN** the default model's `base_url` targets a non-loopback host with neither `api_key` nor `env_key` configured
+- **THEN** `validate_llm_configuration` returns an error
+
+### Requirement: Windows folder trust resolves native filesystem entity identity
+Folder trust identity resolution on Windows SHALL query the native volume serial number and file index via `GetFileInformationByHandle` with `FILE_FLAG_BACKUP_SEMANTICS` and full sharing flags rather than returning `Unsupported`, enabling persistent workspace trust verification across platforms.
+
+#### Scenario: Windows platform compiles and resolves native volume/file identity
+- **WHEN** `filesystem_entity_identity` is built for Windows targets
+- **THEN** it populates `FilesystemEntityIdentity::Windows { volume_serial_number, file_index }` from `GetFileInformationByHandle`

@@ -82,37 +82,26 @@ impl SlashCommand for EffortCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
-    use shell::sampling::types::ReasoningEffort;
+    use crate::stream::model_state::ModelState;
+    use grow_runtime::ReasoningEffort;
+    use grow_runtime::types::{ModelId, ModelInfo};
     use std::sync::Arc;
 
-    fn model_with_reasoning(
-        id: &str,
-        name: &str,
-    ) -> (
-        shell::agent::models::ModelId,
-        shell::agent::models::ModelInfo,
-    ) {
-        let id = shell::agent::models::ModelId::new(Arc::from(id));
+    fn model_with_reasoning(id: &str, name: &str) -> (ModelId, ModelInfo) {
+        let id = ModelId::new(Arc::from(id));
         let mut meta = serde_json::Map::new();
         meta.insert(
             "reasoningEfforts".into(),
             serde_json::json!(["xhigh", "high", "medium", "low"]),
         );
-        let info = shell::agent::models::ModelInfo::new(id.clone(), name.to_string())
-            .meta(serde_json::Value::Object(meta).as_object().cloned());
+        let mut info = ModelInfo::new(id.clone(), name.to_string());
+        info.meta = Some(meta);
         (id, info)
     }
 
-    fn plain_model(
-        id: &str,
-        name: &str,
-    ) -> (
-        shell::agent::models::ModelId,
-        shell::agent::models::ModelInfo,
-    ) {
-        let id = shell::agent::models::ModelId::new(Arc::from(id));
-        let info = shell::agent::models::ModelInfo::new(id.clone(), name.to_string());
+    fn plain_model(id: &str, name: &str) -> (ModelId, ModelInfo) {
+        let id = ModelId::new(Arc::from(id));
+        let info = ModelInfo::new(id.clone(), name.to_string());
         (id, info)
     }
 
@@ -131,7 +120,7 @@ mod tests {
             screen_mode: crate::app::ScreenMode::Inline,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: false,
-                permission_mode: shell::util::config::PermissionMode::Ask,
+                permission_mode: grow_runtime::PermissionMode::Ask,
                 ..crate::settings::PagerLocalSnapshot::default()
             },
         }
@@ -227,18 +216,16 @@ mod tests {
     #[test]
     fn none_accepted_when_model_menu_offers_it() {
         let mut state = ModelState::default();
-        let id = shell::agent::models::ModelId::new(Arc::from("effort-dual"));
-        let info = shell::agent::models::ModelInfo::new(id.clone(), "Effort Dual".to_string())
-            .meta(
-                serde_json::json!({
-                    "reasoningEfforts": [
-                        { "value": "none", "label": "None", "default": true },
-                        { "value": "high", "label": "High" },
-                    ],
-                })
-                .as_object()
-                .cloned(),
-            );
+        let id = ModelId::new(Arc::from("effort-dual"));
+        let mut info = ModelInfo::new(id.clone(), "Effort Dual".to_string());
+        info.meta = serde_json::json!({
+            "reasoningEfforts": [
+                { "value": "none", "label": "None", "default": true },
+                { "value": "high", "label": "High" },
+            ],
+        })
+        .as_object()
+        .cloned();
         state.available.insert(id.clone(), info);
         state.current = Some(id.clone());
         let mut ctx = dummy_exec_ctx(&state);
@@ -255,15 +242,13 @@ mod tests {
     #[test]
     fn remap_id_dispatches_mapped_canonical_effort() {
         let mut state = ModelState::default();
-        let id = shell::agent::models::ModelId::new(Arc::from("reasoning-x"));
-        let info = shell::agent::models::ModelInfo::new(id.clone(), "Reasoning X".to_string())
-            .meta(
-                serde_json::json!({
-                    "reasoningEfforts": [{ "id": "deep", "value": "xhigh", "label": "Deep" }],
-                })
-                .as_object()
-                .cloned(),
-            );
+        let id = ModelId::new(Arc::from("reasoning-x"));
+        let mut info = ModelInfo::new(id.clone(), "Reasoning X".to_string());
+        info.meta = serde_json::json!({
+            "reasoningEfforts": [{ "id": "deep", "value": "xhigh", "label": "Deep" }],
+        })
+        .as_object()
+        .cloned();
         state.available.insert(id.clone(), info);
         state.current = Some(id.clone());
         let mut ctx = dummy_exec_ctx(&state);
@@ -315,8 +300,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         assert!(cmd.suggest_args(&ctx, "").is_none());
@@ -335,8 +318,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         assert!(cmd.suggest_args(&ctx, "").is_none());
@@ -361,8 +342,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         let items = cmd.suggest_args(&ctx, "").unwrap();

@@ -140,8 +140,7 @@ impl AgentView {
 
         let next_enabled = matches!(
             action,
-            ButtonAction::ToggleSelectedPlugin
-                | ButtonAction::ToggleSelectedHook
+            ButtonAction::ToggleSelectedHook
                 | ButtonAction::ToggleSelectedSkill
                 | ButtonAction::ToggleSelectedMcpServer
         )
@@ -149,36 +148,31 @@ impl AgentView {
         .flatten();
 
         match action {
-            ButtonAction::ToggleSelectedPlugin
-            | ButtonAction::UninstallSelectedPlugin
-            | ButtonAction::UpdateSelectedPlugin => {
-                if let TabDataState::Loaded(ref data) = state.plugins_data
-                    && let Some(idx) = state.selected_data_index()
-                    && let Some(plugin) = data.plugins.get(idx)
-                {
-                    (Some(plugin.name.clone()), next_enabled)
-                } else {
-                    (None, None)
-                }
-            }
             ButtonAction::ToggleSelectedHook | ButtonAction::RemoveSelectedHook => {
-                if let TabDataState::Loaded(ref data) = state.hooks_data
-                    && let Some(idx) = state.selected_data_index()
-                    && let Some(hook) = data.hooks.get(idx)
-                {
-                    let label = if matches!(action, ButtonAction::ToggleSelectedHook)
-                        && state.hooks_collapsed_groups.contains(&hook.source_dir)
-                    {
+                if let TabDataState::Loaded(ref data) = state.hooks_data {
+                    if let Some(source_dir) = state.selected_group_key() {
                         let (label, _) =
-                            crate::views::extensions_modal::derive_source_label(&hook.source_dir);
-                        label
-                    } else {
-                        hook.name.clone()
-                    };
-                    (Some(label), next_enabled)
-                } else {
-                    (None, None)
+                            crate::views::extensions_modal::derive_source_label(source_dir);
+                        return (Some(label), next_enabled);
+                    }
+                    if let Some(idx) = state.selected_data_index()
+                        && let Some(hook) = data.hooks.get(idx)
+                    {
+                        let label = if matches!(action, ButtonAction::ToggleSelectedHook)
+                            && state.hooks_collapsed_groups.contains(&hook.source_dir)
+                        {
+                            let (label, _) =
+                                crate::views::extensions_modal::derive_source_label(
+                                    &hook.source_dir,
+                                );
+                            label
+                        } else {
+                            hook.name.clone()
+                        };
+                        return (Some(label), next_enabled);
+                    }
                 }
+                (None, None)
             }
             ButtonAction::ToggleSelectedSkill => {
                 if let TabDataState::Loaded(ref skills) = state.skills_data
@@ -211,30 +205,6 @@ impl AgentView {
                     && let Some(server) = servers.get(idx)
                 {
                     (Some(server.name.clone()), next_enabled)
-                } else {
-                    (None, None)
-                }
-            }
-            ButtonAction::InstallSelectedMarketplacePlugin
-            | ButtonAction::UpdateSelectedMarketplacePlugin
-            | ButtonAction::UninstallSelectedMarketplacePlugin => {
-                if let TabDataState::Loaded(ref response) = state.marketplace_data
-                    && let Some((si, Some(pi))) =
-                        state.resolve_marketplace_selection(&response.sources)
-                    && let Some(plugin) = response.sources.get(si).and_then(|s| s.plugins.get(pi))
-                {
-                    (Some(plugin.name.clone()), None)
-                } else {
-                    (None, None)
-                }
-            }
-            ButtonAction::RemoveSelectedMarketplaceSource => {
-                if let TabDataState::Loaded(ref response) = state.marketplace_data
-                    && let Some(source) = state
-                        .resolve_marketplace_selection(&response.sources)
-                        .and_then(|(si, _)| response.sources.get(si))
-                {
-                    (Some(source.source_name.clone()), None)
                 } else {
                     (None, None)
                 }
@@ -273,6 +243,54 @@ impl AgentView {
                         let pending_entry_index = *pending_entry_index;
                         state.modal_message = None;
                         return self.confirm_extensions_modal_action(action, pending_entry_index);
+                    }
+                    (
+                        Some(ModalMessage::ToggleScope {
+                            action,
+                            pending_entry_index,
+                            ..
+                        }),
+                        KeyCode::Char('s' | 'S'),
+                    ) => {
+                        let action = action.clone();
+                        let pending_entry_index = *pending_entry_index;
+                        state.modal_message = None;
+                        return self.apply_extensions_toggle_scope(
+                            action,
+                            grow_runtime::OverrideScopeKind::Session,
+                            pending_entry_index,
+                        );
+                    }
+                    (
+                        Some(ModalMessage::ToggleScope {
+                            action,
+                            pending_entry_index,
+                            ..
+                        }),
+                        KeyCode::Char('g' | 'G'),
+                    ) => {
+                        let action = action.clone();
+                        let pending_entry_index = *pending_entry_index;
+                        state.modal_message = None;
+                        return self.apply_extensions_toggle_scope(
+                            action,
+                            grow_runtime::OverrideScopeKind::GlobalDisk,
+                            pending_entry_index,
+                        );
+                    }
+                    (
+                        Some(ModalMessage::ToggleScope {
+                            action,
+                            pending_entry_index,
+                            has_session_override: true,
+                            ..
+                        }),
+                        KeyCode::Char('r' | 'R'),
+                    ) => {
+                        let action = action.clone();
+                        let pending_entry_index = *pending_entry_index;
+                        state.modal_message = None;
+                        return self.reset_extensions_toggle_override(action, pending_entry_index);
                     }
                     _ => {
                         // Dismissing the error/confirmation also clears
@@ -488,12 +506,10 @@ impl AgentView {
         let has_filter = matches!(
             state.active_tab,
             crate::views::extensions_modal::ExtensionsTab::Hooks
-                | crate::views::extensions_modal::ExtensionsTab::Plugins
                 | crate::views::extensions_modal::ExtensionsTab::McpServers
         );
         let filter = match state.active_tab {
             crate::views::extensions_modal::ExtensionsTab::Hooks => state.hooks_filter,
-            crate::views::extensions_modal::ExtensionsTab::Plugins => state.plugins_filter,
             crate::views::extensions_modal::ExtensionsTab::McpServers => state.mcps_filter,
             _ => crate::views::extensions_modal::StatusFilter::All,
         };
@@ -570,10 +586,6 @@ impl AgentView {
                     cycled = match state.active_tab {
                         crate::views::extensions_modal::ExtensionsTab::Hooks => {
                             state.hooks_filter = state.hooks_filter.next();
-                            true
-                        }
-                        crate::views::extensions_modal::ExtensionsTab::Plugins => {
-                            state.plugins_filter = state.plugins_filter.next();
                             true
                         }
                         crate::views::extensions_modal::ExtensionsTab::McpServers => {
@@ -870,12 +882,10 @@ impl AgentView {
         let has_filter = matches!(
             state.active_tab,
             crate::views::extensions_modal::ExtensionsTab::Hooks
-                | crate::views::extensions_modal::ExtensionsTab::Plugins
                 | crate::views::extensions_modal::ExtensionsTab::McpServers
         );
         let filter = match state.active_tab {
             crate::views::extensions_modal::ExtensionsTab::Hooks => state.hooks_filter,
-            crate::views::extensions_modal::ExtensionsTab::Plugins => state.plugins_filter,
             crate::views::extensions_modal::ExtensionsTab::McpServers => state.mcps_filter,
             _ => crate::views::extensions_modal::StatusFilter::All,
         };
@@ -952,10 +962,6 @@ impl AgentView {
                     cycled = match state.active_tab {
                         crate::views::extensions_modal::ExtensionsTab::Hooks => {
                             state.hooks_filter = state.hooks_filter.next();
-                            true
-                        }
-                        crate::views::extensions_modal::ExtensionsTab::Plugins => {
-                            state.plugins_filter = state.plugins_filter.next();
                             true
                         }
                         crate::views::extensions_modal::ExtensionsTab::McpServers => {
@@ -1145,43 +1151,6 @@ impl AgentView {
                     state.hooks_collapsed_groups.remove(group_key)
                 }
             }
-            crate::views::extensions_modal::ExtensionsTab::Plugins => {
-                if collapsed {
-                    state.plugins_collapsed_groups.insert(group_key.to_string())
-                } else {
-                    state.plugins_collapsed_groups.remove(group_key)
-                }
-            }
-            crate::views::extensions_modal::ExtensionsTab::Marketplace => {
-                let source_has_error = group_key
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|si| {
-                        if let crate::views::extensions_modal::TabDataState::Loaded(ref data) =
-                            state.marketplace_data
-                        {
-                            data.sources.get(si).and_then(|s| s.error.as_ref())
-                        } else {
-                            None
-                        }
-                    })
-                    .is_some();
-                if source_has_error {
-                    if collapsed {
-                        state.picker_state.expanded.remove(&sel)
-                    } else {
-                        state.picker_state.expanded.insert(sel)
-                    }
-                } else if let Ok(source_idx) = group_key.parse::<usize>() {
-                    if collapsed {
-                        state.marketplace_collapsed_sources.insert(source_idx)
-                    } else {
-                        state.marketplace_collapsed_sources.remove(&source_idx)
-                    }
-                } else {
-                    false
-                }
-            }
             crate::views::extensions_modal::ExtensionsTab::McpServers => {
                 if group_key.starts_with("mcp-section:") {
                     if collapsed {
@@ -1211,16 +1180,13 @@ impl AgentView {
         }
     }
 
-    /// Execute a modal button action — dispatches to ACP effect.
+    /// Execute a modal button action — dispatches to runtime effect.
     fn execute_modal_button_action(
         &mut self,
         action: crate::views::extensions_modal::ButtonAction,
     ) -> InputOutcome {
         use crate::views::extensions_modal::{ButtonAction, ModalInput, TabDataState};
 
-        // A new user-initiated action supersedes any lingering result notice.
-        // The chained auto-reload goes through `Effect`, not here, so it keeps
-        // the triggering action's notice (see `dispatch_action_result`).
         if let Some(ref mut state) = self.extensions_modal {
             state.result_notice = None;
         }
@@ -1229,50 +1195,16 @@ impl AgentView {
             ButtonAction::HooksAction(hooks_action) => {
                 if let Some(ref mut state) = self.extensions_modal {
                     state.modal_message = None;
-                    if matches!(hooks_action, extension_types::HooksAction::Reload) {
-                        // Reload rebuilds the entire plugin registry -- show
-                        // tab-level "Loading..." instead of a single-entry badge.
+                    if matches!(hooks_action, grow_runtime::types::HooksAction::Reload) {
                         state.pending_action = Some("Reloading...".into());
                         state.pending_entry_index = None;
                         state.hooks_data = TabDataState::Loading;
-                        state.plugins_data = TabDataState::Loading;
-                        state.marketplace_data = TabDataState::Loading;
                     } else {
                         state.pending_action = Some("Processing...".into());
                         state.pending_entry_index = Some(state.picker_state.selected);
                     }
                 }
                 InputOutcome::Action(Action::ExecuteHooksAction(hooks_action))
-            }
-            ButtonAction::PluginsAction(plugins_action) => {
-                if let Some(ref mut state) = self.extensions_modal {
-                    state.modal_message = None;
-                    state.last_plugins_action = Some(plugins_action.clone());
-                    if matches!(plugins_action, extension_types::PluginsAction::Reload) {
-                        // Reload rebuilds the entire plugin registry -- show
-                        // tab-level "Loading..." instead of a single-entry badge.
-                        state.pending_action = Some("Reloading...".into());
-                        state.pending_entry_index = None;
-                        state.plugins_data = TabDataState::Loading;
-                        state.marketplace_data = TabDataState::Loading;
-                        state.hooks_data = TabDataState::Loading;
-                    } else {
-                        // Per-plugin actions badge the selected row. Update gets
-                        // its own verb (matching the Marketplace tab) so the user
-                        // sees the fetch is underway, not a generic spinner.
-                        let label = if matches!(
-                            plugins_action,
-                            extension_types::PluginsAction::Update { .. }
-                        ) {
-                            "Updating..."
-                        } else {
-                            "Processing..."
-                        };
-                        state.pending_action = Some(label.into());
-                        state.pending_entry_index = Some(state.picker_state.selected);
-                    }
-                }
-                InputOutcome::Action(Action::ExecutePluginsAction(plugins_action))
             }
             ButtonAction::SetupSelectedMcpServer => {
                 if let Some(ref mut state) = self.extensions_modal {
@@ -1299,54 +1231,60 @@ impl AgentView {
             }
             ButtonAction::RefreshMcpList => InputOutcome::Action(Action::RefreshMcpList),
             ButtonAction::ToggleSelectedMcpServer => {
-                if let Some(ref mut state) = self.extensions_modal {
-                    use crate::views::extensions_modal::TabDataState;
-                    if let TabDataState::Loaded(ref servers) = state.mcps_data {
-                        // If the cursor is on a tool row, never fall through
-                        // to the server-toggle branch — drop the press on a
-                        // stale tool index instead.
-                        if let Some((si, ti)) = state.selected_mcp_tool() {
-                            if let Some(server) = servers.get(si)
-                                && let Some(tool) = server.tools.get(ti)
-                            {
-                                let label = if !tool.enabled {
-                                    "enabling..."
-                                } else {
-                                    "disabling..."
-                                };
-                                state.pending_action = Some(label.into());
-                                state.pending_entry_index = Some(state.picker_state.selected);
-                                return InputOutcome::Action(Action::ToggleMcpTool {
-                                    server_name: server.name.clone(),
-                                    tool_name: tool.name.clone(),
-                                    enabled: !tool.enabled,
-                                });
-                            }
-                            return InputOutcome::Changed;
-                        }
-                        if let Some(idx) = state.selected_data_index()
-                            && let Some(server) = servers.get(idx)
-                        {
-                            let label = if !server.enabled {
-                                "enabling..."
-                            } else {
-                                "disabling..."
-                            };
-                            state.pending_action = Some(label.into());
-                            state.pending_entry_index = Some(state.picker_state.selected);
-                            return InputOutcome::Action(Action::ToggleMcpServer {
+                let prompt = self.extensions_modal.as_ref().and_then(|state| {
+                    use crate::views::extensions_modal::{
+                        EffectiveProvenance, TabDataState, ToggleScopeAction,
+                    };
+                    let TabDataState::Loaded(ref servers) = state.mcps_data else {
+                        return None;
+                    };
+                    if let Some((si, ti)) = state.selected_mcp_tool() {
+                        let server = servers.get(si)?;
+                        let tool = server.tools.get(ti)?;
+                        let next_enabled = !tool.enabled;
+                        let verb = if next_enabled { "Enable" } else { "Disable" };
+                        let msg = format!(
+                            "{verb} MCP tool \"{}/{}\"?\nChoose scope: this session only (memory) or global (save to config).",
+                            server.name, tool.name
+                        );
+                        return Some((
+                            msg,
+                            ToggleScopeAction::McpTool {
                                 server_name: server.name.clone(),
-                                enabled: !server.enabled,
-                            });
-                        }
+                                tool_name: tool.name.clone(),
+                                enabled: next_enabled,
+                            },
+                            tool.provenance == EffectiveProvenance::SessionOverride,
+                        ));
                     }
+                    let idx = state.selected_data_index()?;
+                    let server = servers.get(idx)?;
+                    let next_enabled = !server.enabled;
+                    let verb = if next_enabled { "Enable" } else { "Disable" };
+                    let msg = format!(
+                        "{verb} MCP server \"{}\"?\nChoose scope: this session only (memory) or global (save to config).",
+                        server.name
+                    );
+                    Some((
+                        msg,
+                        ToggleScopeAction::McpServer {
+                            server_name: server.name.clone(),
+                            enabled: next_enabled,
+                        },
+                        server.provenance == EffectiveProvenance::SessionOverride,
+                    ))
+                });
+                if let Some((message, action, has_session_override)) = prompt {
+                    return self.prompt_extensions_toggle_scope(
+                        message,
+                        action,
+                        has_session_override,
+                    );
                 }
                 InputOutcome::Changed
             }
             ButtonAction::AddMcpServer { name, config } => {
                 if let Some(ref mut state) = self.extensions_modal {
-                    // No pending_entry_index: the new row doesn't exist yet,
-                    // so any index would decorate an unrelated existing row.
                     state.pending_action = Some("adding...".into());
                 }
                 InputOutcome::Action(Action::UpsertMcpServer { name, config })
@@ -1385,239 +1323,161 @@ impl AgentView {
                     None => InputOutcome::Changed,
                 }
             }
-            ButtonAction::MarketplaceAction(marketplace_action) => {
-                if let Some(ref mut state) = self.extensions_modal {
-                    use crate::views::extensions_modal::TabDataState;
-                    state.modal_message = None;
-                    match &marketplace_action {
-                        // Refresh re-syncs every source and reloads the whole
-                        // list, so show a tab-level loading state instead of
-                        // decorating the single row under the cursor.
-                        extension_types::MarketplaceAction::Refresh { .. } => {
-                            state.pending_action = None;
-                            state.pending_entry_index = None;
-                            state.marketplace_data = TabDataState::Loading;
-                        }
-                        // No pending_entry_index: the new source doesn't exist
-                        // yet, so any index would decorate an unrelated row.
-                        extension_types::MarketplaceAction::AddSource { .. } => {
-                            state.pending_action = Some("Adding source...".into());
-                        }
-                        extension_types::MarketplaceAction::Uninstall { .. } => {
-                            state.pending_action = Some("Uninstalling...".into());
-                            state.pending_entry_index = Some(state.picker_state.selected);
-                        }
-                        _ => {
-                            state.pending_action = Some("Processing...".into());
-                            state.pending_entry_index = Some(state.picker_state.selected);
-                        }
-                    }
-                }
-                InputOutcome::Action(Action::ExecuteMarketplaceAction(marketplace_action))
-            }
             ButtonAction::RemoveSelectedHook => {
                 if let Some(ref state) = self.extensions_modal {
                     use crate::views::extensions_modal::TabDataState;
-                    if let TabDataState::Loaded(ref data) = state.hooks_data
-                        && let Some(idx) = state.selected_data_index()
-                        && let Some(hook) = data.hooks.get(idx)
-                    {
-                        let path = hook.source_dir.clone();
-                        let (label, _) = crate::views::extensions_modal::derive_source_label(&path);
-                        return self.prompt_extensions_confirm(
-                            format!("Remove hook source \"{label}\"?"),
-                            crate::views::extensions_modal::ConfirmationAction::Hooks(
-                                extension_types::HooksAction::Remove { path },
-                            ),
-                        );
+                    if let TabDataState::Loaded(ref data) = state.hooks_data {
+                        let source_path = state
+                            .selected_group_key()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                state
+                                    .selected_data_index()
+                                    .and_then(|idx| data.hooks.get(idx))
+                                    .map(|hook| hook.source_dir.clone())
+                            });
+                        if let Some(path) = source_path {
+                            let (label, _) =
+                                crate::views::extensions_modal::derive_source_label(&path);
+                            return self.prompt_extensions_confirm(
+                                format!("Remove hook source \"{label}\"?"),
+                                crate::views::extensions_modal::ConfirmationAction::Hooks(
+                                    grow_runtime::types::HooksAction::Remove { path },
+                                ),
+                            );
+                        }
                     }
                 }
                 InputOutcome::Changed
             }
             ButtonAction::ToggleSelectedHook => {
-                if let Some(ref state) = self.extensions_modal
-                    && let crate::views::extensions_modal::TabDataState::Loaded(ref data) =
-                        state.hooks_data
-                    && let Some(idx) = state.selected_data_index()
-                    && let Some(hook) = data.hooks.get(idx)
-                {
-                    let source = &hook.source_dir;
-                    let is_collapsed = state.hooks_collapsed_groups.contains(source);
+                let prompt = self.extensions_modal.as_ref().and_then(|state| {
+                    use crate::views::extensions_modal::{
+                        EffectiveProvenance, TabDataState, ToggleScopeAction,
+                    };
+                    let TabDataState::Loaded(ref data) = state.hooks_data else {
+                        return None;
+                    };
 
-                    if is_collapsed {
-                        // Group toggle: collect all hooks in this source group.
-                        let group_hooks: Vec<&extension_types::HookInfo> = data
+                    // Group header row (both collapsed and expanded) toggles every hook in that source.
+                    let group_source: Option<&str> = state.selected_group_key().or_else(|| {
+                        let idx = state.selected_data_index()?;
+                        let hook = data.hooks.get(idx)?;
+                        state
+                            .hooks_collapsed_groups
+                            .contains(&hook.source_dir)
+                            .then_some(hook.source_dir.as_str())
+                    });
+                    if let Some(source) = group_source {
+                        let group_hooks: Vec<&grow_runtime::types::HookInfo> = data
                             .hooks
                             .iter()
-                            .filter(|h| h.source_dir == *source)
+                            .filter(|h| h.source_dir == source)
                             .collect();
+                        if group_hooks.is_empty() {
+                            return None;
+                        }
                         let any_enabled = group_hooks.iter().any(|h| !h.disabled);
                         let hook_names: Vec<String> =
                             group_hooks.iter().map(|h| h.name.clone()).collect();
-                        let action = extension_types::HooksAction::ToggleSource {
-                            hook_names,
-                            disable: any_enabled,
-                        };
-                        return self.execute_modal_button_action(ButtonAction::HooksAction(action));
-                    } else {
-                        // Single hook toggle.
-                        let action = if hook.disabled {
-                            extension_types::HooksAction::Enable {
-                                hook_name: hook.name.clone(),
-                            }
-                        } else {
-                            extension_types::HooksAction::Disable {
-                                hook_name: hook.name.clone(),
-                            }
-                        };
-                        return self.execute_modal_button_action(ButtonAction::HooksAction(action));
-                    }
-                }
-                InputOutcome::Changed
-            }
-            ButtonAction::ToggleSelectedPlugin => {
-                if let Some(ref state) = self.extensions_modal
-                    && let crate::views::extensions_modal::TabDataState::Loaded(ref data) =
-                        state.plugins_data
-                    && let Some(idx) = state.selected_data_index()
-                    && let Some(plugin) = data.plugins.get(idx)
-                {
-                    let action = if plugin.enabled {
-                        extension_types::PluginsAction::Disable {
-                            plugin_id: plugin.id.clone(),
-                        }
-                    } else {
-                        extension_types::PluginsAction::Enable {
-                            plugin_id: plugin.id.clone(),
-                        }
-                    };
-                    return self.execute_modal_button_action(ButtonAction::PluginsAction(action));
-                }
-                InputOutcome::Changed
-            }
-            ButtonAction::ToggleSelectedSkill => {
-                if let Some(ref mut state) = self.extensions_modal {
-                    use crate::views::extensions_modal::TabDataState;
-                    if let TabDataState::Loaded(ref skills) = state.skills_data
-                        && let Some(idx) = state.selected_data_index()
-                        && let Some(skill) = skills.get(idx)
-                    {
-                        state.pending_action = Some("toggling...".into());
-                        state.pending_entry_index = Some(state.picker_state.selected);
-                        return InputOutcome::Action(Action::ToggleSkill {
-                            skill_name: skill.dedup_key(),
-                            enabled: !skill.enabled,
-                        });
-                    }
-                }
-                InputOutcome::Changed
-            }
-            ButtonAction::UninstallSelectedPlugin => {
-                if let Some(ref state) = self.extensions_modal
-                    && let crate::views::extensions_modal::TabDataState::Loaded(ref data) =
-                        state.plugins_data
-                    && let Some(idx) = state.selected_data_index()
-                    && let Some(plugin) = data.plugins.get(idx)
-                {
-                    let plugin_id = plugin.id.clone();
-                    let name = plugin.name.clone();
-                    return self.prompt_extensions_confirm(
-                        format!("Uninstall plugin \"{name}\"?"),
-                        crate::views::extensions_modal::ConfirmationAction::Plugins(
-                            extension_types::PluginsAction::Uninstall {
-                                plugin_id,
-                                // Server owns multi-plugin cascade text when count > 1.
-                                confirmed: false,
+                        let (label, _) =
+                            crate::views::extensions_modal::derive_source_label(source);
+                        let verb = if any_enabled { "Disable" } else { "Enable" };
+                        return Some((
+                            format!(
+                                "{verb} {} hooks in \"{label}\"?\nChoose scope: this session only (memory) or global (save to config).",
+                                hook_names.len()
+                            ),
+                            ToggleScopeAction::HooksSource {
+                                hook_names,
+                                disable: any_enabled,
                             },
+                            false,
+                        ));
+                    }
+
+                    let idx = state.selected_data_index()?;
+                    let hook = data.hooks.get(idx)?;
+                    let next_enabled = hook.disabled;
+                    let verb = if next_enabled { "Enable" } else { "Disable" };
+                    Some((
+                        format!(
+                            "{verb} hook \"{}\"?\nChoose scope: this session only (memory) or global (save to config).",
+                            hook.name
                         ),
+                        ToggleScopeAction::Hook {
+                            hook_name: hook.name.clone(),
+                            enabled: next_enabled,
+                        },
+                        hook.provenance == EffectiveProvenance::SessionOverride,
+                    ))
+                });
+                if let Some((message, action, has_session_override)) = prompt {
+                    return self.prompt_extensions_toggle_scope(
+                        message,
+                        action,
+                        has_session_override,
                     );
                 }
                 InputOutcome::Changed
             }
-            ButtonAction::UpdateSelectedPlugin => {
-                // Fetch latest from the plugin's source for the selected plugin
-                // only (`plugin_id: Some(..)`) — distinct from `r` reload, which
-                // re-copies installed plugins at their current version.
-                if let Some(ref state) = self.extensions_modal
-                    && let crate::views::extensions_modal::TabDataState::Loaded(ref data) =
-                        state.plugins_data
-                    && let Some(idx) = state.selected_data_index()
-                    && let Some(plugin) = data.plugins.get(idx)
-                {
-                    let action = extension_types::PluginsAction::Update {
-                        plugin_id: Some(plugin.id.clone()),
+            ButtonAction::ToggleSelectedSkill => {
+                let prompt = self.extensions_modal.as_ref().and_then(|state| {
+                    use crate::views::extensions_modal::{
+                        TabDataState, ToggleScopeAction, TriStateOverride,
                     };
-                    return self.execute_modal_button_action(ButtonAction::PluginsAction(action));
+                    let TabDataState::Loaded(ref skills) = state.skills_data else {
+                        return None;
+                    };
+                    let idx = state.selected_data_index()?;
+                    let skill = skills.get(idx)?;
+                    let key = skill.dedup_key();
+                    let next_enabled = !skill.enabled;
+                    let verb = if next_enabled { "Enable" } else { "Disable" };
+                    let has_session_override = state
+                        .skills_session_overrides
+                        .get(&key)
+                        .or_else(|| state.skills_session_overrides.get(&skill.name))
+                        .is_some_and(|st| *st != TriStateOverride::Inherit);
+                    Some((
+                        format!(
+                            "{verb} skill \"{key}\"?\nChoose scope: this session only (memory) or global (save to config)."
+                        ),
+                        ToggleScopeAction::Skill {
+                            skill_name: key,
+                            enabled: next_enabled,
+                        },
+                        has_session_override,
+                    ))
+                });
+                if let Some((message, action, has_session_override)) = prompt {
+                    return self.prompt_extensions_toggle_scope(
+                        message,
+                        action,
+                        has_session_override,
+                    );
                 }
                 InputOutcome::Changed
             }
             ButtonAction::ToggleExpand => {
-                // Same logic as Space key — toggle collapse on current tab.
                 if let Some(ref mut state) = self.extensions_modal {
                     use crate::views::extensions_modal::{ExtensionsTab, TabDataState};
                     match state.active_tab {
                         ExtensionsTab::Hooks => {
-                            if let TabDataState::Loaded(ref data) = state.hooks_data
-                                && let Some(idx) = state.selected_data_index()
-                                && let Some(hook) = data.hooks.get(idx)
-                            {
-                                let key = hook.source_dir.clone();
-                                if !state.hooks_collapsed_groups.remove(&key) {
+                            if let TabDataState::Loaded(ref data) = state.hooks_data {
+                                let key = state
+                                    .selected_group_key()
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        state
+                                            .selected_data_index()
+                                            .and_then(|idx| data.hooks.get(idx))
+                                            .map(|hook| hook.source_dir.clone())
+                                    });
+                                if let Some(key) = key
+                                    && !state.hooks_collapsed_groups.remove(&key)
+                                {
                                     state.hooks_collapsed_groups.insert(key);
-                                }
-                            }
-                        }
-                        ExtensionsTab::Plugins => {
-                            let sel = state.picker_state.selected;
-                            if let Some(gk) = state
-                                .entry_group_keys
-                                .get(sel)
-                                .and_then(|k| k.as_ref())
-                                .cloned()
-                            {
-                                if !state.plugins_collapsed_groups.remove(&gk) {
-                                    state.plugins_collapsed_groups.insert(gk);
-                                }
-                            } else if state.picker_state.expanded.contains(&sel) {
-                                state.picker_state.expanded.remove(&sel);
-                            } else {
-                                state.picker_state.expanded.insert(sel);
-                            }
-                        }
-                        ExtensionsTab::Marketplace => {
-                            if let TabDataState::Loaded(ref data) = state.marketplace_data {
-                                match state.resolve_marketplace_selection(&data.sources) {
-                                    Some((source_index, None)) => {
-                                        let has_error = data
-                                            .sources
-                                            .get(source_index)
-                                            .and_then(|s| s.error.as_ref())
-                                            .is_some();
-                                        if has_error {
-                                            let sel = state.picker_state.selected;
-                                            if state.picker_state.expanded.contains(&sel) {
-                                                state.picker_state.expanded.remove(&sel);
-                                            } else {
-                                                state.picker_state.expanded.insert(sel);
-                                            }
-                                        } else if !state
-                                            .marketplace_collapsed_sources
-                                            .remove(&source_index)
-                                        {
-                                            state
-                                                .marketplace_collapsed_sources
-                                                .insert(source_index);
-                                        }
-                                    }
-                                    Some((_, Some(_))) => {
-                                        let sel = state.picker_state.selected;
-                                        if state.picker_state.expanded.contains(&sel) {
-                                            state.picker_state.expanded.remove(&sel);
-                                        } else {
-                                            state.picker_state.expanded.insert(sel);
-                                        }
-                                    }
-                                    None => {}
                                 }
                             }
                         }
@@ -1653,10 +1513,6 @@ impl AgentView {
                 if let Some(ref mut state) = self.extensions_modal {
                     use crate::views::extensions_modal::{ExtensionsTab, TabDataState};
                     match state.active_tab {
-                        ExtensionsTab::Plugins => {
-                            state.plugins_filter = state.plugins_filter.next();
-                            state.picker_state.selected = 0;
-                        }
                         ExtensionsTab::McpServers => {
                             state.mcps_filter = state.mcps_filter.next();
                             state.picker_state.selected = 0;
@@ -1681,31 +1537,10 @@ impl AgentView {
                             state.skills_filter = state.skills_filter.next();
                             state.picker_state.selected = 0;
                         }
-                        _ => {}
                     }
                 }
                 InputOutcome::Changed
             }
-            ButtonAction::InstallSelectedMarketplacePlugin => self
-                .execute_selected_marketplace_plugin_action(
-                    "Installing...",
-                    |source_url_or_path, plugin_relative_path| {
-                        extension_types::MarketplaceAction::Install {
-                            source_url_or_path,
-                            plugin_relative_path,
-                        }
-                    },
-                ),
-            ButtonAction::UpdateSelectedMarketplacePlugin => self
-                .execute_selected_marketplace_plugin_action(
-                    "Updating...",
-                    |source_url_or_path, plugin_relative_path| {
-                        extension_types::MarketplaceAction::Update {
-                            source_url_or_path,
-                            plugin_relative_path,
-                        }
-                    },
-                ),
             ButtonAction::StartInput {
                 command_prefix,
                 fields,
@@ -1713,52 +1548,6 @@ impl AgentView {
                 if let Some(ref mut state) = self.extensions_modal {
                     state.modal_message = None;
                     state.input = Some(ModalInput::from_specs(command_prefix, fields));
-                }
-                InputOutcome::Changed
-            }
-            ButtonAction::UninstallSelectedMarketplacePlugin => {
-                if let Some(ref state) = self.extensions_modal {
-                    use crate::views::extensions_modal::TabDataState;
-                    if let TabDataState::Loaded(ref response) = state.marketplace_data
-                        && let Some((si, Some(pi))) =
-                            state.resolve_marketplace_selection(&response.sources)
-                    {
-                        let source = &response.sources[si];
-                        let plugin = &source.plugins[pi];
-                        return self.prompt_extensions_confirm(
-                            format!("Uninstall marketplace plugin \"{}\"?", plugin.name),
-                            crate::views::extensions_modal::ConfirmationAction::Marketplace(
-                                extension_types::MarketplaceAction::Uninstall {
-                                    source_url_or_path: source.source_url_or_path.clone(),
-                                    plugin_relative_path: plugin.relative_path.clone(),
-                                },
-                            ),
-                        );
-                    }
-                }
-                InputOutcome::Changed
-            }
-            ButtonAction::RemoveSelectedMarketplaceSource => {
-                if let Some(ref state) = self.extensions_modal {
-                    use crate::views::extensions_modal::TabDataState;
-                    if let TabDataState::Loaded(ref response) = state.marketplace_data {
-                        let source = state
-                            .resolve_marketplace_selection(&response.sources)
-                            .and_then(|(si, _)| response.sources.get(si));
-                        if let Some(source) = source {
-                            return self.prompt_extensions_confirm(
-                                format!(
-                                    "Remove source \"{}\" and uninstall all its plugins?",
-                                    source.source_name
-                                ),
-                                crate::views::extensions_modal::ConfirmationAction::Marketplace(
-                                    extension_types::MarketplaceAction::RemoveSource {
-                                        source_url_or_path: source.source_url_or_path.clone(),
-                                    },
-                                ),
-                            );
-                        }
-                    }
                 }
                 InputOutcome::Changed
             }
@@ -1796,11 +1585,6 @@ impl AgentView {
             ConfirmationAction::Hooks(hooks_action) => {
                 self.execute_modal_button_action(ButtonAction::HooksAction(hooks_action))
             }
-            ConfirmationAction::Plugins(plugins_action) => {
-                self.execute_modal_button_action(ButtonAction::PluginsAction(plugins_action))
-            }
-            ConfirmationAction::Marketplace(marketplace_action) => self
-                .execute_modal_button_action(ButtonAction::MarketplaceAction(marketplace_action)),
             ConfirmationAction::DeleteMcpServer { server_name } => {
                 if let Some(ref mut s) = self.extensions_modal {
                     s.pending_action = Some("removing...".into());
@@ -1808,155 +1592,148 @@ impl AgentView {
                 InputOutcome::Action(Action::DeleteMcpServer { server_name })
             }
         };
-        // Low-level arms stamp picker_state.selected; overwrite with the row
-        // captured when the prompt opened (scroll can move selection under the overlay).
         if let Some(ref mut state) = self.extensions_modal {
             state.pending_entry_index = pending_entry_index;
         }
         outcome
     }
 
-    fn execute_selected_marketplace_plugin_action(
+    fn prompt_extensions_toggle_scope(
         &mut self,
-        pending_label: &'static str,
-        make_action: impl FnOnce(String, String) -> extension_types::MarketplaceAction,
+        message: String,
+        action: crate::views::extensions_modal::ToggleScopeAction,
+        has_session_override: bool,
     ) -> InputOutcome {
         if let Some(ref mut state) = self.extensions_modal {
-            use crate::views::extensions_modal::TabDataState;
-            if let TabDataState::Loaded(ref response) = state.marketplace_data
-                && let Some((si, Some(pi))) = state.resolve_marketplace_selection(&response.sources)
-            {
-                let source = &response.sources[si];
-                let plugin = &source.plugins[pi];
-                state.pending_action = Some(pending_label.into());
-                state.pending_entry_index = Some(state.picker_state.selected);
-                let action = make_action(
-                    source.source_url_or_path.clone(),
-                    plugin.relative_path.clone(),
-                );
-                return InputOutcome::Action(Action::ExecuteMarketplaceAction(action));
-            }
+            let pending_entry_index = Some(state.picker_state.selected);
+            state.modal_message = Some(crate::views::extensions_modal::ModalMessage::ToggleScope {
+                message,
+                action,
+                pending_entry_index,
+                has_session_override,
+            });
+            state.pending_action = None;
+            state.pending_entry_index = None;
+            state.picker_state.link_band = None;
         }
         InputOutcome::Changed
     }
-}
 
-#[cfg(test)]
-mod marketplace_modal_action_tests {
-    use crate::app::actions::Action;
-    use crate::app::root::InputOutcome;
-    use crate::views::extensions_modal::{
-        ButtonAction, ExtensionsModalState, ExtensionsTab, TabDataState,
-    };
-
-    pub(super) fn marketplace_plugin(
-        name: &str,
-        relative_path: &str,
-    ) -> extension_types::MarketplacePluginEntry {
-        extension_types::MarketplacePluginEntry {
-            name: name.into(),
-            version: Some("2.0.0".into()),
-            description: None,
-            category: None,
-            author: None,
-            tags: Vec::new(),
-            keywords: Vec::new(),
-            domains: Vec::new(),
-            homepage: None,
-            relative_path: relative_path.into(),
-            install_status: "update_available".into(),
-            installed_version: Some("1.0.0".into()),
-            components: None,
-            remote_url: None,
-            remote_ref: None,
-            remote_sha: None,
-            remote_subdir: None,
-        }
-    }
-
-    #[test]
-    fn update_selected_marketplace_plugin_dispatches_update_and_sets_pending_state() {
-        let mut agent = super::test_fixtures::make_agent();
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        modal.marketplace_data = TabDataState::Loaded(extension_types::MarketplaceListResponse {
-            sources: vec![extension_types::MarketplaceScanResult {
-                source_name: "test-source".into(),
-                featured: false,
-                source_kind: "git".into(),
-                source_url_or_path: "https://example.com/plugins.git".into(),
-                plugins: vec![marketplace_plugin("test-plugin", "plugins/test-plugin")],
-                error: None,
-            }],
-        });
-        modal.entry_labels_cache = vec!["test-source".into(), "test-plugin".into()];
-        modal.entry_group_keys = vec![Some("0".into()), None];
-        modal.entry_data_indices = vec![None, Some(0)];
-        modal.picker_state.selected = 1;
-        agent.extensions_modal = Some(modal);
-
-        let outcome =
-            agent.execute_modal_button_action(ButtonAction::UpdateSelectedMarketplacePlugin);
-
-        match outcome {
-            InputOutcome::Action(Action::ExecuteMarketplaceAction(
-                extension_types::MarketplaceAction::Update {
-                    source_url_or_path,
-                    plugin_relative_path,
-                },
-            )) => {
-                assert_eq!(source_url_or_path, "https://example.com/plugins.git");
-                assert_eq!(plugin_relative_path, "plugins/test-plugin");
-            }
-            other => panic!("expected marketplace update action, got {other:?}"),
-        }
-        let state = agent
-            .extensions_modal
-            .as_ref()
-            .expect("modal should remain open");
-        assert_eq!(state.pending_action.as_deref(), Some("Updating..."));
-        assert_eq!(state.pending_entry_index, Some(1));
-    }
-
-    #[test]
-    fn refresh_marketplace_sets_tab_loading_state_not_row_pending() {
-        let mut agent = super::test_fixtures::make_agent();
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        modal.marketplace_data = TabDataState::Loaded(extension_types::MarketplaceListResponse {
-            sources: vec![extension_types::MarketplaceScanResult {
-                source_name: "test-source".into(),
-                featured: false,
-                source_kind: "git".into(),
-                source_url_or_path: "https://example.com/plugins.git".into(),
-                plugins: vec![marketplace_plugin("test-plugin", "plugins/test-plugin")],
-                error: None,
-            }],
-        });
-        modal.entry_labels_cache = vec!["test-source".into(), "test-plugin".into()];
-        modal.entry_group_keys = vec![Some("0".into()), None];
-        modal.entry_data_indices = vec![None, Some(0)];
-        modal.picker_state.selected = 1;
-        agent.extensions_modal = Some(modal);
-
-        let outcome = agent.execute_modal_button_action(ButtonAction::MarketplaceAction(
-            extension_types::MarketplaceAction::Refresh {
-                source_url_or_path: None,
-            },
-        ));
-
-        assert!(matches!(
-            outcome,
-            InputOutcome::Action(Action::ExecuteMarketplaceAction(
-                extension_types::MarketplaceAction::Refresh {
-                    source_url_or_path: None
+    fn apply_extensions_toggle_scope(
+        &mut self,
+        action: crate::views::extensions_modal::ToggleScopeAction,
+        scope: grow_runtime::OverrideScopeKind,
+        pending_entry_index: Option<usize>,
+    ) -> InputOutcome {
+        use crate::views::extensions_modal::ToggleScopeAction;
+        let outcome = match action {
+            ToggleScopeAction::McpServer {
+                server_name,
+                enabled,
+            } => {
+                if let Some(ref mut s) = self.extensions_modal {
+                    s.pending_action = Some(if enabled { "enabling..." } else { "disabling..." }.into());
                 }
-            ))
-        ));
-        let state = agent
-            .extensions_modal
-            .as_ref()
-            .expect("modal should remain open");
-        assert!(matches!(state.marketplace_data, TabDataState::Loading));
-        assert_eq!(state.pending_entry_index, None);
+                InputOutcome::Action(Action::ToggleMcpServer {
+                    server_name,
+                    enabled,
+                    scope,
+                })
+            }
+            ToggleScopeAction::McpTool {
+                server_name,
+                tool_name,
+                enabled,
+            } => {
+                if let Some(ref mut s) = self.extensions_modal {
+                    s.pending_action = Some(if enabled { "enabling..." } else { "disabling..." }.into());
+                }
+                InputOutcome::Action(Action::ToggleMcpTool {
+                    server_name,
+                    tool_name,
+                    enabled,
+                    scope,
+                })
+            }
+            ToggleScopeAction::Skill {
+                skill_name,
+                enabled,
+            } => {
+                if let Some(ref mut s) = self.extensions_modal {
+                    s.pending_action = Some("toggling...".into());
+                }
+                InputOutcome::Action(Action::ToggleSkill {
+                    skill_name,
+                    enabled,
+                    scope,
+                })
+            }
+            ToggleScopeAction::Hook { hook_name, enabled } => {
+                if let Some(ref mut s) = self.extensions_modal {
+                    s.pending_action = Some("Processing...".into());
+                }
+                let hooks_action = if enabled {
+                    grow_runtime::types::HooksAction::Enable { hook_name }
+                } else {
+                    grow_runtime::types::HooksAction::Disable { hook_name }
+                };
+                InputOutcome::Action(Action::ExecuteHooksActionScoped {
+                    action: hooks_action,
+                    scope,
+                })
+            }
+            ToggleScopeAction::HooksSource {
+                hook_names,
+                disable,
+            } => {
+                if let Some(ref mut s) = self.extensions_modal {
+                    s.pending_action = Some("Processing...".into());
+                }
+                InputOutcome::Action(Action::ExecuteHooksActionScoped {
+                    action: grow_runtime::types::HooksAction::ToggleSource {
+                        hook_names,
+                        disable,
+                    },
+                    scope,
+                })
+            }
+        };
+        if let Some(ref mut state) = self.extensions_modal {
+            state.pending_entry_index = pending_entry_index;
+        }
+        outcome
+    }
+
+    fn reset_extensions_toggle_override(
+        &mut self,
+        action: crate::views::extensions_modal::ToggleScopeAction,
+        pending_entry_index: Option<usize>,
+    ) -> InputOutcome {
+        use crate::views::extensions_modal::ToggleScopeAction;
+        if let Some(ref mut s) = self.extensions_modal {
+            s.pending_action = Some("resetting...".into());
+            s.pending_entry_index = pending_entry_index;
+        }
+        match action {
+            ToggleScopeAction::McpServer { server_name, .. } => {
+                InputOutcome::Action(Action::ResetMcpServerOverride { server_name })
+            }
+            ToggleScopeAction::McpTool {
+                server_name,
+                tool_name,
+                ..
+            } => InputOutcome::Action(Action::ResetMcpToolOverride {
+                server_name,
+                tool_name,
+            }),
+            ToggleScopeAction::Skill { skill_name, .. } => {
+                InputOutcome::Action(Action::ResetSkillOverride { skill_name })
+            }
+            ToggleScopeAction::Hook { hook_name, .. } => {
+                InputOutcome::Action(Action::ResetHookOverride { hook_name })
+            }
+            ToggleScopeAction::HooksSource { .. } => InputOutcome::Changed,
+        }
     }
 }
 
@@ -1966,28 +1743,6 @@ mod extensions_action_target_tests {
     use crate::views::extensions_modal::{
         ButtonAction, ExtensionsModalState, ExtensionsTab, TabDataState,
     };
-
-    fn plugin_info(name: &str, enabled: bool) -> extension_types::PluginInfo {
-        extension_types::PluginInfo {
-            name: name.into(),
-            id: format!("user/abcd1234/{name}"),
-            root: "/tmp/p".into(),
-            scope: extension_types::PluginScope::User,
-            enabled,
-            version: None,
-            description: None,
-            skill_count: 0,
-            skill_names: Vec::new(),
-            agent_count: 0,
-            agent_names: Vec::new(),
-            hook_status: extension_types::HookStatus::None,
-            hook_count: 0,
-            mcp_server_count: 0,
-            mcp_status: extension_types::McpStatus::None,
-            origin: extension_types::PluginOrigin::UserGrow,
-            conflict: None,
-        }
-    }
 
     fn server_info(name: &str, enabled: bool) -> crate::views::mcps_modal::McpServerInfo {
         crate::views::mcps_modal::McpServerInfo {
@@ -2000,130 +1755,11 @@ mod extensions_action_target_tests {
             setup_values: std::collections::HashMap::new(),
             tools: Vec::new(),
             enabled,
+            disk_enabled: enabled,
+            provenance: grow_runtime::types::EffectiveProvenance::Disk,
             source: "local".into(),
             plugin_name: None,
         }
-    }
-
-    #[test]
-    fn plugins_toggle_and_uninstall_resolve_name_and_state() {
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        modal.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse {
-            plugins: vec![plugin_info("my-plugin", true)],
-        });
-        modal.entry_data_indices = vec![Some(0)];
-        modal.entry_group_keys = vec![None];
-        modal.picker_state.selected = 0;
-
-        let (target, enabled) =
-            AgentView::extensions_action_target(&modal, &ButtonAction::ToggleSelectedPlugin);
-        assert_eq!(target.as_deref(), Some("my-plugin"));
-        assert_eq!(enabled, Some(false));
-
-        let (target, enabled) =
-            AgentView::extensions_action_target(&modal, &ButtonAction::UninstallSelectedPlugin);
-        assert_eq!(target.as_deref(), Some("my-plugin"));
-        assert_eq!(enabled, None);
-    }
-
-    #[test]
-    fn update_selected_plugin_dispatches_update_with_selected_id_and_pending_state() {
-        let mut agent = super::test_fixtures::make_agent();
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        modal.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse {
-            plugins: vec![plugin_info("my-plugin", true)],
-        });
-        modal.entry_data_indices = vec![Some(0)];
-        modal.entry_group_keys = vec![None];
-        modal.picker_state.selected = 0;
-
-        // Diagnostic target resolves to the selected plugin (parity with toggle/uninstall).
-        let (target, enabled) =
-            AgentView::extensions_action_target(&modal, &ButtonAction::UpdateSelectedPlugin);
-        assert_eq!(target.as_deref(), Some("my-plugin"));
-        assert_eq!(enabled, None);
-
-        agent.extensions_modal = Some(modal);
-        let outcome = agent.execute_modal_button_action(ButtonAction::UpdateSelectedPlugin);
-        match outcome {
-            crate::app::root::InputOutcome::Action(
-                crate::app::actions::Action::ExecutePluginsAction(
-                    extension_types::PluginsAction::Update { plugin_id },
-                ),
-            ) => assert_eq!(plugin_id.as_deref(), Some("user/abcd1234/my-plugin")),
-            other => panic!("expected plugins update action, got {other:?}"),
-        }
-        let state = agent.extensions_modal.as_ref().expect("modal stays open");
-        assert_eq!(state.pending_action.as_deref(), Some("Updating..."));
-        assert_eq!(state.pending_entry_index, Some(0));
-    }
-
-    #[test]
-    fn plugins_cycle_filter_resets_selection_to_top() {
-        let mut agent = super::test_fixtures::make_agent();
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        modal.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse {
-            plugins: vec![plugin_info("my-plugin", true)],
-        });
-        modal.picker_state.selected = 5;
-        agent.extensions_modal = Some(modal);
-
-        agent.execute_modal_button_action(ButtonAction::CycleFilter);
-        let state = agent.extensions_modal.as_ref().unwrap();
-        assert_eq!(
-            state.plugins_filter,
-            crate::views::extensions_modal::StatusFilter::Enabled
-        );
-        assert_eq!(state.picker_state.selected, 0);
-    }
-
-    #[test]
-    fn plugins_toggle_expand_folds_group_header_and_expands_row_details() {
-        let mut agent = super::test_fixtures::make_agent();
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        modal.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse {
-            plugins: vec![plugin_info("my-plugin", true)],
-        });
-        modal.entry_data_indices = vec![None, Some(0)];
-        modal.entry_group_keys = vec![Some("origin:user".into()), None];
-        modal.picker_state.selected = 0;
-        agent.extensions_modal = Some(modal);
-
-        agent.execute_modal_button_action(ButtonAction::ToggleExpand);
-        assert!(
-            agent
-                .extensions_modal
-                .as_ref()
-                .unwrap()
-                .plugins_collapsed_groups
-                .contains("origin:user"),
-            "toggle on a header collapses its group"
-        );
-
-        agent.execute_modal_button_action(ButtonAction::ToggleExpand);
-        assert!(
-            !agent
-                .extensions_modal
-                .as_ref()
-                .unwrap()
-                .plugins_collapsed_groups
-                .contains("origin:user"),
-            "second toggle re-expands the group"
-        );
-
-        agent
-            .extensions_modal
-            .as_mut()
-            .unwrap()
-            .picker_state
-            .selected = 1;
-        agent.execute_modal_button_action(ButtonAction::ToggleExpand);
-        let state = agent.extensions_modal.as_ref().unwrap();
-        assert!(
-            state.picker_state.expanded.contains(&1),
-            "toggle on a plugin row expands its detail fields"
-        );
-        assert!(state.plugins_collapsed_groups.is_empty());
     }
 
     #[test]
@@ -2143,16 +1779,86 @@ mod extensions_action_target_tests {
             AgentView::extensions_action_target(&modal, &ButtonAction::ToggleSelectedSkill);
         assert_eq!(target.as_deref(), Some("demo:shared"));
         agent.extensions_modal = Some(modal);
-        match agent.execute_modal_button_action(ButtonAction::ToggleSelectedSkill) {
+        // Space opens inline scope chooser; pressing 's' confirms session-memory scope.
+        assert!(matches!(
+            agent.execute_modal_button_action(ButtonAction::ToggleSelectedSkill),
+            crate::app::root::InputOutcome::Changed
+        ));
+        match agent.handle_extensions_modal_key(&crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::NONE,
+        )) {
             crate::app::root::InputOutcome::Action(crate::app::actions::Action::ToggleSkill {
                 skill_name,
                 enabled,
+                scope,
             }) => {
                 assert_eq!(skill_name, "demo:shared");
                 assert!(!enabled);
+                assert_eq!(scope, grow_runtime::OverrideScopeKind::Session);
             }
-            other => panic!("expected skill toggle, got {other:?}"),
+            other => panic!("expected scoped skill toggle, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_server_toggle_scope_chooser_handles_session_global_reset_and_cancel() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        let mut agent = super::test_fixtures::make_agent();
+        let mut srv = server_info("github", false);
+        srv.disk_enabled = true;
+        srv.provenance = grow_runtime::types::EffectiveProvenance::SessionOverride;
+
+        let mut modal = ExtensionsModalState::new(ExtensionsTab::McpServers);
+        modal.mcps_data = TabDataState::Loaded(vec![srv]);
+        modal.entry_data_indices = vec![Some(0)];
+        modal.entry_group_keys = vec![Some("mcp-tools:0".into())];
+        modal.picker_state.selected = 0;
+        agent.extensions_modal = Some(modal);
+
+        // 1. Space opens ToggleScope overlay with `has_session_override = true`.
+        assert!(matches!(
+            agent.execute_modal_button_action(ButtonAction::ToggleSelectedMcpServer),
+            crate::app::root::InputOutcome::Changed
+        ));
+        assert!(matches!(
+            agent.extensions_modal.as_ref().unwrap().modal_message,
+            Some(crate::views::extensions_modal::ModalMessage::ToggleScope {
+                has_session_override: true,
+                ..
+            })
+        ));
+
+        // 2. Pressing 'g' selects GlobalDisk.
+        assert!(matches!(
+            agent.handle_extensions_modal_key(&key(KeyCode::Char('g'))),
+            crate::app::root::InputOutcome::Action(crate::app::actions::Action::ToggleMcpServer {
+                ref server_name,
+                enabled: true,
+                scope: grow_runtime::OverrideScopeKind::GlobalDisk,
+            }) if server_name == "github"
+        ));
+        agent.extensions_modal.as_mut().unwrap().pending_action = None;
+
+        // 3. Re-open prompt and press 'r' -> resets session override back to global.
+        agent.execute_modal_button_action(ButtonAction::ToggleSelectedMcpServer);
+        assert!(matches!(
+            agent.handle_extensions_modal_key(&key(KeyCode::Char('r'))),
+            crate::app::root::InputOutcome::Action(
+                crate::app::actions::Action::ResetMcpServerOverride { ref server_name }
+            ) if server_name == "github"
+        ));
+        agent.extensions_modal.as_mut().unwrap().pending_action = None;
+
+        // 4. Re-open prompt and press Esc -> cancels cleanly without emitting an Action.
+        agent.execute_modal_button_action(ButtonAction::ToggleSelectedMcpServer);
+        assert!(matches!(
+            agent.handle_extensions_modal_key(&key(KeyCode::Esc)),
+            crate::app::root::InputOutcome::Changed
+        ));
+        assert!(agent.extensions_modal.as_ref().unwrap().modal_message.is_none());
     }
 
     #[test]
@@ -2198,62 +1904,25 @@ mod extensions_action_target_tests {
         assert_eq!(enabled, None);
     }
 
-    #[test]
-    fn marketplace_actions_resolve_plugin_and_source_names() {
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        modal.marketplace_data = TabDataState::Loaded(extension_types::MarketplaceListResponse {
-            sources: vec![extension_types::MarketplaceScanResult {
-                source_name: "test-source".into(),
-                featured: false,
-                source_kind: "git".into(),
-                source_url_or_path: "https://example.com/plugins.git".into(),
-                plugins: vec![super::marketplace_modal_action_tests::marketplace_plugin(
-                    "test-plugin",
-                    "plugins/test-plugin",
-                )],
-                error: None,
-            }],
-        });
-        modal.entry_labels_cache = vec!["test-source".into(), "test-plugin".into()];
-        modal.entry_group_keys = vec![Some("0".into()), None];
-        modal.entry_data_indices = vec![None, Some(0)];
-        modal.picker_state.selected = 1;
-
-        for action in [
-            ButtonAction::InstallSelectedMarketplacePlugin,
-            ButtonAction::UpdateSelectedMarketplacePlugin,
-            ButtonAction::UninstallSelectedMarketplacePlugin,
-        ] {
-            let (target, enabled) = AgentView::extensions_action_target(&modal, &action);
-            assert_eq!(target.as_deref(), Some("test-plugin"), "{action:?}");
-            assert_eq!(enabled, None);
-        }
-
-        let (target, enabled) = AgentView::extensions_action_target(
-            &modal,
-            &ButtonAction::RemoveSelectedMarketplaceSource,
-        );
-        assert_eq!(target.as_deref(), Some("test-source"));
-        assert_eq!(enabled, None);
-    }
-
-    fn hook_info(name: &str, source_dir: &str, disabled: bool) -> extension_types::HookInfo {
-        extension_types::HookInfo {
+    fn hook_info(name: &str, source_dir: &str, disabled: bool) -> grow_runtime::types::HookInfo {
+        grow_runtime::types::HookInfo {
             name: name.into(),
-            event: extension_types::HookEvent::PreToolUse,
-            handler_type: extension_types::HookHandlerType::Command,
+            event: grow_runtime::types::HookEvent::PreToolUse,
+            handler_type: grow_runtime::types::HookHandlerType::Command,
             matcher: None,
             command: None,
             url: None,
             timeout_ms: 0,
             source_dir: source_dir.into(),
             disabled,
+            disk_disabled: disabled,
+            provenance: grow_runtime::types::EffectiveProvenance::Disk,
         }
     }
 
-    fn hooks_modal(hooks: Vec<extension_types::HookInfo>) -> ExtensionsModalState {
+    fn hooks_modal(hooks: Vec<grow_runtime::types::HookInfo>) -> ExtensionsModalState {
         let mut modal = ExtensionsModalState::new(ExtensionsTab::Hooks);
-        modal.hooks_data = TabDataState::Loaded(extension_types::HooksListResponse {
+        modal.hooks_data = TabDataState::Loaded(grow_runtime::types::HooksListResponse {
             hooks,
             project_trusted: true,
             load_errors: Vec::new(),
@@ -2298,6 +1967,82 @@ mod extensions_action_target_tests {
     }
 
     #[test]
+    fn hooks_group_header_behaves_symmetrically_when_collapsed_and_expanded() {
+        for collapsed in [true, false] {
+            let mut agent = super::test_fixtures::make_agent();
+            let mut modal = ExtensionsModalState::new(ExtensionsTab::Hooks);
+            modal.hooks_data = TabDataState::Loaded(grow_runtime::types::HooksListResponse {
+                hooks: vec![
+                    hook_info("src/hook-a", "/tmp/hooks", true),
+                    hook_info("src/hook-b", "/tmp/hooks", false),
+                ],
+                project_trusted: true,
+                load_errors: Vec::new(),
+            });
+            // Rendered group header row: group key present, data index None.
+            modal.entry_data_indices = vec![None];
+            modal.entry_group_keys = vec![Some("/tmp/hooks".into())];
+            modal.picker_state.selected = 0;
+            if collapsed {
+                modal.hooks_collapsed_groups.insert("/tmp/hooks".into());
+            }
+
+            // Space opens HooksSource scope chooser in BOTH collapsed & expanded states.
+            agent.extensions_modal = Some(modal);
+            assert!(matches!(
+                agent.execute_modal_button_action(ButtonAction::ToggleSelectedHook),
+                crate::app::root::InputOutcome::Changed
+            ));
+            assert!(
+                matches!(
+                    agent.extensions_modal.as_ref().unwrap().modal_message,
+                    Some(crate::views::extensions_modal::ModalMessage::ToggleScope {
+                        action: crate::views::extensions_modal::ToggleScopeAction::HooksSource {
+                            disable: true,
+                            ref hook_names,
+                        },
+                        ..
+                    }) if hook_names.len() == 2
+                ),
+                "Space on group header must open HooksSource toggle chooser when collapsed={collapsed}"
+            );
+
+            // Clear modal message and verify `x` removes the hook source symmetrically.
+            agent.extensions_modal.as_mut().unwrap().modal_message = None;
+            assert!(matches!(
+                agent.execute_modal_button_action(ButtonAction::RemoveSelectedHook),
+                crate::app::root::InputOutcome::Changed
+            ));
+            assert!(
+                matches!(
+                    agent.extensions_modal.as_ref().unwrap().modal_message,
+                    Some(crate::views::extensions_modal::ModalMessage::Confirmation {
+                        action: crate::views::extensions_modal::ConfirmationAction::Hooks(
+                            grow_runtime::types::HooksAction::Remove { ref path }
+                        ),
+                        ..
+                    }) if path == "/tmp/hooks"
+                ),
+                "x on group header must prompt Remove when collapsed={collapsed}"
+            );
+
+            // Clear modal message and verify ToggleExpand flips collapsed state symmetrically.
+            agent.extensions_modal.as_mut().unwrap().modal_message = None;
+            agent.execute_modal_button_action(ButtonAction::ToggleExpand);
+            assert_eq!(
+                agent
+                    .extensions_modal
+                    .as_ref()
+                    .unwrap()
+                    .hooks_collapsed_groups
+                    .contains("/tmp/hooks"),
+                !collapsed,
+                "ToggleExpand on group header must flip collapsed={collapsed}"
+            );
+        }
+    }
+
+    #[test]
     fn mcp_tool_row_with_stale_indices_yields_no_target() {
         let mut modal = ExtensionsModalState::new(ExtensionsTab::McpServers);
         modal.mcps_data = TabDataState::Loaded(vec![server_info("my-server", true)]);
@@ -2315,13 +2060,12 @@ mod extensions_action_target_tests {
 
     #[test]
     fn loading_data_yields_no_target() {
-        let modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
+        let modal = ExtensionsModalState::new(ExtensionsTab::Hooks);
         for action in [
-            ButtonAction::ToggleSelectedPlugin,
+            ButtonAction::ToggleSelectedHook,
             ButtonAction::ToggleSelectedSkill,
             ButtonAction::ToggleSelectedMcpServer,
-            ButtonAction::InstallSelectedMarketplacePlugin,
-            ButtonAction::PluginsAction(extension_types::PluginsAction::Reload),
+            ButtonAction::HooksAction(grow_runtime::types::HooksAction::Reload),
         ] {
             let (target, enabled) = AgentView::extensions_action_target(&modal, &action);
             assert_eq!(target, None, "{action:?}");
@@ -2347,7 +2091,7 @@ mod extensions_modal_search_key_tests {
     #[test]
     fn esc_on_empty_search_exits_search_keeps_modal_open() {
         let mut agent = super::test_fixtures::make_agent();
-        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Plugins));
+        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Hooks));
 
         let outcome = agent.handle_extensions_modal_key(&key(KeyCode::Char('/')));
         assert!(matches!(outcome, InputOutcome::Changed));
@@ -2377,7 +2121,7 @@ mod extensions_modal_search_key_tests {
     #[test]
     fn esc_after_canceling_empty_search_closes_modal() {
         let mut agent = super::test_fixtures::make_agent();
-        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Plugins));
+        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Hooks));
 
         agent.handle_extensions_modal_key(&key(KeyCode::Char('/')));
         agent.handle_extensions_modal_key(&key(KeyCode::Esc));
@@ -2393,7 +2137,7 @@ mod extensions_modal_search_key_tests {
     #[test]
     fn esc_without_search_closes_modal_immediately() {
         let mut agent = super::test_fixtures::make_agent();
-        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Plugins));
+        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Hooks));
 
         let outcome = agent.handle_extensions_modal_key(&key(KeyCode::Esc));
         assert!(matches!(outcome, InputOutcome::Changed));
@@ -2402,10 +2146,9 @@ mod extensions_modal_search_key_tests {
 
     #[test]
     fn esc_with_typed_query_exits_search_keeps_modal_open() {
-        // Pin vim-mode off; this test asserts the non-vim picker path.
         crate::appearance::cache::set_vim_mode(false);
         let mut agent = super::test_fixtures::make_agent();
-        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Plugins));
+        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Hooks));
 
         agent.handle_extensions_modal_key(&key(KeyCode::Char('/')));
         agent.handle_extensions_modal_key(&key(KeyCode::Char('a')));
@@ -2445,7 +2188,7 @@ mod extensions_modal_search_key_tests {
     #[test]
     fn tab_during_active_search_switches_tab_and_keeps_query() {
         let mut agent = super::test_fixtures::make_agent();
-        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Plugins));
+        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Skills));
 
         agent.handle_extensions_modal_key(&key(KeyCode::Char('/')));
         agent.handle_extensions_modal_key(&key(KeyCode::Char('g')));
@@ -2456,7 +2199,7 @@ mod extensions_modal_search_key_tests {
             .extensions_modal
             .as_ref()
             .expect("Tab during search keeps the modal open");
-        assert_eq!(state.active_tab, ExtensionsTab::Marketplace);
+        assert_eq!(state.active_tab, ExtensionsTab::McpServers);
         assert!(
             state.picker_state.search_active,
             "search stays active across a tab switch"
@@ -2471,7 +2214,7 @@ mod extensions_modal_search_key_tests {
     #[test]
     fn back_tab_during_active_search_switches_to_previous_tab() {
         let mut agent = super::test_fixtures::make_agent();
-        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Plugins));
+        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Skills));
 
         agent.handle_extensions_modal_key(&key(KeyCode::Char('/')));
         agent.handle_extensions_modal_key(&key(KeyCode::Char('g')));
@@ -2486,7 +2229,7 @@ mod extensions_modal_search_key_tests {
     #[test]
     fn shift_tab_during_active_search_switches_to_previous_tab() {
         let mut agent = super::test_fixtures::make_agent();
-        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Plugins));
+        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Skills));
 
         agent.handle_extensions_modal_key(&key(KeyCode::Char('/')));
         agent.handle_extensions_modal_key(&key(KeyCode::Char('g')));
@@ -2569,28 +2312,6 @@ mod extensions_modal_confirmation_tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn plugin_info(name: &str) -> extension_types::PluginInfo {
-        extension_types::PluginInfo {
-            name: name.into(),
-            id: format!("user/abcd1234/{name}"),
-            root: "/tmp/p".into(),
-            scope: extension_types::PluginScope::User,
-            enabled: true,
-            version: None,
-            description: None,
-            skill_count: 0,
-            skill_names: Vec::new(),
-            agent_count: 0,
-            agent_names: Vec::new(),
-            hook_status: extension_types::HookStatus::None,
-            hook_count: 0,
-            mcp_server_count: 0,
-            mcp_status: extension_types::McpStatus::None,
-            origin: extension_types::PluginOrigin::UserGrow,
-            conflict: None,
-        }
-    }
-
     fn server_info(name: &str) -> crate::views::mcps_modal::McpServerInfo {
         crate::views::mcps_modal::McpServerInfo {
             name: name.into(),
@@ -2602,45 +2323,27 @@ mod extensions_modal_confirmation_tests {
             setup_values: std::collections::HashMap::new(),
             tools: Vec::new(),
             enabled: true,
+            disk_enabled: true,
+            provenance: grow_runtime::types::EffectiveProvenance::Disk,
             source: "local".into(),
             plugin_name: None,
         }
     }
 
-    fn hook_info(name: &str, source_dir: &str) -> extension_types::HookInfo {
-        extension_types::HookInfo {
+    fn hook_info(name: &str, source_dir: &str) -> grow_runtime::types::HookInfo {
+        grow_runtime::types::HookInfo {
             name: name.into(),
-            event: extension_types::HookEvent::PreToolUse,
-            handler_type: extension_types::HookHandlerType::Command,
+            event: grow_runtime::types::HookEvent::PreToolUse,
+            handler_type: grow_runtime::types::HookHandlerType::Command,
             matcher: None,
             command: None,
             url: None,
             timeout_ms: 0,
             source_dir: source_dir.into(),
             disabled: false,
+            disk_disabled: false,
+            provenance: grow_runtime::types::EffectiveProvenance::Disk,
         }
-    }
-
-    fn marketplace_loaded() -> TabDataState<extension_types::MarketplaceListResponse> {
-        TabDataState::Loaded(extension_types::MarketplaceListResponse {
-            sources: vec![extension_types::MarketplaceScanResult {
-                source_name: "test-source".into(),
-                featured: false,
-                source_kind: "git".into(),
-                source_url_or_path: "https://example.com/plugins.git".into(),
-                plugins: vec![
-                    super::marketplace_modal_action_tests::marketplace_plugin(
-                        "plug-a",
-                        "plugins/plug-a",
-                    ),
-                    super::marketplace_modal_action_tests::marketplace_plugin(
-                        "plug-b",
-                        "plugins/plug-b",
-                    ),
-                ],
-                error: None,
-            }],
-        })
     }
 
     fn assert_prompt(
@@ -2690,32 +2393,9 @@ mod extensions_modal_confirmation_tests {
         mcp.entry_group_keys = vec![None, None];
         mcp.picker_state.selected = 0;
 
-        let mut plugins = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        plugins.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse {
-            plugins: vec![plugin_info("my-plugin")],
-        });
-        plugins.entry_data_indices = vec![Some(0)];
-        plugins.entry_group_keys = vec![None];
-        plugins.picker_state.selected = 0;
-
-        let mut market_plugin = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        market_plugin.marketplace_data = marketplace_loaded();
-        market_plugin.entry_labels_cache =
-            vec!["test-source".into(), "plug-a".into(), "plug-b".into()];
-        market_plugin.entry_group_keys = vec![Some("0".into()), None, None];
-        market_plugin.entry_data_indices = vec![None, Some(0), Some(1)];
-        market_plugin.picker_state.selected = 1;
-
-        let mut market_source = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        market_source.marketplace_data = marketplace_loaded();
-        market_source.entry_labels_cache = vec!["test-source".into(), "plug-a".into()];
-        market_source.entry_group_keys = vec![Some("0".into()), None];
-        market_source.entry_data_indices = vec![None, Some(0)];
-        market_source.picker_state.selected = 0;
-
         let source = "/tmp/my-hooks-dir";
         let mut hooks = ExtensionsModalState::new(ExtensionsTab::Hooks);
-        hooks.hooks_data = TabDataState::Loaded(extension_types::HooksListResponse {
+        hooks.hooks_data = TabDataState::Loaded(grow_runtime::types::HooksListResponse {
             hooks: vec![hook_info("hook-a", source)],
             project_trusted: true,
             load_errors: Vec::new(),
@@ -2736,43 +2416,10 @@ mod extensions_modal_confirmation_tests {
                 row: 0,
             },
             PromptCase {
-                modal: plugins,
-                button: ButtonAction::UninstallSelectedPlugin,
-                message_sub: "Uninstall plugin \"my-plugin\"?".into(),
-                expected: ConfirmationAction::Plugins(extension_types::PluginsAction::Uninstall {
-                    plugin_id: "user/abcd1234/my-plugin".into(),
-                    confirmed: false,
-                }),
-                row: 0,
-            },
-            PromptCase {
-                modal: market_plugin,
-                button: ButtonAction::UninstallSelectedMarketplacePlugin,
-                message_sub: "Uninstall marketplace plugin \"plug-a\"?".into(),
-                expected: ConfirmationAction::Marketplace(
-                    extension_types::MarketplaceAction::Uninstall {
-                        source_url_or_path: "https://example.com/plugins.git".into(),
-                        plugin_relative_path: "plugins/plug-a".into(),
-                    },
-                ),
-                row: 1,
-            },
-            PromptCase {
-                modal: market_source,
-                button: ButtonAction::RemoveSelectedMarketplaceSource,
-                message_sub: "Remove source \"test-source\" and uninstall all its plugins?".into(),
-                expected: ConfirmationAction::Marketplace(
-                    extension_types::MarketplaceAction::RemoveSource {
-                        source_url_or_path: "https://example.com/plugins.git".into(),
-                    },
-                ),
-                row: 0,
-            },
-            PromptCase {
                 modal: hooks,
                 button: ButtonAction::RemoveSelectedHook,
                 message_sub: format!("Remove hook source \"{hook_label}\"?"),
-                expected: ConfirmationAction::Hooks(extension_types::HooksAction::Remove {
+                expected: ConfirmationAction::Hooks(grow_runtime::types::HooksAction::Remove {
                     path: source.into(),
                 }),
                 row: 0,
@@ -2824,73 +2471,6 @@ mod extensions_modal_confirmation_tests {
         assert_eq!(state.pending_action.as_deref(), Some("removing..."));
         assert_eq!(state.pending_entry_index, Some(0));
         assert!(state.modal_message.is_none());
-    }
-
-    #[test]
-    fn plugin_y_sends_confirmed_false_so_server_can_gate_multi() {
-        let mut agent = super::test_fixtures::make_agent();
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        modal.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse {
-            plugins: vec![plugin_info("my-plugin")],
-        });
-        modal.entry_data_indices = vec![Some(0)];
-        modal.entry_group_keys = vec![None];
-        modal.picker_state.selected = 0;
-        agent.extensions_modal = Some(modal);
-
-        assert_no_action(agent.execute_modal_button_action(ButtonAction::UninstallSelectedPlugin));
-        match agent.handle_extensions_modal_key(&key(KeyCode::Char('y'))) {
-            InputOutcome::Action(Action::ExecutePluginsAction(
-                extension_types::PluginsAction::Uninstall {
-                    plugin_id,
-                    confirmed: false,
-                },
-            )) => assert_eq!(plugin_id, "user/abcd1234/my-plugin"),
-            other => panic!("expected unconfirmed uninstall, got {other:?}"),
-        }
-        let state = agent.extensions_modal.as_ref().unwrap();
-        assert_eq!(
-            state.last_plugins_action,
-            Some(extension_types::PluginsAction::Uninstall {
-                plugin_id: "user/abcd1234/my-plugin".into(),
-                confirmed: false,
-            })
-        );
-        assert!(state.modal_message.is_none());
-    }
-
-    #[test]
-    fn marketplace_y_keeps_uninstalling_label_on_captured_row() {
-        let mut agent = super::test_fixtures::make_agent();
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        modal.marketplace_data = marketplace_loaded();
-        modal.entry_labels_cache = vec!["test-source".into(), "plug-a".into(), "plug-b".into()];
-        modal.entry_group_keys = vec![Some("0".into()), None, None];
-        modal.entry_data_indices = vec![None, Some(0), Some(1)];
-        modal.picker_state.selected = 1;
-        agent.extensions_modal = Some(modal);
-
-        assert_no_action(
-            agent.execute_modal_button_action(ButtonAction::UninstallSelectedMarketplacePlugin),
-        );
-        agent
-            .extensions_modal
-            .as_mut()
-            .unwrap()
-            .picker_state
-            .selected = 2;
-        match agent.handle_extensions_modal_key(&key(KeyCode::Char('y'))) {
-            InputOutcome::Action(Action::ExecuteMarketplaceAction(
-                extension_types::MarketplaceAction::Uninstall {
-                    plugin_relative_path,
-                    ..
-                },
-            )) => assert_eq!(plugin_relative_path, "plugins/plug-a"),
-            other => panic!("expected marketplace uninstall, got {other:?}"),
-        }
-        let state = agent.extensions_modal.as_ref().unwrap();
-        assert_eq!(state.pending_action.as_deref(), Some("Uninstalling..."));
-        assert_eq!(state.pending_entry_index, Some(1));
     }
 
     #[test]

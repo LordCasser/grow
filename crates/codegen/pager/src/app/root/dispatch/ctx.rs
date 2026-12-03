@@ -1,14 +1,14 @@
 //! Active-agent lookup and view-context helpers shared across dispatch modules.
 
 use crate::app::agent_view::AgentView;
-use crate::app::root::{ActiveView, AppView, WelcomeAnnouncementState};
+use crate::app::root::{ActiveView, AppView};
 use crate::app::session::AgentId;
+use crate::event_model;
 use crate::scrollback::state::ScrollbackState;
-use acp_transport::protocol as acp;
 
 /// The active agent's root session id, if any. Used to scope server-queue
 /// edit Effects to the foregrounded session.
-pub(super) fn active_agent_session_id(app: &AppView) -> Option<acp::SessionId> {
+pub(super) fn active_agent_session_id(app: &AppView) -> Option<event_model::SessionId> {
     let ActiveView::Agent(id) = app.active_view else {
         return None;
     };
@@ -135,16 +135,14 @@ pub(super) fn reseed_tip_for_new_session(app: &mut AppView) {
     if !matches!(app.active_view, ActiveView::Agent(_)) || app.tips.is_empty() {
         return;
     }
-    let grow_home = tools::util::grow_home::grow_home();
-    app.tip = shell::util::tips::pick_and_advance(&app.tips, &grow_home);
+    use rand::RngExt;
+    let idx = rand::rng().random_range(0..app.tips.len());
+    app.tip = app.tips.get(idx).cloned();
 }
 
-/// Switch to the welcome screen, clearing ephemeral per-visit state. Use for
-/// every return-to-welcome transition so a previously-expanded announcement
-/// can't leak into the freshly-shown screen.
+/// Switch to the welcome screen.
 pub(super) fn show_welcome(app: &mut AppView) {
     app.active_view = ActiveView::Welcome;
-    app.welcome_announcement = WelcomeAnnouncementState::default();
 }
 
 /// Why a switch from one [`ActiveView::Agent`] to another is happening.
@@ -305,7 +303,7 @@ pub(super) fn find_agent_view_by_session_id<'a>(
 pub(super) fn find_transcript_file_owner<'a>(
     agents: &'a mut indexmap::IndexMap<AgentId, AgentView>,
     agent_id: AgentId,
-    session_id: Option<&acp::SessionId>,
+    session_id: Option<&event_model::SessionId>,
 ) -> Option<&'a mut AgentView> {
     match session_id {
         Some(session_id) => {

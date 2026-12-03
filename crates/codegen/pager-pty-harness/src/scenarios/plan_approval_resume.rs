@@ -453,14 +453,16 @@ fn has_durable_deferred_receipt(grow_home: &std::path::Path, artifact_hash: &str
                 continue;
             }
             let timeline = session.join("timeline.jsonl");
-            let typed_timeline = match shell::session::testkit::read_timeline_fixture(&timeline) {
-                Ok(timeline) => timeline,
+            let raw_lines = match std::fs::read_to_string(&timeline) {
+                Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
             let mut latest_behavior = None;
-            for event in typed_timeline.events() {
-                let event = serde_json::to_value(event)?;
+            for line in raw_lines.lines() {
+                let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
                 if event.get("type").and_then(serde_json::Value::as_str) == Some("control") {
                     latest_behavior = event
                         .get("event")
@@ -620,13 +622,13 @@ fn has_durable_completed_plan_report(
                 continue;
             }
             let timeline = session.join("timeline.jsonl");
-            let typed_timeline = match shell::session::testkit::read_timeline_fixture(&timeline) {
-                Ok(timeline) => timeline,
+            let raw_lines = match std::fs::read_to_string(&timeline) {
+                Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            let report_hash = typed_timeline.events().iter().rev().find_map(|event| {
-                let event = serde_json::to_value(event).ok()?;
+            let report_hash = raw_lines.lines().rev().find_map(|line| {
+                let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
                 if event.get("type")?.as_str()? != "control" {
                     return None;
                 }

@@ -3,42 +3,25 @@
 [patch.crates-io]
 # Each entry below is a retained workaround; see
 # docs/architecture/dependency-workarounds.md for the blocking evidence.
-async-openai = { git = "https://github.com/LordCasser/async-openai.git", rev = "a2bae9966f435bc343aa095065d96700bfb81aed" }
 # vendored in third_party/nono: adds the riscv64 syscall table and makes
 # seccomp ioctl request constants portable across glibc and musl.
 # See third_party/nono/Cargo.toml for patch and upgrade notes.
 nono = { path = "third_party/nono" }
-# vendored in third_party/nix-ohos: nix 0.26.x predates OpenHarmony support;
-# the patch treats target_env="ohos" as musl so its libc-gated branches
-# compile against OHOS's musl-shaped libc. Versions 0.28+/0.30 support ohos
-# natively and keep using the registry. See third_party/nix-ohos/README.md.
-nix = { path = "third_party/nix-ohos" }
-# sqlite-vec 0.1.10-alpha.4 contains the musl fix, but its crates.io archive
-# omits C files included by sqlite-vec.c. See the vendoring notes.
-sqlite-vec = { path = "third_party/sqlite-vec" }
 
 [workspace]
 resolver = "2"
 members = [
+    "crates/grow-runtime",
     "crates/codegen/ptyctl",
-    "crates/codegen/ptyctl-cli",
-    "crates/codegen/acp-transport",
-    "crates/codegen/chat-state",
-    "crates/codegen/codebase-graph",
     "crates/codegen/crash-handler",
     "crates/codegen/fast-worktree",
-    "crates/codegen/fsnotify",
     "crates/codegen/grow-gix-status",
     "crates/codegen/agent",
-    "crates/codegen/announcements",
-    "crates/codegen/auth",
     "crates/codegen/config",
     "crates/codegen/config-types",
     "crates/codegen/hooks",
-    "crates/codegen/grow-http",
     "crates/codegen/markdown",
     "crates/codegen/mcp",
-    "crates/codegen/memory",
     "crates/codegen/mermaid",
     "crates/codegen/pager",
     "crates/codegen/cli",
@@ -46,31 +29,18 @@ members = [
     "crates/codegen/pager-pty-harness",
     "crates/codegen/pager-render",
     "crates/codegen/paths",
-    "crates/codegen/plugin-marketplace",
-    "crates/codegen/sampler",
-    "crates/codegen/sampling-types",
     "crates/codegen/sandbox",
     "crates/codegen/client-support",
-    "crates/codegen/shell",
-    "crates/codegen/shell-base",
     "crates/codegen/diagnostics",
     "crates/codegen/test-support",
     "crates/codegen/tools",
     "crates/codegen/update",
     "crates/codegen/version",
-    "crates/codegen/workspace",
-    "crates/codegen/workspace-types",
-    "crates/codegen/extension-types",
     "crates/codegen/hunk-tracker",
-    "crates/codegen/prompt-queue",
     "crates/codegen/ratatui-inline",
     "crates/codegen/ratatui-textarea",
     "crates/codegen/sqlite-journal",
-    "crates/codegen/token-estimation",
-    "crates/codegen/tracing-macros",
     "crates/codegen/tty-utils",
-    "crates/codegen/workflow",
-    "crates/common/compaction",
     "crates/common/test-utils",
     "crates/common/tool-protocol",
     "crates/common/tool-runtime",
@@ -82,10 +52,9 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-version = "2.6.20"
+version = "3.0.0"
 
 [workspace.dependencies]
-agent-client-protocol = "=2.0.0"
 alacritty_terminal = "0.26.0"
 ansi-to-tui = "8.0.1"
 ansi-width = "0.1"
@@ -96,14 +65,10 @@ anstyle-syntect = "1.0.4"
 anyhow = { version = "1", features = ["backtrace"] }
 arboard = "3.6"
 arc-swap = "1.7"
-assert_matches = "1.5.0"
 async-lsp = { version = "0.2.3", features = ["tokio", "tracing"] }
-async-openai = { version = "0.41", default-features = false, features = ["responses"] }
 async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
-backon = { version = "1.6" }
-backtrace = "0.3"
 base64 = "0.22"
 blake3 = "1"
 bytes = { version = "1", features = ["serde"] }
@@ -128,9 +93,6 @@ documented = "0.10"
 dunce = "1"
 educe = "0.6.0"
 enum_delegate = "0.2"
-env_logger = "0.11"
-eventsource-stream = "0.2"
-fastrace = { version = "0.7" }
 fastrand = "2"
 filetime = "0.2.25"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -139,11 +101,8 @@ fs2 = "0.4"
 futures = "0.3"
 futures-util = "0.3"
 fuzzy-matcher = "0.3.7"
-gethostname = "1"
 gix = { version = "0.86", default-features = false, features = ["sha1"] }
-glob = "0.3"
 globset = "0.4"
-hashbrown = "0.17"
 htmd = "0.5.4"
 html-escape = "0.2"
 http = "1"
@@ -154,42 +113,29 @@ indicatif = "0.18"
 infer = "0.22"
 insta = "1"
 itertools = "0.14"
-jsonschema = { version = "0.52.1", default-features = false }
 libc = "0.2"
 linkify = "0.10"
 lipsum = "0.9"
 log = { version = "0.4", features = ["kv", "kv_unstable"] }
 mermaid-to-svg = { path = "third_party/mermaid-to-svg" }
 minijinja = "2.9"
-mockito = "1"
-moka = "0.12"
 nix = { version = "0.31", features = ["poll", "process", "signal", "sched", "term", "mount", "fs", "dir", "ioctl", "mman", "reboot", "user"] }
 notify = "8"
-notify-debouncer-mini = "0.6"
 nucleo = { git = "https://github.com/helix-editor/nucleo.git", rev = "5b74652" }
 num_cpus = "1"
-once_cell = "1"
 parking_lot = "0.12.4"
 pdf = { version = "0.10.0", default-features = false }
 pdf-inspector = "1.17.0"
-petgraph = { version = "0.8.3", default-features = false, features = ["serde-1", "stable_graph"] }
 portable-pty = "0.9"
-pprof = "0.15"
 pretty_assertions = "1"
-prometheus = { version = "0.14", default-features = false, features = ["process"] }
 pulldown-cmark = "0.13"
 rand = "0.10"
 ratatui = { version = "0.30" }
 ratatui-core = "0.1"
-rayon = "1"
 reflink-copy = "0.1"
 regex = "1"
 reqwest = { version = "0.13", features = ["rustls-no-provider", "stream", "json", "multipart", "http2", "blocking", "socks"], default-features = false }
-reqwest-middleware = { version = "0.5", features = ["multipart"] }
 resvg = { version = "0.48.1", default-features = false, features = ["text"] }
-rhai = { version = "1.25", features = ["serde"] }
-ring = "0.17"
-runfiles = "0.1"
 rustc-hash = "2"
 schemars = "1"
 scraper = "0.27"
@@ -203,8 +149,6 @@ sha2 = { version = "0.10", features = ["force-soft"] }
 shlex = "1"
 signal-hook = "0.4"
 similar = "2.7"
-siphasher = "1"
-smallvec = "1"
 strip-ansi-escapes = "0.2.1"
 strum = { version = "0.28", features = ["derive"] }
 supports-color = "3.0"
@@ -221,11 +165,9 @@ tikv-jemallocator = { version = "0.6", features = ["profiling"] }
 time = "0.3"
 tiny-skia = "0.12"
 tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1.1"
 toml_edit = "0.25"
-tower-http = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "smallvec", "tracing-log", "std", "ansi"] }
 tui-scrollbar = "0.2"
@@ -237,45 +179,33 @@ urlencoding = "2"
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 vte = "0.15.0"
 wait-timeout = "0.2"
-walkdir = "2"
 which = "8"
 wildmatch = "2"
 windows = { version = "0.62", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp"] }
 wiremock = "0.6"
 wl-clipboard-rs = "0.9"
-acp-transport = { path = "crates/codegen/acp-transport" }
+solaris-agent = { path = "../solaris-agent/rust" }
+grow-runtime = { path = "crates/grow-runtime" }
 grow-gix-status = { path = "crates/codegen/grow-gix-status" }
 agent = { path = "crates/codegen/agent" }
-announcements = { path = "crates/codegen/announcements" }
-auth = { path = "crates/codegen/auth" }
 config = { path = "crates/codegen/config" }
 config-types = { path = "crates/codegen/config-types" }
-grow-http = { path = "crates/codegen/grow-http" }
 markdown = { path = "crates/codegen/markdown" }
 mcp = { path = "crates/codegen/mcp" }
-memory = { path = "crates/codegen/memory" }
 mermaid = { path = "crates/codegen/mermaid" }
 client-support = { path = "crates/codegen/client-support" }
-shell = { path = "crates/codegen/shell" }
-shell-base = { path = "crates/codegen/shell-base" }
 diagnostics = { path = "crates/codegen/diagnostics" }
 test-support = { path = "crates/codegen/test-support" }
 tools = { path = "crates/codegen/tools" }
 version = { path = "crates/codegen/version" }
-workspace = { path = "crates/codegen/workspace" }
-workspace-types = { path = "crates/codegen/workspace-types" }
-extension-types = { path = "crates/codegen/extension-types" }
-prompt-queue = { path = "crates/codegen/prompt-queue" }
 ratatui-inline = { path = "crates/codegen/ratatui-inline" }
 ratatui-textarea = { path = "crates/codegen/ratatui-textarea" }
 sqlite-journal = { path = "crates/codegen/sqlite-journal" }
 test-utils = { path = "crates/common/test-utils" }
-token-estimation = { path = "crates/codegen/token-estimation" }
 tool-protocol = { path = "crates/common/tool-protocol" }
 tool-runtime = { path = "crates/common/tool-runtime" }
 tool-types = { path = "crates/common/tool-types" }
 tty-utils = { path = "crates/codegen/tty-utils" }
-zstd = "0.13"
 
 [profile.release]
 incremental = true

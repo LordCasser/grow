@@ -34,10 +34,7 @@ mod tests {
             (ToolKind::Plan, "todo_write"),
             (ToolKind::Skill, "skill"),
             (ToolKind::BackgroundTaskAction, "get_command_output"),
-            (ToolKind::KillTaskAction, "kill_command_or_subagent"),
-            (ToolKind::SubagentList, "list_subagent"),
-            (ToolKind::SubagentStatus, "get_subagent_status"),
-            (ToolKind::SubagentWait, "wait_subagent"),
+            (ToolKind::KillTaskAction, "kill_task"),
         ]
         .into_iter()
         .map(|(k, v)| (k, v.to_string()))
@@ -46,30 +43,45 @@ mod tests {
     }
 
     #[test]
-    fn session_subagent_observation_guidance_uses_only_available_tools() {
-        let prompt = default_renderer()
-            .render_with_extra(SESSION_EXTENSIONS_PROMPT, &default_placeholders())
-            .unwrap();
-        assert!(prompt.contains("list_subagent"));
-        assert!(prompt.contains("get_subagent_status"));
-        assert!(prompt.contains("wait_subagent"));
-        assert!(!prompt.contains("task-output tool"));
-
-        let no_observation_tools = TemplateRenderer::new(HashMap::new(), HashMap::new());
-        let prompt = no_observation_tools
-            .render_with_extra(SESSION_EXTENSIONS_PROMPT, &default_placeholders())
-            .unwrap();
-        assert!(!prompt.contains("subagent_observation"));
-        assert!(!prompt.contains("list_subagent"));
-        assert!(!prompt.contains("tools.by_kind.subagent_status"));
-        assert!(!prompt.contains("tools.by_kind.subagent_wait"));
-        assert!(!prompt.contains("get_subagent_status"));
-        assert!(!prompt.contains("wait_subagent"));
+    fn conversation_coordination_guidance_uses_solaris_primitives_without_v2_subagent_tools() {
+        assert!(PRIMARY_AUDIENCE_PROMPT.contains("<conversation_coordination>"));
+        for solaris_tool in [
+            "conversation_spawn",
+            "conversation_observe",
+            "conversation_ask",
+            "conversation_send",
+            "conversation_cancel",
+        ] {
+            assert!(
+                PRIMARY_AUDIENCE_PROMPT.contains(solaris_tool),
+                "primary audience must teach `{solaris_tool}`"
+            );
+        }
+        for legacy_tool in [
+            "ask_subagent",
+            "send_subagent_message",
+            "ask_parent",
+            "list_subagent",
+            "get_subagent_status",
+            "wait_subagent",
+        ] {
+            assert!(
+                !PRIMARY_AUDIENCE_PROMPT.contains(legacy_tool),
+                "primary audience must not mention removed v2 tool `{legacy_tool}`"
+            );
+            assert!(
+                !SUBAGENT_AUDIENCE_PROMPT.contains(legacy_tool),
+                "child audience must not mention removed v2 tool `{legacy_tool}`"
+            );
+            assert!(
+                !SESSION_EXTENSIONS_PROMPT.contains(legacy_tool),
+                "session extensions must not mention removed v2 tool `{legacy_tool}`"
+            );
+        }
     }
 
     fn default_placeholders() -> serde_json::Value {
         serde_json::json!({
-            "memory_enabled": false,
             "is_non_interactive": false,
             "system_prompt_label": crate::prompt::context::DEFAULT_SYSTEM_PROMPT_LABEL,
         })
@@ -358,37 +370,6 @@ mod tests {
         );
     }
 
-    // ── Memory section ──────────────────────────────────────────────
-
-    #[test]
-    fn memory_capability_renders_only_in_the_agent_layer() {
-        let tools: HashMap<ToolKind, String> = [
-            (ToolKind::Read, "read_file".to_string()),
-            (ToolKind::MemorySearch, "memory_search".to_string()),
-            (ToolKind::MemoryGet, "memory_get".to_string()),
-        ]
-        .into();
-        let r = TemplateRenderer::new(tools, HashMap::new());
-        let mut p = default_placeholders();
-        p["memory_enabled"] = serde_json::json!(true);
-        let head = render_base(&r, &p);
-        let layer = render_extend_layer(&r, &p);
-        assert!(!head.contains("<memory>"));
-        assert!(!head.contains("memory_search"));
-        assert!(layer.contains("<memory>"));
-        assert!(layer.contains("memory_search"));
-        assert!(layer.contains("memory_get"));
-    }
-
-    #[test]
-    fn test_memory_disabled_omits_memory_section() {
-        let prompt = render_base(&default_renderer(), &default_placeholders());
-        assert!(
-            !prompt.contains("<memory>"),
-            "Memory section must be omitted"
-        );
-    }
-
     // ── Optional tools absent ───────────────────────────────────────
 
     #[test]
@@ -604,8 +585,6 @@ mod tests {
             ToolKind::PlanControl,
             ToolKind::BackgroundTaskAction,
             ToolKind::Monitor,
-            ToolKind::MemorySearch,
-            ToolKind::MemoryGet,
         ];
         let mut subsets: Vec<Vec<ToolKind>> = vec![vec![], optional.to_vec()];
         for i in 0..optional.len() {
@@ -615,25 +594,20 @@ mod tests {
             }
         }
 
-        for memory_enabled in [false, true] {
-            for subset in &subsets {
-                let tools: HashMap<ToolKind, String> = subset
-                    .iter()
-                    .map(|k| (*k, format!("{k:?}").to_lowercase()))
-                    .collect();
-                let r = TemplateRenderer::new(tools, HashMap::new());
-                let mut p = default_placeholders();
-                p["memory_enabled"] = serde_json::json!(memory_enabled);
-                let rendered = r
-                    .render_with_extra(DEFAULT_SYSTEM_PROMPT, &p)
-                    .unwrap_or_else(|e| {
-                        panic!("render failed: {subset:?} mem={memory_enabled}: {e:?}")
-                    });
-                assert!(
-                    !rendered.contains("${{") && !rendered.contains("${%"),
-                    "unresolved token in render: {subset:?} mem={memory_enabled}",
-                );
-            }
+        for subset in &subsets {
+            let tools: HashMap<ToolKind, String> = subset
+                .iter()
+                .map(|k| (*k, format!("{k:?}").to_lowercase()))
+                .collect();
+            let r = TemplateRenderer::new(tools, HashMap::new());
+            let p = default_placeholders();
+            let rendered = r
+                .render_with_extra(DEFAULT_SYSTEM_PROMPT, &p)
+                .unwrap_or_else(|e| panic!("render failed: {subset:?}: {e:?}"));
+            assert!(
+                !rendered.contains("${{") && !rendered.contains("${%"),
+                "unresolved token in render: {subset:?}",
+            );
         }
     }
 }

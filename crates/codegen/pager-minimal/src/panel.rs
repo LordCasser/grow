@@ -546,6 +546,8 @@ mod tests {
             setup_values: std::collections::HashMap::new(),
             tools: Vec::new(),
             enabled: true,
+            disk_enabled: true,
+            provenance: grow_runtime::EffectiveProvenance::Disk,
             source: "local".to_string(),
             plugin_name: None,
         }

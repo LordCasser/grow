@@ -26,11 +26,121 @@ impl NoticeTone {
     pub(crate) fn color(self, theme: &Theme) -> ratatui::style::Color {
         match self {
             Self::Progress => theme.accent_running,
-            Self::Info => theme.accent_system,
+            Self::Info => theme.text_secondary,
             Self::Success => theme.accent_success,
             Self::Warning => theme.warning,
             Self::Error => theme.accent_error,
         }
+    }
+
+    /// Subtle inline prefix rendered ahead of semantic toasts (`Success`/`Warning`/`Error`).
+    /// `Info` and `Progress` stay clean without prefix clutter.
+    pub(crate) fn toast_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Success => Some(crate::glyphs::check_mark()),
+            Self::Warning => Some("!"),
+            Self::Error => Some(crate::glyphs::ballot_x()),
+            Self::Info | Self::Progress => None,
+        }
+    }
+
+    /// Format a toast message with its semantic prefix at render time without
+    /// mutating the stored raw message text.
+    pub(crate) fn format_toast_text(self, msg: &str) -> String {
+        let Some(prefix) = self.toast_prefix() else {
+            return msg.to_string();
+        };
+        let trimmed = msg.trim_start();
+        if trimmed.starts_with(prefix)
+            || trimmed.starts_with('✓')
+            || trimmed.starts_with('✗')
+            || trimmed.starts_with("! ")
+            || trimmed.starts_with('⚠')
+        {
+            msg.to_string()
+        } else {
+            format!("{prefix} {msg}")
+        }
+    }
+
+    /// Infer an accurate semantic tone for untyped transient toast strings so
+    /// failures, blocks, and confirmations never render in a generic info color.
+    /// Callers that pass an explicit [`NoticeTone`] bypass this heuristic.
+    pub(crate) fn infer_from_message(msg: &str) -> Self {
+        let trimmed = msg.trim_start();
+        if trimmed.starts_with('✗') || trimmed.starts_with(crate::glyphs::ballot_x()) {
+            return Self::Error;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("could not ")
+            || lower.starts_with("couldn't ")
+            || lower.starts_with("failed ")
+            || lower.starts_with("failed:")
+            || lower.starts_with("error:")
+            || lower.starts_with("unable to ")
+            || lower.starts_with("cannot ")
+            || lower.starts_with("invalid ")
+            || lower.contains(" failed")
+            || lower.contains("could not ")
+            || lower.contains("couldn't ")
+            || lower.contains("cannot be restored")
+            || lower.contains("rejected")
+        {
+            return Self::Error;
+        }
+        if trimmed.starts_with("! ")
+            || trimmed.starts_with('⚠')
+            || lower.starts_with("can't ")
+            || lower.starts_with("images can't ")
+            || lower.starts_with("no ")
+            || lower.starts_with("not ")
+            || lower.starts_with("nothing ")
+            || lower.starts_with("only ")
+            || lower.starts_with("waiting ")
+            || lower.starts_with("awaiting ")
+            || lower.starts_with("open a session")
+            || lower.starts_with("behavior is owned")
+            || lower.starts_with("diagram not ready")
+            || lower.starts_with("inline images disabled")
+            || lower.starts_with("image rendering not supported")
+            || lower.starts_with("saved comments belong")
+            || lower.starts_with("queued prompt edit is no longer")
+            || lower.starts_with("queued prompt is still")
+            || lower.starts_with("session status ")
+            || lower.starts_with("child session status ")
+            || lower.starts_with("prompt status ")
+            || lower.contains("unavailable")
+            || lower.contains("awaiting confirmation")
+            || lower.contains("not confirmed")
+            || lower.contains("remains open")
+            || lower.contains("not supported")
+            || lower.contains("limit reached")
+            || lower.contains("cap reached")
+            || lower.contains("too large")
+        {
+            return Self::Warning;
+        }
+        if trimmed.starts_with('✓')
+            || trimmed.starts_with(crate::glyphs::check_mark())
+            || lower.starts_with("copied")
+            || lower.starts_with("saved")
+            || lower.starts_with("session deleted")
+            || lower.starts_with("deleted")
+            || lower.starts_with("renamed")
+            || lower.starts_with("exported")
+            || lower.starts_with("interjection sent")
+            || lower.starts_with("plan decision confirmed")
+            || lower.starts_with("plan feedback sent")
+            || lower.starts_with("cleared")
+            || lower.starts_with("restored")
+            || lower.starts_with("updated")
+            || lower.starts_with("switched to")
+            || lower.ends_with(" confirmed.")
+            || lower.ends_with(" confirmed")
+        {
+            return Self::Success;
+        }
+        Self::Info
     }
 }
 
@@ -77,19 +187,6 @@ pub enum NoticeCategory {
     Control,
     Subagent,
     Ui,
-}
-
-impl NoticeCategory {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Command => "COMMAND",
-            Self::Coordination => "COORDINATION",
-            Self::Lifecycle => "LIFECYCLE",
-            Self::Control => "CONTROL",
-            Self::Subagent => "SUBAGENT",
-            Self::Ui => "NOTICE",
-        }
-    }
 }
 
 /// An immutable presentation event. Notice blocks never participate in model
@@ -224,21 +321,86 @@ impl NoticeBlock {
 impl BlockContent for NoticeBlock {
     fn output(&self, ctx: &BlockContext) -> BlockOutput {
         let theme = Theme::current();
-        let body_style =
-            if self.communication_preview.is_some() || self.communication_body.is_some() {
-                theme.primary()
-            } else {
-                theme.muted()
-            };
-        let label_style = Style::default()
-            .fg(self.tone.color(&theme))
-            .add_modifier(Modifier::BOLD);
+        let has_comm = self.communication_preview.is_some() || self.communication_body.is_some();
+        let body_style = if matches!(self.tone, NoticeTone::Error | NoticeTone::Warning)
+            || has_comm
+            || self.is_foldable()
+        {
+            theme.primary()
+        } else {
+            theme.muted()
+        };
+        let detail_style = if has_comm {
+            theme.primary()
+        } else {
+            theme.muted()
+        };
         let mut source_lines = self.text.lines();
         let first = source_lines.next().unwrap_or_default();
-        let mut styled_lines = vec![Line::from(vec![
-            Span::styled(format!("{}  ", self.category.label()), label_style),
-            Span::styled(first.to_string(), body_style),
-        ])];
+        let trimmed = first.trim_start();
+        let prefix_span: Option<Span<'static>> = match self.tone {
+            NoticeTone::Error => {
+                let icon = crate::glyphs::ballot_x();
+                (!trimmed.starts_with(icon) && !trimmed.starts_with('✗')).then(|| {
+                    Span::styled(
+                        format!("{icon} "),
+                        Style::default()
+                            .fg(theme.accent_error)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                })
+            }
+            NoticeTone::Warning => (!trimmed.starts_with("! ") && !trimmed.starts_with('⚠'))
+                .then(|| {
+                    Span::styled(
+                        "! ".to_string(),
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                }),
+            NoticeTone::Success => {
+                let icon = crate::glyphs::check_mark();
+                (!trimmed.starts_with(icon) && !trimmed.starts_with('✓')).then(|| {
+                    Span::styled(format!("{icon} "), Style::default().fg(theme.accent_success))
+                })
+            }
+            NoticeTone::Info | NoticeTone::Progress => {
+                if self.category == NoticeCategory::Subagent {
+                    (!trimmed.starts_with("Subagent")).then(|| {
+                        Span::styled(
+                            "Subagent ".to_string(),
+                            Style::default()
+                                .fg(theme.text_primary)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    })
+                } else if self.is_foldable()
+                    || trimmed.is_empty()
+                    || trimmed.starts_with('·')
+                    || trimmed.starts_with('✓')
+                    || trimmed.starts_with('✗')
+                    || trimmed.starts_with('◆')
+                    || trimmed.starts_with('▸')
+                    || trimmed.starts_with('•')
+                {
+                    None
+                } else {
+                    let dot_color = if self.tone == NoticeTone::Progress {
+                        theme.accent_running
+                    } else {
+                        theme.gray_dim
+                    };
+                    Some(Span::styled("· ".to_string(), Style::default().fg(dot_color)))
+                }
+            }
+        };
+        let mut first_spans = Vec::with_capacity(2);
+        if let Some(prefix) = prefix_span {
+            first_spans.push(prefix);
+        }
+        first_spans.push(Span::styled(first.to_string(), body_style));
+        let mut styled_lines = vec![Line::from(first_spans)];
         styled_lines.extend(
             source_lines.map(|line| Line::from(Span::styled(line.to_string(), body_style))),
         );
@@ -258,10 +420,15 @@ impl BlockContent for NoticeBlock {
             styled_lines.extend(
                 details
                     .lines()
-                    .map(|line| Line::from(Span::styled(format!("  {line}"), body_style))),
+                    .map(|line| Line::from(Span::styled(format!("  {line}"), detail_style))),
             );
         }
-        let wrapped = word_wrap_lines(styled_lines, ctx.width as usize);
+        let wrap_width = if self.has_bullet(ctx) {
+            ctx.content_width()
+        } else {
+            ctx.width as usize
+        };
+        let wrapped = word_wrap_lines(styled_lines, wrap_width);
         let mut all_lines: Vec<BlockLine> = wrapped
             .into_iter()
             .map(|line| BlockLine::styled(line).with_selection_range(Some(0)))
@@ -317,7 +484,16 @@ impl BlockContent for NoticeBlock {
     }
 
     fn accent(&self, _ctx: &BlockContext) -> Option<AccentStyle> {
-        None
+        let theme = Theme::current();
+        match self.tone {
+            NoticeTone::Error => Some(AccentStyle::static_color(theme.accent_error)),
+            NoticeTone::Warning => Some(AccentStyle::static_color(theme.warning)),
+            _ => None,
+        }
+    }
+
+    fn has_bullet(&self, _ctx: &BlockContext) -> bool {
+        self.is_foldable()
     }
 
     fn has_vpad_for(&self, _appearance: &AppearanceConfig) -> bool {
@@ -524,5 +700,158 @@ mod tests {
         assert!(expanded_text.contains("Message:"));
         assert!(expanded_text.contains("third"));
         assert_eq!(expanded_text.matches("first").count(), 1);
+    }
+
+    #[test]
+    fn notices_omit_all_caps_category_prefixes_and_use_restrained_info_color() {
+        let theme = Theme::current();
+        assert_eq!(
+            NoticeTone::Info.color(&theme),
+            theme.text_secondary,
+            "Info notices and toasts must use neutral secondary text instead of saturated blue"
+        );
+        let ctx = BlockContext {
+            width: 80,
+            mode: DisplayMode::Collapsed,
+            is_running: false,
+            raw: false,
+            max_lines: None,
+            appearance: AppearanceConfig::default(),
+            is_selected: false,
+            cwd: None,
+        };
+        for category in [
+            NoticeCategory::Command,
+            NoticeCategory::Coordination,
+            NoticeCategory::Lifecycle,
+            NoticeCategory::Control,
+            NoticeCategory::Subagent,
+            NoticeCategory::Ui,
+        ] {
+            let notice = NoticeBlock::typed(NoticeTone::Info, category, "Model switched", None);
+            let rendered = notice
+                .output(&ctx)
+                .lines
+                .iter()
+                .map(|l| l.content.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for banned in [
+                "CONTROL",
+                "LIFECYCLE",
+                "NOTICE",
+                "COMMAND",
+                "COORDINATION",
+                "SUBAGENT",
+            ] {
+                assert!(
+                    !rendered.contains(banned),
+                    "NoticeCategory::{category:?} must not emit ALL-CAPS prefix {banned:?}: {rendered:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn error_and_warning_notices_emit_semantic_accent_rail_and_prefix_glyph() {
+        let theme = Theme::current();
+        let ctx = BlockContext {
+            width: 80,
+            mode: DisplayMode::Expanded,
+            is_running: false,
+            raw: false,
+            max_lines: None,
+            appearance: AppearanceConfig::default(),
+            is_selected: false,
+            cwd: None,
+        };
+        let err = NoticeBlock::typed(
+            NoticeTone::Error,
+            NoticeCategory::Control,
+            "Model switch failed",
+            None,
+        );
+        assert_eq!(err.accent(&ctx).map(|a| a.color), Some(theme.accent_error));
+        let err_line = err.output(&ctx).lines[0].content.to_string();
+        assert!(err_line.starts_with(&format!("{} ", crate::glyphs::ballot_x())));
+
+        let warn = NoticeBlock::typed(
+            NoticeTone::Warning,
+            NoticeCategory::Control,
+            "Turn rate-limited",
+            None,
+        );
+        assert_eq!(warn.accent(&ctx).map(|a| a.color), Some(theme.warning));
+        let warn_line = warn.output(&ctx).lines[0].content.to_string();
+        assert!(warn_line.starts_with("! "));
+
+        let info = NoticeBlock::typed(
+            NoticeTone::Info,
+            NoticeCategory::Control,
+            "Switched to Plan mode",
+            None,
+        );
+        assert_eq!(info.accent(&ctx), None);
+        let info_line = info.output(&ctx).lines[0].content.to_string();
+        assert!(info_line.starts_with("· "));
+    }
+
+    #[test]
+    fn toast_tone_inference_and_prefix_formatting_cover_semantic_cases() {
+        assert_eq!(NoticeTone::infer_from_message("Copied!"), NoticeTone::Success);
+        assert_eq!(
+            NoticeTone::infer_from_message("Plan decision confirmed."),
+            NoticeTone::Success
+        );
+        assert_eq!(
+            NoticeTone::infer_from_message("Could not render diagram"),
+            NoticeTone::Error
+        );
+        assert_eq!(
+            NoticeTone::infer_from_message("Couldn't save pasted image"),
+            NoticeTone::Error
+        );
+        assert_eq!(
+            NoticeTone::infer_from_message("Rewind failed: timeout"),
+            NoticeTone::Error
+        );
+        assert_eq!(
+            NoticeTone::infer_from_message("Browser unavailable - URL shown above"),
+            NoticeTone::Warning
+        );
+        assert_eq!(
+            NoticeTone::infer_from_message("Plan decision is awaiting confirmation."),
+            NoticeTone::Warning
+        );
+        assert_eq!(
+            NoticeTone::infer_from_message("Saved comments belong to an earlier plan revision."),
+            NoticeTone::Warning
+        );
+        assert_eq!(
+            NoticeTone::infer_from_message("Tip: Ctrl+G toggles the tasks pane"),
+            NoticeTone::Info
+        );
+        assert_eq!(
+            NoticeTone::infer_from_message("Rendering diagram…"),
+            NoticeTone::Info
+        );
+
+        assert_eq!(
+            NoticeTone::Success.format_toast_text("Copied!"),
+            format!("{} Copied!", crate::glyphs::check_mark())
+        );
+        assert_eq!(
+            NoticeTone::Warning.format_toast_text("No plan written yet."),
+            "! No plan written yet."
+        );
+        assert_eq!(
+            NoticeTone::Error.format_toast_text("Could not save"),
+            format!("{} Could not save", crate::glyphs::ballot_x())
+        );
+        assert_eq!(
+            NoticeTone::Error.format_toast_text("\u{2717} Could not save"),
+            "\u{2717} Could not save"
+        );
+        assert_eq!(NoticeTone::Info.format_toast_text("Reconnecting"), "Reconnecting");
     }
 }

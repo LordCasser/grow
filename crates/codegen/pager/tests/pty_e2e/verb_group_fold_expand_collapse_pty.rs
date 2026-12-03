@@ -21,21 +21,6 @@ async fn verb_group_fold_expand_collapse_pty() {
     let workspace = content.home().join("project");
     std::fs::create_dir_all(&workspace).expect("create project workspace");
     git2::Repository::init(&workspace).expect("initialize isolated project");
-    content.seed_llm_config().expect("seed mock LLM config");
-    let config_path = content.home().join(".grow/config.toml");
-    let config = std::fs::read_to_string(&config_path)
-        .expect("read mock LLM config")
-        .replace("default = \"mock/mock\"", "default = \"mock/test-model\"")
-        .replace(
-            "api_backend = \"chat_completions\"",
-            "api_backend = \"responses\"",
-        )
-        .replace(
-            "[provider.mock.models.mock]",
-            "[provider.mock.models.test-model]",
-        )
-        .replace("name = \"Mock\"", "name = \"test-model\"");
-    std::fs::write(config_path, config).expect("configure Responses backend");
     // Pin ON via the config tier so the test doesn't ride the client default.
     seed_ui_config(&content, "group_tool_verbs = true");
 

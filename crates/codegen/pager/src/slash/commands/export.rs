@@ -162,7 +162,7 @@ fn collect_path_completions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::actions::Action;
     use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn dispatches_clipboard_when_no_path() {
         let models = ModelState::default();
-        let sid = agent_client_protocol::schema::v1::SessionId::from("test-session".to_string());
+        let sid = crate::event_model::SessionId::from("test-session".to_string());
         let mut ctx = CommandExecCtx {
             models: &models,
             session_id: Some(&sid),
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn dispatches_file_path_when_given() {
         let models = ModelState::default();
-        let sid = agent_client_protocol::schema::v1::SessionId::from("s2".to_string());
+        let sid = crate::event_model::SessionId::from("s2".to_string());
         let mut ctx = CommandExecCtx {
             models: &models,
             session_id: Some(&sid),

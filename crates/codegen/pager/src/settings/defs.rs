@@ -11,7 +11,7 @@ use crate::appearance::ScrollMode;
 use crate::appearance::TextSelection;
 use crate::appearance::permission_cursor::DefaultSelectedPermission;
 
-use shell::agent::config::UiConfig;
+use client_support::ui_config::UiConfig;
 use tools::implementations::grow_build::ask_user_question;
 
 // ---------------------------------------------------------------------------
@@ -141,7 +141,7 @@ const PERMISSION_MODE_CHOICES: &[EnumChoice] = &[
 // last-used option kind. `always_allow_all_sessions` (the effective default)
 // lands the cursor on the "Always allow on all sessions" / enable-always-approve
 // row explicitly, via `is_enable_always_approve_option` — not via index 0; the
-// other three map onto `acp::PermissionOptionKind::{AllowOnce, AllowAlways,
+// other three map onto `event_model::PermissionOptionKind::{AllowOnce, AllowAlways,
 // Reject*}`.
 //
 // `supports_preview: false` — permission prompts aren't open in the modal
@@ -774,6 +774,25 @@ pub fn default_settings() -> Vec<SettingMeta> {
             ],
             kind: SettingKind::Bool {
                 default: crate::appearance::ScrollConfig::default().respect_manual_folds,
+            },
+            restart_required: false,
+            hidden_in_minimal: false,
+        },
+        // PAGER-owned, persisted to `[pager.scrollback.blocks.edit].expanded_by_default`
+        // in config.toml. Live value is the appearance config (`AppView::set_appearance`
+        // fans changes out and updates existing unpinned Edit blocks immediately).
+        SettingMeta {
+            key: "edit_expanded_by_default",
+            category: SettingCategory::Appearance,
+            owner: SettingOwner::Pager,
+            label: "Expand file edits by default",
+            description: "Show file diff details expanded by default; when off, edits \
+                          stay collapsed to one line.",
+            keywords: &[
+                "edit", "diff", "expand", "collapse", "fold", "code", "patch",
+            ],
+            kind: SettingKind::Bool {
+                default: crate::appearance::EditBlockConfig::default().expanded_by_default,
             },
             restart_required: false,
             hidden_in_minimal: false,

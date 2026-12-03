@@ -150,7 +150,6 @@ pub fn minimal_commit_display_mode(
             tc @ (ToolCallBlock::Search(_)
             | ToolCallBlock::Read(_)
             | ToolCallBlock::ListDir(_)
-            | ToolCallBlock::MemorySearch(_)
             | ToolCallBlock::IntegrationSearch(_)),
         ) if tc.is_success() => DisplayMode::Collapsed,
         RenderBlock::ToolCall(_) => DisplayMode::Truncated,

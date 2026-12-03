@@ -40,7 +40,7 @@ impl SlashCommand for QueueCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
@@ -53,7 +53,7 @@ mod tests {
 
     fn ctx_with_session(
         models: &ModelState,
-        sid: Option<&agent_client_protocol::schema::v1::SessionId>,
+        sid: Option<&crate::event_model::SessionId>,
     ) {
         let mut ctx = CommandExecCtx {
             models,
@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn with_session_dispatches_show_queue() {
         let models = ModelState::default();
-        let sid = agent_client_protocol::schema::v1::SessionId::from("s1".to_string());
+        let sid = crate::event_model::SessionId::from("s1".to_string());
         ctx_with_session(&models, Some(&sid));
     }
 }

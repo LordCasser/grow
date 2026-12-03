@@ -167,14 +167,12 @@ pub enum TaskEntryId {
     BgTask(String),
     Agent(String),
     Scheduled(String),
-    Workflow(String),
 }
 
 /// Logical group a [`TaskEntry`] belongs to. Drives both the sort order (so
 /// each kind is contiguous) and the collapsible group headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupKind {
-    Workflows,
     Subagents,
     Tasks,
     /// Recurring background processes: `monitor` tasks and `/loop` scheduled
@@ -183,14 +181,13 @@ pub enum GroupKind {
     Watchers,
 }
 
-const GROUP_KIND_COUNT: usize = 4;
+const GROUP_KIND_COUNT: usize = 3;
 
 impl GroupKind {
     /// Display label shown in the group header.
     fn label(self) -> &'static str {
         match self {
-            GroupKind::Workflows => "Workflows",
-            GroupKind::Subagents => "Subagents",
+            GroupKind::Subagents => "Conversations",
             GroupKind::Tasks => "Tasks",
             GroupKind::Watchers => "Watchers",
         }
@@ -198,10 +195,9 @@ impl GroupKind {
 
     fn order(self) -> u8 {
         match self {
-            GroupKind::Workflows => 0,
-            GroupKind::Subagents => 1,
-            GroupKind::Tasks => 2,
-            GroupKind::Watchers => 3,
+            GroupKind::Subagents => 0,
+            GroupKind::Tasks => 1,
+            GroupKind::Watchers => 2,
         }
     }
 }
@@ -242,16 +238,6 @@ pub enum TaskEntry {
         styled: Line<'static>,
         started_at: Instant,
         linked_subagent: Option<String>,
-    },
-    Workflow {
-        id: u64,
-        run_id: String,
-        name: String,
-        label: String,
-        styled: Line<'static>,
-        running: bool,
-        stoppable: bool,
-        started_at: Instant,
     },
     /// Collapsible group header row (e.g. `▾ Subagents 2`). Not a task —
     /// selecting it and pressing Enter (or clicking it) toggles the group's
@@ -456,85 +442,6 @@ impl TaskEntry {
         }
     }
 
-    fn from_workflow_run(run: &crate::app::session::WorkflowRunSnapshot, now: Instant) -> Self {
-        let theme = Theme::current();
-        let running = run.is_active();
-
-        let raw_tag_color = if running {
-            theme.accent_running
-        } else if run.status == "complete" {
-            theme.accent_success
-        } else if run.is_terminal() {
-            theme.accent_error
-        } else {
-            theme.warning
-        };
-        let tag_color = if running {
-            raw_tag_color
-        } else {
-            crate::render::color::blend_color(theme.bg_base, raw_tag_color, 0.45)
-                .unwrap_or(raw_tag_color)
-        };
-        let name_style = if running {
-            Style::default().fg(theme.text_primary)
-        } else {
-            Style::default().fg(theme.gray_bright)
-        };
-
-        let suffix = if running {
-            let phase = run
-                .current_phase
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty());
-            let agents = match run.agents.iter().filter(|a| a.state == "running").count() {
-                0 => None,
-                1 => Some("1 agent".to_string()),
-                n => Some(format!("{n} agents")),
-            };
-            match (phase, agents) {
-                (Some(p), Some(a)) => format!("{p} · {a}"),
-                (Some(p), None) => p.to_string(),
-                (None, Some(a)) => a,
-                (None, None) => "running".to_string(),
-            }
-        } else {
-            run.status.replace('_', " ")
-        };
-
-        let mut spans = vec![
-            Span::styled("Workflow ".to_string(), Style::default().fg(tag_color)),
-            Span::styled(run.name.clone(), name_style),
-        ];
-        if !suffix.is_empty() {
-            spans.push(Span::styled(
-                format!(" \u{2014} {suffix}"),
-                Style::default().fg(theme.gray),
-            ));
-        }
-
-        let label = format!("Workflow {} {suffix}", run.name);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        "workflow:".hash(&mut hasher);
-        run.run_id.hash(&mut hasher);
-        let id = hasher.finish();
-
-        TaskEntry::Workflow {
-            id,
-            run_id: run.run_id.clone(),
-            name: run.name.clone(),
-            label,
-            styled: Line::from(spans),
-            running,
-            stoppable: run.can_stop(),
-            started_at: now
-                .checked_sub(std::time::Duration::from_millis(
-                    run.live_elapsed_ms_at(now),
-                ))
-                .unwrap_or(now),
-        }
-    }
-
     fn from_scheduled(
         info: &ScheduledTaskInfo,
         linked: Option<(String, bool)>,
@@ -662,16 +569,13 @@ impl TaskEntry {
                 is_monitor: true, ..
             } => GroupKind::Watchers,
             TaskEntry::Scheduled { .. } => GroupKind::Watchers,
-            TaskEntry::Workflow { .. } => GroupKind::Workflows,
             TaskEntry::Header { group, .. } => *group,
         }
     }
 
     fn is_running(&self) -> bool {
         match self {
-            TaskEntry::BgTask { running, .. }
-            | TaskEntry::Agent { running, .. }
-            | TaskEntry::Workflow { running, .. } => *running,
+            TaskEntry::BgTask { running, .. } | TaskEntry::Agent { running, .. } => *running,
             TaskEntry::Scheduled { .. } => true,
             TaskEntry::Header { .. } => false,
         }
@@ -684,15 +588,14 @@ impl TaskEntry {
     /// loops within that section.
     fn type_order(&self) -> u8 {
         match self {
-            TaskEntry::Workflow { .. } => 0,
-            TaskEntry::Agent { .. } => 1,
+            TaskEntry::Agent { .. } => 0,
             TaskEntry::BgTask {
                 is_monitor: false, ..
-            } => 2,
+            } => 1,
             TaskEntry::BgTask {
                 is_monitor: true, ..
-            } => 3,
-            TaskEntry::Scheduled { .. } => 4,
+            } => 2,
+            TaskEntry::Scheduled { .. } => 3,
             // Headers never appear in the sorted `items` list; fall back to
             // the group's coarse order for completeness.
             TaskEntry::Header { group, .. } => group.order(),
@@ -706,7 +609,6 @@ impl ListItem for TaskEntry {
             TaskEntry::BgTask { styled, .. }
             | TaskEntry::Agent { styled, .. }
             | TaskEntry::Scheduled { styled, .. }
-            | TaskEntry::Workflow { styled, .. }
             | TaskEntry::Header { styled, .. } => styled,
         }
     }
@@ -724,8 +626,7 @@ impl ListItem for TaskEntry {
         match self {
             TaskEntry::BgTask { id, .. }
             | TaskEntry::Agent { id, .. }
-            | TaskEntry::Scheduled { id, .. }
-            | TaskEntry::Workflow { id, .. } => *id,
+            | TaskEntry::Scheduled { id, .. } => *id,
             TaskEntry::Header { group, .. } => {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 "header:".hash(&mut hasher);
@@ -743,8 +644,7 @@ impl ListItem for TaskEntry {
         match self {
             TaskEntry::BgTask { label, .. }
             | TaskEntry::Agent { label, .. }
-            | TaskEntry::Scheduled { label, .. }
-            | TaskEntry::Workflow { label, .. } => label,
+            | TaskEntry::Scheduled { label, .. } => label,
             TaskEntry::Header { group, .. } => group.label(),
         }
     }
@@ -759,7 +659,6 @@ enum OverlayEntryData {
     BgTask(String),
     Agent(String, String),
     Scheduled(String, Option<String>),
-    Workflow(String),
 }
 
 const MAX_TASKS_HEIGHT: u16 = 8;
@@ -788,7 +687,6 @@ pub struct TasksPane {
     opened_by_auto: bool,
     highlight_cache: HashMap<String, Vec<Span<'static>>>,
     last_theme: ThemeKind,
-    workflow_runs: Vec<crate::app::session::WorkflowRunSnapshot>,
 }
 
 impl Default for TasksPane {
@@ -901,7 +799,6 @@ impl TasksPane {
             opened_by_auto: false,
             highlight_cache: HashMap::new(),
             last_theme: Theme::current_kind(),
-            workflow_runs: Vec::new(),
         }
     }
 
@@ -913,24 +810,20 @@ impl TasksPane {
         bg_tasks: &std::collections::BTreeMap<String, BgTaskState>,
         subagents: &HashMap<String, SubagentInfo>,
         scheduled: &HashMap<String, ScheduledTaskInfo>,
-        workflow_runs: &[crate::app::session::WorkflowRunSnapshot],
     ) {
         self.sync_at(
             bg_tasks,
             subagents,
             scheduled,
-            workflow_runs,
             crate::motion::FrameStamp::default(),
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn sync_at(
         &mut self,
         bg_tasks: &std::collections::BTreeMap<String, BgTaskState>,
         subagents: &HashMap<String, SubagentInfo>,
         scheduled: &HashMap<String, ScheduledTaskInfo>,
-        workflow_runs: &[crate::app::session::WorkflowRunSnapshot],
         frame: crate::motion::FrameStamp,
     ) {
         // Detect theme switch and refresh caches.
@@ -955,9 +848,6 @@ impl TasksPane {
         }
 
         for info in subagents.values() {
-            if info.workflow_run_id.is_some() {
-                continue;
-            }
             if self.show_done || info.is_running() {
                 self.items.push(TaskEntry::from_subagent(info));
             }
@@ -973,14 +863,6 @@ impl TasksPane {
             });
             self.items
                 .push(TaskEntry::from_scheduled(info, linked, frame));
-        }
-
-        self.workflow_runs = workflow_runs.to_vec();
-        for run in workflow_runs {
-            if self.show_done || !run.is_terminal() {
-                self.items
-                    .push(TaskEntry::from_workflow_run(run, frame.now()));
-            }
         }
 
         // Sort: group by type first (subagents → tasks → monitors →
@@ -1020,10 +902,6 @@ impl TasksPane {
                         TaskEntry::BgTask { start_time: a, .. },
                         TaskEntry::BgTask { start_time: b, .. },
                     ) => b.cmp(a),
-                    (
-                        TaskEntry::Workflow { started_at: a, .. },
-                        TaskEntry::Workflow { started_at: b, .. },
-                    ) => b.cmp(a),
                     _ => std::cmp::Ordering::Equal,
                 })
                 // 4. Stable tiebreak so equal-timestamp rows don't reshuffle
@@ -1058,10 +936,9 @@ impl TasksPane {
             .count()
             + subagents
                 .values()
-                .filter(|s| s.is_running() && s.workflow_run_id.is_none())
+                .filter(|s| s.is_running())
                 .count()
-            + scheduled.len()
-            + workflow_runs.iter().filter(|run| run.is_active()).count();
+            + scheduled.len();
 
         // Auto-show: running went from 0 to N
         if running_count > 0 && self.prev_running_count == 0 {
@@ -1156,7 +1033,6 @@ impl TasksPane {
         bg_tasks: &std::collections::BTreeMap<String, BgTaskState>,
         subagents: &HashMap<String, SubagentInfo>,
         scheduled: &HashMap<String, ScheduledTaskInfo>,
-        workflow_runs: &[crate::app::session::WorkflowRunSnapshot],
     ) -> usize {
         bg_tasks
             .values()
@@ -1164,10 +1040,9 @@ impl TasksPane {
             .count()
             + subagents
                 .values()
-                .filter(|s| s.is_running() && s.workflow_run_id.is_none())
+                .filter(|s| s.is_running())
                 .count()
             + scheduled.len()
-            + workflow_runs.iter().filter(|run| run.is_active()).count()
     }
 
     // -- Visibility ----------------------------------------------------------
@@ -1457,7 +1332,6 @@ impl TasksPane {
                         linked_subagent,
                         ..
                     } => OverlayEntryData::Scheduled(task_id.clone(), linked_subagent.clone()),
-                    TaskEntry::Workflow { name, .. } => OverlayEntryData::Workflow(name.clone()),
                     // Group headers have no kill/view buttons; they still
                     // occupy a row (vis_row is enumerated before this filter),
                     // so the y offsets for following items stay correct.
@@ -1492,89 +1366,8 @@ impl TasksPane {
                         frame,
                     );
                 }
-                OverlayEntryData::Workflow(ref name) => {
-                    let Some(run) = self.workflow_runs.iter().find(|r| r.name == *name).cloned()
-                    else {
-                        continue;
-                    };
-                    self.render_workflow_overlay(area, buf, y, &run, &theme, frame);
-                }
             }
         }
-    }
-
-    fn render_workflow_overlay(
-        &mut self,
-        area: Rect,
-        buf: &mut Buffer,
-        y: u16,
-        run: &crate::app::session::WorkflowRunSnapshot,
-        theme: &Theme,
-        frame: crate::motion::FrameStamp,
-    ) {
-        let running = run.is_active();
-        let elapsed = format_duration(std::time::Duration::from_millis(
-            run.live_elapsed_ms_at(frame.now()),
-        ));
-        let (icon, icon_style) = if running {
-            let frames = crate::glyphs::dot_spinner_frames();
-            (
-                crate::motion::spinner_glyph(frame, frames),
-                Style::default().fg(theme.accent_running),
-            )
-        } else if run.status == "complete" {
-            (
-                crate::glyphs::check_mark(),
-                Style::default().fg(theme.accent_success),
-            )
-        } else if run.is_terminal() {
-            (
-                crate::glyphs::ballot_x(),
-                Style::default().fg(theme.accent_error),
-            )
-        } else {
-            ("⏸", Style::default().fg(theme.warning))
-        };
-        let right_text = format!("{elapsed} ");
-
-        buf.set_span(area.x, y, &Span::styled(icon, icon_style), 2);
-
-        let right_text_w = right_text.width() as u16;
-        let kill_w: u16 = if running && !self.read_only { 3 } else { 0 };
-        let overlay_w = kill_w + right_text_w + 1;
-        clear_overlay_area(buf, area, y, overlay_w);
-
-        let mut rx = area.x + area.width;
-        if running && !self.read_only {
-            rx = rx.saturating_sub(3);
-            let is_hovered = matches!(
-                &self.hovered_kill,
-                Some(TaskEntryId::Workflow(n)) if n == &run.name
-            );
-            let kill_style = if is_hovered {
-                Style::default().fg(theme.accent_error)
-            } else {
-                Style::default().fg(theme.gray)
-            };
-            buf.set_span(
-                rx,
-                y,
-                &Span::styled(crate::glyphs::ballot_x_button(), kill_style),
-                3,
-            );
-            self.kill_button_rects.push((
-                TaskEntryId::Workflow(run.name.clone()),
-                Rect::new(rx, y, 3, 1),
-            ));
-        }
-
-        rx = rx.saturating_sub(right_text_w);
-        buf.set_span(
-            rx,
-            y,
-            &Span::styled(right_text, Style::default().fg(theme.gray)),
-            right_text_w,
-        );
     }
 
     fn render_bg_task_overlay(
@@ -1966,6 +1759,7 @@ mod tests {
         SubagentInfo {
             subagent_id: Arc::from("sa-1"),
             child_session_id: Arc::from("cs-1"),
+            parent_id: None,
             description: Arc::from("Find API endpoints"),
             subagent_type: Arc::from("explore"),
             model: None,
@@ -1975,7 +1769,6 @@ mod tests {
             capability_mode: None,
             permission_mode: None,
             effective_permission_mode: None,
-            workflow_run_id: None,
             context_normalized: false,
             parent_prompt_id: None,
             started_at: Instant::now(),
@@ -2003,6 +1796,7 @@ mod tests {
             worktree_path: None,
             child_updates_replayed: false,
             history_unavailable: false,
+            last_finalized_turn_id: None,
         }
     }
 
@@ -2296,7 +2090,6 @@ mod tests {
         let mut loop_task = make_scheduled_info("loop-1", "every 1m", "check status", None);
         loop_task.last_subagent_id = Some("sa-1".into());
         scheduled.insert("loop-1".into(), loop_task);
-        let workflows = vec![make_workflow_run("replay-flow", "active")];
 
         let render = |pane: &mut TasksPane| {
             let area = Rect::new(0, 0, 100, 20);
@@ -2329,7 +2122,7 @@ mod tests {
         let mut readonly = TasksPane::new_readonly();
         readonly.show_done = true;
         readonly.overlay.show();
-        readonly.sync(&bg_tasks, &subagents, &scheduled, &workflows);
+        readonly.sync(&bg_tasks, &subagents, &scheduled);
         assert!(readonly.show_done());
         let (readonly_text, kill_count, view_count) = render(&mut readonly);
         assert_eq!(
@@ -2353,12 +2146,12 @@ mod tests {
 
         let mut live = TasksPane::new();
         live.overlay.show();
-        live.sync(&bg_tasks, &subagents, &scheduled, &workflows);
+        live.sync(&bg_tasks, &subagents, &scheduled);
         assert!(!live.show_done());
         let (live_text, live_kill_count, live_view_count) = render(&mut live);
         assert_eq!(
-            live_kill_count, 4,
-            "live pane retains task/agent/loop/workflow actions"
+            live_kill_count, 3,
+            "live pane retains task/agent/loop actions"
         );
         assert_eq!(live_view_count, 3);
         assert!(live_text.contains(crate::glyphs::ballot_x_button()));
@@ -2380,7 +2173,7 @@ mod tests {
         let mut bg_tasks = std::collections::BTreeMap::new();
         bg_tasks.insert("t1".into(), task);
 
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         // 12+ rows so `desired_height` is non-zero; wide enough that the
         // overlay isn't clipped.
@@ -2406,7 +2199,7 @@ mod tests {
         let mut bg_tasks = std::collections::BTreeMap::new();
         bg_tasks.insert("t-restored".to_string(), restored);
 
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
         assert!(
             !pane.is_visible(),
             "replay-restored running tasks must not auto-open the tasks pane"
@@ -2417,7 +2210,7 @@ mod tests {
             "t-live".to_string(),
             make_bg_task("t-live", "cargo build", BgTaskStatus::Running),
         );
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
         assert!(
             pane.is_visible(),
             "a new live running task must still auto-open the tasks pane"
@@ -2436,7 +2229,7 @@ mod tests {
         let mut bg_tasks = std::collections::BTreeMap::new();
         bg_tasks.insert("t1".into(), task);
 
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         let lines = render_pane_to_strings(&mut pane, &bg_tasks, 80, 16);
         let joined = lines.join("\n");
@@ -2457,7 +2250,7 @@ mod tests {
         let mut bg_tasks = std::collections::BTreeMap::new();
         bg_tasks.insert("t1".into(), task);
 
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         let lines = render_pane_to_strings(&mut pane, &bg_tasks, 80, 16);
         let joined = lines.join("\n");
@@ -2490,7 +2283,7 @@ mod tests {
                 ),
             );
         }
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         // Press `/` to open the search bar.
         assert!(pane.handle_key(&crate::key!('/').to_key_event()));
@@ -2543,7 +2336,7 @@ mod tests {
                 ),
             );
         }
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         // Tall enough that all entries fit without scrolling.
         let view_height = 40u16;
@@ -2591,7 +2384,7 @@ mod tests {
             ),
         );
 
-        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled, &[]);
+        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled);
 
         // One header + one loop row in a tall pane ⇒ not scrollable.
         let area = Rect::new(0, 0, 40, 10);
@@ -2645,7 +2438,7 @@ mod tests {
             );
         }
 
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         // A short panel forces the list to overflow; at the top of the list a
         // centered ▼ appears on the reserved bottom row.
@@ -2670,7 +2463,7 @@ mod tests {
             );
         }
 
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         // Establish the viewport, then scroll to the very bottom.
         let _ = render_pane_to_strings(&mut pane, &bg_tasks, 40, 6);
@@ -2704,7 +2497,7 @@ mod tests {
             make_bg_task("running", "sleep 99", BgTaskStatus::Running),
         );
 
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         assert!(pane.items.len() >= 2);
         assert!(pane.items[0].is_running(), "first entry should be running",);
@@ -2725,7 +2518,7 @@ mod tests {
         info.status = Some("completed".into());
         subagents.insert("cs-1".into(), info);
 
-        pane.sync(&bg_tasks, &subagents, &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &subagents, &HashMap::new());
 
         assert_eq!(pane.items.len(), 2);
         assert!(
@@ -2754,7 +2547,7 @@ mod tests {
         let mut subagents = HashMap::new();
         subagents.insert("cs-1".into(), make_info()); // running subagent
 
-        pane.sync(&bg_tasks, &subagents, &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &subagents, &HashMap::new());
 
         assert_eq!(pane.items.len(), 3);
         assert!(
@@ -2801,7 +2594,7 @@ mod tests {
             make_scheduled_info("l1", "every 1m", "do x", None),
         );
 
-        pane.sync(&bg_tasks, &HashMap::new(), &scheduled, &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &scheduled);
 
         // items: monitor first, then loop.
         assert_eq!(pane.items.len(), 2);
@@ -2849,7 +2642,7 @@ mod tests {
             make_bg_task("running", "sleep 99", BgTaskStatus::Running),
         );
 
-        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &HashMap::new(), &HashMap::new());
 
         assert_eq!(pane.items.len(), 1, "only running tasks shown by default");
         assert!(pane.items[0].is_running());
@@ -2863,7 +2656,7 @@ mod tests {
         let mut subagents = HashMap::new();
         subagents.insert("cs-1".into(), make_info()); // running subagent
 
-        pane.sync(&bg_tasks, &subagents, &HashMap::new(), &[]);
+        pane.sync(&bg_tasks, &subagents, &HashMap::new());
 
         // Display list interleaves a header before each group's items:
         // [Header(Subagents), Agent, Header(Tasks), BgTask].
@@ -2892,7 +2685,7 @@ mod tests {
             }
             _ => unreachable!(),
         };
-        assert!(header_text.contains("Subagents"), "got: {header_text}");
+        assert!(header_text.contains("Conversations"), "got: {header_text}");
         assert!(header_text.contains('1'), "count in header: {header_text}");
     }
 
@@ -2905,7 +2698,6 @@ mod tests {
             &std::collections::BTreeMap::new(),
             &subagents,
             &HashMap::new(),
-            &[],
         );
 
         // Expanded: header + item.
@@ -2940,7 +2732,6 @@ mod tests {
             &std::collections::BTreeMap::new(),
             &subagents,
             &HashMap::new(),
-            &[],
         );
         assert_eq!(pane.entries.len(), 2);
 
@@ -2972,7 +2763,6 @@ mod tests {
             &std::collections::BTreeMap::new(),
             &subagents,
             &HashMap::new(),
-            &[],
         );
 
         pane.toggle_group(GroupKind::Subagents);
@@ -2983,7 +2773,6 @@ mod tests {
             &std::collections::BTreeMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &[],
         );
         assert!(!pane.collapsed_groups.contains(&GroupKind::Subagents));
 
@@ -2997,7 +2786,6 @@ mod tests {
             &std::collections::BTreeMap::new(),
             &subagents2,
             &HashMap::new(),
-            &[],
         );
         assert_eq!(pane.entries.len(), 2);
         assert!(matches!(&pane.entries[1], TaskEntry::Agent { .. }));
@@ -3022,7 +2810,6 @@ mod tests {
             &std::collections::BTreeMap::new(),
             &subagents,
             &HashMap::new(),
-            &[],
         );
 
         // Ordered by agent type alphabetically: Explore before Plan.
@@ -3056,7 +2843,7 @@ mod tests {
         let mut info = make_info();
         info.subagent_type = "researcher".into();
         info.model = Some("grow-3".into());
-        info.reasoning_effort = Some(shell::sampling::types::ReasoningEffort::Max);
+        info.reasoning_effort = Some(grow_runtime::ReasoningEffort::Max);
         let entry = TaskEntry::from_subagent(&info);
         let label = match &entry {
             TaskEntry::Agent { label, .. } => label.as_str(),
@@ -3078,9 +2865,9 @@ mod tests {
         pane.overlay.show();
         let mut info = make_info();
         info.model = Some("bigmodel/glm-5.3".into());
-        info.reasoning_effort = Some(shell::sampling::types::ReasoningEffort::Max);
+        info.reasoning_effort = Some(grow_runtime::ReasoningEffort::Max);
         let subagents = HashMap::from([("cs-1".to_owned(), info)]);
-        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new(), &[]);
+        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new());
         let area = Rect::new(0, 0, 100, 8);
         let mut buf = Buffer::empty(area);
         pane.render(
@@ -3206,7 +2993,7 @@ mod tests {
             "t1".into(),
             make_scheduled_info("t1", "every 1m", "do x", Some(&next)),
         );
-        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled, &[]);
+        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled);
         let label = match &pane.items[0] {
             TaskEntry::Scheduled { label, .. } => label,
             _ => panic!("expected Scheduled"),
@@ -3225,7 +3012,7 @@ mod tests {
             "provisional-abc".into(),
             make_scheduled_info("provisional-abc", "every 10s", "soon", None),
         );
-        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled, &[]);
+        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled);
         let label = match &pane.items[0] {
             TaskEntry::Scheduled { label, .. } => label,
             _ => panic!("expected Scheduled"),
@@ -3245,7 +3032,7 @@ mod tests {
             "due".into(),
             make_scheduled_info("due", "every 1h", "past", Some(&past)),
         );
-        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled, &[]);
+        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled);
         let label = match &pane.items[0] {
             TaskEntry::Scheduled { label, .. } => label,
             _ => panic!("expected Scheduled"),
@@ -3265,7 +3052,7 @@ mod tests {
             "uni".into(),
             make_scheduled_info("uni", "every 1s", &unicode_prompt, None),
         );
-        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled, &[]);
+        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled);
         let entry = &pane.items[0];
         let label = match entry {
             TaskEntry::Scheduled { label, .. } => label,
@@ -3286,7 +3073,7 @@ mod tests {
             "bad".into(),
             make_scheduled_info("bad", "every 30s", "fallback", Some("not-a-date")),
         );
-        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled, &[]);
+        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled);
         let label = match &pane.items[0] {
             TaskEntry::Scheduled { label, .. } => label,
             _ => panic!("expected Scheduled"),
@@ -3309,7 +3096,7 @@ mod tests {
             "unk".into(),
             make_scheduled_info("unk", "unknown schedule", "x", None),
         );
-        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled, &[]);
+        pane.sync(&BTreeMap::new(), &HashMap::new(), &scheduled);
         let label = match &pane.items[0] {
             TaskEntry::Scheduled { label, .. } => label,
             _ => panic!("expected Scheduled"),
@@ -3318,139 +3105,5 @@ mod tests {
             !label.contains("(next") && !label.contains("(running") && !label.contains("(queued"),
             "unknown schedule should have no status suffix: {label}"
         );
-    }
-
-    fn make_workflow_run(name: &str, status: &str) -> crate::app::session::WorkflowRunSnapshot {
-        crate::app::session::WorkflowRunSnapshot {
-            run_id: format!("wf_{name}"),
-            definition_id: None,
-            definition_scope: None,
-            definition_hash: None,
-            name: name.to_string(),
-            objective: "obj".to_string(),
-            status: status.to_string(),
-            management_available: true,
-            phases: Vec::new(),
-            current_phase: Some("Scan".to_string()),
-            agents: Vec::new(),
-            agent_budget: None,
-            agents_used: 0,
-            agents_remaining: None,
-            agent_usage_incomplete: false,
-            active_agents: 0,
-            elapsed_ms: 5_000,
-            received_at: Instant::now(),
-            pause_message: None,
-            result_summary: None,
-        }
-    }
-
-    #[test]
-    fn workflows_section_lists_runs() {
-        let mut pane = TasksPane::new();
-        let runs = vec![
-            make_workflow_run("pii-purge", "active"),
-            make_workflow_run("old-scan", "complete"),
-        ];
-        pane.sync(&BTreeMap::new(), &HashMap::new(), &HashMap::new(), &runs);
-
-        let labels: Vec<&str> = pane.entries.iter().map(|e| e.search_text()).collect();
-        assert!(
-            labels.contains(&"Workflows"),
-            "missing Workflows header: {labels:?}"
-        );
-        assert!(labels.iter().any(|l| l.contains("pii-purge")), "{labels:?}");
-        assert!(
-            !labels.iter().any(|l| l.contains("old-scan")),
-            "settled run hidden while show_done is off: {labels:?}"
-        );
-
-        let row = labels
-            .iter()
-            .find(|l| l.contains("pii-purge"))
-            .unwrap()
-            .to_string();
-        assert!(row.starts_with("Workflow "), "{row}");
-        assert!(row.contains("Scan"), "live phase suffix missing: {row}");
-    }
-
-    #[test]
-    fn workflow_children_are_excluded_and_run_counts_once() {
-        let mut pane = TasksPane::new();
-        let mut child = make_info();
-        child.workflow_run_id = Some(Arc::from("wf_deep-research"));
-        let mut subagents = HashMap::new();
-        subagents.insert("cs-1".to_string(), child);
-        let runs = vec![make_workflow_run("deep-research", "active")];
-        pane.sync(&BTreeMap::new(), &subagents, &HashMap::new(), &runs);
-        assert!(
-            pane.items
-                .iter()
-                .all(|e| !matches!(e, TaskEntry::Agent { .. }))
-        );
-        assert_eq!(
-            pane.running_count(&BTreeMap::new(), &subagents, &HashMap::new(), &runs),
-            1
-        );
-    }
-
-    #[test]
-    fn workflow_suffix_counts_only_running_roster_rows() {
-        let mut run = make_workflow_run("deep-research", "active");
-        run.agents = vec![
-            crate::app::session::WorkflowAgentRowView {
-                agent_id: "a1".into(),
-                label: "one".into(),
-                phase: None,
-                model: None,
-                state: "running".into(),
-                tokens_used: 0,
-                duration_ms: 0,
-            },
-            crate::app::session::WorkflowAgentRowView {
-                agent_id: "a2".into(),
-                label: "two".into(),
-                phase: None,
-                model: None,
-                state: "done".into(),
-                tokens_used: 0,
-                duration_ms: 0,
-            },
-        ];
-        let entry = TaskEntry::from_workflow_run(&run, Instant::now());
-        assert!(entry.search_text().contains("1 agent"));
-        assert!(!entry.search_text().contains("2 agents"));
-    }
-
-    #[test]
-    fn workflow_row_stoppable_tracks_can_stop_not_is_active() {
-        fn stoppable_of(run: &crate::app::session::WorkflowRunSnapshot) -> bool {
-            match TaskEntry::from_workflow_run(run, Instant::now()) {
-                TaskEntry::Workflow { stoppable, .. } => stoppable,
-                _ => panic!("expected a workflow entry"),
-            }
-        }
-
-        for status in ["active", "paused", "budget_limited"] {
-            let run = make_workflow_run("wf", status);
-            assert!(run.can_stop(), "{status} run should be stoppable");
-            assert!(stoppable_of(&run), "{status} row must be marked stoppable");
-        }
-
-        for status in ["complete", "failed", "cancelled", "interrupted"] {
-            let run = make_workflow_run("wf", status);
-            assert!(!run.can_stop(), "{status} run should not be stoppable");
-            assert!(!stoppable_of(&run), "{status} row must not be stoppable");
-        }
-
-        match TaskEntry::from_workflow_run(&make_workflow_run("wf", "paused"), Instant::now()) {
-            TaskEntry::Workflow {
-                running, stoppable, ..
-            } => {
-                assert!(!running, "paused is not is_active()");
-                assert!(stoppable, "but paused IS can_stop()");
-            }
-            _ => panic!("expected a workflow entry"),
-        }
     }
 }

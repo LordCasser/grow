@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crossterm::terminal::SetTitle;
 
 use super::config::{TitleConfig, TitleItem};
-use crate::acp::tracker::TurnActivity;
+use crate::stream::tracker::TurnActivity;
 
 const TITLE_SPINNER: &[char] = &[
     '\u{280B}', '\u{2819}', '\u{2839}', '\u{2838}', '\u{283C}', '\u{2834}', '\u{2826}', '\u{2827}',
@@ -193,7 +193,7 @@ fn write_activity(buf: &mut String, activity: &TurnActivity) {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                buf.push_str(&crate::acp::tracker::format_waiting_for_subject(desc));
+                buf.push_str(&crate::stream::tracker::format_waiting_for_subject(desc));
             } else if title.is_empty() {
                 buf.push_str("Running tool");
             } else {

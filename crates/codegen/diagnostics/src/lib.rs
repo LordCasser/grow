@@ -6,8 +6,6 @@ pub mod enums;
 pub mod events;
 pub mod hooks_log;
 pub mod instrumentation;
-pub mod memory_events;
-pub mod memory_log;
 pub mod prompt_timing;
 pub mod sampling_log;
 pub mod session_ctx;

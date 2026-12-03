@@ -1,5 +1,6 @@
 //! Sandbox profiles. Built-in: `workspace`, `devbox`, `read-only`, `strict`,
-//! `off`. Custom profiles via `~/.grow/sandbox.toml` or `.grow/sandbox.toml`.
+//! `off`. Custom profiles via `[sandbox.profiles.<name>]` in `$GROW_HOME/config.toml`
+//! or `<workspace>/.grow/config.toml`.
 //! A custom profile's `deny` list is kernel-enforced (read + write/rename) on
 //! both platforms.
 
@@ -110,7 +111,8 @@ impl std::str::FromStr for ProfileName {
     }
 }
 
-/// Load sandbox config from `~/.grow/sandbox.toml` and `.grow/sandbox.toml`.
+/// Load custom sandbox profiles from `[sandbox.profiles.<name>]` in
+/// `$GROW_HOME/config.toml` and `<workspace>/.grow/config.toml`.
 ///
 /// Project config may **add** new profile names only. It cannot redefine a
 /// name already present in the global config — last-write-wins would let a
@@ -119,14 +121,14 @@ impl std::str::FromStr for ProfileName {
 pub fn load_sandbox_config(workspace: &Path) -> SandboxConfig {
     let mut config = SandboxConfig::default();
 
-    // Global config: ~/.grow/sandbox.toml
-    let global_path = grow_home().join("sandbox.toml");
+    // Global config: $GROW_HOME/config.toml ([sandbox.profiles.<name>])
+    let global_path = grow_home().join("config.toml");
     if let Some(global) = load_config_file(&global_path) {
         config = global;
     }
 
-    // Project config: <workspace>/.grow/sandbox.toml (additive only)
-    let project_path = workspace.join(".grow").join("sandbox.toml");
+    // Project config: <workspace>/.grow/config.toml (additive only)
+    let project_path = workspace.join(".grow").join("config.toml");
     if let Some(project) = load_config_file(&project_path) {
         merge_project_profiles(&mut config, project);
     }
@@ -135,9 +137,9 @@ pub fn load_sandbox_config(workspace: &Path) -> SandboxConfig {
 }
 
 pub fn sandbox_profile_conflicts(workspace: &Path) -> Vec<String> {
-    let global = load_config_file(&grow_home().join("sandbox.toml")).unwrap_or_default();
+    let global = load_config_file(&grow_home().join("config.toml")).unwrap_or_default();
     let project =
-        load_config_file(&workspace.join(".grow").join("sandbox.toml")).unwrap_or_default();
+        load_config_file(&workspace.join(".grow").join("config.toml")).unwrap_or_default();
     mismatched_profile_names(&global, &project)
 }
 
@@ -168,10 +170,18 @@ fn merge_project_profiles(config: &mut SandboxConfig, project: SandboxConfig) {
 
 fn load_config_file(path: &Path) -> Option<SandboxConfig> {
     let content = std::fs::read_to_string(path).ok()?;
-    match toml::from_str(&content) {
+    let root: toml::Value = match toml::from_str(&content) {
+        Ok(val) => val,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "Failed to parse config.toml for sandbox profiles");
+            return None;
+        }
+    };
+    let sandbox_table = root.get("sandbox")?;
+    match sandbox_table.clone().try_into::<SandboxConfig>() {
         Ok(config) => Some(config),
         Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "Failed to parse sandbox config");
+            tracing::warn!(path = %path.display(), error = %e, "Failed to parse [sandbox] profiles in config.toml");
             None
         }
     }
@@ -447,8 +457,8 @@ impl ProfileName {
                 let profile_config = config.profiles.get(name).ok_or_else(|| {
                     anyhow::anyhow!(
                         "Custom sandbox profile '{name}' not found. \
-                         Define it in ~/.grow/sandbox.toml or .grow/sandbox.toml:\n\n\
-                         [profiles.{name}]\n\
+                         Define it in ~/.grow/config.toml or .grow/config.toml:\n\n\
+                         [sandbox.profiles.{name}]\n\
                          extends = \"workspace\"\n\
                          read_only = [\"/data\"]\n"
                     )

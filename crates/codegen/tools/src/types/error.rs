@@ -1,5 +1,4 @@
 use crate::implementations::grow_build::bash::BashError;
-use crate::implementations::grow_build::todo::TodoError;
 use crate::implementations::grow_build::web_fetch::WebFetchError;
 
 /// Error type for SearchReplace tool operations.
@@ -38,7 +37,6 @@ macro_rules! impl_runtime_error_from {
 
 impl_runtime_error_from! {
     BashError          => "run_terminal_cmd",
-    TodoError          => "todo_write",
     WebFetchError      => "web_fetch",
     SearchReplaceError => "search_replace",
 }

@@ -21,8 +21,6 @@ mod ctrl_c_cancel_during_stream_recovers_cleanly;
 mod ctrlc_after_activity_no_rewind_prompt_once;
 #[path = "pty_e2e/ctrlc_with_queued_prompt_no_dup.rs"]
 mod ctrlc_with_queued_prompt_no_dup;
-#[path = "pty_e2e/edit_interject_lone_queued_row_keeps_tui_alive.rs"]
-mod edit_interject_lone_queued_row_keeps_tui_alive;
 #[path = "pty_e2e/esc_cancels_running_turn_from_prompt_preserves_draft.rs"]
 mod esc_cancels_running_turn_from_prompt_preserves_draft;
 #[path = "pty_e2e/esc_cancels_running_turn_from_scrollback.rs"]

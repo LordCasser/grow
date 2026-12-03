@@ -572,3 +572,122 @@ Plan 处于 Drafting、AwaitingApproval 或 Amending 时，行为提示 SHALL �
 - **THEN** 模型不得自行实施该未批准范围、修改冻结计划或以新调查替代决定；沿现有审批/修订协议进入可执行阶段。
 
 证据入口与目标落点：`crates/codegen/shell/prompts/behaviors/plan/base.md`、`crates/codegen/shell/src/session/behavior.rs::plan_phase_model_context` 与原 PlanControl 决定路径。
+
+### Requirement: Orchestrator Behavior replaces Clarify and locks foreground agent selection
+The session Behavior set SHALL be `Normal | Orchestrator | Plan | Workflow | Goal` (`Clarify` is retired). While `Orchestrator` is active, Grow SHALL bind the foreground conversation to its built-in coordinator instructions, reject foreground `/agent` changes (`locks_primary_agent`), narrow foreground `activeBinding.tools` to read-only domain tools plus host `worktree_land` (without affecting delegated child tool pools), and allow spawning any registered agent as a child conversation.
+
+#### Scenario: Switching to Orchestrator locks foreground agent and narrows domain tools
+- **WHEN** the user switches Behavior to `Orchestrator`
+- **THEN** the foreground conversation switches to the built-in coordinator prompt, narrows domain tools to read-only inspection plus `worktree_land`, rejects `/agent` switches while active, and allows spawning any registered subagent profile with its full tool pool.
+
+#### Scenario: Leaving Orchestrator restores prior primary agent and unnarrowed tools
+- **WHEN** the user switches from `Orchestrator` back to `Normal`
+- **THEN** the session restores its prior primary agent instructions, clears `activeBinding.tools` via `null` (preserving MCP tools), and unlocks `/agent` switching.
+
+### Requirement: Goal settle policy enforces real budgets, stall detection, and single-count bounce bounds
+`build_root_goal_settle_policy` SHALL 在 `ctx.bounce_count >= ctx.max_settle_bounces` 时直接返回 `SettleDecision::Settle` 且不修改 `GoalState`（禁止与后续空闲续跑处理器重复计数 `continuation_turns_used`）。轮内结算与空闲续跑 SHALL 读取真实累计会话 token 用量（经 `session.usage(None, None)`）并依据根对话真实工具推进信号判定进展，而非使用硬编码 `0` 用量或恒真进展标志；连续 3 轮无真实工具推进时 SHALL 进入 `Blocked`。
+
+#### Scenario: 达到最大 bounce 上限时不再重复消耗续跑轮次
+- **WHEN** `Goal` 处于 `Active` 且 `build_root_goal_settle_policy` 收到 `ctx.bounce_count >= ctx.max_settle_bounces`
+- **THEN** 直接返回 `SettleDecision::Settle`，`continuation_turns_used` 与 `consecutive_stalls` 保持不变。
+
+#### Scenario: 轮内结算读取真实累计 token 并触发预算暂停
+- **WHEN** `Goal` 配置了 `token_budget` 且会话真实累计用量已达到或超过预算
+- **THEN** 轮内结算将 `Goal` 转为 `Paused` 并返回 `SettleDecision::Pause`。
+
+#### Scenario: 连续三轮无真实工具进展触发阻塞
+- **WHEN** 活跃 `Goal` 连续 3 次结算前根对话未执行任何工具或推进活动
+- **THEN** `consecutive_stalls` 递增至 3，将 `Goal` 转为 `Blocked` 并暂停续跑。
+
+### Requirement: Optional fail-open Goal completion critic via sideband probe
+当配置显式启用 `[goal].verify_completion = true`（默认关闭）且活跃会话的 `Goal` 标记为 `Completed`、草稿队列为空、未取消且 `ctx.bounce_count == 0`（小于 `max_settle_bounces`）时，`build_root_goal_settle_policy` SHALL 在有界超时（12 秒）内调用同模型（`model = None` 以保持前缀 KV Cache 复用）的只读 `ctx.probe()` 审计完成证据。任何超时、传输/模型错误、不可解析响应或 `verified == true` SHALL 严格 fail-open 返回 `SettleDecision::Settle`（绝不导致本轮失败）；仅当返回合法 JSON 且 `verified == false` 并给出具体缺失证据时，重新打开 `Goal` 为 `Active` 并最多弹回一次（`SettleDecision::Continue`）。该机制 SHALL NOT 写入 `SidebandCommit` 或合成对话记忆。
+
+#### Scenario: Critic 超时或返回错误时严格 fail-open
+- **WHEN** `[goal].verify_completion = true` 且 `ctx.probe()` 超时或返回错误
+- **THEN** `build_root_goal_settle_policy` 保持 `Goal` 为 `Completed` 并返回 `SettleDecision::Settle`，不失败本轮对话。
+
+#### Scenario: Critic 发现缺失验证证据时单次弹回并防止二次探针
+- **WHEN** `[goal].verify_completion = true`、首次结算（`bounce_count == 0`）时 `ctx.probe()` 返回 `{"verified": false, "missing_evidence": "unit tests were not run"}`
+- **THEN** `Goal` 重新置为 `Active` 并返回 `SettleDecision::Continue` 携带缺失证据反馈；下一轮结算（`bounce_count >= 1`）不再触发 Critic 探针。
+
+### Requirement: Mid-turn session controls serialize, coalesce at the idle boundary, and survive cancellation
+`RuntimeController` SHALL serialize all root session control mutations (`model`, `agent`, `behavior`) per session and discard superseded out-of-order control requests carrying an older domain sequence watermark. While the root conversation (`main`) is active, validated control requests SHALL be staged in latest-wins domain slots rather than queued as binding-only Solaris `followUp` directives, and SHALL NOT mutate committed `session:meta` or emit authoritative `*Changed` events until applied. When `main` transitions to `idle` (after normal completion, failure, or `cancel`) — and before draining `DraftQueue`, evaluating `Goal` continuation, or submitting a subsequent prompt — Grow SHALL flush and coalesce all staged updates into one atomic idle `followUp` binding directive without starting an empty turn.
+
+#### Scenario: Mid-turn model and agent switches coalesce without phantom turns
+- **WHEN** the root conversation is actively executing a turn and the user issues both `/agent <primary>` and `/model <target> [effort]`
+- **THEN** both requests validate immediately against effective state and stage without launching extra LLM turns; once the active turn reaches `idle`, Grow applies both updates in a single idle `followUp` directive, persists `session:meta`, emits `AgentChanged` and `ModelChanged`, and keeps the turn count unchanged until the next user prompt.
+
+#### Scenario: Cancelling a running turn preserves staged mid-turn controls
+- **WHEN** the user requests a model, agent, or behavior switch during an active turn and then cancels the turn (`Esc` / `cancel_turn`)
+- **THEN** the staged control survives cancellation, commits to Solaris `activeBinding` when `main` settles to `idle`, and keeps `session:meta`, Solaris `activeBinding`, and subsequent LLM attempts synchronized.
+
+#### Scenario: Concurrent agent switch cannot bypass Orchestrator lock or overwrite newer model effort
+- **WHEN** `/behavior orchestrator` is active or staged concurrently with `/agent <other>`, or an older out-of-order model control task arrives after a newer sequence watermark
+- **THEN** the foreground agent switch is rejected under the per-session control mutex while Orchestrator is active or staged, and the older out-of-order control request is discarded as superseded without reverting committed state.
+
+### Requirement: Goal lifecycle pauses on root turn failure, persists state durably, and measures Goal-window token budget
+An active Goal MUST automatically pause when the root turn fails, durably persist state transitions across settle and idle boundaries, and enforce `token_budget` against tokens consumed since the Goal was created rather than prior session usage.
+
+#### Scenario: Root turn failure pauses active Goal before idle continuation
+- **WHEN** a root `turn_failed` event arrives while an active `GoalState` is present
+- **THEN** the Goal transitions to `Paused` with the failure summary, persists `meta.goal_state`, emits `GoalUpdated`, and subsequent `idle` transitions do not trigger continuation turns
+
+#### Scenario: Goal token budget tracks spend relative to Goal creation baseline
+- **WHEN** a session already consumed 10,000 tokens before creating a Goal with `token_budget = 2,000`
+- **THEN** `evaluate_idle_continuation` continues while total session tokens are 11,000 (1,000 spent in Goal window) and pauses once total session tokens reach 12,000 (2,000 spent in Goal window)
+
+#### Scenario: Settle and idle Goal state mutations persist to session metadata
+- **WHEN** a Goal increments `continuation_turns_used`, records stalls, or auto-pauses/blocks at settle or idle boundaries
+- **THEN** the updated `GoalState` is written to session metadata so `--resume` restores the exact status and counters
+
+### Requirement: Goal preserves Orchestrator behavior while enforcing Goal settle policy
+Activating or resuming a Goal while the session is in `Orchestrator` behavior SHALL preserve `BehaviorId::Orchestrator`, its coordinator instructions, and its restricted non-mutating toolset (extended with `get_goal` and `update_goal`) while applying Solaris `settlePolicy = "goal"` and `allowAskUser = false`. Switching between `Goal` and `Orchestrator` SHALL NOT pause an active Goal.
+
+#### Scenario: Running /goal set in Orchestrator keeps Orchestrator tools and prompt
+- **WHEN** a session in `BehaviorId::Orchestrator` executes `/goal set <objective>` or `create_goal`
+- **THEN** the session retains `BehaviorId::Orchestrator` and its coordinator toolset (including `get_goal` and `update_goal`, excluding direct file-mutation tools), activates `GoalState`, and applies Solaris `settlePolicy = "goal"`.
+
+#### Scenario: Switching away from Orchestrator+Goal to Normal pauses the active Goal
+- **WHEN** a session with an active Goal switches behavior to `Normal` or `Plan`
+- **THEN** the active Goal pauses and Solaris `settlePolicy` returns to `"default"`.
+
+### Requirement: Live Goal usage accounting updates across steps and projects into TUI
+`GoalState` SHALL record `created_at`, `updated_at`, baseline session usage, and live Goal-window token breakdown (`total_tokens`, `input_cache_hit_tokens`, `input_cache_miss_tokens`, `input_unclassified_tokens`, `output_tokens`) across root, child conversations, and sidebands. Runtime SHALL subscribe directly to Solaris `WatchEvent(type: "usage")` to publish updated session usage, Goal usage, and context budget on every settled LLM attempt (including multi-step turns, child turns, sidebands, and compactions) without relying on tool-completion polling, and SHALL persist Goal usage totals on `turn_completed`, `turn_failed`, `turn_cancelled`, and `compaction_settled`.
+
+#### Scenario: Long single-turn Goal updates token and cache statistics live
+- **WHEN** an active Goal executes multiple LLM steps and Solaris emits `WatchEvent(type: "usage")` for each settled attempt before `turn_completed`
+- **THEN** `GoalState.usage`, `GoalState.updated_at`, `RuntimeEvent::GoalUpdated`, `RuntimeEvent::UsageUpdated`, and `RuntimeEvent::ContextUpdated` update immediately on each `usage` event instead of waiting for tool completion or `turn_completed`.
+
+#### Scenario: Binding-only followUp directive on an idle session does not start a ghost turn
+- **WHEN** Grow applies a model, effort, or behavior change to an idle session via Solaris binding-only `followUp` directive on `solaris-agent` v0.12.0
+- **THEN** the session updates its active binding cleanly while remaining idle with zero ghost `TurnStarted` events.
+
+### Requirement: Submitting a user prompt in Goal behavior activates the Goal immediately
+When a root user prompt with non-empty text is admitted for execution while the effective session Behavior is `BehaviorId::Goal` (including immediately after switching from `Orchestrator` or another Behavior, or when a queued draft drains right after a staged mid-turn switch to `Goal` flushes at idle), and the session has no unfinished Goal (`goal_state` is `None` or `GoalStatus::Completed`), `grow-runtime` SHALL immediately bootstrap an `Active` `GoalState` using the trimmed prompt text as its objective and current cumulative session usage as its baseline, persist `meta.goal_state`, and emit `RuntimeEvent::GoalUpdated` before submitting the turn for model inference. Existing `Active`, `Paused`, or `Blocked` Goals SHALL remain untouched so manual user prompts never silently overwrite or restart a paused or blocked Goal.
+
+#### Scenario: Switching from Orchestrator to Goal and submitting the next prompt
+- **WHEN** a session switches from `BehaviorId::Orchestrator` to `BehaviorId::Goal` with no active Goal and the user submits a non-empty prompt
+- **THEN** `GoalState` becomes `Active` with that prompt as `objective`, `meta.goal_state` is persisted, `RuntimeEvent::GoalUpdated(Some(goal))` is emitted before model inference begins, and both the top Goal status header bar and `get_goal`/`/goal status` reflect the active Goal immediately without waiting for the model to call `create_goal`
+
+#### Scenario: Submitting a prompt while an existing Goal is Paused
+- **WHEN** a session in `BehaviorId::Goal` already holds a `Paused` Goal and the user submits a plain prompt
+- **THEN** the existing `Paused` Goal and its accumulated usage remain preserved untouched until explicit `/goal resume` or `/goal set`
+
+### Requirement: Behavior transitions enforce Plan approval lock and pause active Goals
+The runtime controller SHALL reject switching away from `Plan` while a `PlanApproval` interaction is pending on `"main"`, and SHALL pause an `Active` `GoalState` when committing a switch away from `BehaviorId::Goal` (except when switching between `Goal` and `Orchestrator`). Calling `create_goal` SHALL enforce the same runtime guards and synchronize session behavior to `BehaviorId::Goal` (preserving `BehaviorId::Orchestrator` when already active). Executing `/goal set` or `/goal resume` on an idle root conversation SHALL wake `"main"` to pursue the objective without requiring an extra user prompt, and Pager SHALL display the runtime rejection reason carried in host slash command errors.
+
+#### Scenario: Pending Plan approval blocks switching away from Plan
+- **WHEN** a `PlanApproval` interaction is pending on `"main"` and the user requests switching to any Behavior other than `Plan`
+- **THEN** the runtime rejects the switch and publishes a versioned `BehaviorAvailability` marking non-`Plan` behaviors unavailable until the approval is resolved
+
+#### Scenario: Leaving Goal behavior pauses an Active Goal
+- **WHEN** the session is in `BehaviorId::Goal` with an `Active` Goal and switches to `Normal` or `Plan`
+- **THEN** the runtime pauses the Goal, persists the paused state, emits `GoalUpdated` and `BehaviorAvailabilityChanged`, and suppresses further automatic Goal continuation
+
+#### Scenario: Idle /goal set and /goal resume wake the root conversation
+- **WHEN** `"main"` is idle and the user executes `/goal set <objective>` or `/goal resume`
+- **THEN** the runtime switches to `BehaviorId::Goal`, persists the `Active` Goal, and posts a waking `"goal"` event so execution begins immediately without another user message
+
+#### Scenario: Persistent subagent settles when returning to idle
+- **WHEN** a persistent child conversation completes its turn and transitions to `lifecycle = "idle"` (or is loaded from a snapshot in `"idle"` state)
+- **THEN** Pager marks the subagent finished and clears running indicators while allowing subsequent `TurnStarted` events to reactivate it

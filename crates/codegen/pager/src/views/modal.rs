@@ -267,8 +267,8 @@ pub enum ActiveModal {
         previous_palette: Option<PaletteSnapshot>,
         /// Shared modal window chrome state.
         window: ModalWindowState,
-        /// Content-based (deep search) results from ACP session search.
-        content_results: Option<Vec<shell::extensions::session_search::SearchSessionHit>>,
+        /// Content-based (deep search) results from session search.
+        content_results: Option<Vec<grow_runtime::types::SearchSessionHit>>,
         /// Whether a deep search is currently in flight.
         content_loading: bool,
         /// Monotonically increasing sequence number for deep search requests.
@@ -328,10 +328,6 @@ pub enum ActiveModal {
         /// Browse list vs in-modal detail page (pattern B).
         mode: crate::views::shortcuts_help::ShortcutsHelpMode,
     },
-    /// Memory browser modal (/memory).
-    MemoryBrowser {
-        state: Box<crate::views::memory_modal::MemoryModalState>,
-    },
     /// Settings modal (F2, /settings, palette). Boxed — large state.
     Settings {
         state: Box<crate::views::settings_modal::SettingsModalState>,
@@ -348,24 +344,8 @@ pub enum ActiveModal {
         /// Preserved settings state, restored by both choice branches.
         settings_state: Box<crate::views::settings_modal::SettingsModalState>,
     },
-    /// Modal preview for a `#` remember note. Shows the raw text immediately;
-    /// the LLM-enhanced version arrives asynchronously and can be toggled with Tab.
-    RememberNoteReview {
-        raw_content: String,
-        enhanced_content: Option<String>,
-        showing_enhanced: bool,
-        scroll: u16,
-        window: ModalWindowState,
-        cached_lines: Option<(u16, Vec<ratatui::text::Line<'static>>)>,
-        cwd: std::path::PathBuf,
-        agent_id: crate::app::session::AgentId,
-        /// Monotonic nonce to correlate async rewrite results with the modal
-        /// that requested them, preventing stale results from populating a
-        /// different note's review modal.
-        rewrite_nonce: u64,
-    },
-    /// Usage / context / session-info tabs (`/usage`, `/context`,
-    /// `/session-info`). Read-only; Esc closes and nothing is written into the
+    /// Usage / context / session-info tabs (`/usage`, `/usage context`,
+    /// `/info`). Read-only; Esc closes and nothing is written into the
     /// transcript. See [`crate::views::usage_modal::UsageModalState`].
     Usage {
         state: crate::views::usage_modal::UsageModalState,
@@ -403,11 +383,7 @@ pub enum PaletteCommand {
     SectionHeader(String),
     /// Open the how-to documentation picker.
     HowTo,
-    /// Open the memory browser modal.
-    Memory,
-    /// Open the Extensions modal on a specific tab. Used by palette
-    /// entries that don't have a corresponding slash command (e.g.
-    /// "Marketplace", "Skills") and to keep direct entries consistent.
+    /// Open the Extensions modal on a specific tab.
     OpenExtensionsTab(crate::views::extensions_modal::ExtensionsTab),
     /// Open the settings modal.
     OpenSettings,
@@ -436,8 +412,8 @@ pub(crate) fn default_palette_entries(slash: &crate::slash::SlashController) -> 
         },
         PaletteEntry {
             label: "Agent Dashboard".into(),
-            shortcut: "/agents".into(),
-            command: PaletteCommand::SlashCommand("/agents".into()),
+            shortcut: "/dashboard".into(),
+            command: PaletteCommand::SlashCommand("/dashboard".into()),
         },
         PaletteEntry {
             label: "Back to Home".into(),
@@ -461,8 +437,8 @@ pub(crate) fn default_palette_entries(slash: &crate::slash::SlashController) -> 
         },
         PaletteEntry {
             label: "Session Info".into(),
-            shortcut: "/session-info".into(),
-            command: PaletteCommand::SlashCommand("/session-info".into()),
+            shortcut: "/info".into(),
+            command: PaletteCommand::SlashCommand("/info".into()),
         },
         PaletteEntry {
             label: "Send Feedback".into(),
@@ -482,18 +458,13 @@ pub(crate) fn default_palette_entries(slash: &crate::slash::SlashController) -> 
         },
         PaletteEntry {
             label: "Context Usage".into(),
-            shortcut: "/context".into(),
-            command: PaletteCommand::SlashCommand("/context".into()),
+            shortcut: "/usage context".into(),
+            command: PaletteCommand::SlashCommand("/usage context".into()),
         },
         PaletteEntry {
             label: "View Plan".into(),
-            shortcut: "/view-plan".into(),
-            command: PaletteCommand::SlashCommand("/view-plan".into()),
-        },
-        PaletteEntry {
-            label: "Memory".into(),
-            shortcut: "/memory".into(),
-            command: PaletteCommand::Memory,
+            shortcut: "/plan view".into(),
+            command: PaletteCommand::SlashCommand("/plan view".into()),
         },
         // ── Model & Input ──
         PaletteEntry {
@@ -508,8 +479,8 @@ pub(crate) fn default_palette_entries(slash: &crate::slash::SlashController) -> 
         },
         PaletteEntry {
             label: "Always Approve Mode".into(),
-            shortcut: "/always-approve".into(),
-            command: PaletteCommand::SlashCommand("/always-approve".into()),
+            shortcut: "/permission always-approve".into(),
+            command: PaletteCommand::SlashCommand("/permission always-approve".into()),
         },
         PaletteEntry {
             label: "Multiline Input".into(),
@@ -529,35 +500,21 @@ pub(crate) fn default_palette_entries(slash: &crate::slash::SlashController) -> 
         },
         PaletteEntry {
             label: "Hooks".into(),
-            shortcut: "/hooks".into(),
+            shortcut: "/extensions hooks".into(),
             command: PaletteCommand::OpenExtensionsTab(
                 crate::views::extensions_modal::ExtensionsTab::Hooks,
             ),
         },
         PaletteEntry {
-            label: "Plugins".into(),
-            shortcut: "/plugins".into(),
-            command: PaletteCommand::OpenExtensionsTab(
-                crate::views::extensions_modal::ExtensionsTab::Plugins,
-            ),
-        },
-        PaletteEntry {
-            label: "Marketplace".into(),
-            shortcut: "/marketplace".into(),
-            command: PaletteCommand::OpenExtensionsTab(
-                crate::views::extensions_modal::ExtensionsTab::Marketplace,
-            ),
-        },
-        PaletteEntry {
             label: "Skills".into(),
-            shortcut: "/skills".into(),
+            shortcut: "/extensions skills".into(),
             command: PaletteCommand::OpenExtensionsTab(
                 crate::views::extensions_modal::ExtensionsTab::Skills,
             ),
         },
         PaletteEntry {
             label: "MCP Servers".into(),
-            shortcut: "/mcps".into(),
+            shortcut: "/extensions mcps".into(),
             command: PaletteCommand::OpenExtensionsTab(
                 crate::views::extensions_modal::ExtensionsTab::McpServers,
             ),
@@ -674,10 +631,8 @@ impl ActiveModal {
             | ActiveModal::DocPicker { .. }
             | ActiveModal::DocViewer { .. }
             | ActiveModal::ShortcutsHelp { .. }
-            | ActiveModal::MemoryBrowser { .. }
             | ActiveModal::Settings { .. }
-            | ActiveModal::Usage { .. }
-            | ActiveModal::RememberNoteReview { .. } => vec![],
+            | ActiveModal::Usage { .. } => vec![],
         }
     }
     pub fn message(&self, drain_blocked: bool) -> &str {
@@ -709,11 +664,9 @@ impl ActiveModal {
             ActiveModal::DocPicker { .. } => "How-to Guides",
             ActiveModal::DocViewer { title, .. } => title.as_str(),
             ActiveModal::ShortcutsHelp { .. } => "Keyboard Shortcuts",
-            ActiveModal::MemoryBrowser { .. } => "Memory",
             ActiveModal::Settings { .. } => crate::views::settings_modal::MODAL_TITLE,
             ActiveModal::Usage { state } => state.active_tab.label(),
             ActiveModal::ResetSettingsConfirm { .. } => "Reset setting?",
-            ActiveModal::RememberNoteReview { .. } => "Memory Note",
         }
     }
 }
@@ -1451,11 +1404,11 @@ mod palette_tests {
     fn default_palette_includes_dashboard() {
         let entries = default_palette_entries(&slash(crate::app::ScreenMode::Fullscreen));
         let has_dashboard = entries.iter().any(
-            |e| matches!(&e.command, PaletteCommand::SlashCommand(s) if s.trim() == "/agents"),
+            |e| matches!(&e.command, PaletteCommand::SlashCommand(s) if s.trim() == "/dashboard"),
         );
         assert!(
             has_dashboard,
-            "/agents entry must be present in the palette so users can switch between Agents"
+            "/dashboard entry must be present in the palette so users can switch between Agents"
         );
         let labelled = entries.iter().any(|e| e.label == "Agent Dashboard");
         assert!(
@@ -1475,7 +1428,7 @@ mod palette_tests {
     #[test]
     fn palette_drops_slash_rows_the_mode_cannot_run() {
         let minimal = slash_rows(crate::app::ScreenMode::Minimal);
-        for gated in ["/theme", "/agents", "/tutorial"] {
+        for gated in ["/theme", "/dashboard", "/tutorial"] {
             assert!(!minimal.contains(&gated.to_string()), "{gated} in minimal");
         }
         assert!(
@@ -1483,7 +1436,7 @@ mod palette_tests {
             "mode-agnostic rows stay: {minimal:?}"
         );
         let fullscreen = slash_rows(crate::app::ScreenMode::Fullscreen);
-        for offered in ["/theme", "/agents", "/tutorial"] {
+        for offered in ["/theme", "/dashboard", "/tutorial"] {
             assert!(
                 fullscreen.contains(&offered.to_string()),
                 "{offered} missing in fullscreen"
@@ -1526,8 +1479,6 @@ mod palette_tests {
         let entries = default_palette_entries(&slash(crate::app::ScreenMode::Fullscreen));
         for (label, expected) in [
             ("Hooks", ExtensionsTab::Hooks),
-            ("Plugins", ExtensionsTab::Plugins),
-            ("Marketplace", ExtensionsTab::Marketplace),
             ("Skills", ExtensionsTab::Skills),
             ("MCP Servers", ExtensionsTab::McpServers),
         ] {

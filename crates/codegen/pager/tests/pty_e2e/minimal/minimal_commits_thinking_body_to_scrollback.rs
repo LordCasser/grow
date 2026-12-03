@@ -33,14 +33,8 @@ async fn minimal_commits_thinking_body_to_scrollback() {
     // Fallback mode for any further auxiliary traffic.
     content.set_response(answer.clone());
 
-    // Thinking blocks explicitly ON (ingestion is gated on this toggle; the
-    // sandbox `$HOME` starts with no config at all).
-    std::fs::create_dir_all(content.home().join(".grow")).expect("mk .grow");
-    std::fs::write(
-        content.home().join(".grow/config.toml"),
-        "[ui]\nshow_thinking_blocks = true\n",
-    )
-    .expect("write config");
+    // Thinking blocks explicitly ON (ingestion is gated on this toggle).
+    seed_ui_config(&content, "show_thinking_blocks = true");
 
     let binary = pager_binary().expect("resolve pager binary");
     let mut harness =

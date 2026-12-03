@@ -85,10 +85,9 @@ fn maybe_request_wrap_host_image_with(
 
 fn write_request_osc() -> std::io::Result<()> {
     use std::io::Write;
-    shell::util::with_locked_stderr(|stderr| {
-        stderr.write_all(&request_osc_bytes())?;
-        stderr.flush()
-    })
+    let mut stderr = std::io::stderr().lock();
+    stderr.write_all(&request_osc_bytes())?;
+    stderr.flush()
 }
 
 /// Decode wrap host-image paste content (`Event::Paste` payload).

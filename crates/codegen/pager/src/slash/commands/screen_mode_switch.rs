@@ -81,7 +81,7 @@ impl SlashCommand for ScreenModeSwitchCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::ScreenMode;
     use crate::app::bundle::BundleState;
 
@@ -89,7 +89,7 @@ mod tests {
         models: &'a ModelState,
         bundle: &'a BundleState,
         mode: ScreenMode,
-        session: Option<&'a agent_client_protocol::schema::v1::SessionId>,
+        session: Option<&'a crate::event_model::SessionId>,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
             models,
@@ -104,7 +104,7 @@ mod tests {
     fn run_returns_relaunch_action_with_session() {
         let models = ModelState::default();
         let bundle = BundleState::default();
-        let sid = agent_client_protocol::schema::v1::SessionId::from("sess-abc".to_string());
+        let sid = crate::event_model::SessionId::from("sess-abc".to_string());
 
         for mode in [ScreenMode::Fullscreen, ScreenMode::Inline] {
             let mut ctx = exec_ctx(&models, &bundle, mode, Some(&sid));

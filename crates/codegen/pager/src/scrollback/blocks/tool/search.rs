@@ -428,7 +428,15 @@ impl BlockContent for SearchToolCallBlock {
 
                 let has_results = !self.file_matches.is_empty() || !self.file_paths.is_empty();
 
-                if has_results {
+                if let Some(ref err) = self.error {
+                    lines.push(BlockLine::separator(Line::from("")));
+                    lines.extend(super::structured::render_structured_error_lines(
+                        err,
+                        usize::MAX,
+                        ctx.content_width(),
+                        &theme,
+                    ));
+                } else if has_results {
                     // Blank line before results
                     lines.push(Line::from("").into());
                 } else if self.match_count == 0 {
@@ -545,9 +553,8 @@ impl BlockContent for SearchToolCallBlock {
     }
 
     fn is_foldable(&self) -> bool {
-        // Always foldable (even with no results — expand shows metadata
-        // and/or "(no results)" for consistency).
-        self.error.is_none()
+        // Always foldable (shows results/metadata on success, metadata + error reason on failure).
+        true
     }
 
     fn default_display_mode(&self) -> DisplayMode {

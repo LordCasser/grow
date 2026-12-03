@@ -4,11 +4,12 @@
 //! loop, and headless mode so resume / new-with-id / fork are not re-derived
 //! in three places.
 use super::cli::PagerArgs;
+use grow_runtime::storage::{
+    SESSION_JOURNAL_FILENAME, list_sessions_in, read_session_meta_in, session_volume_dir_in,
+};
 use std::path::{Path, PathBuf};
+
 /// Session-create intent deferred until [`AppView::session_startup_allowed`].
-///
-/// Replaces the prior matrix of `startup_load_session` + cwd + `startup_fork`
-/// tuple + ad-hoc preferred-only replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeferredSessionStartup {
     /// Strict resume (`-r` / `-c` / picker load).
@@ -25,6 +26,7 @@ pub enum DeferredSessionStartup {
         new_session_id: Option<String>,
     },
 }
+
 /// One owner for every action deferred behind auth/folder-trust startup gates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeferredStartupActions {
@@ -37,6 +39,7 @@ pub struct DeferredStartupActions {
     pub prompt: Option<String>,
     pub open_dashboard: bool,
 }
+
 impl DeferredStartupActions {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
@@ -45,10 +48,8 @@ impl DeferredStartupActions {
         std::mem::take(self)
     }
 }
+
 /// Build `grow/session/fork` params shared by TUI effects and headless.
-///
-/// `new_cwd` is the write namespace for the child (parent session cwd when
-/// cross-cwd); preflight must use the same path via [`effective_fork_new_cwd`].
 pub fn fork_session_params(
     parent_session_id: &str,
     parent_cwd: &Path,
@@ -56,7 +57,7 @@ pub fn fork_session_params(
     parent_is_worktree: bool,
 ) -> serde_json::Value {
     let parent_cwd_str = parent_cwd.to_string_lossy().into_owned();
-    let source_cwd = shell::session::resolve_local_session_any_cwd(parent_session_id)
+    let source_cwd = super::session_title_resolve::resolve_local_session_any_cwd(parent_session_id)
         .unwrap_or_else(|| parent_cwd_str.clone());
     let mut payload = serde_json::json!({
         "sourceSessionId": parent_session_id,
@@ -72,24 +73,13 @@ pub fn fork_session_params(
     }
     payload
 }
+
 /// Whether a persisted session (or its cwd) is worktree-backed.
-/// Mirrors in-session `/fork` reading `agent.session.is_worktree`.
 pub fn parent_session_is_worktree(session_id: &str, cwd: &Path) -> bool {
-    let cwd_str = cwd.to_string_lossy();
-    let sessions_root = shell::util::grow_home::grow_home().join("sessions");
-    let encoded = shell::util::grow_home::encode_cwd_dirname(&cwd_str);
-    let session_dir = sessions_root.join(encoded).join(session_id);
-    if let Ok(summary) = shell::session::persistence::read_summary_in_session_dir(&session_dir) {
-        if summary.session_kind.as_deref() == Some("worktree") {
-            return true;
-        }
-        if summary
-            .source_workspace_dir
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-        {
-            return true;
-        }
+    if let Ok(meta) = read_session_meta_in(&config::grow_home(), session_id)
+        && meta.worktree_path.is_some()
+    {
+        return true;
     }
     let mut cur = Some(cwd);
     while let Some(dir) = cur {
@@ -104,7 +94,8 @@ pub fn parent_session_is_worktree(session_id: &str, cwd: &Path) -> bool {
     }
     false
 }
-/// Parse `newSessionId` from an `grow/session/fork` ACP response body.
+
+/// Parse `newSessionId` from a fork response body.
 pub fn fork_response_new_session_id(resp_json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(resp_json).unwrap_or_default();
     if v.get("error").is_some_and(|e| !e.is_null()) {
@@ -119,6 +110,7 @@ pub fn fork_response_new_session_id(resp_json: &str) -> Option<String> {
         })
         .map(|s| s.to_string())
 }
+
 /// Error string from a fork response, if present.
 pub fn fork_response_error(resp_json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(resp_json).ok()?;
@@ -126,36 +118,31 @@ pub fn fork_response_error(resp_json: &str) -> Option<String> {
         .filter(|e| !e.is_null())
         .map(|e| e.to_string())
 }
+
 /// Pure interpretation of session-selection CLI flags (no I/O).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionStartupIntent {
-    /// Fresh session; agent picks the ID.
     NewAuto,
-    /// Fresh session with a client-chosen ID (must not exist under cwd).
     NewWithId { session_id: String },
-    /// Load an existing session (strict — never create).
     Resume {
-        /// `None` means resolve most-recent for cwd at materialize time.
         session_id: Option<String>,
         most_recent_for_cwd: bool,
     },
-    /// Resolve source like resume, then fork; optional forced ID for the child.
     ForkFrom {
         source_session_id: Option<String>,
         most_recent_for_cwd: bool,
         new_session_id: Option<String>,
     },
 }
+
 /// Flag combinations that clap allows but we reject at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupFlagError {
-    /// `--session-id` with resume/continue/load without `--fork-session`.
     SessionIdRequiresFork,
-    /// `--fork-session` without resume/continue/load.
     ForkRequiresResumeOrContinue,
-    /// `--fork-session` with `--worktree` (not supported yet).
     ForkWithWorktree,
 }
+
 impl std::fmt::Display for StartupFlagError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -178,19 +165,18 @@ impl std::fmt::Display for StartupFlagError {
     }
 }
 impl std::error::Error for StartupFlagError {}
+
 /// Inputs shared by interactive CLI and headless (no clap dependency).
 #[derive(Debug, Clone, Copy)]
 pub struct SessionStartupFlags<'a> {
     pub session_id: Option<&'a str>,
-    /// Explicit resume id from `-r` / `--resume` (not the empty most-recent sentinel).
     pub resume_session_id: Option<&'a str>,
-    /// `--resume` with no value (most recent for cwd).
     pub resume_most_recent: bool,
     pub continue_last_session: bool,
     pub fork_session: bool,
-    /// True when `--worktree` is set (any label, including empty default).
     pub has_worktree: bool,
 }
+
 /// Classify session-selection flags into a single intent (no I/O).
 pub fn session_startup_intent_from_flags(
     f: SessionStartupFlags<'_>,
@@ -240,6 +226,7 @@ pub fn session_startup_intent_from_flags(
     }
     Ok(SessionStartupIntent::NewAuto)
 }
+
 impl PagerArgs {
     /// Classify session-selection flags into a single intent (no I/O).
     pub fn session_startup_intent(&self) -> Result<SessionStartupIntent, StartupFlagError> {
@@ -253,24 +240,18 @@ impl PagerArgs {
         })
     }
 }
-/// Outcome of async materialization (local resolve / remote restore / preflight).
+
+/// Outcome of async materialization (local resolve / preflight).
 #[derive(Debug, Clone)]
 pub enum MaterializedStartup {
-    /// Create a new session with an agent-chosen ID (or defer to welcome).
     NewAuto,
-    /// Create a new session with this ID (`session/new` meta.sessionId).
     NewWithId { session_id: String },
-    /// Strict load of an existing session.
     Resume {
         session_id: String,
         original_cwd: Option<PathBuf>,
         title: Option<String>,
-        /// The target missed local id/title resolution and was deferred to
-        /// the worktree resume handler; worktree failure messages append the
-        /// no-match hint only for this outcome (never inferred from shape).
         deferred_local_miss: bool,
     },
-    /// Fork from a resolved parent, then load the child.
     Fork {
         parent_session_id: String,
         parent_cwd: Option<PathBuf>,
@@ -278,28 +259,21 @@ pub enum MaterializedStartup {
         new_session_id: Option<String>,
     },
 }
+
 /// Whether materialization may resolve a non-id resume arg by title locally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleResolution {
-    /// No pre-sandbox pin ran (direct callers, tests): materialization owns
-    /// title selection.
     Allowed,
-    /// The composition root already pinned — or definitively missed — the
-    /// target before the irreversible OS sandbox. Re-selecting by title here
-    /// would race a concurrent rename/create and resume a session whose
-    /// persisted profile was never checked; a pinned id that vanished must
-    /// also never be reinterpreted as a title.
     PinnedPreSandbox,
 }
+
 /// Context for [`materialize_startup`] (interactive vs headless share this).
 #[derive(Debug, Clone, Copy)]
 pub struct MaterializeCtx {
-    /// When true, skip process-cwd preflight for `NewWithId` (worktree create
-    /// checks the final session cwd later).
     pub has_worktree: bool,
-    /// See [`TitleResolution`]; carried from the pre-sandbox pin outcome.
     pub title_resolution: TitleResolution,
 }
+
 impl MaterializeCtx {
     pub fn from_pager_args(args: &PagerArgs) -> Self {
         Self {
@@ -312,40 +286,49 @@ impl MaterializeCtx {
         }
     }
 }
-/// Cwd where a forked child session is written (interactive + headless SSOT).
-///
-/// When the parent lives under another directory, the fork effect sets
-/// `newCwd` to that parent session cwd — preflight must use the same path.
+
+/// Cwd where a forked child session is written.
 pub fn effective_fork_new_cwd(process_cwd: &str, parent_cwd: Option<&Path>) -> String {
     parent_cwd
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| process_cwd.to_string())
 }
+
 /// Resolve most-recent session id for cwd, or error.
 async fn most_recent_session_id(cwd: &str) -> anyhow::Result<(String, Option<String>)> {
-    let summaries = shell::session::persistence::list_summaries(Some(cwd)).await?;
-    let first = summaries.first().ok_or_else(|| {
+    let cwd_buf = PathBuf::from(cwd);
+    let entries = tokio::task::spawn_blocking(move || {
+        list_sessions_in(&config::grow_home(), Some(cwd_buf.as_path()))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Session list task failed: {e}"))??;
+    let first = entries.first().ok_or_else(|| {
         anyhow::anyhow!(
             "No session found for current directory. \
              Use 'grow' to start a new session."
         )
     })?;
-    Ok((first.info.id.to_string(), first.display_title_opt()))
+    let title = first
+        .meta
+        .title
+        .clone()
+        .or_else(|| first.meta.last_prompt.clone());
+    Ok((first.meta.id.clone(), title))
 }
-/// Preflight: preferred id must be a UUID and not a persisted session under `cwd`.
-///
-/// Agent `session/new` rejects non-UUID `_meta.sessionId`; fail fast here so
-/// CLI users get a clear error before ACP.
-pub fn ensure_session_id_available(session_id: &str, cwd: &str) -> anyhow::Result<()> {
+
+/// Preflight: preferred id must be a UUID and not a persisted session.
+pub fn ensure_session_id_available(session_id: &str, _cwd: &str) -> anyhow::Result<()> {
     if uuid::Uuid::try_parse(session_id).is_err() {
         anyhow::bail!("Error: --session-id must be a valid UUID (got '{session_id}').");
     }
-    if shell::session::persistence::session_exists_for_cwd(session_id, cwd) {
+    let vol_dir = session_volume_dir_in(&config::grow_home(), session_id)?;
+    if vol_dir.join(SESSION_JOURNAL_FILENAME).exists() {
         anyhow::bail!("Error: Session ID {session_id} is already in use.");
     }
     Ok(())
 }
-/// Materialize CLI intent into a concrete startup plan (I/O + remote restore).
+
+/// Materialize CLI intent into a concrete startup plan.
 pub async fn materialize_startup(
     ctx: MaterializeCtx,
     intent: SessionStartupIntent,
@@ -356,6 +339,7 @@ pub async fn materialize_startup(
         .to_string();
     materialize_startup_for_cwd(ctx, intent, &cwd).await
 }
+
 /// Same as [`materialize_startup`] but with an explicit process cwd (tests / headless).
 pub async fn materialize_startup_for_cwd(
     ctx: MaterializeCtx,
@@ -448,21 +432,20 @@ pub async fn materialize_startup_for_cwd(
         }
     }
 }
+
 struct ResolvedExisting {
     id: String,
     original_cwd: Option<PathBuf>,
     title: Option<String>,
-    /// True only for the worktree-defer arm: the target missed local
-    /// id/title resolution.
     deferred_local_miss: bool,
 }
-/// Resolve an existing session for strict resume (local / any-cwd / remote / worktree defer).
+
 async fn resolve_existing_session(
     ctx: MaterializeCtx,
     session_id: &str,
     cwd: &str,
 ) -> anyhow::Result<ResolvedExisting> {
-    if let Some(local_id) = shell::session::resolve_local_session(session_id, cwd) {
+    if let Some(local_id) = super::session_title_resolve::resolve_local_session_in_cwd(session_id, cwd) {
         tracing::info!(session_id = %session_id, local_id = %local_id, "Session found locally");
         return Ok(ResolvedExisting {
             id: local_id,
@@ -471,7 +454,7 @@ async fn resolve_existing_session(
             deferred_local_miss: false,
         });
     }
-    if let Some(original_cwd) = shell::session::resolve_local_session_any_cwd(session_id) {
+    if let Some(original_cwd) = super::session_title_resolve::resolve_local_session_any_cwd(session_id) {
         tracing::info!(
             session_id = %session_id,
             original_cwd = %original_cwd,
@@ -520,37 +503,45 @@ async fn resolve_existing_session(
         anyhow::bail!("Session does not exist")
     }
 }
-/// Resolve a non-id resume arg as a session title among local sessions for `cwd`.
-///
-/// Matching/disambiguation rules live in [`super::session_title_resolve`]
-/// (shared with the pre-sandbox saved-profile peek); this adds the cwd-scoped
-/// listing and the resolved-id announcement. The arg is matched in memory and
-/// never used as a filesystem path.
+
 async fn resolve_session_by_title(
     arg: &str,
     cwd: &str,
 ) -> anyhow::Result<Option<ResolvedExisting>> {
-    let summaries = shell::session::persistence::list_summaries(Some(cwd)).await?;
-    let Some(chosen) = super::session_title_resolve::select_by_title(arg, &summaries)? else {
+    let cwd_buf = PathBuf::from(cwd);
+    let entries = tokio::task::spawn_blocking(move || {
+        list_sessions_in(&config::grow_home(), Some(cwd_buf.as_path()))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Session list task failed: {e}"))??;
+    let Some(chosen) = super::session_title_resolve::select_by_title(arg, &entries)? else {
         return Ok(None);
     };
-    let id = chosen.info.id.to_string();
+    let id = chosen.meta.id.clone();
+    let title = chosen
+        .meta
+        .title
+        .clone()
+        .or_else(|| chosen.meta.last_prompt.clone());
     tracing::info!(session_id = %id, "Session resolved by title");
     eprintln!("Resuming session {} (matched by title)", id);
     Ok(Some(ResolvedExisting {
         id,
         original_cwd: None,
-        title: chosen.display_title_opt(),
+        title,
         deferred_local_miss: false,
     }))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
     fn parse(args: &[&str]) -> PagerArgs {
         PagerArgs::try_parse_from(args).unwrap()
     }
+
     #[test]
     fn deferred_startup_owner_take_is_atomic() {
         let mut actions = DeferredStartupActions {
@@ -566,6 +557,7 @@ mod tests {
         assert!(snapshot.session.is_some());
         assert_eq!(snapshot.prompt.as_deref(), Some("prompt"));
     }
+
     #[test]
     fn intent_default_is_new_auto() {
         assert_eq!(
@@ -573,6 +565,7 @@ mod tests {
             SessionStartupIntent::NewAuto
         );
     }
+
     #[test]
     fn intent_resume_id() {
         assert_eq!(
@@ -585,6 +578,7 @@ mod tests {
             }
         );
     }
+
     #[test]
     fn intent_resume_empty_is_most_recent() {
         assert_eq!(
@@ -597,6 +591,7 @@ mod tests {
             }
         );
     }
+
     #[test]
     fn intent_continue() {
         assert_eq!(
@@ -607,6 +602,7 @@ mod tests {
             }
         );
     }
+
     #[test]
     fn intent_session_id_alone_is_new_with_id() {
         assert_eq!(
@@ -618,6 +614,7 @@ mod tests {
             }
         );
     }
+
     #[test]
     fn intent_session_id_with_resume_without_fork_errors() {
         let err = parse(&["grow", "-r", "a", "-s", "b"])
@@ -625,6 +622,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, StartupFlagError::SessionIdRequiresFork);
     }
+
     #[test]
     fn intent_fork_with_resume() {
         assert_eq!(
@@ -638,6 +636,7 @@ mod tests {
             }
         );
     }
+
     #[test]
     fn intent_fork_with_resume_and_new_id() {
         assert_eq!(
@@ -651,6 +650,7 @@ mod tests {
             }
         );
     }
+
     #[test]
     fn intent_fork_alone_errors() {
         let err = parse(&["grow", "--fork-session"])
@@ -658,6 +658,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, StartupFlagError::ForkRequiresResumeOrContinue);
     }
+
     #[test]
     fn intent_fork_with_worktree_errors() {
         let err = parse(&["grow", "-r", "a", "--fork-session", "-w"])
@@ -665,6 +666,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, StartupFlagError::ForkWithWorktree);
     }
+
     #[test]
     fn intent_from_flags_matches_pager_args() {
         let args = parse(&["grow", "-r", "old", "--fork-session", "-s", "new"]);
@@ -679,6 +681,7 @@ mod tests {
         .unwrap();
         assert_eq!(from_flags, args.session_startup_intent().unwrap());
     }
+
     #[test]
     fn ensure_rejects_non_uuid() {
         let err = ensure_session_id_available("my-run-1", "/tmp/does-not-matter").unwrap_err();
@@ -688,6 +691,7 @@ mod tests {
             "unexpected message: {msg}"
         );
     }
+
     #[test]
     fn effective_fork_new_cwd_prefers_parent() {
         let parent = PathBuf::from("/proj-a");
@@ -697,6 +701,7 @@ mod tests {
         );
         assert_eq!(effective_fork_new_cwd("/proj-b", None), "/proj-b");
     }
+
     #[test]
     fn fork_session_params_sets_new_session_id_and_workspace_dir() {
         let cwd = PathBuf::from("/wt");
@@ -707,6 +712,7 @@ mod tests {
         assert_eq!(p["sourceWorkspaceDir"], "/wt");
         assert_eq!(p["sessionKind"], "fork");
     }
+
     #[test]
     fn fork_session_params_omits_workspace_dir_when_not_worktree() {
         let cwd = PathBuf::from("/proj");
@@ -714,6 +720,7 @@ mod tests {
         assert!(p.get("sourceWorkspaceDir").is_none());
         assert!(p.get("newSessionId").is_none());
     }
+
     #[test]
     fn fork_response_parses_nested_and_top_level_id() {
         assert_eq!(
@@ -730,6 +737,7 @@ mod tests {
             Some("\"boom\"")
         );
     }
+
     #[test]
     fn deferred_session_intent_variants_are_distinct() {
         let load = DeferredSessionStartup::Load {
@@ -740,198 +748,5 @@ mod tests {
             session_id: "s".into(),
         };
         assert_ne!(load, nid);
-    }
-    mod resume_by_title {
-        use super::*;
-        use crate::test_util::GrowHomeFixture;
-        fn local_ctx() -> MaterializeCtx {
-            MaterializeCtx {
-                has_worktree: false,
-                title_resolution: TitleResolution::Allowed,
-            }
-        }
-        async fn resume(arg: &str, cwd: &str) -> anyhow::Result<MaterializedStartup> {
-            materialize_startup_for_cwd(
-                local_ctx(),
-                SessionStartupIntent::Resume {
-                    session_id: Some(arg.into()),
-                    most_recent_for_cwd: false,
-                },
-                cwd,
-            )
-            .await
-        }
-        /// Also covers letter-case insensitivity: the query case differs from
-        /// the stored title.
-        #[serial_test::serial(GROW_HOME)]
-        #[tokio::test]
-        async fn title_fallback_resumes_single_match_case_insensitively() {
-            if crate::test_util::run_with_isolated_grow_home(concat!(
-                module_path!(),
-                "::title_fallback_resumes_single_match_case_insensitively"
-            )) {
-                return;
-            }
-            let mut fx = GrowHomeFixture::new();
-            let cwd_str = fx.cwd_str();
-            let id = "bbbbbbbb-1111-2222-3333-444444444444";
-            fx.write_summary(
-                &cwd_str,
-                id,
-                serde_json::json!({
-                    "title": "Fix Login Bug",
-                    "title_source": { "kind": "user" },
-                    "title_event_seq": 1,
-                }),
-            );
-            fx.write_summary(
-                &cwd_str,
-                "bbbbbbbb-1111-2222-3333-555555555555",
-                serde_json::json!({
-                    "title": "Other Work",
-                    "title_source": {
-                        "kind": "generated",
-                        "sideband_id": "018f0000-0000-7000-8000-000000000001",
-                        "result_seq": 1,
-                    },
-                    "title_event_seq": 1,
-                }),
-            );
-            match resume("fix login bug", &cwd_str).await.unwrap() {
-                MaterializedStartup::Resume {
-                    session_id,
-                    original_cwd,
-                    title,
-                    ..
-                } => {
-                    assert_eq!(session_id, id);
-                    assert!(original_cwd.is_none());
-                    assert_eq!(title.as_deref(), Some("Fix Login Bug"));
-                }
-                other => panic!("expected Resume, got {other:?}"),
-            }
-        }
-        /// Id resolution stays authoritative: when the arg is an on-disk
-        /// session id, the title fallback is never consulted even though
-        /// another session carries that exact title.
-        #[serial_test::serial(GROW_HOME)]
-        #[tokio::test]
-        async fn id_hit_beats_title_fallback() {
-            if crate::test_util::run_with_isolated_grow_home(concat!(
-                module_path!(),
-                "::id_hit_beats_title_fallback"
-            )) {
-                return;
-            }
-            let mut fx = GrowHomeFixture::new();
-            let cwd_str = fx.cwd_str();
-            fx.write_summary(
-                &cwd_str,
-                "release-notes",
-                serde_json::json!({
-                    "title": "id-owner",
-                    "title_source": {
-                        "kind": "generated",
-                        "sideband_id": "018f0000-0000-7000-8000-000000000001",
-                        "result_seq": 1,
-                    },
-                    "title_event_seq": 1,
-                }),
-            );
-            fx.write_summary(
-                &cwd_str,
-                "cccccccc-1111-2222-3333-444444444444",
-                serde_json::json!({
-                    "title": "release-notes",
-                    "title_source": { "kind": "user" },
-                    "title_event_seq": 1,
-                }),
-            );
-            match resume("release-notes", &cwd_str).await.unwrap() {
-                MaterializedStartup::Resume {
-                    session_id, title, ..
-                } => {
-                    assert_eq!(session_id, "release-notes");
-                    assert!(title.is_none());
-                }
-                other => panic!("expected Resume, got {other:?}"),
-            }
-        }
-        /// Provenance for the worktree failure hint: only the defer arm (a
-        /// local id/title miss under `--worktree`) flags the target; a
-        /// resolved local id — even a legacy non-UUID one — never does.
-        #[serial_test::serial(GROW_HOME)]
-        #[tokio::test]
-        async fn worktree_defer_flags_local_miss_and_local_hit_does_not() {
-            if crate::test_util::run_with_isolated_grow_home(concat!(
-                module_path!(),
-                "::worktree_defer_flags_local_miss_and_local_hit_does_not"
-            )) {
-                return;
-            }
-            let mut fx = GrowHomeFixture::new();
-            let cwd_str = fx.cwd_str();
-            fx.write_summary(&cwd_str, "release-notes", serde_json::json!({}));
-            let worktree_ctx = MaterializeCtx {
-                has_worktree: true,
-                ..local_ctx()
-            };
-            let resume_intent = |arg: &str| SessionStartupIntent::Resume {
-                session_id: Some(arg.into()),
-                most_recent_for_cwd: false,
-            };
-            let hit =
-                materialize_startup_for_cwd(worktree_ctx, resume_intent("release-notes"), &cwd_str)
-                    .await
-                    .unwrap();
-            match hit {
-                MaterializedStartup::Resume {
-                    session_id,
-                    deferred_local_miss,
-                    ..
-                } => {
-                    assert_eq!(session_id, "release-notes");
-                    assert!(!deferred_local_miss, "resolved id must not flag a miss");
-                }
-                other => panic!("expected Resume, got {other:?}"),
-            }
-            let miss = materialize_startup_for_cwd(
-                worktree_ctx,
-                resume_intent("no such target"),
-                &cwd_str,
-            )
-            .await
-            .unwrap();
-            match miss {
-                MaterializedStartup::Resume {
-                    session_id,
-                    deferred_local_miss,
-                    ..
-                } => {
-                    assert_eq!(session_id, "no such target");
-                    assert!(deferred_local_miss, "defer must flag the local miss");
-                }
-                other => panic!("expected Resume, got {other:?}"),
-            }
-            let uuid_miss = materialize_startup_for_cwd(
-                worktree_ctx,
-                resume_intent("99999999-9999-4999-8999-999999999999"),
-                &cwd_str,
-            )
-            .await
-            .unwrap();
-            match uuid_miss {
-                MaterializedStartup::Resume {
-                    deferred_local_miss,
-                    ..
-                } => {
-                    assert!(
-                        !deferred_local_miss,
-                        "UUID defer must not flag a title-capable miss"
-                    );
-                }
-                other => panic!("expected Resume, got {other:?}"),
-            }
-        }
     }
 }

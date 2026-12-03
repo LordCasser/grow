@@ -185,7 +185,7 @@ fn provider_tool_name_valid(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tools::implementations::use_tool::UseTool;
+    use tools::implementations::grow_build::ListDirTool;
 
     #[tokio::test]
     async fn sampling_definitions_preserve_provider_names_and_complete_bridge_catalog() {
@@ -193,7 +193,7 @@ mod tests {
         let prefix = format!("server__{}", "a".repeat(56));
         assert_eq!(prefix.len(), 64);
         let names = [
-            "use_tool".to_owned(),
+            "list_dir".to_owned(),
             "server__short".to_owned(),
             prefix.clone(),
             format!("{prefix}a"),
@@ -205,7 +205,7 @@ mod tests {
         for (index, name) in names.iter().enumerate() {
             bridge.toolset().register_tool(
                 name.clone(),
-                UseTool,
+                ListDirTool,
                 Some(serde_json::json!({"type": "object", "properties": {"value": {"const": index}}})),
             ).unwrap();
         }

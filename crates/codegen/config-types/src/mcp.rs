@@ -1,11 +1,9 @@
 //! MCP server configuration value types, extracted from shell
 //! (config dependency inversion).
 
-use agent_client_protocol::schema::v1 as acp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 /// serde default helper. Kept module-local rather than shared — the `pool`
 /// module keeps its own copy for `PoolConfig`.
@@ -356,89 +354,6 @@ impl McpServerConfig {
             }
         }
     }
-
-    pub fn to_acp_mcp_server(&self, name: impl Into<String>) -> Option<acp::McpServer> {
-        if !self.enabled || self.setup.is_some() {
-            return None;
-        }
-        let name = name.into();
-        match &self.transport {
-            McpServerTransportConfig::Stdio {
-                command,
-                args,
-                env,
-                cwd: _,
-            } => {
-                let env_variables: Vec<acp::EnvVariable> = env
-                    .as_ref()
-                    .map(|e| {
-                        e.iter()
-                            .map(|(k, v)| acp::EnvVariable::new(k.clone(), v.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                Some(acp::McpServer::Stdio(
-                    acp::McpServerStdio::new(name, PathBuf::from(command))
-                        .args(args.clone())
-                        .env(env_variables),
-                ))
-            }
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                transport_type,
-                bearer_token_env_var,
-                headers,
-                ..
-            } => {
-                if url.is_empty() {
-                    return None;
-                }
-                let mut http_headers: Vec<acp::HttpHeader> = headers
-                    .as_ref()
-                    .map(|h| {
-                        h.iter()
-                            .map(|(k, v)| acp::HttpHeader::new(k.clone(), v.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                // Add bearer token from environment variable if specified
-                if let Some(env_var) = bearer_token_env_var {
-                    match std::env::var(env_var) {
-                        Ok(token) => {
-                            http_headers.push(acp::HttpHeader::new(
-                                "Authorization",
-                                format!("Bearer {}", token),
-                            ));
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                "MCP server '{}': bearer_token_env_var '{}' not set in environment",
-                                name,
-                                env_var
-                            );
-                        }
-                    }
-                }
-
-                let is_sse = transport_type
-                    .as_deref()
-                    .is_some_and(|transport| transport.eq_ignore_ascii_case("sse"))
-                    || url.ends_with("/sse");
-
-                Some(if is_sse {
-                    acp::McpServer::Sse(
-                        acp::McpServerSse::new(name, url.clone()).headers(http_headers),
-                    )
-                } else {
-                    acp::McpServer::Http(
-                        acp::McpServerHttp::new(name, url.clone()).headers(http_headers),
-                    )
-                })
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -578,7 +493,6 @@ mod tests {
             http.transport,
             McpServerTransportConfig::StreamableHttp { .. }
         ));
-        assert!(http.to_acp_mcp_server("x").is_some());
     }
 
     #[test]
@@ -615,7 +529,6 @@ mod tests {
             server.resolve_setup(None),
             McpSetupResolution::Required(_)
         ));
-        assert!(server.to_acp_mcp_server("acme").is_none());
     }
 
     #[test]
@@ -632,7 +545,6 @@ mod tests {
             other => panic!("expected resolved config, got {other:?}"),
         };
         assert!(resolved.setup.is_none());
-        assert!(resolved.to_acp_mcp_server("acme").is_some());
         match &resolved.transport {
             McpServerTransportConfig::StreamableHttp { url, .. } => {
                 assert_eq!(url, "https://mcp.us5.example.com/v1/mcp");
@@ -731,6 +643,5 @@ mod tests {
             config.resolve_setup(None),
             McpSetupResolution::Invalid(_)
         ));
-        assert!(config.to_acp_mcp_server("x").is_none());
     }
 }

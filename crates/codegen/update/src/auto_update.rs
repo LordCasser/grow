@@ -990,9 +990,6 @@ pub async fn run_install_script(
         "gh-release" => install_gh_release(target).await,
         other => anyhow::bail!("unsupported Grow installer: {other}"),
     };
-    if result.is_ok() {
-        remove_stale_models_cache().await;
-    }
     result.map_err(|e| {
         anyhow::anyhow!(
             "Auto-update failed: {:#}\n\n{}",
@@ -1435,20 +1432,6 @@ pub async fn download_silent(url: &str, dest: &std::path::Path) -> Result<()> {
     transfer
 }
 
-/// Delete `~/.grow/models_cache.json` after a successful update.
-///
-/// The cache embeds the binary version and will be treated as a miss by the
-/// new binary anyway, but removing it eagerly avoids a wasted disk read +
-/// deserialize on first launch.
-async fn remove_stale_models_cache() {
-    let cache = grow_home().join("models_cache.json");
-    match tokio::fs::remove_file(&cache).await {
-        Ok(()) => tracing::debug!("removed stale models_cache.json after update"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::debug!("failed to remove stale models cache: {e}"),
-    }
-}
-
 /// Remove the stale `pager` symlink/binary from `~/.grow/bin/` left by
 /// older installations that shipped a separate pager binary.
 async fn remove_stale_pager(bin_dir: &std::path::Path) {
@@ -1514,10 +1497,11 @@ async fn regenerate_completions(binary: &std::path::Path, grow_home: &std::path:
     // env var, so grow_home.parent() isn't necessarily the user's home dir.
     #[allow(deprecated)]
     let user_home = std::env::home_dir().unwrap_or_default();
+    let comp_root = config::GrowPaths::from_root(grow_home).completions_dir();
 
     let completions: &[(&str, std::path::PathBuf)] = &[
-        ("bash", grow_home.join("completions/bash/grow.bash")),
-        ("zsh", grow_home.join("completions/zsh/_grow")),
+        ("bash", comp_root.join("bash/grow.bash")),
+        ("zsh", comp_root.join("zsh/_grow")),
         ("fish", user_home.join(".config/fish/completions/grow.fish")),
     ];
 
@@ -1569,12 +1553,15 @@ fn relative_symlink_target(target: &std::path::Path, link: &std::path::Path) -> 
     {
         return std::path::PathBuf::from(name);
     }
-    // Sibling directories — ../target_dir/filename (e.g. bin/grow -> ../downloads/grow-…)
-    if let (Some(tp), Some(lp)) = (target_parent.parent(), link_parent.parent())
-        && tp == lp
-        && let (Some(dir_name), Some(file_name)) = (target_parent.file_name(), target.file_name())
+    // Descendant of link_parent — relative subpath (e.g. bin/grow -> releases/grow-0.1.203-…)
+    if let Ok(rel) = target.strip_prefix(link_parent) {
+        return rel.to_path_buf();
+    }
+    // Shared grandparent — ../<relative> (e.g. bin/grow -> ../downloads/grow-…)
+    if let Some(lp) = link_parent.parent()
+        && let Ok(rel) = target.strip_prefix(lp)
     {
-        return std::path::Path::new("..").join(dir_name).join(file_name);
+        return std::path::Path::new("..").join(rel);
     }
     target.to_path_buf()
 }
@@ -2552,9 +2539,10 @@ pub async fn install_gh_release_from(
         None => crate::version::fetch_gh_release_version("stable").await?,
     };
 
-    let grow_home = grow_home();
-    let download_dir = grow_home.join("downloads");
-    let bin_dir = grow_home.join("bin");
+    let paths = config::grow_paths();
+    let grow_home = paths.root().to_path_buf();
+    let download_dir = paths.releases_dir();
+    let bin_dir = paths.bin_dir();
     tokio::fs::create_dir_all(&download_dir).await?;
     tokio::fs::create_dir_all(&bin_dir).await?;
 

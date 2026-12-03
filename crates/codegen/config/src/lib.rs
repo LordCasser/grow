@@ -11,6 +11,7 @@ mod loader;
 pub mod managed_text;
 mod paths;
 pub mod shell;
+pub mod ui_state;
 pub mod version_overrides;
 pub mod version_policy;
 
@@ -38,8 +39,8 @@ pub use loader::{
     load_effective_config_disk_only, load_from_disk, load_toml_file, toml_error_detail,
 };
 pub use paths::{
-    decode_cwd_from_dirname, default_grow_home, encode_cwd_dirname, grow_application,
-    grow_application_in, grow_home, sessions_cwd_dir, user_grow_home,
+    GrowPaths, canonicalize_grow_path, default_grow_home, grow_application, grow_application_in,
+    grow_home, grow_paths, user_grow_home,
 };
 pub use version_overrides::{VersionOverrideError, apply_version_overrides};
 pub use version_policy::VersionPolicy;

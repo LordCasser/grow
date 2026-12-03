@@ -15,7 +15,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use ratatui::widgets::{Block, Borders, Clear, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -325,7 +325,11 @@ pub fn render_modal_window(
     };
     state.popup_area = Some(modal_area);
 
-    // Clear cells under the modal so content behind doesn't bleed through.
+    // Dim the backdrop behind floating modals, then clear cells under the
+    // modal itself so content behind doesn't bleed through.
+    if !is_embedded {
+        crate::render::color::dim_area(buf, area, theme.bg_base, 0.5);
+    }
     Clear.render(modal_area, buf);
 
     // The decorative ─ dashes around the title use the border color (gray_dim)
@@ -366,6 +370,7 @@ pub fn render_modal_window(
         // title suppresses the decoration so the top border is a continuous line.
         let mut block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .style(Style::default().bg(theme.bg_base).fg(theme.text_primary))
             .border_style(border_style);
         if !config.title.is_empty() {
@@ -1964,5 +1969,50 @@ mod tests {
             split_shortcut_label("Esc cancel\twith\ttabs"),
             ("Esc", " cancel\twith\ttabs")
         );
+    }
+
+    #[test]
+    fn floating_modal_uses_rounded_border_and_dims_backdrop() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::current();
+        if let Some(cell) = buf.cell_mut((0, 0)) {
+            cell.set_char('X');
+            cell.set_fg(Color::Rgb(240, 240, 240));
+            cell.set_bg(Color::Rgb(80, 120, 80));
+            cell.modifier = Modifier::BOLD;
+        }
+
+        let mut state = ModalWindowState::default();
+        let config = ModalWindowConfig {
+            title: "Test Modal",
+            tabs: None,
+            shortcuts: &[],
+            sizing: ModalSizing::medium(),
+            fold_info: None,
+        };
+        let _ = render_modal_window(&mut buf, area, &mut state, &config, &theme)
+            .expect("floating modal renders");
+        let popup = state.popup_area.expect("popup area recorded");
+        assert_eq!(buf.cell((popup.x, popup.y)).unwrap().symbol(), "╭");
+        assert_eq!(
+            buf.cell((popup.right() - 1, popup.y)).unwrap().symbol(),
+            "╮"
+        );
+        assert_eq!(
+            buf.cell((popup.x, popup.bottom() - 1)).unwrap().symbol(),
+            "╰"
+        );
+        assert_eq!(
+            buf.cell((popup.right() - 1, popup.bottom() - 1))
+                .unwrap()
+                .symbol(),
+            "╯"
+        );
+        // Backdrop outside popup is dimmed (modifiers stripped and colors softened).
+        let backdrop = buf.cell((0, 0)).unwrap();
+        assert_eq!(backdrop.modifier, Modifier::empty());
+        assert_ne!(backdrop.fg, Color::Rgb(240, 240, 240));
+        assert_ne!(backdrop.bg, Color::Rgb(80, 120, 80));
     }
 }

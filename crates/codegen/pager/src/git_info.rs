@@ -245,6 +245,14 @@ fn compute_snapshot(cwd: &Path) -> GitSnapshot {
     }
 }
 
+fn extract_worktree_label(metadata: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    ["label", "grow_label", "worktree_label"]
+        .into_iter()
+        .find_map(|key| metadata.get(key).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 /// Map of worktree root path → human label for every managed worktree
 /// that has a non-empty label. Opens the worktree metadata DB once and
 /// returns an empty map on any error. Keys are canonicalized so callers
@@ -264,14 +272,13 @@ pub fn worktree_label_index() -> std::collections::HashMap<PathBuf, String> {
         let Some(label) = rec
             .metadata
             .as_ref()
-            .and_then(|m| m.get(shell::session::worktree::META_KEY_LABEL))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+            .and_then(|v| v.as_object())
+            .and_then(extract_worktree_label)
         else {
             continue;
         };
         let key = dunce::canonicalize(&rec.path).unwrap_or(rec.path);
-        map.insert(key, label.to_string());
+        map.insert(key, label);
     }
     map
 }
@@ -285,14 +292,11 @@ fn lookup_worktree_label(cwd: &Path) -> Option<String> {
     // Try exact match first, then walk up ancestors to find the worktree root.
     for ancestor in cwd.ancestors() {
         if let Ok(Some(record)) = db.get(&ancestor.to_string_lossy()) {
-            let label = record
+            return record
                 .metadata
-                .as_ref()?
-                .get(shell::session::worktree::META_KEY_LABEL)?
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            return label;
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .and_then(extract_worktree_label);
         }
     }
     None

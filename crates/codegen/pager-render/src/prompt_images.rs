@@ -40,7 +40,7 @@ impl ViewerBudget {
 
     fn reserve(self: &Arc<Self>, bytes: usize) -> Option<ViewerBudgetLease> {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|total| *total <= self.limit)
             })
             .ok()?;
@@ -70,7 +70,7 @@ impl ViewerBudgetLease {
         if self
             .budget
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(extra)
                     .filter(|total| *total <= self.budget.limit)
             })
@@ -132,7 +132,7 @@ pub struct ImageViewerState {
 pub fn decode_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // Unrestricted: accepts any format `image` recognises so paste previews
     // don't fail for non-allow-listed types.
-    tools::util::image_validate::validate_image_bytes_unrestricted(bytes, false)
+    client_support::image_validate::validate_image_bytes_unrestricted(bytes, false)
         .ok()
         .map(|(w, h, _)| (w, h))
 }
@@ -1217,12 +1217,12 @@ pub fn persist_to_session(
 ///
 /// Returns `None` if session identity is not yet known.
 pub fn session_images_dir(
-    session_id: Option<&agent_client_protocol::schema::v1::SessionId>,
+    session_id: Option<&str>,
     cwd: &std::path::Path,
 ) -> Option<PathBuf> {
     let sid = session_id?;
     let info = client_support::session::info::Info {
-        id: sid.clone(),
+        id: sid.to_owned(),
         cwd: cwd.to_string_lossy().into_owned(),
     };
     Some(client_support::session::session_dir(&info).join("images"))
@@ -1231,16 +1231,15 @@ pub fn session_images_dir(
 /// Derive the `mermaid/` cache directory for a session.
 ///
 /// Mirrors [`session_images_dir`]: rendered diagram PNGs live alongside the
-/// session's other artifacts (`timeline.jsonl`, `images/`) so they are owned by
-/// the session and torn down with it. Returns `None` until session identity is
-/// known (no diagrams are cached on disk before then).
+/// session's other artifacts so they are owned by the session volume and torn
+/// down with it. Returns `None` until session identity is known.
 pub fn session_mermaid_dir(
-    session_id: Option<&agent_client_protocol::schema::v1::SessionId>,
+    session_id: Option<&str>,
     cwd: &std::path::Path,
 ) -> Option<PathBuf> {
     let sid = session_id?;
     let info = client_support::session::info::Info {
-        id: sid.clone(),
+        id: sid.to_owned(),
         cwd: cwd.to_string_lossy().into_owned(),
     };
     Some(client_support::session::session_dir(&info).join("mermaid"))
@@ -1273,7 +1272,6 @@ impl ScrollbackImageRef {
 
     /// Construct with alt text from the markdown `![alt](path)` syntax.
     pub fn from_path_with_alt(path: impl Into<PathBuf>, alt_text: String) -> Option<Self> {
-        let _timer = diagnostics::instrumentation::timer("pager.image.probe");
         let path = strip_verbatim_prefix(&path.into());
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
@@ -1390,19 +1388,19 @@ pub fn extract_image_refs(text: &str) -> Vec<ScrollbackImageRef> {
 mod tests {
     use super::*;
 
-    /// The image dir is keyed off the session's cwd — the glue the cross-cwd
-    /// resume fix relies on: with `AgentSession.cwd` anchored to the origin cwd,
-    /// pasted images land under that origin, not the process cwd.
     #[test]
-    fn session_images_dir_keys_off_the_passed_cwd() {
-        let id = agent_client_protocol::schema::v1::SessionId::new("sid-xyz");
-        let a = session_images_dir(Some(&id), std::path::Path::new("/origin/a")).unwrap();
-        let b = session_images_dir(Some(&id), std::path::Path::new("/origin/b")).unwrap();
-        assert_ne!(
-            a, b,
-            "same id under different cwd must map to different image dirs"
+    fn session_images_dir_resolves_single_session_volume() {
+        let a = session_images_dir(Some("sid-xyz"), std::path::Path::new("/origin/a")).unwrap();
+        let b = session_images_dir(Some("sid-other"), std::path::Path::new("/origin/a")).unwrap();
+        assert_ne!(a, b);
+        assert!(
+            a.ends_with(
+                std::path::Path::new("state")
+                    .join("session-files")
+                    .join("sid-xyz")
+                    .join("images")
+            )
         );
-        assert!(a.ends_with(std::path::Path::new("sid-xyz").join("images")));
         assert!(session_images_dir(None, std::path::Path::new("/x")).is_none());
     }
 

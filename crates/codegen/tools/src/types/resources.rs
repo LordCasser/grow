@@ -803,8 +803,7 @@ impl ToolRetries {
 /// Tracks whether a required "completion" tool has been called this turn.
 ///
 /// Used by agent definitions that require a specific tool to be called
-/// before the agent can be considered "done" (e.g. a workflow's
-/// `complete_task` tool).
+/// before the agent can be considered "done" (e.g. a `complete_task` tool).
 ///
 /// Ephemeral — NOT persisted. Stored in Resources, not serde-registered.
 #[derive(Debug, Clone)]

@@ -2,11 +2,8 @@
 
 use super::*;
 
-fn session_usage_response() -> shell::extensions::usage::SessionUsageResponse {
-    shell::extensions::usage::SessionUsageResponse {
-        usage: shell::extensions::notification::PromptUsage::default(),
-        segments: Vec::new(),
-    }
+fn session_usage_response() -> grow_runtime::types::SessionUsageResponse {
+    grow_runtime::types::SessionUsageResponse::default()
 }
 
 /// Regression (leader-mode turn-end race): when this client is briefly Idle
@@ -347,11 +344,11 @@ fn open_tutorial_toggles_overlay_without_effects() {
 
 // ── Usage modal routing tests ─────────────────────────────────────────
 
-fn session_info_response() -> shell::session::SessionInfoResponse {
-    shell::session::SessionInfoResponse {
+fn session_info_response() -> crate::views::usage_modal::SessionInfoResponse {
+    crate::views::usage_modal::SessionInfoResponse {
         session_id: "test-session".to_string(),
         cwd: "/tmp".to_string(),
-        data: shell::session::SessionInfoData {
+        data: grow_runtime::types::SessionInfoData {
             agent_name: Some("grow-build".into()),
             model: Some("grow-build".into()),
             model_display_name: None,
@@ -361,7 +358,7 @@ fn session_info_response() -> shell::session::SessionInfoResponse {
             api_backend: None,
             turns: 1,
             turn_index: 0,
-            context: shell::session::ContextInfo {
+            context: grow_runtime::types::ContextInfo {
                 used: 100,
                 total: 100_000,
                 system_prompt_tokens: 0,
@@ -411,7 +408,7 @@ fn stale_epoch_results_are_dropped_after_close_reopen() {
     let effects = dispatch_task_result(
         TaskResult::SessionInfoComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             revision: 1,
             info: Box::new(session_info_response()),
             text: "stale result".to_string(),
@@ -435,7 +432,7 @@ fn stale_epoch_results_are_dropped_after_close_reopen() {
     let _ = dispatch_task_result(
         TaskResult::SessionInfoComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             revision: 2,
             info: Box::new(session_info_response()),
             text: "fresh result".to_string(),
@@ -475,7 +472,7 @@ fn modal_fill_writes_nothing_to_scrollback() {
     dispatch_task_result(
         TaskResult::SessionUsageComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session".to_string()),
+            session_id: event_model::SessionId::new("test-session".to_string()),
             response: Box::new(session_usage_response()),
             nonce,
         },
@@ -484,7 +481,7 @@ fn modal_fill_writes_nothing_to_scrollback() {
     dispatch_task_result(
         TaskResult::ContextInfoComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             session_binding_epoch: 0,
             info: Box::new(session_info_response()),
             nonce,
@@ -494,7 +491,7 @@ fn modal_fill_writes_nothing_to_scrollback() {
     dispatch_task_result(
         TaskResult::SessionInfoComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             revision: 1,
             info: Box::new(session_info_response()),
             text: "must not reach scrollback".to_string(),
@@ -531,7 +528,7 @@ fn minimal_mode_commits_scrollback_blocks() {
     dispatch_task_result(
         TaskResult::SessionInfoComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             revision: 0,
             info: Box::new(session_info_response()),
             text: "Session info block".to_string(),
@@ -549,7 +546,7 @@ fn minimal_mode_commits_scrollback_blocks() {
     dispatch_task_result(
         TaskResult::ContextInfoComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             session_binding_epoch: 0,
             info: Box::new(session_info_response()),
             nonce: 0,
@@ -563,7 +560,7 @@ fn minimal_mode_commits_scrollback_blocks() {
     dispatch_task_result(
         TaskResult::SessionUsageComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session".to_string()),
+            session_id: event_model::SessionId::new("test-session".to_string()),
             response: Box::new(session_usage_response()),
             nonce: 0,
         },
@@ -586,7 +583,7 @@ fn context_info_result_is_fenced_before_live_or_modal_projection() {
     let id = AgentId(0);
     let stale_epoch = app.agents[&id].session_binding_epoch;
     let nonce = open_modal_nonce(&mut app, Action::ShowContextInfo);
-    let new_session = acp::SessionId::new("new-session");
+    let new_session = event_model::SessionId::new("new-session");
     app.agents
         .get_mut(&id)
         .unwrap()
@@ -597,7 +594,7 @@ fn context_info_result_is_fenced_before_live_or_modal_projection() {
     let _ = dispatch_task_result(
         TaskResult::ContextInfoComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             session_binding_epoch: stale_epoch,
             info: Box::new(session_info_response()),
             nonce,
@@ -656,14 +653,14 @@ fn context_info_same_session_reopen_fences_old_success_and_failure() {
     for result in [
         TaskResult::ContextInfoComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             session_binding_epoch: old_epoch,
             info: Box::new(session_info_response()),
             nonce: old_nonce,
         },
         TaskResult::ContextInfoFailed {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             session_binding_epoch: old_epoch,
             error: "old request".to_string(),
             nonce: old_nonce,
@@ -687,7 +684,7 @@ fn context_info_same_session_reopen_fences_old_success_and_failure() {
     let _ = dispatch_task_result(
         TaskResult::ContextInfoComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             session_binding_epoch: current_epoch,
             info: Box::new(session_info_response()),
             nonce: new_nonce,
@@ -706,7 +703,7 @@ fn context_info_same_session_reopen_fences_old_success_and_failure() {
     let _ = dispatch_task_result(
         TaskResult::ContextInfoFailed {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             session_binding_epoch: current_epoch,
             error: "current request failed".to_string(),
             nonce: current_failure_nonce,
@@ -774,7 +771,7 @@ fn usage_result_guards_on_session_id() {
     dispatch_task_result(
         TaskResult::SessionUsageComplete {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("different-session".to_string()),
+            session_id: event_model::SessionId::new("different-session".to_string()),
             response: Box::new(session_usage_response()),
             nonce,
         },

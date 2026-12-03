@@ -19,7 +19,7 @@ use pager::views::settings_modal::{
     RowEntry, SettingsKeyOutcome, SettingsModalMode, SettingsModalState, handle_settings_key,
     handle_settings_mouse,
 };
-use shell::agent::config::UiConfig;
+use client_support::ui_config::UiConfig;
 
 // ---------------------------------------------------------------------------
 // Compile-time exhaustive matrix
@@ -2842,7 +2842,7 @@ fn pr6_current_value_for_reads_ui_default() {
         ..UiConfig::default()
     };
     let snapshot = PagerLocalSnapshot {
-        permission_mode: shell::util::config::PermissionMode::AlwaysApprove,
+        permission_mode: grow_runtime::PermissionMode::AlwaysApprove,
         ..PagerLocalSnapshot::default()
     };
 
@@ -3245,7 +3245,7 @@ fn pr11_current_value_for_none_uses_ask_default() {
         ..UiConfig::default()
     };
     let pager = PagerLocalSnapshot {
-        permission_mode: shell::util::config::PermissionMode::AlwaysApprove,
+        permission_mode: grow_runtime::PermissionMode::AlwaysApprove,
         ..PagerLocalSnapshot::default()
     };
     assert_eq!(
@@ -3260,7 +3260,7 @@ fn pr11_current_value_for_none_uses_ask_default() {
 fn pr11_current_value_for_falls_through_to_ask() {
     use pager::settings::current_value_for;
     let pager = PagerLocalSnapshot {
-        permission_mode: shell::util::config::PermissionMode::Ask,
+        permission_mode: grow_runtime::PermissionMode::Ask,
         ..PagerLocalSnapshot::default()
     };
     // Explicit "ask" → "ask"
@@ -3741,7 +3741,7 @@ fn restart_pill_visible_when_expanded() {
 #[test]
 fn restart_pill_hidden_when_edited_but_collapsed() {
     use pager::settings::{PagerLocalSnapshot, SettingsRegistry};
-    use shell::agent::config::UiConfig;
+    use client_support::ui_config::UiConfig;
 
     // Construct a state where `show_tips` is NOT at its registered
     // default of `false`.
@@ -3922,7 +3922,7 @@ fn reset_confirm_overlay_renders_prompt_with_setting_label_and_default() {
 fn reset_confirm_prompt_helper_builds_well_formed_string_for_every_setting() {
     use pager::settings::{PagerLocalSnapshot, SettingsRegistry};
     use pager::views::modal::{ActiveModal, ModalConfirmation, reset_confirm_prompt};
-    use shell::agent::config::UiConfig;
+    use client_support::ui_config::UiConfig;
     let reg = SettingsRegistry::defaults();
     for meta in reg.all() {
         let state = Box::new(SettingsModalState::new(
@@ -4007,11 +4007,11 @@ fn pr14_default_model_picker_commits_resolved_model_id() {
         available_models: vec![
             (
                 "Grow 4.5".to_string(),
-                shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5")),
+                grow_runtime::types::ModelId::new("grow-4.5"),
             ),
             (
                 "Grow 3".to_string(),
-                shell::agent::models::ModelId::new(std::sync::Arc::from("grow-3")),
+                grow_runtime::types::ModelId::new("grow-3"),
             ),
         ],
         ..PagerLocalSnapshot::default()
@@ -4063,7 +4063,7 @@ fn pr14_default_model_picker_row_zero_commits_clear_action() {
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Grow 3".to_string(),
-            shell::agent::models::ModelId::new(std::sync::Arc::from("grow-3")),
+            grow_runtime::types::ModelId::new("grow-3"),
         )],
         ..PagerLocalSnapshot::default()
     };
@@ -4100,7 +4100,7 @@ fn pr14_mouse_click_on_dynamic_enum_row_opens_picker() {
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Grow 3".to_string(),
-            shell::agent::models::ModelId::new(std::sync::Arc::from("grow-3")),
+            grow_runtime::types::ModelId::new("grow-3"),
         )],
         ..PagerLocalSnapshot::default()
     };
@@ -6514,7 +6514,7 @@ fn group_tool_verbs_renders_under_appearance_category_shell_owned() {
 
 #[test]
 fn subagent_permission_setting_keyboard_commits_all_modes_independently() {
-    use workspace::permission::types::RequestPermissionMode;
+    use grow_runtime::permission::RequestPermissionMode;
     for (idx, mode) in [
         RequestPermissionMode::Ask,
         RequestPermissionMode::Auto,

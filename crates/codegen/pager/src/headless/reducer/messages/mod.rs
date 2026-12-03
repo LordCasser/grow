@@ -2,7 +2,7 @@
 //! The coordinator: owns [`MessagesReducer`] and its [`Reducer`] impl; cohesive
 //! pieces live in the `wire`/`state`/`partial`/`usage` submodules.
 
-use acp_transport::protocol as acp;
+use crate::event_model;
 use serde_json::{Value, json};
 
 use super::{
@@ -361,7 +361,7 @@ impl MessagesReducer {
     /// Buffer one terminal tool result for the next grouped `user` message, tagged
     /// with its `tool_use`'s emission order.
     fn buffer_tool_result(&mut self, u: ToolCallUpdateEvent) {
-        let is_error = u.status == Some(acp::ToolCallStatus::Failed);
+        let is_error = u.status == Some(event_model::ToolCallStatus::Failed);
         let order = self
             .pending_client_tool_uses
             .remove(&u.tool_call_id)
@@ -531,7 +531,7 @@ impl Reducer for MessagesReducer {
                 let replayed_skill_result = (tc.is_skill
                     && matches!(
                         tc.status,
-                        Some(acp::ToolCallStatus::Completed | acp::ToolCallStatus::Failed)
+                        Some(event_model::ToolCallStatus::Completed | event_model::ToolCallStatus::Failed)
                     )
                     && tc.raw_output.is_some())
                 .then(|| ToolCallUpdateEvent {
@@ -550,7 +550,7 @@ impl Reducer for MessagesReducer {
             StreamEvent::ToolCallUpdate(u) => {
                 let terminal = matches!(
                     u.status,
-                    Some(acp::ToolCallStatus::Completed | acp::ToolCallStatus::Failed)
+                    Some(event_model::ToolCallStatus::Completed | event_model::ToolCallStatus::Failed)
                 );
                 if terminal {
                     self.close_and_flush(&mut out, Some("tool_use"));
@@ -655,6 +655,7 @@ impl Reducer for MessagesReducer {
         out
     }
 
+    #[cfg(test)]
     fn max_turns(&mut self) -> Vec<Value> {
         self.max_turns_hit = true;
         Vec::new()

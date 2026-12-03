@@ -781,8 +781,11 @@ impl LocalTerminalActor {
             .prepare_command(command, self.search_shadows)
             .map_err(|e| ComputerError::io(format!("prepare static command: {e}")))?;
 
-        let mut cmd = tokio::process::Command::new(&prep.binary);
-        cmd.args(&prep.args)
+        let plan = sandbox::plan_child_command(&prep.binary, cwd)
+            .map_err(|e| ComputerError::io(format!("sandbox plan for static shell: {e}")))?;
+        let mut cmd = tokio::process::Command::new(&plan.program);
+        cmd.args(&plan.prefix_args)
+            .args(&prep.args)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -804,7 +807,7 @@ impl LocalTerminalActor {
         }
 
         #[cfg(target_os = "linux")]
-        if sandbox::should_restrict_child_network() {
+        if plan.restrict_network_linux {
             unsafe {
                 cmd.pre_exec(|| {
                     sandbox::child_net::install_child_network_filter(
@@ -909,8 +912,11 @@ impl LocalTerminalActor {
             )
             .map_err(|e| ComputerError::io(format!("prepare persistent command: {e}")))?;
 
-        let mut cmd = tokio::process::Command::new(&prep.binary);
-        cmd.args(&prep.args)
+        let plan = sandbox::plan_child_command(&prep.binary, &prep.cwd)
+            .map_err(|e| ComputerError::io(format!("sandbox plan for persistent shell: {e}")))?;
+        let mut cmd = tokio::process::Command::new(&plan.program);
+        cmd.args(&plan.prefix_args)
+            .args(&prep.args)
             .current_dir(&prep.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -929,7 +935,7 @@ impl LocalTerminalActor {
         }
 
         #[cfg(target_os = "linux")]
-        if sandbox::should_restrict_child_network() {
+        if plan.restrict_network_linux {
             unsafe {
                 cmd.pre_exec(|| {
                     sandbox::child_net::install_child_network_filter(
@@ -2408,7 +2414,7 @@ impl LocalTerminalActor {
                             pipeline_terminal,
                             &pipeline_notif,
                             &pipeline_output_file,
-                            Some("kill_command_or_subagent".to_string()),
+                            Some("kill_task".to_string()),
                             start_offset,
                         )
                         .await;
@@ -3468,7 +3474,17 @@ fn spawn_shell_command(
                 format!("{inject}{command}")
             }
         };
-        let mut cmd = tokio::process::Command::new(shell.binary_path());
+        let plan = sandbox::plan_child_command(shell.binary_path(), cwd)
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "failed to plan subprocess sandbox; using direct exec");
+                sandbox::ChildCommandPlan {
+                    program: shell.binary_path().into(),
+                    prefix_args: Vec::new(),
+                    restrict_network_linux: sandbox::should_restrict_child_network(),
+                }
+            });
+        let mut cmd = tokio::process::Command::new(&plan.program);
+        cmd.args(&plan.prefix_args);
         // Non-interactive zsh still defaults to NOMATCH; pass via argv like init's -o extendedglob.
         if matches!(shell, shell_state::ShellKind::Zsh) {
             cmd.arg("-o").arg("nonomatch");
@@ -3491,13 +3507,9 @@ fn spawn_shell_command(
         // /dev/tty and compete with the TUI for terminal input.
         tty_utils::detach_command(&mut cmd);
 
-        // If the sandbox profile restricts network, install a seccomp BPF
-        // filter on the child that blocks connect/bind/sendto/listen/accept.
-        // The parent (grow) process retains network for the LLM API.
-        // Filesystem restrictions are already inherited from the process-level
-        // Landlock/Seatbelt sandbox — no action needed here for FS.
+        // On Linux without bwrap, fall back to seccomp child-network filtering.
         #[cfg(target_os = "linux")]
-        if sandbox::should_restrict_child_network() {
+        if plan.restrict_network_linux {
             unsafe {
                 cmd.pre_exec(|| {
                     sandbox::child_net::install_child_network_filter(

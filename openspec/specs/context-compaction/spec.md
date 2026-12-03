@@ -480,3 +480,21 @@ Preventive compaction SHALL summarize a range only if it includes replaceable ev
 #### Scenario: Cancellation overlaps a failed durable acknowledgement
 - **WHEN** a promoted background summary is cancelled while its worker is settling and the durable acknowledgement fails
 - **THEN** the fatal persistence error remains visible, the worker is joined, and no primary request is dispatched.
+
+### Requirement: Compaction honors configured model and sidebands enforce timeouts and durable recap watermarks
+Manual compaction MUST forward configured `compaction_model` to Solaris, `/btw` and `/recap` sidebands MUST enforce wall-clock timeouts, and the recap turn watermark MUST persist across session resumes.
+
+#### Scenario: Compaction forwards mapped compaction_model
+- **WHEN** `compaction_model` is configured and mapped in the session's model catalog
+- **THEN** `compact_session_for` passes that mapped model ID in `CompactOptions.model`
+
+#### Scenario: Recap watermark survives cold session resume
+- **WHEN** a session commits a recap at turn 4, closes, and is reopened via `load_session`
+- **THEN** `meta.last_recap_main_turn` restores as 4 so automatic away-recap does not duplicate the same turn
+
+### Requirement: Grow profiles enable Solaris automatic compaction with cache-preserving defaults
+`grow-runtime` SHALL configure `ContextOptions { compaction: Some(CompactionOptions { .. }) }` on both the root (`grow`) profile and all synthesized subagent profiles during session creation and live surface reload, resolving any configured `models.compaction` override through `model_key_map` and leaving `tools_mode` at Solaris's cache-preserving default (`Inherit`).
+
+#### Scenario: Root and subagent profiles carry Solaris automatic compaction configuration
+- **WHEN** `grow-runtime` builds Solaris profiles for a session (with or without `models.compaction` configured)
+- **THEN** the root `grow` profile and every subagent profile define `context.compaction = Some(...)` so Solaris enforces its background (0.75) and blocking (0.95) compaction watermarks automatically.

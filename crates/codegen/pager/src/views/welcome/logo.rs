@@ -229,6 +229,40 @@ fn shine_opacity(diag: f32, secs: f32) -> f32 {
     (pulse + SHINE * shine).clamp(0.0, 1.0)
 }
 
+/// Compute the Solaris 3.0 resting color for a glyph at normalized position
+/// `(nx, ny)` (`0.0..=1.0`, top-left → bottom-right).
+///
+/// Uses only semantic `Theme` tokens so every light/dark theme stays cohesive:
+/// - Upper solar crown: warm `accent_plan` blending into `accent_user`
+/// - Central canopy & rune ring: `accent_user` ↔ `accent_assistant`
+/// - Grounded roots & base: `accent_remember` / `accent_success` softly muted
+///   toward `gray_bright` so the emblem glows without clashing with chrome.
+fn solaris_base_color(theme: &Theme, nx: f32, ny: f32) -> Color {
+    let crown = blend_color(theme.accent_plan, theme.accent_user, (nx * 0.65).clamp(0.0, 1.0))
+        .unwrap_or(theme.accent_plan);
+    let mid = blend_color(
+        theme.accent_user,
+        theme.accent_assistant,
+        (nx * 0.75).clamp(0.0, 1.0),
+    )
+    .unwrap_or(theme.accent_user);
+    let roots = blend_color(
+        theme.accent_remember,
+        theme.accent_success,
+        (nx * 0.5).clamp(0.0, 1.0),
+    )
+    .unwrap_or(theme.accent_remember);
+
+    let spectral = if ny < 0.5 {
+        blend_color(crown, mid, (ny * 2.0).clamp(0.0, 1.0)).unwrap_or(crown)
+    } else {
+        blend_color(mid, roots, ((ny - 0.5) * 2.0).clamp(0.0, 1.0)).unwrap_or(roots)
+    };
+    // Soften slightly toward gray_bright so the resting emblem stays refined
+    // and leaves clear dynamic range for the diagonal Solaris sheen.
+    blend_color(theme.gray_bright, spectral, 0.58).unwrap_or(theme.gray)
+}
+
 fn render_into(
     area: Rect,
     buf: &mut Buffer,
@@ -247,11 +281,10 @@ fn render_into(
     let cols_f32 = cols as f32;
     let secs = frame.elapsed().as_secs_f32();
 
-    // Blend each glyph from the resting gray toward the bright text color by its
-    // shine opacity, so a sheen sweeps across the character art. Adjacent glyphs
-    // that land on the same blended color share one Span to hold down the
-    // per-frame allocation.
-    let base = theme.gray;
+    // Blend each glyph from its Solaris spectral resting tint toward the bright
+    // text highlight by its shine opacity, so a warm sheen sweeps across the
+    // character art. Adjacent glyphs that land on the same blended color share
+    // one Span to hold down per-frame allocations.
     let hilite = theme.text_primary;
     let logo_lines: Vec<Line> = lines
         .iter()
@@ -262,11 +295,22 @@ fn render_into(
             let mut run_color: Option<Color> = None;
             let line_width = unicode_width::UnicodeWidthStr::width(*line);
             let padded = format!("{line}{}", " ".repeat(cols.saturating_sub(line_width)));
+            let ny = if rows > 1.0 {
+                row as f32 / (rows - 1.0)
+            } else {
+                0.5
+            };
             let mut display_col = 0;
             for ch in padded.chars() {
+                let nx = if cols_f32 > 1.0 {
+                    display_col as f32 / (cols_f32 - 1.0)
+                } else {
+                    0.5
+                };
                 // Sweep along the bottom-left → top-right diagonal: the
                 // coordinate grows as col increases and row decreases.
                 let diag = (display_col as f32 + (rows - 1.0 - row as f32)) / (cols_f32 + rows);
+                let base = solaris_base_color(theme, nx, ny);
                 let color = blend_color(base, hilite, shine_opacity(diag, secs)).unwrap_or(base);
                 if run_color != Some(color) {
                     if let Some(prev) = run_color {
@@ -358,8 +402,8 @@ mod tests {
             );
         }
 
-        assert!(LOGO.contains("⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣥"));
-        assert!(LOGO_SMALL.contains("⢿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠃"));
+        assert!(LOGO.contains("⢻⣿⣿⣿⣿⣿⣿⣿⣿⣾⣿⣿"));
+        assert!(LOGO_SMALL.contains("⠉⡀⠀⠉⣿⣿⣿⣿⡟⠉⠀⠀⢣"));
         assert_eq!(visual_width(LOGO), 80);
         assert_eq!(count_lines(LOGO), 35);
         assert_eq!(visual_width(LOGO_SMALL), 50);

@@ -1,14 +1,23 @@
 //! Load `config.toml` as a [`toml_edit::DocumentMut`] for in-place edits.
 //! A non-empty file that does not parse is left untouched (`None`).
 
+#[cfg(test)]
 use std::path::Path;
 
+#[cfg(test)]
 #[must_use]
 pub(crate) fn read_config_document_for_edit(path: &Path) -> Option<toml_edit::DocumentMut> {
-    #[allow(clippy::manual_unwrap_or_default)]
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
-        Err(_) => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "config.toml could not be read; refusing to overwrite"
+            );
+            return None;
+        }
     };
     match content.parse() {
         Ok(d) => Some(d),
@@ -26,25 +35,14 @@ pub(crate) fn read_config_document_for_edit(path: &Path) -> Option<toml_edit::Do
     }
 }
 
-/// Set `[hints].<key>` to `value` in `~/.grow/config.toml`, preserving every
-/// other key and table. Creates the file and parent dir when missing, and
-/// no-ops when the existing file is non-empty but unparseable (so a malformed
-/// config is never clobbered). Performs blocking I/O.
-pub(crate) fn set_hint(key: &str, value: impl Into<toml_edit::Value>) -> std::io::Result<()> {
-    let path = tools::util::grow_home::grow_home().join("config.toml");
-    set_hint_at(&path, key, value)
-}
-
-/// Path-injectable core of [`set_hint`].
-fn set_hint_at(path: &Path, key: &str, value: impl Into<toml_edit::Value>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let Some(mut doc) = read_config_document_for_edit(path) else {
-        return Ok(());
-    };
-    doc["hints"][key] = toml_edit::value(value);
-    std::fs::write(path, doc.to_string())
+/// Path-injectable core of `ui_state::set_hint`.
+#[cfg(test)]
+fn set_hint_at(
+    path: &Path,
+    key: &str,
+    value: impl Into<serde_json::Value>,
+) -> std::io::Result<()> {
+    config::ui_state::set_hint_at(path, key, value.into())
 }
 
 #[cfg(test)]
@@ -96,28 +94,29 @@ mod tests {
     #[test]
     fn set_hint_at_round_trips_and_preserves_siblings() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        fs::write(&path, "[ui]\ncompact_mode = false\n").unwrap();
+        let path = dir.path().join("state/ui.json");
+        config::ui_state::mutate_ui_state_at(&path, |doc| {
+            doc.slash_mru.insert("help".into(), 123);
+        })
+        .unwrap();
 
         set_hint_at(&path, "project_picker_disabled", true).unwrap();
 
-        let doc = read_config_document_for_edit(&path).expect("reparse");
+        let loaded = config::ui_state::load_ui_state_from(&path);
         assert_eq!(
-            doc.get("hints")
-                .and_then(|h| h.get("project_picker_disabled"))
-                .and_then(|v| v.as_bool()),
+            loaded
+                .hints
+                .get("project_picker_disabled")
+                .and_then(serde_json::Value::as_bool),
             Some(true),
         );
-        assert!(
-            fs::read_to_string(&path).unwrap().contains("compact_mode"),
-            "sibling [ui] should be preserved"
-        );
+        assert_eq!(loaded.slash_mru.get("help"), Some(&123));
     }
 
     #[test]
     fn set_hint_at_creates_missing_file() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("nested/config.toml");
+        let path = dir.path().join("nested/ui.json");
         set_hint_at(&path, "project_picker_disabled", true).unwrap();
         assert!(
             path.exists(),
@@ -128,30 +127,16 @@ mod tests {
     #[test]
     fn set_hint_write_then_read_back_round_trips() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        fs::write(&path, "[ui]\ntheme = \"dark\"\n").unwrap();
-
+        let path = dir.path().join("ui.json");
         set_hint_at(&path, "project_picker_disabled", true).unwrap();
-
-        let doc = read_config_document_for_edit(&path).expect("reparse");
-        let disabled = doc
-            .get("hints")
-            .and_then(|h| h.get("project_picker_disabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        assert!(disabled, "should read back true after set_hint write");
-    }
-
-    #[test]
-    fn set_hint_at_leaves_unparseable_file_untouched() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let bad = "this is [not valid toml\n";
-        fs::write(&path, bad).unwrap();
-
-        // No-op (no write, no clobber) when the existing file cannot be parsed.
-        set_hint_at(&path, "project_picker_disabled", true).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        let loaded = config::ui_state::load_ui_state_from(&path);
+        assert_eq!(
+            loaded
+                .hints
+                .get("project_picker_disabled")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+        );
     }
 
     #[test]

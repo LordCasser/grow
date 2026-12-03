@@ -93,14 +93,15 @@ fn scan_two_level_dir(base_dir: &Path, kind: WorktreeKind, report: &mut Discover
 }
 
 pub fn discover_worktrees(grow_home: &Path) -> DiscoveryReport {
+    let paths = config::GrowPaths::from_root(grow_home);
     let mut report = DiscoveryReport::default();
     scan_two_level_dir(
-        &grow_home.join("worktrees"),
+        &paths.worktrees_sessions_dir(),
         WorktreeKind::Session,
         &mut report,
     );
     scan_two_level_dir(
-        &grow_home.join("worktree_pool"),
+        &paths.worktrees_pool_dir(),
         WorktreeKind::Pool,
         &mut report,
     );
@@ -155,7 +156,8 @@ pub struct RebuildReport {
 }
 
 fn managed_worktree_roots(grow_home: &Path) -> [PathBuf; 2] {
-    [grow_home.join("worktrees"), grow_home.join("worktree_pool")]
+    let paths = config::GrowPaths::from_root(grow_home);
+    [paths.worktrees_sessions_dir(), paths.worktrees_pool_dir()]
         .map(|root| dunce::canonicalize(&root).unwrap_or(root))
 }
 
@@ -223,12 +225,12 @@ mod tests {
     #[test]
     fn discover_session_worktrees() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let grow_home = tmp.path();
+        let grow_home = config::canonicalize_grow_path(tmp.path());
 
-        let wt = grow_home.join("worktrees/myrepo/worktree-abc123");
+        let wt = grow_home.join("state/worktrees/sessions/myrepo/worktree-abc123");
         make_fake_linked_worktree(&wt, "/repo/.git/worktrees/abc123");
 
-        let report = discover_worktrees(grow_home);
+        let report = discover_worktrees(&grow_home);
         assert_eq!(report.found.len(), 1);
         assert_eq!(report.found[0].kind, WorktreeKind::Session);
         assert_eq!(report.found[0].creation_mode, "linked");
@@ -238,12 +240,12 @@ mod tests {
     #[test]
     fn discover_pool_worktrees() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let grow_home = tmp.path();
+        let grow_home = config::canonicalize_grow_path(tmp.path());
 
-        let wt = grow_home.join("worktree_pool/inst-1/pool-a");
+        let wt = grow_home.join("state/worktrees/pool/inst-1/pool-a");
         make_fake_standalone_worktree(&wt);
 
-        let report = discover_worktrees(grow_home);
+        let report = discover_worktrees(&grow_home);
         assert_eq!(report.found.len(), 1);
         assert_eq!(report.found[0].kind, WorktreeKind::Pool);
         assert_eq!(report.found[0].creation_mode, "standalone");
@@ -252,9 +254,9 @@ mod tests {
     #[test]
     fn skips_dot_prefixed_and_markers() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let grow_home = tmp.path();
+        let grow_home = config::canonicalize_grow_path(tmp.path());
 
-        let base = grow_home.join("worktrees/myrepo");
+        let base = grow_home.join("state/worktrees/sessions/myrepo");
         std::fs::create_dir_all(&base).unwrap();
 
         std::fs::create_dir_all(base.join(".tmp_creating")).unwrap();
@@ -264,7 +266,7 @@ mod tests {
 
         make_fake_standalone_worktree(&base.join("real-session"));
 
-        let report = discover_worktrees(grow_home);
+        let report = discover_worktrees(&grow_home);
         assert_eq!(report.found.len(), 1);
         assert_eq!(report.found[0].path, base.join("real-session"));
         assert!(report.skipped > 0);
@@ -281,19 +283,19 @@ mod tests {
     #[test]
     fn rebuild_registers_and_skips_duplicates() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let grow_home = tmp.path();
+        let grow_home = config::canonicalize_grow_path(tmp.path());
 
-        let wt = grow_home.join("worktrees/repo/worktree-sess1");
+        let wt = grow_home.join("state/worktrees/sessions/repo/worktree-sess1");
         make_fake_standalone_worktree(&wt);
 
         let db = crate::db::WorktreeDb::open_in_memory().unwrap();
 
-        let r1 = rebuild_worktree_db(&db, grow_home).unwrap();
+        let r1 = rebuild_worktree_db(&db, &grow_home).unwrap();
         assert_eq!(r1.discovered, 1);
         assert_eq!(r1.registered, 1);
         assert_eq!(r1.already_tracked, 0);
 
-        let r2 = rebuild_worktree_db(&db, grow_home).unwrap();
+        let r2 = rebuild_worktree_db(&db, &grow_home).unwrap();
         assert_eq!(r2.discovered, 1);
         assert_eq!(r2.registered, 0);
         assert_eq!(r2.already_tracked, 1);
@@ -305,15 +307,15 @@ mod tests {
         // worktree. Discovery + rebuild must register BOTH (distinct ids), not
         // collapse them into one and then permanently skip the other.
         let tmp = tempfile::TempDir::new().unwrap();
-        let grow_home = tmp.path();
+        let grow_home = config::canonicalize_grow_path(tmp.path());
 
-        let wt_a = grow_home.join("worktrees/repo-a/wt-abc");
-        let wt_b = grow_home.join("worktrees/repo-b/wt-abc");
+        let wt_a = grow_home.join("state/worktrees/sessions/repo-a/wt-abc");
+        let wt_b = grow_home.join("state/worktrees/sessions/repo-b/wt-abc");
         make_fake_standalone_worktree(&wt_a);
         make_fake_standalone_worktree(&wt_b);
 
         let db = crate::db::WorktreeDb::open_in_memory().unwrap();
-        let report = rebuild_worktree_db(&db, grow_home).unwrap();
+        let report = rebuild_worktree_db(&db, &grow_home).unwrap();
         assert_eq!(report.discovered, 2);
         assert_eq!(
             report.registered, 2,
@@ -326,7 +328,7 @@ mod tests {
         assert!(db.get(&wt_b.to_string_lossy()).unwrap().is_some());
 
         // Idempotent: a second rebuild finds both already tracked, skips neither.
-        let report2 = rebuild_worktree_db(&db, grow_home).unwrap();
+        let report2 = rebuild_worktree_db(&db, &grow_home).unwrap();
         assert_eq!(report2.registered, 0);
         assert_eq!(report2.already_tracked, 2);
     }
@@ -359,11 +361,11 @@ mod tests {
     #[test]
     fn rebuild_sets_last_accessed_at() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let grow_home = tmp.path();
-        let wt = grow_home.join("worktrees/repo/sess");
+        let grow_home = config::canonicalize_grow_path(tmp.path());
+        let wt = grow_home.join("state/worktrees/sessions/repo/sess");
         make_fake_standalone_worktree(&wt);
         let db = crate::db::WorktreeDb::open_in_memory().unwrap();
-        rebuild_worktree_db(&db, grow_home).unwrap();
+        rebuild_worktree_db(&db, &grow_home).unwrap();
         let rec = db.get(&wt.to_string_lossy()).unwrap().expect("registered");
         assert!(
             rec.last_accessed_at.is_some(),
@@ -375,10 +377,10 @@ mod tests {
     #[test]
     fn rebuild_skips_symlink_escape_outside_managed_roots() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let grow_home = tmp.path().join("grow");
+        let grow_home = config::canonicalize_grow_path(&tmp.path().join("grow"));
         let outside = tmp.path().join("outside-real");
         make_fake_standalone_worktree(&outside);
-        let link_parent = grow_home.join("worktrees/repo");
+        let link_parent = grow_home.join("state/worktrees/sessions/repo");
         std::fs::create_dir_all(&link_parent).unwrap();
         std::os::unix::fs::symlink(&outside, link_parent.join("escaped")).unwrap();
 

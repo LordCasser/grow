@@ -138,6 +138,8 @@ pub struct McpToolDetail {
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub enabled: bool,
+    pub disk_enabled: bool,
+    pub provenance: grow_runtime::types::EffectiveProvenance,
 }
 
 #[derive(Debug, Clone)]
@@ -151,8 +153,12 @@ pub struct McpServerInfo {
     pub setup_values: std::collections::HashMap<String, String>,
     /// Detailed tool list for expanded view.
     pub tools: Vec<McpToolDetail>,
-    /// Whether the server is enabled in config.
+    /// Effective enabled state (`Disk ⊕ SessionOverlay`).
     pub enabled: bool,
+    /// Disk-persisted enabled state.
+    pub disk_enabled: bool,
+    /// Whether effective enabled state comes from disk or ephemeral session memory override.
+    pub provenance: grow_runtime::types::EffectiveProvenance,
     /// Display label from `source_label` (e.g. `"plugin: foo"`).
     pub source: String,
     /// Plugin name parsed from `source_label` (`"plugin: …"`).
@@ -209,21 +215,26 @@ pub fn convert_list_response(resp: McpsListResponse) -> Vec<McpServerInfo> {
                     let tools: Vec<McpToolDetail> = session
                         .tools
                         .iter()
-                        .map(|t| McpToolDetail {
-                            name: t
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            display_name: t
-                                .get("displayName")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string()),
-                            description: t
-                                .get("description")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string()),
-                            enabled: t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                        .map(|t| {
+                            let enabled = t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                            McpToolDetail {
+                                name: t
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                display_name: t
+                                    .get("displayName")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                                description: t
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                                enabled,
+                                disk_enabled: enabled,
+                                provenance: grow_runtime::types::EffectiveProvenance::Disk,
+                            }
                         })
                         .collect();
                     let tc = tools.len();
@@ -249,6 +260,8 @@ pub fn convert_list_response(resp: McpsListResponse) -> Vec<McpServerInfo> {
                 setup_values: entry.setup_values.unwrap_or_default(),
                 tools,
                 enabled,
+                disk_enabled: enabled,
+                provenance: grow_runtime::types::EffectiveProvenance::Disk,
                 source,
                 plugin_name,
             }
@@ -256,6 +269,83 @@ pub fn convert_list_response(resp: McpsListResponse) -> Vec<McpServerInfo> {
         .collect::<Vec<_>>();
 
     // Stable sort: plugins before local entries, then alphabetical by name.
+    servers.sort_by(|a, b| {
+        let source_rank = |s: &McpServerInfo| match section_for(s) {
+            McpSectionId::Plugin(_) => 0,
+            McpSectionId::Local => 1,
+        };
+        source_rank(a)
+            .cmp(&source_rank(b))
+            .then_with(|| {
+                a.display_name
+                    .as_deref()
+                    .unwrap_or(&a.name)
+                    .cmp(b.display_name.as_deref().unwrap_or(&b.name))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    servers
+}
+
+/// Convert `grow_runtime::types::McpServersListResponse` into modal server rows.
+pub fn convert_runtime_list_response(
+    resp: grow_runtime::types::McpServersListResponse,
+) -> Vec<McpServerInfo> {
+    use grow_runtime::types::{McpServerInfo as RuntimeServer, McpSessionStatus, McpToolInfo};
+
+    let mut servers: Vec<McpServerInfo> = resp
+        .servers
+        .into_iter()
+        .map(|entry: RuntimeServer| {
+            let status = if !entry.enabled {
+                McpServerDisplayStatus::Unavailable
+            } else {
+                match entry.status {
+                    Some(McpSessionStatus::Ready) => McpServerDisplayStatus::Ready,
+                    Some(McpSessionStatus::Initializing) => McpServerDisplayStatus::Initializing,
+                    Some(McpSessionStatus::Unavailable) | None => {
+                        McpServerDisplayStatus::Unavailable
+                    }
+                }
+            };
+            let tools: Vec<McpToolDetail> = entry
+                .tools
+                .into_iter()
+                .map(|t: McpToolInfo| McpToolDetail {
+                    name: t.name,
+                    display_name: None,
+                    description: t.description,
+                    enabled: t.enabled,
+                    disk_enabled: t.disk_enabled,
+                    provenance: t.provenance,
+                })
+                .collect();
+            let tool_count = if tools.is_empty() {
+                entry.tool_count
+            } else {
+                tools.len()
+            };
+            let plugin_name = entry.config_source.as_deref().and_then(parse_plugin_name);
+            let source = entry.config_source.unwrap_or_else(|| "local".to_string());
+            McpServerInfo {
+                name: entry.name,
+                display_name: None,
+                status,
+                tool_count,
+                setup_required: false,
+                setup: None,
+                setup_values: std::collections::HashMap::new(),
+                tools,
+                enabled: entry.enabled,
+                disk_enabled: entry.disk_enabled,
+                provenance: entry.provenance,
+                source,
+                plugin_name,
+            }
+        })
+        .collect();
+
     servers.sort_by(|a, b| {
         let source_rank = |s: &McpServerInfo| match section_for(s) {
             McpSectionId::Plugin(_) => 0,
@@ -323,6 +413,8 @@ mod tests {
             setup_values: std::collections::HashMap::new(),
             tools: Vec::new(),
             enabled: true,
+            disk_enabled: true,
+            provenance: grow_runtime::types::EffectiveProvenance::Disk,
             source: "local".to_string(),
             plugin_name: None,
         }
@@ -425,12 +517,16 @@ mod tests {
                 display_name: None,
                 description: None,
                 enabled: true,
+                disk_enabled: true,
+                provenance: grow_runtime::types::EffectiveProvenance::Disk,
             },
             McpToolDetail {
                 name: "t2".into(),
                 display_name: None,
                 description: Some("two".into()),
                 enabled: true,
+                disk_enabled: true,
+                provenance: grow_runtime::types::EffectiveProvenance::Disk,
             },
         ];
         let mutated = patch_server_row(
@@ -478,8 +574,12 @@ mod tests {
                 display_name: None,
                 description: None,
                 enabled: true,
+                disk_enabled: true,
+                provenance: grow_runtime::types::EffectiveProvenance::Disk,
             }],
             enabled: true,
+            disk_enabled: true,
+            provenance: grow_runtime::types::EffectiveProvenance::Disk,
             source: "local".into(),
             plugin_name: None,
         }];

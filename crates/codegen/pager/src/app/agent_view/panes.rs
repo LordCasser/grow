@@ -368,19 +368,7 @@ impl AgentView {
             match self.tasks.selected_entry() {
                 Some(TaskEntry::BgTask { task_id, .. }) => {
                     let task_id = task_id.clone();
-                    if let Some(task) = self.session.bg_tasks.get(&task_id) {
-                        let entry_id = task
-                            .scrollback_entry_id
-                            .unwrap_or_else(|| crate::scrollback::entry::EntryId::new(0));
-                        let is_running = task.status == crate::app::session::BgTaskStatus::Running;
-                        self.block_viewer =
-                            Some(crate::views::block_viewer::BlockViewerPane::for_bg_task(
-                                entry_id,
-                                &task_id,
-                                &task.stdout,
-                                is_running,
-                            ));
-                        self.force_active_pane(AgentPane::Scrollback);
+                    if self.open_bg_task_viewer(&task_id) {
                         return InputOutcome::Changed;
                     }
                 }
@@ -394,11 +382,6 @@ impl AgentView {
                     }
                 }
                 Some(TaskEntry::Scheduled { .. }) => {}
-                Some(TaskEntry::Workflow { name, .. }) => {
-                    let name = name.clone();
-                    self.open_workflow_detail(&name);
-                    return InputOutcome::Changed;
-                }
                 Some(TaskEntry::Header { .. }) => {}
                 None => {}
             }
@@ -427,15 +410,6 @@ impl AgentView {
                 Some(TaskEntry::Scheduled { task_id, .. }) => {
                     return InputOutcome::Action(Action::CancelScheduledTask(task_id.clone()));
                 }
-                Some(TaskEntry::Workflow {
-                    name, stoppable, ..
-                }) => {
-                    if *stoppable {
-                        return InputOutcome::Action(Action::SendSlashCommandPreservingDraft(
-                            format!("/workflow-run stop {name}"),
-                        ));
-                    }
-                }
                 Some(TaskEntry::Header { .. }) => {}
                 None => {}
             }
@@ -443,12 +417,14 @@ impl AgentView {
         if key!('y').matches(key)
             && self.tasks.list_state.input_mode().is_none()
             && let Some(task_id) = self.tasks.selected_task_id().map(|s| s.to_string())
-            && let Some(task) = self.session.bg_tasks.get(&task_id)
-            && !task.stdout.is_empty()
+            && let Some(task) = self.session.bg_tasks.get_mut(&task_id)
         {
-            let text = task.stdout.clone();
-            self.copy_to_clipboard(&text);
-            return InputOutcome::Changed;
+            task.refresh_stdout_from_file();
+            if !task.stdout.is_empty() {
+                let text = task.stdout.clone();
+                self.copy_to_clipboard(&text);
+                return InputOutcome::Changed;
+            }
         }
         if key!(Tab).matches(key) && self.tasks.list_state.input_mode().is_none() {
             self.tasks.overlay.focused = false;
@@ -523,13 +499,6 @@ impl AgentView {
     ///
     /// Positive `lines` = scroll down, negative = scroll up.
     pub fn handle_scroll(&mut self, lines: i32, col: u16, row: u16) {
-        if self.show_workflows {
-            let runs = self.workflow_runs_newest_first();
-            let mut view = self.workflows_view.clone();
-            view.handle_scroll(lines, col, row, &runs);
-            self.workflows_view = view;
-            return;
-        }
         if self.show_goal_detail {
             self.goal_detail_renderer.apply_scroll_delta(lines);
             return;
@@ -552,8 +521,7 @@ impl AgentView {
                     state.hovered = None;
                     return;
                 }
-                ActiveModal::DocViewer { scroll, .. }
-                | ActiveModal::RememberNoteReview { scroll, .. } => {
+                ActiveModal::DocViewer { scroll, .. } => {
                     crate::views::modal::apply_doc_scroll_delta(scroll, lines);
                     return;
                 }
@@ -803,15 +771,6 @@ mod scroll_granularity_tests {
         agent.scrollback.scroll_up(5);
         let before = agent.scrollback.scroll_info().0;
         assert!(before > 0, "setup: scrollback holds a real offset");
-        agent.show_workflows = true;
-        agent.handle_scroll(3, 5, 4);
-        agent.handle_scroll(-3, 5, 4);
-        assert_eq!(
-            agent.scrollback.scroll_info().0,
-            before,
-            "wheel must not leak through the /workflows modal"
-        );
-        agent.show_workflows = false;
         agent.show_goal_detail = true;
         agent.handle_scroll(-3, 5, 4);
         assert_eq!(

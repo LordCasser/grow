@@ -3,16 +3,16 @@ use serde::{Deserialize, Serialize};
 
 /// The user-facing protocol a primary Agent follows to advance a goal.
 ///
-/// Behaviors are session state. They do not select an Agent role, grant tools,
-/// or propagate to delegated child Agents.
+/// Behaviors are session state. Most Behaviors compose orthogonally with any
+/// primary Agent; `Orchestrator` pins the foreground conversation to Grow's
+/// built-in coordinator role and locks `/agent` switching while active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BehaviorId {
     #[default]
     Normal,
-    Clarify,
+    Orchestrator,
     Plan,
-    Workflow,
     Goal,
 }
 
@@ -61,17 +61,17 @@ impl BehaviorAvailability {
 }
 
 impl BehaviorId {
-    /// Behaviors with session-owned runtimes that conflict with public
-    /// Workflow runs.
-    pub const fn owns_special_runtime(self) -> bool {
-        matches!(self, Self::Plan | Self::Goal)
+    /// Whether this Behavior pins the foreground conversation to a built-in role
+    /// and disables foreground `/agent` selection while active.
+    pub const fn locks_primary_agent(self) -> bool {
+        matches!(self, Self::Orchestrator)
     }
+
     pub fn try_from_id(id: &str) -> Option<Self> {
         Some(match id {
             "normal" => Self::Normal,
-            "ask" => Self::Clarify,
+            "orchestrator" => Self::Orchestrator,
             "plan" => Self::Plan,
-            "workflow" => Self::Workflow,
             "goal" => Self::Goal,
             _ => return None,
         })
@@ -80,9 +80,8 @@ impl BehaviorId {
     pub fn as_id(self) -> &'static str {
         match self {
             Self::Normal => "normal",
-            Self::Clarify => "ask",
+            Self::Orchestrator => "orchestrator",
             Self::Plan => "plan",
-            Self::Workflow => "workflow",
             Self::Goal => "goal",
         }
     }
@@ -90,15 +89,18 @@ impl BehaviorId {
     pub fn display_label(self) -> &'static str {
         match self {
             Self::Normal => "Normal",
-            Self::Clarify => "Clarify",
+            Self::Orchestrator => "Orchestrator",
             Self::Plan => "Plan",
-            Self::Workflow => "Workflow",
             Self::Goal => "Goal",
         }
     }
 
     pub fn is_plan(self) -> bool {
         self == Self::Plan
+    }
+
+    pub fn is_orchestrator(self) -> bool {
+        self == Self::Orchestrator
     }
 }
 

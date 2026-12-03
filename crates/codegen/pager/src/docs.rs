@@ -44,7 +44,7 @@ pub static USER_GUIDE: &[Doc] = &[
     guide!(
         "04-slash-commands.md",
         "Slash Commands",
-        "All / commands, including goals, research, and workflow management"
+        "All / commands, including behaviors, goals, and session tools"
     ),
     guide!(
         "05-configuration.md",
@@ -67,11 +67,6 @@ pub static USER_GUIDE: &[Doc] = &[
         "Creating and using reusable prompt packages"
     ),
     guide!(
-        "09-plugins.md",
-        "Plugins and Marketplace",
-        "Installing, managing, and creating plugin packages"
-    ),
-    guide!(
         "10-hooks.md",
         "Hooks",
         "Project lifecycle scripts for pre/post tool-use events"
@@ -87,19 +82,9 @@ pub static USER_GUIDE: &[Doc] = &[
         "Per-directory instructions and precedence rules"
     ),
     guide!(
-        "13-memory.md",
-        "Memory",
-        "Cross-session knowledge persistence and search"
-    ),
-    guide!(
         "14-headless-mode.md",
         "Headless Mode and Scripting",
         "Non-interactive CLI for automation and CI/CD"
-    ),
-    guide!(
-        "15-agent-mode.md",
-        "Agent Mode and IDE Integration",
-        "ACP stdio/WebSocket server transports and SDK integration"
     ),
     guide!(
         "16-subagents.md",
@@ -157,20 +142,12 @@ pub static USER_GUIDE: &[Doc] = &[
 /// live under `docs/` (not `docs/user-guide/`), are not extracted to disk,
 /// and do not follow the NN-*.md managed naming pattern. Bundled via
 /// `include_str!` so they are available at runtime without a docs path.
-static REFERENCE_DOCS: &[Doc] = &[
-    Doc {
-        filename: "hooks-and-plugins.md",
-        title: "Hooks & Plugins Guide",
-        description: "Using hooks, plugins, and marketplace",
-        content: include_str!("../docs/hooks-and-plugins.md"),
-    },
-    Doc {
-        filename: "custom-hooks.md",
-        title: "Creating Custom Hooks",
-        description: "Writing your own hooks and matchers",
-        content: include_str!("../docs/custom-hooks.md"),
-    },
-];
+static REFERENCE_DOCS: &[Doc] = &[Doc {
+    filename: "custom-hooks.md",
+    title: "Creating Custom Hooks",
+    description: "Writing your own hooks and matchers",
+    content: include_str!("../docs/custom-hooks.md"),
+}];
 
 // ── Public API ───────────────────────────────────────────────────────────────
 
@@ -199,17 +176,46 @@ pub fn list_howto_titles() -> Vec<String> {
     all_titles().map(String::from).collect()
 }
 
-/// Extract user-guide docs to `<grow_home>/docs/user-guide/`.
+const USER_GUIDE_STAMP_FILE: &str = ".stamp";
+
+fn user_guide_stamp() -> String {
+    // Deterministic FNV-1a 64-bit hash across all embedded filenames and contents
+    // so both release version bumps and dev content edits invalidate the cache.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for doc in USER_GUIDE {
+        for &b in doc.filename.as_bytes().iter().chain(b"\0").chain(doc.content.as_bytes()).chain(b"\0") {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{}:{}:{hash:016x}\n", version::VERSION, USER_GUIDE.len())
+}
+
+/// Extract user-guide docs to `<grow_home>/cache/docs/user-guide/`.
 ///
 /// Called from the pager binary startup so the model can read them from disk.
+/// Skips redundant file writes and stale-file scans when the version/content
+/// `.stamp` already matches the current build.
 pub fn extract_user_guide_docs(grow_home: &std::path::Path) {
-    let docs_dir = grow_home.join("docs").join("user-guide");
+    let docs_dir = config::GrowPaths::from_root(grow_home)
+        .docs_dir()
+        .join("user-guide");
+    let stamp_path = docs_dir.join(USER_GUIDE_STAMP_FILE);
+    let expected_stamp = user_guide_stamp();
+    if std::fs::read_to_string(&stamp_path)
+        .ok()
+        .is_some_and(|existing| existing == expected_stamp)
+    {
+        return;
+    }
     if let Err(e) = std::fs::create_dir_all(&docs_dir) {
         tracing::warn!(error = %e, "Failed to create user-guide docs directory");
         return;
     }
+    let mut all_written = true;
     for doc in USER_GUIDE {
         if let Err(e) = std::fs::write(docs_dir.join(doc.filename), doc.content) {
+            all_written = false;
             tracing::debug!(error = %e, filename = doc.filename, "Failed to extract user-guide doc");
         }
     }
@@ -233,6 +239,9 @@ pub fn extract_user_guide_docs(grow_home: &std::path::Path) {
                 }
             }
         }
+    }
+    if all_written {
+        let _ = std::fs::write(&stamp_path, expected_stamp);
     }
 }
 
@@ -299,8 +308,8 @@ mod tests {
     #[test]
     fn get_howto_doc_delegates_to_find_doc() {
         assert!(get_howto_doc("Getting Started").is_some());
-        assert!(get_howto_doc("Hooks & Plugins Guide").is_some());
-        assert!(get_howto_doc("no such doc").is_none());
+        assert!(get_howto_doc("Creating Custom Hooks").is_some());
+        assert!(get_howto_doc("no such doc").is_some() == false);
     }
 
     #[test]
@@ -312,7 +321,9 @@ mod tests {
     #[test]
     fn extract_writes_docs_and_cleans_stale() {
         let tmp = tempfile::tempdir().unwrap();
-        let docs_dir = tmp.path().join("docs").join("user-guide");
+        let docs_dir = config::GrowPaths::from_root(tmp.path())
+            .docs_dir()
+            .join("user-guide");
 
         std::fs::create_dir_all(&docs_dir).unwrap();
         std::fs::write(docs_dir.join("99-removed.md"), "stale").unwrap();
@@ -337,6 +348,29 @@ mod tests {
         assert!(
             docs_dir.join("notes.md").exists(),
             "User file should not be deleted"
+        );
+        assert!(
+            docs_dir.join(USER_GUIDE_STAMP_FILE).exists(),
+            "Stamp file should be written after extraction"
+        );
+
+        // Second call with matching stamp skips redundant file writes.
+        let sentinel_path = docs_dir.join(USER_GUIDE[0].filename);
+        std::fs::write(&sentinel_path, "sentinel").unwrap();
+        extract_user_guide_docs(tmp.path());
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_path).unwrap(),
+            "sentinel",
+            "Matching stamp should skip rewriting already-extracted docs"
+        );
+
+        // Mismatched stamp forces full re-extraction.
+        std::fs::write(docs_dir.join(USER_GUIDE_STAMP_FILE), "stale-stamp\n").unwrap();
+        extract_user_guide_docs(tmp.path());
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_path).unwrap(),
+            USER_GUIDE[0].content,
+            "Mismatched stamp must re-extract docs"
         );
     }
 }

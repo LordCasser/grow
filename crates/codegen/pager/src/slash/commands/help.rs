@@ -1,13 +1,9 @@
-//! `/help` -- open the command palette (the command + shortcut browser).
-//!
-//! In minimal mode there's no always-visible footer of hints, so `/help` is the
-//! discoverable entry point (advertised in the status line). It opens the same
-//! command palette as Ctrl+P, hosted inline by the overlay app-modal host.
+//! `/help` -- open the command palette or keyboard shortcuts cheatsheet.
 
 use crate::app::actions::Action;
-use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand};
+use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
 
-/// Open the command palette.
+/// Open the command palette or keyboard shortcuts reference.
 pub struct HelpCommand;
 
 impl SlashCommand for HelpCommand {
@@ -20,18 +16,46 @@ impl SlashCommand for HelpCommand {
     }
 
     fn usage(&self) -> &str {
-        "/help"
+        "/help [shortcuts]"
     }
 
-    fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
-        CommandResult::Action(Action::OpenCommandPalette)
+    fn takes_args(&self) -> bool {
+        true
+    }
+
+    fn arg_placeholder(&self) -> Option<&str> {
+        Some("[shortcuts]")
+    }
+
+    fn suggest_args(&self, _ctx: &AppCtx, args_query: &str) -> Option<Vec<ArgItem>> {
+        let q = args_query.trim_start();
+        if q.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(vec![ArgItem {
+            display: "shortcuts".into(),
+            match_text: "shortcuts keys keybindings".into(),
+            insert_text: "shortcuts".into(),
+            description: "Show keyboard shortcuts cheatsheet".into(),
+        }])
+    }
+
+    fn run(&self, _ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
+        let trimmed = args.trim().to_ascii_lowercase();
+        match trimmed.as_str() {
+            "" => CommandResult::Action(Action::OpenCommandPalette),
+            "shortcuts" | "keys" => CommandResult::Action(Action::OpenShortcutsHelp),
+            other => CommandResult::Error(format!(
+                "Unknown help topic: {other}. Use /help or /help shortcuts"
+            )),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
@@ -43,7 +67,7 @@ mod tests {
     };
 
     #[test]
-    fn dispatches_open_command_palette() {
+    fn dispatches_open_command_palette_and_shortcuts() {
         let models = ModelState::default();
         let mut ctx = CommandExecCtx {
             models: &models,
@@ -55,6 +79,10 @@ mod tests {
         assert!(matches!(
             HelpCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::OpenCommandPalette)
+        ));
+        assert!(matches!(
+            HelpCommand.run(&mut ctx, "shortcuts"),
+            CommandResult::Action(Action::OpenShortcutsHelp)
         ));
     }
 }

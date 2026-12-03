@@ -5,9 +5,8 @@ It provides stable navigation, a read-only preview, session controls, search,
 and a separate input for creating a new session. Open it with `grow dashboard`,
 `/agents`, or `Ctrl+\`.
 
-The dashboard is separate from the Agent-definition view (`/config-agents`),
-the saved-session picker (`/resume` / `Ctrl+S`), and the Workflow workspace
-(`/workflows`).
+The dashboard is separate from the Agent-definition view (`/config-agents`) and
+the saved-session picker (`/resume` / `Ctrl+S`).
 
 ## Overview and navigation
 
@@ -43,15 +42,14 @@ Search prefixes are available only in search mode:
 Press `Enter` to keep the filter and return to the new-session input. Press
 `Esc` or `Ctrl+/` to clear the filter and leave search mode.
 
-The dashboard stores preferences in `~/.grow/config.toml`:
+Enable or disable the dashboard in `~/.grow/config.toml`:
 
 ```toml
 [dashboard]
 enabled = true
-grouping = "open" # or "state" / "directory"
-pinned = ["top:<session_id>"]
-reorder = ["top:<session_id>"]
 ```
+
+Ephemeral layout state (`grouping`, `pinned`, and `reorder`) is persisted automatically in `~/.grow/state/ui.json` without modifying `config.toml`.
 
 Pin and reorder entries use session IDs, so they remain attached to the same
 session across pager restarts. Set `GROW_AGENT_DASHBOARD=0` to disable the

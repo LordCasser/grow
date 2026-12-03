@@ -6,9 +6,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use config::grow_home;
 
-/// Path to `$GROW_HOME/pager.toml`.
-pub fn pager_toml_path() -> PathBuf {
-    grow_home().join("pager.toml")
+/// Path to `$GROW_HOME/config.toml`.
+pub fn user_config_toml_path() -> PathBuf {
+    config::grow_paths().config_file()
 }
 
 /// User-facing label for the user grow directory (``~/.grow`` or ``$GROW_HOME``).
@@ -519,8 +519,8 @@ mod tests {
             "$GROW_HOME/config.toml"
         );
         assert_eq!(
-            display_user_grow_path_for(&custom, "sandbox.toml"),
-            "$GROW_HOME/sandbox.toml"
+            display_user_grow_path_for(&custom, "config.toml"),
+            "$GROW_HOME/config.toml"
         );
     }
 

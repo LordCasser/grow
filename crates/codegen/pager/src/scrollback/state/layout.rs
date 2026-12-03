@@ -4187,7 +4187,7 @@ mod tests {
             access_kind: "bash".into(),
             access_summary: Some("cargo test".into()),
             access_detail: None,
-            outcome: shell::extensions::notification::SubagentPermissionOutcome::Approved,
+            outcome: crate::scrollback::blocks::SubagentPermissionOutcome::Approved,
             source: "main_agent".into(),
             reason: None,
             classifier_reason: None,

@@ -33,7 +33,7 @@ fn retained_plan_review_key_reaches_bound_dispatch_during_behavior_confirmation(
     let action = {
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         agent.session.behavior_mode = tools::types::BehaviorId::Plan;
-        agent.session.session_id = Some(acp::SessionId::new("retained-plan-session"));
+        agent.session.session_id = Some(event_model::SessionId::new("retained-plan-session"));
         agent.show_behavior_switch_warning(tools::types::BehaviorId::Normal, 8_000);
         let content = "# retained Plan".to_owned();
         agent
@@ -550,19 +550,29 @@ fn permission_mode_slash_gate_offers_toggles_subject_to_auto_feature() {
     app.auto_mode_gate = true;
     app.sync_permission_mode_slash_gate();
 
-    let offered = |app: &AppView, name: &str| {
-        app.agents[&id]
+    let offered = |app: &AppView, arg: &str| {
+        let agent = &app.agents[&id];
+        let cmd = agent
             .prompt
             .slash_controller
             .registry()
-            .get(name)
-            .is_some()
+            .get("permission")
+            .expect("/permission must be registered");
+        let ctx = agent
+            .prompt
+            .slash_controller
+            .app_ctx(&agent.session.models);
+        cmd.suggest_args(&ctx, "")
+            .unwrap_or_default()
+            .iter()
+            .any(|item| item.insert_text == arg)
     };
 
+    assert!(offered(&app, "ask"));
     assert!(offered(&app, "always-approve"));
     assert!(offered(&app, "auto"));
 
-    // Mode changes must not hide either toggle.
+    // Mode changes must not hide any policy choice.
     let _ = dispatch(
         Action::SetPermissionMode(PermissionModeKind::AlwaysApprove),
         &mut app,
@@ -577,15 +587,15 @@ fn permission_mode_slash_gate_offers_toggles_subject_to_auto_feature() {
     assert!(offered(&app, "always-approve"));
     assert!(offered(&app, "auto"));
 
-    // Gate off → only `/auto` disappears.
+    // Gate off → only `auto` disappears from `/permission` choices.
     app.auto_mode_gate = false;
     app.sync_permission_mode_slash_gate();
     assert!(offered(&app, "always-approve"));
     assert!(!offered(&app, "auto"));
 }
 
-/// End-to-end via slash submission: direct Permission commands are idempotent
-/// selections and cross-switch when the other mode is selected.
+/// End-to-end via slash submission: `/permission` selections are idempotent
+/// and cross-switch when another mode is selected.
 #[test]
 fn slash_always_approve_and_auto_are_idempotent_selections() {
     let mut app = test_app_with_agent();
@@ -594,27 +604,36 @@ fn slash_always_approve_and_auto_are_idempotent_selections() {
     app.sync_permission_mode_slash_gate();
 
     // Off → always-approve.
-    let _ = dispatch(Action::SendPrompt("/always-approve".into()), &mut app);
+    let _ = dispatch(
+        Action::SendPrompt("/permission always-approve".into()),
+        &mut app,
+    );
     assert!(app.agents[&id].session.is_always_approve());
     assert!(!app.agents[&id].session.is_auto());
 
     // Always-approve → auto (cross-switch).
-    let _ = dispatch(Action::SendPrompt("/auto".into()), &mut app);
+    let _ = dispatch(Action::SendPrompt("/permission auto".into()), &mut app);
     assert!(!app.agents[&id].session.is_always_approve());
     assert!(app.agents[&id].session.is_auto());
 
     // Re-selecting Auto is idempotent.
-    let _ = dispatch(Action::SendPrompt("/auto".into()), &mut app);
+    let _ = dispatch(Action::SendPrompt("/permission auto".into()), &mut app);
     assert!(!app.agents[&id].session.is_always_approve());
     assert!(app.agents[&id].session.is_auto());
 
     // Auto → always-approve (cross-switch).
-    let _ = dispatch(Action::SendPrompt("/always-approve".into()), &mut app);
+    let _ = dispatch(
+        Action::SendPrompt("/permission always-approve".into()),
+        &mut app,
+    );
     assert!(app.agents[&id].session.is_always_approve());
     assert!(!app.agents[&id].session.is_auto());
 
     // Re-selecting Always Approve is idempotent.
-    let _ = dispatch(Action::SendPrompt("/always-approve".into()), &mut app);
+    let _ = dispatch(
+        Action::SendPrompt("/permission always-approve".into()),
+        &mut app,
+    );
     assert!(app.agents[&id].session.is_always_approve());
     assert!(!app.agents[&id].session.is_auto());
 }
@@ -826,20 +845,16 @@ fn enable_always_approve_sends_response_and_changes_only_this_session() {
     );
 
     let effects = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(Arc::from(
-            workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
+        Action::PermissionSelect(event_model::PermissionOptionId::new(Arc::from(
+            grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
         ))),
         &mut app,
     );
 
-    // (1) The shell sees the option_id we picked. The kind is
-    //     `AllowOnce` on the wire; the shell's `map_selected_outcome`
-    //     resolves the id under the `AllowOnce` branch and returns
-    //     `PromptOutcome::AllowOnce`. Verify the id round-trips.
     match response_rx.try_recv() {
-        Ok(Ok(acp::RequestPermissionResponse {
+        Ok(Ok(event_model::RequestPermissionResponse {
             outcome:
-                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome {
+                event_model::RequestPermissionOutcome::Selected(event_model::SelectedPermissionOutcome {
                     option_id,
                     ..
                 }),
@@ -847,7 +862,7 @@ fn enable_always_approve_sends_response_and_changes_only_this_session() {
         })) => {
             assert_eq!(
                 option_id.0.as_ref(),
-                workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
+                grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
                 "the response must echo the picked option_id",
             );
         }
@@ -904,16 +919,16 @@ fn enable_always_approve_is_idempotent_when_always_approve_already_on() {
     let mut response_rx = enqueue_permission_with_enable_always_approve(&mut app);
 
     let effects = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(Arc::from(
-            workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
+        Action::PermissionSelect(event_model::PermissionOptionId::new(Arc::from(
+            grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
         ))),
         &mut app,
     );
 
     // Response still flows (the current request is allowed once).
     match response_rx.try_recv() {
-        Ok(Ok(acp::RequestPermissionResponse {
-            outcome: acp::RequestPermissionOutcome::Selected(_),
+        Ok(Ok(event_model::RequestPermissionResponse {
+            outcome: event_model::RequestPermissionOutcome::Selected(_),
             ..
         })) => {}
         other => panic!("expected Selected response, got {other:?}"),
@@ -948,7 +963,9 @@ fn enable_always_approve_is_idempotent_when_always_approve_already_on() {
 /// dramatically widen the blast radius of a single always-approve toggle.
 #[test]
 fn set_always_approve_mode_on_with_no_allow_once_option_sends_cancelled() {
-    use crate::views::permission_view::{PermissionFocus, PermissionViewState};
+    use crate::views::permission_view::{
+        PermissionFocus, PermissionRequestArgs, PermissionViewState,
+    };
     use std::sync::Arc;
 
     let mut app = test_app_with_agent();
@@ -959,28 +976,28 @@ fn set_always_approve_mode_on_with_no_allow_once_option_sends_cancelled() {
     // though it's the only "Allow" option — that would breach
     // the safety contract.
     let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
-    let request = acp::RequestPermissionRequest::new(
-        acp::SessionId::new(Arc::from("test-session")),
-        acp::ToolCallUpdate::new(
-            acp::ToolCallId::new(Arc::from("tc-noallow-1")),
-            acp::ToolCallUpdateFields::default(),
+    let request = event_model::RequestPermissionRequest::new(
+        event_model::SessionId::new(Arc::from("test-session")),
+        event_model::ToolCallUpdate::new(
+            event_model::ToolCallId::new(Arc::from("tc-noallow-1")),
+            event_model::ToolCallUpdateFields::default(),
         ),
         vec![
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new(Arc::from("opt-allow-always")),
+            event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(Arc::from("opt-allow-always")),
                 "Allow always",
-                acp::PermissionOptionKind::AllowAlways,
+                event_model::PermissionOptionKind::AllowAlways,
             ),
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new(Arc::from("opt-reject-always")),
+            event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(Arc::from("opt-reject-always")),
                 "Reject always",
-                acp::PermissionOptionKind::RejectAlways,
+                event_model::PermissionOptionKind::RejectAlways,
             ),
         ],
     );
     let options = request.options.clone();
     agent.push_permission(PermissionViewState {
-        request: acp_transport::AcpArgs {
+        request: PermissionRequestArgs {
             request,
             response_tx,
         },
@@ -1010,15 +1027,15 @@ fn set_always_approve_mode_on_with_no_allow_once_option_sends_cancelled() {
     assert!(app.agents[&AgentId(0)].permission_queue.is_empty());
     // Cancelled (NOT Selected{AllowAlways}).
     match response_rx.try_recv() {
-        Ok(Ok(acp::RequestPermissionResponse {
-            outcome: acp::RequestPermissionOutcome::Cancelled,
+        Ok(Ok(event_model::RequestPermissionResponse {
+            outcome: event_model::RequestPermissionOutcome::Cancelled,
             ..
         })) => {
             // Correct — preserved the safety contract.
         }
-        Ok(Ok(acp::RequestPermissionResponse {
+        Ok(Ok(event_model::RequestPermissionResponse {
             outcome:
-                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome {
+                event_model::RequestPermissionOutcome::Selected(event_model::SelectedPermissionOutcome {
                     option_id,
                     ..
                 }),
@@ -1041,7 +1058,9 @@ fn set_always_approve_mode_on_with_no_allow_once_option_sends_cancelled() {
 /// 3 items in the queue, this catches an off-by-N drain bug.
 #[test]
 fn set_always_approve_mode_on_drains_multi_item_queue() {
-    use crate::views::permission_view::{PermissionFocus, PermissionViewState};
+    use crate::views::permission_view::{
+        PermissionFocus, PermissionRequestArgs, PermissionViewState,
+    };
     use std::sync::Arc;
 
     let mut app = test_app_with_agent();
@@ -1052,21 +1071,21 @@ fn set_always_approve_mode_on_drains_multi_item_queue() {
     for i in 0..3u32 {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         response_rxs.push(response_rx);
-        let request = acp::RequestPermissionRequest::new(
-            acp::SessionId::new(Arc::from("test-session")),
-            acp::ToolCallUpdate::new(
-                acp::ToolCallId::new(Arc::from(format!("tc-multi-{i}"))),
-                acp::ToolCallUpdateFields::default(),
+        let request = event_model::RequestPermissionRequest::new(
+            event_model::SessionId::new(Arc::from("test-session")),
+            event_model::ToolCallUpdate::new(
+                event_model::ToolCallId::new(Arc::from(format!("tc-multi-{i}"))),
+                event_model::ToolCallUpdateFields::default(),
             ),
-            vec![acp::PermissionOption::new(
-                acp::PermissionOptionId::new(Arc::from(format!("opt-allow-once-{i}"))),
+            vec![event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(Arc::from(format!("opt-allow-once-{i}"))),
                 "Allow once",
-                acp::PermissionOptionKind::AllowOnce,
+                event_model::PermissionOptionKind::AllowOnce,
             )],
         );
         let options = request.options.clone();
         agent.push_permission(PermissionViewState {
-            request: acp_transport::AcpArgs {
+            request: PermissionRequestArgs {
                 request,
                 response_tx,
             },
@@ -1102,8 +1121,8 @@ fn set_always_approve_mode_on_drains_multi_item_queue() {
     // All 3 channels received the AllowOnce response.
     for (i, mut rx) in response_rxs.into_iter().enumerate() {
         match rx.try_recv() {
-            Ok(Ok(acp::RequestPermissionResponse {
-                outcome: acp::RequestPermissionOutcome::Selected(_),
+            Ok(Ok(event_model::RequestPermissionResponse {
+                outcome: event_model::RequestPermissionOutcome::Selected(_),
                 ..
             })) => {} // OK
             other => panic!(
@@ -1121,7 +1140,9 @@ fn set_always_approve_mode_on_drains_multi_item_queue() {
 /// would lose security-critical state.
 #[test]
 fn set_always_approve_mode_on_duplicate_dispatch_still_drains_queue() {
-    use crate::views::permission_view::{PermissionFocus, PermissionViewState};
+    use crate::views::permission_view::{
+        PermissionFocus, PermissionRequestArgs, PermissionViewState,
+    };
     use std::sync::Arc;
 
     let mut app = test_app_with_agent();
@@ -1134,16 +1155,16 @@ fn set_always_approve_mode_on_duplicate_dispatch_still_drains_queue() {
 
     // Now inject a permission AFTER the first dispatch.
     let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
-    let request = acp::RequestPermissionRequest::new(
-        acp::SessionId::new(Arc::from("test-session")),
-        acp::ToolCallUpdate::new(
-            acp::ToolCallId::new(Arc::from("tc-dup-1")),
-            acp::ToolCallUpdateFields::default(),
+    let request = event_model::RequestPermissionRequest::new(
+        event_model::SessionId::new(Arc::from("test-session")),
+        event_model::ToolCallUpdate::new(
+            event_model::ToolCallId::new(Arc::from("tc-dup-1")),
+            event_model::ToolCallUpdateFields::default(),
         ),
-        vec![acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from("opt-allow-once")),
+        vec![event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from("opt-allow-once")),
             "Allow once",
-            acp::PermissionOptionKind::AllowOnce,
+            event_model::PermissionOptionKind::AllowOnce,
         )],
     );
     let options = request.options.clone();
@@ -1152,7 +1173,7 @@ fn set_always_approve_mode_on_duplicate_dispatch_still_drains_queue() {
         .unwrap()
         .permission_queue
         .push_back(PermissionViewState {
-            request: acp_transport::AcpArgs {
+            request: PermissionRequestArgs {
                 request,
                 response_tx,
             },
@@ -1186,8 +1207,8 @@ fn set_always_approve_mode_on_duplicate_dispatch_still_drains_queue() {
              between dispatches — Security Issue 27 regression",
     );
     match response_rx.try_recv() {
-        Ok(Ok(acp::RequestPermissionResponse {
-            outcome: acp::RequestPermissionOutcome::Selected(_),
+        Ok(Ok(event_model::RequestPermissionResponse {
+            outcome: event_model::RequestPermissionOutcome::Selected(_),
             ..
         })) => {} // OK
         other => panic!(
@@ -1405,7 +1426,7 @@ fn default_permission_failure_chain_preserves_session_and_confirmed_default() {
         );
         assert!(finished.is_empty());
         assert_eq!(
-            shell::util::config::permission_mode_canonical_str(app.default_permission_mode),
+            app.default_permission_mode.as_str(),
             if first_succeeds {
                 "always-approve"
             } else {
@@ -1439,10 +1460,7 @@ fn default_permission_earlier_failure_preserves_latest_choice() {
         }),
         &mut app,
     );
-    assert_eq!(
-        shell::util::config::permission_mode_canonical_str(app.default_permission_mode),
-        "auto"
-    );
+    assert_eq!(app.default_permission_mode.as_str(), "auto");
     assert!(!app.agents[&AgentId(0)].session.is_always_approve());
 }
 

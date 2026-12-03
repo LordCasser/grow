@@ -739,33 +739,106 @@ impl ScrollbackState {
         self.replace_history_prefix(history, 0, false);
     }
 
-    /// Rewrite freshly projected history ids back to the ids already installed
-    /// for the same rows. Live tail ids arrive only as user-echo adoption
-    /// targets; `replace_history_prefix` consumes the tail copy in the same
-    /// merge, so no id ends up on two entries.
-    pub(crate) fn retarget_entry_ids(&mut self, map: &HashMap<EntryId, EntryId>) {
-        if map.is_empty() {
-            return;
-        }
-        let existing = std::mem::take(&mut self.entries);
-        let mut rebuilt = IndexMap::with_capacity(existing.len());
-        for (id, mut entry) in existing {
-            let id = map.get(&id).copied().unwrap_or(id);
-            entry.id = id;
-            rebuilt.insert(id, entry);
-        }
-        self.entries = rebuilt;
-        self.running = self
-            .running
-            .iter()
-            .map(|id| map.get(id).copied().unwrap_or(*id))
+    /// Replace `entries[start..start+replace_len]` with worker-built `history` rows (re-assigned
+    /// fresh `EntryId`s above `self.next_id`), preserving both leading entries and any live tail,
+    /// while capturing and restoring [`ScrollAnchor`] so the visible viewport never jumps.
+    pub(crate) fn replace_history_range(
+        &mut self,
+        mut history: ScrollbackState,
+        start: usize,
+        replace_len: usize,
+    ) {
+        let anchor = if !self.follow_mode || self.follow_preserve_scroll {
+            self.capture_scroll_anchor()
+        } else {
+            None
+        };
+        let selected_id = self
+            .selected
+            .and_then(|index| self.entries.get_index(index).map(|(_, entry)| entry.id));
+
+        let mut next_id = self.next_id;
+        let fresh_entries: Vec<(EntryId, ScrollbackEntry)> = history
+            .entries
+            .into_values()
+            .map(|mut entry| {
+                let id = EntryId::new(next_id);
+                next_id += 1;
+                entry.id = id;
+                (id, entry)
+            })
             .collect();
+        history.next_id = next_id;
+
+        let total = self.entries.len();
+        let clamped_start = start.min(total);
+        let clamped_end = clamped_start.saturating_add(replace_len).min(total);
+
+        let mut merged =
+            IndexMap::with_capacity(clamped_start + fresh_entries.len() + (total - clamped_end));
+        let mut idx = 0usize;
+        let mut kept_ids = HashSet::new();
+        for (id, entry) in self.entries.drain(..) {
+            if idx == clamped_start {
+                for (fid, fentry) in fresh_entries.iter() {
+                    merged.insert(*fid, fentry.clone());
+                }
+            }
+            if idx < clamped_start || idx >= clamped_end {
+                kept_ids.insert(id);
+                merged.insert(id, entry);
+            }
+            idx += 1;
+        }
+        if clamped_start == total {
+            for (fid, fentry) in fresh_entries {
+                merged.insert(fid, fentry);
+            }
+        }
+
+        self.entries = merged;
+        self.running.retain(|id| kept_ids.contains(id));
+        self.next_id = self.next_id.max(next_id);
+        self.minimal_commit
+            .committed
+            .retain(|id| self.entries.contains_key(id));
+        self.minimal_commit.set_scan_cursor(0, self.entries.len());
+        self.rebuild_immutable_event_index();
         self.rebuild_turns();
+        self.invalidate_layout_cache();
+        self.selected = selected_id.and_then(|id| self.index_of_id(id));
+        if let Some(anchor) = anchor {
+            self.prepare_layout(self.last_width.max(1), self.viewport_height.max(1));
+            self.restore_scroll_anchor(anchor);
+        }
+        self.bump_content_generation();
+    }
+
+    /// Insert worker-built `history` rows at `insert_offset` (e.g. appending a newer history page
+    /// right after the current history prefix and before any live tail) while preserving scroll anchor.
+    pub(crate) fn insert_history_at_offset(
+        &mut self,
+        history: ScrollbackState,
+        insert_offset: usize,
+    ) {
+        self.replace_history_range(history, insert_offset, 0);
     }
 
     /// Update the appearance configuration.
     pub fn set_appearance(&mut self, appearance: AppearanceConfig) {
+        let prev_edit_expanded = self.appearance.scrollback.blocks.edit.expanded_by_default;
+        let next_edit_expanded = appearance.scrollback.blocks.edit.expanded_by_default;
         self.appearance = appearance;
+        if prev_edit_expanded != next_edit_expanded {
+            for entry in self.entries.values_mut() {
+                if entry.display_mode_pinned {
+                    continue;
+                }
+                if let RenderBlock::ToolCall(ToolCallBlock::Edit(edit)) = &entry.block {
+                    entry.display_mode = edit_default_display_mode(next_edit_expanded, edit);
+                }
+            }
+        }
         // Invalidate caches since appearance affects rendering
         self.layout_cache = None;
         self.gaps_may_be_dirty = true;
@@ -1867,15 +1940,16 @@ impl ScrollbackState {
             new_tc.set_started_at(t);
         }
         let kind_changed = verb_group::verb_group_kind_changed(&entry.block, &block);
-        let (edit_to_edit, untrusted_rising) = match (&entry.block, &block) {
+        let (edit_to_edit, untrusted_rising, untrusted_falling) = match (&entry.block, &block) {
             (
                 RenderBlock::ToolCall(ToolCallBlock::Edit(old)),
                 RenderBlock::ToolCall(ToolCallBlock::Edit(new)),
             ) => (
                 true,
                 new.is_success() && new.summary_untrusted && !old.summary_untrusted,
+                old.summary_untrusted && !new.summary_untrusted,
             ),
-            _ => (false, false),
+            _ => (false, false, false),
         };
         block.set_raw_mode(entry.raw);
         entry.block = block;
@@ -1888,10 +1962,17 @@ impl ScrollbackState {
         if edit_to_edit {
             // Keep the current mode: the entry was already an Edit, so any
             // change since materialization is a user gesture — except on the
-            // untrusted rising edge, where the collapsed one-liner became a
-            // lie and Expanded is the only truthful default. Pins still win.
-            if untrusted_rising && !(respect_manual_folds && entry.display_mode_pinned) {
-                entry.display_mode = DisplayMode::Expanded;
+            // untrusted rising edge (Expanded is truthful) or falling edge
+            // (a pending placeholder without raw_input just settled with a
+            // real file path, so re-apply the configured default). Pins win.
+            if !(respect_manual_folds && entry.display_mode_pinned) {
+                if untrusted_rising {
+                    entry.display_mode = DisplayMode::Expanded;
+                } else if untrusted_falling
+                    && let RenderBlock::ToolCall(ToolCallBlock::Edit(edit)) = &entry.block
+                {
+                    entry.display_mode = edit_default_display_mode(expanded_by_default, edit);
+                }
             }
         } else if respect_manual_folds && entry.display_mode_pinned {
             tracing::debug!(
@@ -1992,7 +2073,6 @@ impl ScrollbackState {
                 RenderBlock::ToolCall(ToolCallBlock::Search(b)) => b.finish(),
                 RenderBlock::ToolCall(ToolCallBlock::ListDir(b)) => b.finish(),
                 RenderBlock::ToolCall(ToolCallBlock::WebFetch(b)) => b.finish(),
-                RenderBlock::ToolCall(ToolCallBlock::MemorySearch(b)) => b.finish(),
                 RenderBlock::ToolCall(ToolCallBlock::Other(b)) => b.finish(),
                 _ => {}
             }
@@ -2875,7 +2955,7 @@ mod tests {
             access_kind: "bash".into(),
             access_summary: Some("cargo test".into()),
             access_detail: None,
-            outcome: shell::extensions::notification::SubagentPermissionOutcome::Approved,
+            outcome: crate::scrollback::blocks::SubagentPermissionOutcome::Approved,
             source: "main_agent".into(),
             reason: None,
             classifier_reason: None,
@@ -3061,6 +3141,7 @@ mod tests {
         let mut state = ScrollbackState::new();
         let marker = state.push_block(RenderBlock::session_event(SessionEvent::TurnCompleted {
             elapsed: Some(std::time::Duration::from_secs(2)),
+            delivered_to: None,
         }));
         // An unstamped marker can't confirm a stamped batch — refused; an
         // unstamped batch keeps the tail-only heuristic.
@@ -3107,6 +3188,7 @@ mod tests {
             SessionEventBlock::with_stop_hooks(
                 SessionEvent::TurnCompleted {
                     elapsed: Some(std::time::Duration::from_secs(2)),
+                    delivered_to: None,
                 },
                 Vec::new(),
                 Some("pid-new".into()),
@@ -3151,6 +3233,7 @@ mod tests {
             SessionEventBlock::with_stop_hooks(
                 SessionEvent::TurnCompleted {
                     elapsed: Some(std::time::Duration::from_secs(2)),
+                    delivered_to: None,
                 },
                 Vec::new(),
                 Some("pid-new".into()),
@@ -3185,6 +3268,7 @@ mod tests {
             SessionEventBlock::with_stop_hooks(
                 SessionEvent::TurnCompleted {
                     elapsed: Some(std::time::Duration::from_secs(3)),
+                    delivered_to: None,
                 },
                 Vec::new(),
                 Some("pid-newer".into()),

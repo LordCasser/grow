@@ -7,9 +7,44 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
-use test_support::TestSandbox;
+use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+
+struct LocalSandbox {
+    _root: TempDir,
+    grow_home: std::path::PathBuf,
+    workspace: std::path::PathBuf,
+}
+
+impl LocalSandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let grow_home = root.path().join("grow-home");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        Self {
+            _root: root,
+            grow_home,
+            workspace,
+        }
+    }
+
+    fn grow_home(&self) -> &std::path::Path {
+        &self.grow_home
+    }
+
+    fn workspace(&self) -> &std::path::Path {
+        &self.workspace
+    }
+
+    fn apply_to_tokio_command(&self, cmd: &mut Command) {
+        cmd.env("GROW_HOME", &self.grow_home)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost");
+    }
+}
 
 const CREATED: &str = "HTTP client created";
 const HANDSHAKE_OK: &str = "MCP handshake OK";
@@ -52,7 +87,7 @@ async fn mcp_fixture(
     Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response()
 }
 
-async fn doctor(sandbox: &TestSandbox, args: &[&str], exit_code: i32) -> Output {
+async fn doctor(sandbox: &LocalSandbox, args: &[&str], exit_code: i32) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_grow"));
     sandbox.apply_to_tokio_command(&mut command);
     command
@@ -97,7 +132,7 @@ fn checks<'a>(report: &'a Value, name: &str, expected: &[(&str, bool)]) -> &'a [
 
 #[tokio::test]
 async fn http_doctor_reports_probe_stages_and_real_exit_status() {
-    let sandbox = TestSandbox::new();
+    let sandbox = LocalSandbox::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let names = ["ready", "handshake-stall", "discovery-stall"];

@@ -85,7 +85,10 @@ impl AgentView {
         let pending = pending.clone();
         close_confirmed_plan_decision(self, &pending);
         self.pending_plan_approval_decision = None;
-        self.show_toast("Plan decision confirmed.");
+        self.show_toast_with_tone(
+            crate::scrollback::blocks::NoticeTone::Success,
+            "Plan decision confirmed.",
+        );
         true
     }
 
@@ -412,41 +415,6 @@ impl AgentView {
         }
     }
 
-    pub(crate) fn activate_completed_plan_details(&mut self) {
-        if !self.is_plan_viewer() {
-            return;
-        }
-        let Some(preview) = self.plan_artifact_preview.as_ref() else {
-            return;
-        };
-        let Some(session_id) = self.session.session_id.as_ref() else {
-            return;
-        };
-        if preview.session_id != session_id.0.as_ref()
-            || preview.binding_epoch != self.session_binding_epoch
-        {
-            return;
-        }
-        let report = self.completion_report_for_preview();
-        let has_report = report.is_some();
-        let tab = if has_report {
-            crate::views::file_search::line_viewer::PlanViewerTab::ResultReport
-        } else {
-            crate::views::file_search::line_viewer::PlanViewerTab::Plan
-        };
-        let content = report.unwrap_or_else(|| preview.plan_content.clone());
-        let Some(viewer) = self.line_viewer.as_mut() else {
-            return;
-        };
-        viewer.replace_markdown_content(content);
-        let plan = viewer.plan_mut();
-        plan.active_tab = tab;
-        plan.has_result_report = has_report;
-        plan.completed_read_only = true;
-        plan.show_action_buttons = false;
-        plan.feedback_active = false;
-        plan.show_review_button = false;
-    }
     /// Test fixture: drive the agent into casual-commenting state
     /// (line viewer open in plan-preview mode + `casual_commenting_range`
     /// armed) so the `Event::Paste` plan-feedback arm at ~1539 is
@@ -1305,6 +1273,7 @@ mod plan_footer_mouse_route_tests {
             std::path::Path::new("/tmp"),
             &crate::theme::Theme::current(),
             0,
+            true,
         );
     }
 
@@ -1367,33 +1336,31 @@ mod prompt_flag_tests {
     fn auto_flag_visible_precedence() {
         let mut agent = make_agent();
         assert!(!agent.auto_flag_visible(false));
-        agent.session.permission_mode = shell::util::config::PermissionMode::Auto;
+        agent.session.permission_mode = grow_runtime::PermissionMode::Auto;
         assert!(agent.auto_flag_visible(false));
         assert!(agent.auto_flag_visible(true));
-        agent.session.permission_mode = shell::util::config::PermissionMode::AlwaysApprove;
+        agent.session.permission_mode = grow_runtime::PermissionMode::AlwaysApprove;
         assert!(!agent.auto_flag_visible(false));
-        agent.session.permission_mode = shell::util::config::PermissionMode::Ask;
+        agent.session.permission_mode = grow_runtime::PermissionMode::Ask;
         assert!(!agent.auto_flag_visible(false));
     }
 }
 #[cfg(test)]
 mod plan_chip_tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::session::{AgentId, AgentSession};
     use crate::appearance::AppearanceConfig;
     use crate::scrollback::state::ScrollbackState;
     fn make_agent() -> AgentView {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AgentView::new(
             {
                 AgentSession::new(
                     AgentId(0),
-                    tx,
                     None,
                     ModelState::default(),
                     std::path::PathBuf::from("/tmp"),
-                    shell::util::config::PermissionMode::Ask,
+                    grow_runtime::PermissionMode::Ask,
                 )
             },
             ScrollbackState::new(),
@@ -1401,7 +1368,7 @@ mod plan_chip_tests {
     }
     fn install_completed_preview(agent: &mut AgentView) {
         let plan = "# Approved Plan\n\n- Verify the change";
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("plan-session"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("plan-session"));
         agent.session.plan_completed = true;
         agent
             .resolve_plan_preview(
@@ -1486,6 +1453,7 @@ mod plan_chip_tests {
             std::path::Path::new("/tmp"),
             &crate::theme::Theme::current(),
             0,
+            true,
         );
         let plan_tab = agent
             .line_viewer
@@ -1516,7 +1484,7 @@ mod plan_chip_tests {
     #[test]
     fn canonical_preview_cache_is_bound_to_its_session_and_revision() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("plan-session"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("plan-session"));
         agent.plan_artifact_preview = Some(PlanArtifactPreview {
             submission_id: 1,
             retained: false,
@@ -1531,13 +1499,13 @@ mod plan_chip_tests {
             agent.plan_body_for_preview().as_deref(),
             Some("# immutable plan")
         );
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("other-session"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("other-session"));
         assert!(agent.plan_body_for_preview().is_none());
     }
     #[test]
     fn canonical_query_rejects_hash_mismatch_and_opens_exact_revision() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("plan-session"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("plan-session"));
         let response =
             tools::implementations::grow_build::plan_control::PlanArtifactQueryResponse {
                 submission_id: 1,
@@ -1576,7 +1544,7 @@ mod plan_chip_tests {
     #[test]
     fn completion_report_is_rejected_while_plan_behavior_is_active() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("plan-session"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("plan-session"));
         agent.session.plan_mode_active = true;
         let plan = "# Plan";
         let response =
@@ -1597,7 +1565,7 @@ mod plan_chip_tests {
     #[test]
     fn starting_comments_for_a_new_submission_preserves_prior_notes_in_the_draft() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("plan-session"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("plan-session"));
         let content = "# same plan\n\nStep 1: do something";
         let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
         agent.plan_artifact_preview = Some(PlanArtifactPreview {

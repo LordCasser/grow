@@ -43,10 +43,22 @@ impl HooksMap {
     }
 
     /// Parse a `hooks` table from TOML.
+    ///
+    /// Ignores the reserved `disabled` string-array key (`[hooks].disabled`)
+    /// so user-disabled hook lists coexist with `[[hooks.<event>]]` definitions
+    /// inside `config.toml`.
     pub fn from_toml_value(value: toml::Value) -> Result<Self, String> {
-        let entries: HashMap<String, toml::Value> = value
+        let mut entries: HashMap<String, toml::Value> = value
             .try_into()
             .map_err(|e: toml::de::Error| format!("invalid hooks structure: {e}"))?;
+        if let Some(disabled) = entries.remove("disabled") {
+            let valid = disabled
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(|v| v.is_str()));
+            if !valid {
+                return Err("`hooks.disabled` must be an array of strings".to_string());
+            }
+        }
         Self::assemble(entries, |v| {
             v.try_into().map_err(|e: toml::de::Error| e.to_string())
         })
@@ -225,7 +237,6 @@ impl HookSpec {
 /// so a rename can't silently reclassify a tier.
 pub const GLOBAL_HOOK_PREFIX: &str = "global/";
 pub const PROJECT_HOOK_PREFIX: &str = "project/";
-pub const PLUGIN_HOOK_PREFIX: &str = "plugin/";
 pub const AGENT_HOOK_PREFIX: &str = "agent:";
 
 /// A hook's classified origin for display and diagnostics.
@@ -234,7 +245,6 @@ pub enum HookOrigin {
     UserConfig,
     UserFile,
     ProjectFile,
-    Plugin,
     Agent,
     Unknown,
 }
@@ -244,7 +254,6 @@ pub enum HookOrigin {
 pub fn hook_origin(spec: &HookSpec) -> HookOrigin {
     match spec.layer {
         HookProvenance::User => HookOrigin::UserConfig,
-        HookProvenance::Plugin => HookOrigin::Plugin,
         HookProvenance::File => {
             let name = spec.name.as_str();
             if name.starts_with(GLOBAL_HOOK_PREFIX) {
@@ -253,9 +262,6 @@ pub fn hook_origin(spec: &HookSpec) -> HookOrigin {
                 HookOrigin::ProjectFile
             } else if name.starts_with(AGENT_HOOK_PREFIX) {
                 HookOrigin::Agent
-            } else if name.starts_with(PLUGIN_HOOK_PREFIX) {
-                // Defensive: a plugin hook whose adapter didn't stamp `layer`.
-                HookOrigin::Plugin
             } else {
                 HookOrigin::Unknown
             }
@@ -663,16 +669,16 @@ mod tests {
 
         // Distinct commands are additive; an identical command dedupes to the
         // higher-authority (first-listed) copy.
-        use config::HookProvenance::{Plugin, User};
+        use config::HookProvenance::{File, User};
         let (additive, _) = parse_hooks_from_config_layers(&[
             mk("user", User, "u.sh"),
-            mk("plugin", Plugin, "m.sh"),
+            mk("project", File, "m.sh"),
         ]);
         assert_eq!(additive.len(), 2);
 
         let (dup, _) = parse_hooks_from_config_layers(&[
             mk("user", User, "same.sh"),
-            mk("plugin", Plugin, "same.sh"),
+            mk("project", File, "same.sh"),
         ]);
         let registry = crate::discovery::registry_from_specs_deduped(dup);
         let pre = registry.hooks_for(HookEventName::PreToolUse);

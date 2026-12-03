@@ -107,8 +107,8 @@ fn mode_specific_builtin_refusals_are_pinned() {
         actual,
         vec![
             (
-                "agents",
-                "/agents isn't available in minimal mode (minimal is single-session). \
+                "dashboard",
+                "/dashboard isn't available in minimal mode (minimal is single-session). \
                  Run /fullscreen to switch this session."
                     .to_string()
             ),
@@ -161,20 +161,6 @@ fn mode_specific_builtin_refusals_are_pinned() {
                 "tutorial",
                 "/tutorial isn't available in minimal mode \
                  (the tutorial overlay needs fullscreen). \
-                 Run /fullscreen to switch this session."
-                    .to_string()
-            ),
-            (
-                "workflow-run",
-                "/workflow-run isn't available in minimal mode \
-                 (the Workflow selector needs fullscreen). \
-                 Run /fullscreen to switch this session."
-                    .to_string()
-            ),
-            (
-                "workflows",
-                "/workflows isn't available in minimal mode \
-                 (the Workflow workspace needs fullscreen). \
                  Run /fullscreen to switch this session."
                     .to_string()
             ),

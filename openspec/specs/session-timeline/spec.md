@@ -2554,3 +2554,95 @@ An ordinary Timeline append without a caller deadline SHALL remain owned by the 
 #### Scenario: A bounded barrier has an unresolved write at its deadline
 - **WHEN** an explicit barrier has submitted its write and the acknowledgement is still outstanding when its caller deadline expires
 - **THEN** the caller receives a deadline error and the original pending identity remains available for reconciliation without admitting a competing write.
+
+### Requirement: Multi-active-session pool with exact session_id routing and in-place fork
+`RuntimeController` SHALL 维护进程内多活跃会话池（按 `session_id` 索引）与当前焦点会话标识，允许在同一进程中并行保持多个已打开的会话（包括 `/fork` 后的父会话与子会话）；所有面向具体会话的操作（提示词提交、取消、切换模型/行为/Agent、`/rewind`、会话级扩展覆盖）与广播事件（`RuntimeEventEnvelope`）SHALL 严格绑定显式 `session_id`，禁止静默回落或误路由到其他活跃会话。
+
+#### Scenario: Fork 后切回父视图发送提示词精准写入父会话
+- **WHEN** 父会话处于空闲打开状态并执行 `/fork` 创建子会话，随后用户在界面切回父会话视图并发送提示词
+- **THEN** `/fork` 在不关闭父会话的前提下原地克隆出子会话并保留父会话的内存状态与覆盖；切回父视图发送的提示词精准写入父会话的 Solaris `journal.jsonl`，子会话日志不包含该提示词，且两个会话的流式事件互不串扰。
+
+#### Scenario: 已打开会话重复 load 直接热切换焦点
+- **WHEN** 客户端对已存在于会话池且 Solaris 内核仍存活的 `session_id` 执行 `load_session` 或切换焦点
+- **THEN** 运行时以 O(1) 更新焦点并返回轻量控制快照，不重新读取磁盘、不关闭其他活跃会话、且完整保留该会话的易失内存覆盖。
+
+### Requirement: Decoupled control snapshot, unified history paging, and incremental startup hydration
+`SessionRuntimeSnapshot` SHALL 仅携带轻量权威控制态与历史元信息（`HistoryMeta { total_messages, total_turns, latest_index }`），经由 Solaris `v0.10.0` 零正文 `pread` 摘要接口（`message_summaries`）生成，SHALL NOT 在控制快照与广播事件中全量复制或物化历史消息正文；历史正文与时间线大纲 SHALL 统一通过 `RuntimeController::read_messages_page`（支持 `Latest`、`Before`、`After`、`Around` 与字节预算）和 `read_timeline_catalog` 按需读取，在线会话直调 `Session::{messages_page, message_summaries}`、离线/未打开会话通过无锁只读 `AgentServer::inspect_session` 读取，主对话与子代理对话共用同一读口；会话打开路径 SHALL 复用未失效的 `PromptCatalog` 缓存、经 Solaris 纯数据 Skills 接口注册（零 `_skills/` 磁盘写入），并异步派发 `SessionStart` Hooks 而不阻塞会话就绪。
+
+#### Scenario: 冷加载长会话先返回轻量控制态并按页读取正文
+- **WHEN** 用户加载包含多轮历史消息与工具输出的会话
+- **THEN** `load_session` 立即返回包含权威模型/行为/用量/任务板与 `HistoryMeta` 的轻量快照（零历史消息正文 `pread`），随后按 `Latest`、`Before`、`After`、`Around` 分页查询准确返回对应区间消息及本页关联的工具结果，且时间线目录经零正文 `pread` 的 `message_summaries` 返回完整用户提示序号与截断预览。
+
+#### Scenario: 查看活跃会话与离线会话的历史不触发整目录扫描或抢占写锁
+- **WHEN** 用户在已打开会话中切入某个子代理对话查看其历史，或对未打开/已被另一进程持锁的会话执行只读历史与摘要查询
+- **THEN** 活跃会话直接调用 Solaris `Session::{messages_page, message_summaries}` 读取目标 `conversation_id`；离线或他进程持锁会话通过无锁 `AgentServer::inspect_session` / `list_session_summaries` 完成查询，不抢占会话写锁且不递归扫描 `<session_id>/` 目录。
+
+### Requirement: Shadow-git `/rewind` checkpoints capture file-edit and shell mutations
+Grow SHALL record `/rewind` workspace checkpoints in a per-workspace bare shadow git repository at `$GROW_HOME/state/checkpoints/<ws-hash>.git` using a per-session `GIT_INDEX_FILE` (`$GROW_HOME/state/session-files/<sid>/checkpoint.index`) and refs `refs/grow/<sid>/<point_id>`, operating under single-writer-per-session semantics without modifying the user's `.git` repository.
+
+#### Scenario: Shell and file-edit mutations revert accurately while preserving gitignored caches
+- **WHEN** a session captures a checkpoint for safe point `sp1`, modifies existing files, creates new files via `bash` or file-edit tools, deletes an executable (`0o755`) script, and writes a gitignored build artifact, then rewinds to `sp1`
+- **THEN** `/rewind` restores modified and deleted files with their exact original contents and executable permissions, removes newly created non-ignored files, leaves gitignored files and the user's `.git/` directory untouched, and reports the restored and removed paths.
+
+#### Scenario: Adversarial symlink replacement fails safe without touching external target
+- **WHEN** a regular file tracked at checkpoint `sp1` is replaced by a symlink pointing outside the workspace and the session rewinds to `sp1`
+- **THEN** `/rewind` unlinks the symlink and restores the original regular file without modifying the external symlink target, and genuine symlinks captured in `sp1` are preserved as symlinks rather than dereferenced.
+
+#### Scenario: Fork shares checkpoint history and session deletion prunes refs
+- **WHEN** a session with checkpoints is forked into a child session (same workspace or worktree) and the parent session is later deleted
+- **THEN** the child session retains rewind capability for inherited safe points under `refs/grow/<child_sid>/*`, and deleting a session prunes its `refs/grow/<sid>/*` namespace.
+
+### Requirement: Engine metadata is the sole source of truth for Grow session metadata
+Grow SHALL store session metadata (`cwd`, `title`, `manualTitle`, `worktreeBranch`, `worktreePath`, `forkedFrom`, `model`, `reasoningEffort`, `agentName`, `sandboxProfile`, `gitHead`, `behavior`, `permissionMode`, `lastPrompt`, bounded `goalState`) exclusively in Solaris `session:meta.metadata` via `CreateSessionOptions`, `ForkSessionOptions`, and `Session::update_metadata` (clamped within the 16 KiB UTF-8 limit), and SHALL NOT create or read a separate host `meta.json` file.
+
+#### Scenario: Lock-free session listing, inspection, and offline rename
+- **WHEN** Grow lists sessions, resolves a `/resume` title or saved sandbox profile, searches sessions, or exports/replays a trace
+- **THEN** it reads session summaries and metadata lock-free via Solaris `list_session_summaries()`, `inspect_session().view()`, or `journal.jsonl` `session:meta.metadata` without opening a write lock or creating `meta.json`; renaming a session updates `session:meta.metadata` via `Session::update_metadata` (directly when open, or through a locked maintenance session when offline, surfacing `VolumeLocked` if held by another process).
+
+#### Scenario: Forked worktree session preserves live root working directory
+- **WHEN** a session is forked into a new worktree (`fork_session`)
+- **THEN** the child session receives complete updated `session:meta.metadata` (including new `cwd` and worktree fields), and root `"main"` spawn resolution and root `Stop`/`Goal` hooks use the session's live `cwd` rather than stale inherited `conversation:main.metadata.cwd`.
+
+### Requirement: Rewind honors requested scope and previews affected workspace files
+`/rewind` preview SHALL compute and report the actual workspace files that would be modified or deleted for `All` and `FilesOnly` scopes (and an empty file list for `ConversationOnly`) without mutating disk. `/rewind` execution SHALL strictly honor `RewindScope`: `ConversationOnly` SHALL rewind only the Solaris conversation timeline while preserving workspace files on disk; `FilesOnly` SHALL rewind only workspace files via shadow-git checkpoints while preserving conversation history; `All` SHALL rewind both and invalidate stale recap epochs.
+
+#### Scenario: Conversation-only rewind preserves workspace edits on disk
+- **WHEN** a file was edited during a turn and the user confirms `/rewind` with `ConversationOnly`
+- **THEN** preview reports zero affected files and execution rewinds conversation history while leaving the edited file on disk untouched
+
+#### Scenario: Files-only rewind restores workspace files without truncating conversation
+- **WHEN** a file was edited during a turn and the user confirms `/rewind` with `FilesOnly`
+- **THEN** preview lists the modified file and execution restores the file from the shadow-git checkpoint while keeping all conversation turns intact
+
+### Requirement: Resumed sessions preserve persisted permission mode and snapshot reasoning effort
+Loading or resuming an existing session without an explicit permission-mode override MUST preserve the session's persisted `permission_mode` rather than overwriting it with the global config default, and snapshot hydration MUST apply the snapshot's `current_effort` to the active model state.
+
+#### Scenario: Resuming an always-approve session under default ask config preserves always-approve
+- **WHEN** a session saved with `permission_mode = always-approve` is resumed via `load_session` (or headless `--resume` without `--permission-mode`) while global config defaults to `ask`
+- **THEN** the resumed session retains `permission_mode = always-approve` in both runtime gate state and persisted metadata
+
+#### Scenario: Snapshot hydration preserves reasoning effort
+- **WHEN** Pager applies a `SessionRuntimeSnapshot` whose `model_state.current_effort` is `Some(High)`
+- **THEN** the agent view's `models.reasoning_effort` reflects `Some(High)` rather than resetting to `None`
+
+### Requirement: Session deletion checks active turns before closing and reports exact invalidation
+Deleting a session MUST NOT close a locally open session that is currently busy, and deletion failures MUST accurately report whether the local runtime handle was invalidated.
+
+#### Scenario: Deleting a busy open session fails without closing it
+- **WHEN** `Effect::DeleteSession` targets a locally open session with an active root turn
+- **THEN** the runtime refuses deletion without closing the session and returns `DeleteSessionFailed` with `runtime_invalidated: Some(false)`
+
+#### Scenario: Deleting a non-open or closed session reports exact invalidation on error
+- **WHEN** `delete_session` fails on a session that was not open locally
+- **THEN** `DeleteSessionFailed` reports `runtime_invalidated: Some(false)`, whereas a failure after closing a locally open idle session reports `runtime_invalidated: Some(true)`
+
+### Requirement: Cold session resume heals stale conversation model bindings
+When `grow-runtime` resumes an existing session whose `implementation.compatible` is `false` and `Session::rebind` fails because one or more persisted conversations reference a `model` absent from the active `RuntimeConfig.models` catalog (such as a deleted, renamed, or legacy split-protocol model key), `grow-runtime` SHALL resolve each stale model key to a configured replacement model in `RuntimeConfig.models`, temporarily bridge the surface via `AgentServer::update_surface` and `Session::rebind`, issue binding-only `followUp` directives on all non-closed stale conversations to durably migrate `activeBinding.model` (clearing persisted `effort` only when unsupported by the replacement), and then restore the clean surface and rebind. If a `closed` child conversation still prevents removing a bridge entry (`model-in-use`), `grow-runtime` SHALL retain that entry in the session's `retained_models` / `live_models` so the session remains compatible and accepts prompts.
+
+#### Scenario: Resuming a session whose main model key was renamed or removed heals and accepts prompts
+- **WHEN** a persisted session has `conversation:main.activeBinding.model = "magpie--anthropic-messages/glm-5.4"` (or any model key absent from current `config.toml`) and is opened via `load_session` while `"magpie/glm-5.4"` is configured
+- **THEN** `load_session` durably migrates `conversation:main.activeBinding.model` to `"magpie/glm-5.4"`, removes the temporary bridge from the live Solaris surface, leaves `implementation.compatible == true`, populates `ContextInfo.total` from `"magpie/glm-5.4"`'s real `context_window` rather than the `200K` fallback, and subsequent `submit_prompt` calls succeed without `implementation-incompatible`
+
+#### Scenario: Resuming a session with a closed child referencing a removed model remains usable
+- **WHEN** a persisted session contains a `closed` child conversation bound to a removed model key alongside `main`
+- **THEN** `load_session` migrates `main` (and any non-closed children) to configured replacements, retains only the bridge entry required for the `closed` child so `implementation.compatible == true`, and subsequent `submit_prompt` calls on `main` succeed

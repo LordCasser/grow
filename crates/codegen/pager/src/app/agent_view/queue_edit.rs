@@ -332,23 +332,14 @@ impl AgentView {
         if !hold.pending || hold.id != id || hold.edit_id != edit_id || hold.version != version {
             return;
         }
-        let current_version = self
+        let exists = self
             .session
             .shared_queue
             .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.version);
-        if current_version.is_none() {
+            .any(|entry| entry.id == id);
+        if !exists {
             self.server_queue_edit = None;
             self.show_toast("Queued prompt is no longer in the queue");
-            if let Some(effect) = self.release_server_queue_hold(&hold) {
-                effects.push(effect);
-            }
-            return;
-        }
-        if current_version != Some(version) {
-            self.server_queue_edit = None;
-            self.show_toast("Queued prompt changed; select it again to edit");
             if let Some(effect) = self.release_server_queue_hold(&hold) {
                 effects.push(effect);
             }
@@ -407,9 +398,14 @@ impl AgentView {
                         .iter()
                         .find(|e| e.id == server_id)
                         .map(|w| {
+                            let kind = if w.text.starts_with("! ") {
+                                QueueEntryKind::BashCommand
+                            } else {
+                                QueueEntryKind::Prompt
+                            };
                             (
                                 w.text.clone(),
-                                crate::views::queue_pane::kind_from_wire(&w.kind),
+                                kind,
                                 Some(server_id),
                                 Vec::new(),
                                 Vec::new(),
@@ -653,35 +649,6 @@ impl AgentView {
         } else {
             false
         }
-    }
-
-    /// Exit a server-origin queue edit whose row vanished, restoring the pre-edit draft.
-    pub(crate) fn cancel_editing_queued_for_lost_row(
-        &mut self,
-    ) -> Option<crate::app::actions::Effect> {
-        if !matches!(
-            self.prompt_mode,
-            PromptMode::EditingQueued {
-                server_id: Some(_),
-                ..
-            }
-        ) {
-            return None;
-        }
-        if let PromptMode::EditingQueued { original, .. } = &self.prompt_mode
-            && self.prompt.text() != original
-        {
-            if let Some(hold) = self.server_queue_edit.as_mut()
-                && !hold.lost
-            {
-                hold.lost = true;
-                self.show_toast("Queued prompt is gone; copy this text or press Esc");
-            }
-            return None;
-        }
-        let effect = self.exit_editing_mode();
-        self.show_toast("Queued prompt is no longer in the queue");
-        effect
     }
 
     /// Exit editing mode: restore stashed text, clear mode, focus queue pane.

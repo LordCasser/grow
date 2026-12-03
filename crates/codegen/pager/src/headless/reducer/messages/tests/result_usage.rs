@@ -2,7 +2,7 @@
 
 use super::*;
 use pretty_assertions::assert_eq;
-use shell::extensions::notification::{PromptUsage, PromptUsageModel};
+use grow_runtime::types::{PromptUsage, PromptUsageModel};
 
 const USAGE_KEYS: &[&str] = &[
     "input_tokens",

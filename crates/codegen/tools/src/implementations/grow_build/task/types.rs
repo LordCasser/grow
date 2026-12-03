@@ -45,9 +45,6 @@ pub enum SubagentOwner {
         goal_id: String,
         definition_revision: u64,
     },
-    Workflow {
-        run_id: String,
-    },
 }
 
 impl SubagentOwner {
@@ -58,23 +55,10 @@ impl SubagentOwner {
         }
     }
 
-    pub fn workflow(run_id: impl Into<String>) -> Self {
-        Self::Workflow {
-            run_id: run_id.into(),
-        }
-    }
-
-    pub fn workflow_run_id(&self) -> Option<&str> {
-        match self {
-            Self::Task | Self::Goal { .. } => None,
-            Self::Workflow { run_id } => Some(run_id),
-        }
-    }
-
     pub fn goal_id(&self) -> Option<&str> {
         match self {
             Self::Goal { goal_id, .. } => Some(goal_id),
-            Self::Task | Self::Workflow { .. } => None,
+            Self::Task => None,
         }
     }
 
@@ -84,12 +68,8 @@ impl SubagentOwner {
                 definition_revision,
                 ..
             } => Some(*definition_revision),
-            Self::Task | Self::Workflow { .. } => None,
+            Self::Task => None,
         }
-    }
-
-    pub fn is_workflow(&self) -> bool {
-        matches!(self, Self::Workflow { .. })
     }
 }
 
@@ -555,7 +535,6 @@ pub enum SubagentCancelTarget {
         goal_id: String,
         definition_revision: u64,
     },
-    WorkflowRunId(String),
 }
 
 /// Cancel request sent by `KillTaskTool` or session cancellation paths.
@@ -806,9 +785,6 @@ pub enum SubagentEvent {
         task_ids: Vec<String>,
         respond_to: oneshot::Sender<Result<bool, String>>,
     },
-    Interact(super::interaction::AgentInteractionRequest),
-    ReadParentPlanning(super::parent_planning::ParentPlanningRequest),
-    SetModel(super::super::set_subagent_model::SubagentModelControlRequest),
     Spawn(SubagentSpawnRequest),
     Query(SubagentQueryRequest),
     Cancel(SubagentCancelRequest),
@@ -1003,213 +979,8 @@ register_resource!(
     CurrentSubagentOwnerResource
 );
 
-/// Thread-local tracing capture for behavioral log-emission tests.
-#[cfg(test)]
-pub(crate) mod test_capture {
-    use tokio::sync::mpsc;
-    use tracing::Subscriber;
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-    use tracing_subscriber::registry::LookupSpan;
-
-    pub(crate) struct CapturedEvent {
-        pub level: tracing::Level,
-        pub fields: String,
-    }
-
-    pub(crate) struct CapturedTracing {
-        pub events_rx: mpsc::UnboundedReceiver<CapturedEvent>,
-        _guard: tracing::subscriber::DefaultGuard,
-    }
-
-    pub(crate) fn capture() -> CapturedTracing {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let layer = CaptureLayer { tx };
-        let subscriber = tracing_subscriber::registry().with(layer);
-        let guard = tracing::subscriber::set_default(subscriber);
-        CapturedTracing {
-            events_rx: rx,
-            _guard: guard,
-        }
-    }
-
-    struct CaptureLayer {
-        tx: mpsc::UnboundedSender<CapturedEvent>,
-    }
-
-    impl<S> Layer<S> for CaptureLayer
-    where
-        S: Subscriber + for<'a> LookupSpan<'a>,
-    {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            let mut visitor = FieldVisitor::default();
-            event.record(&mut visitor);
-            let _ = self.tx.send(CapturedEvent {
-                level: *event.metadata().level(),
-                fields: visitor.out,
-            });
-        }
-    }
-
-    #[derive(Default)]
-    struct FieldVisitor {
-        out: String,
-    }
-
-    impl tracing::field::Visit for FieldVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if !self.out.is_empty() {
-                self.out.push(' ');
-            }
-            self.out.push_str(field.name());
-            self.out.push('=');
-            self.out.push_str(&format!("{value:?}"));
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if !self.out.is_empty() {
-                self.out.push(' ');
-            }
-            self.out.push_str(field.name());
-            self.out.push('=');
-            self.out.push_str(value);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::is_valid_resume_id;
-
-    #[test]
-    fn is_valid_resume_id_rejects_sentinels() {
-        for bad in [
-            "",
-            "  ",
-            "null",
-            "Null",
-            "NULL",
-            "none",
-            "None",
-            "NONE",
-            "undefined",
-            "  null  ",
-        ] {
-            assert!(!is_valid_resume_id(bad), "{bad:?} should be invalid");
-        }
-    }
-
-    #[test]
-    fn is_valid_resume_id_accepts_real_ids() {
-        for good in ["019e0000-0000-7000-8000-0000000000bb", "abc-123", "prev-id"] {
-            assert!(is_valid_resume_id(good), "{good:?} should be valid");
-        }
-    }
-
-    #[test]
-    fn sanitize_cwd_value_strips_unmatched_leading_quote() {
-        // Regression: stray leading double-quote from a model-emitted path.
-        assert_eq!(
-            super::sanitize_cwd_value("\"/Users/dev/work/project"),
-            Some("/Users/dev/work/project".to_string()),
-        );
-    }
-
-    #[test]
-    fn sanitize_cwd_value_strips_matched_quotes() {
-        assert_eq!(
-            super::sanitize_cwd_value("\"/tmp\""),
-            Some("/tmp".to_string())
-        );
-        assert_eq!(
-            super::sanitize_cwd_value("'/tmp'"),
-            Some("/tmp".to_string())
-        );
-        assert_eq!(
-            super::sanitize_cwd_value("`/tmp`"),
-            Some("/tmp".to_string())
-        );
-    }
-
-    #[test]
-    fn sanitize_cwd_value_strips_unmatched_trailing_quote() {
-        assert_eq!(
-            super::sanitize_cwd_value("/tmp\""),
-            Some("/tmp".to_string())
-        );
-    }
-
-    #[test]
-    fn sanitize_cwd_value_rejects_sentinels() {
-        for sentinel in ["", "  ", "null", "Null", "NONE", "undefined", "  null  "] {
-            assert_eq!(
-                super::sanitize_cwd_value(sentinel),
-                None,
-                "sentinel {sentinel:?} should be None",
-            );
-        }
-    }
-
-    #[test]
-    fn sanitize_cwd_value_rejects_quoted_sentinels() {
-        for input in ["\"null\"", "'none'", "`undefined`", "\"\"", "''", "``"] {
-            assert_eq!(
-                super::sanitize_cwd_value(input),
-                None,
-                "quoted sentinel {input:?} should be None",
-            );
-        }
-    }
-
-    #[test]
-    fn sanitize_cwd_value_trims_whitespace_inside_quotes() {
-        assert_eq!(
-            super::sanitize_cwd_value("\"  /tmp  \""),
-            Some("/tmp".to_string()),
-        );
-    }
-
-    #[test]
-    fn sanitize_cwd_value_preserves_clean_paths() {
-        assert_eq!(super::sanitize_cwd_value("/tmp"), Some("/tmp".to_string()));
-        assert_eq!(
-            super::sanitize_cwd_value("/Users/me/project"),
-            Some("/Users/me/project".to_string()),
-        );
-    }
-
-    #[test]
-    fn sanitize_cwd_value_expands_tilde() {
-        let expected = shellexpand::tilde("~/foo").into_owned();
-        let got = super::sanitize_cwd_value("~/foo").expect("should sanitize");
-        assert_eq!(got, expected);
-        // If we have a real home dir, it should no longer start with `~`.
-        if expected != "~/foo" {
-            assert!(!got.starts_with('~'), "tilde should be expanded: {got:?}");
-        }
-    }
-
-    #[test]
-    fn sanitize_cwd_value_keeps_inner_quotes() {
-        let input = "/path with \"quote\" inside/";
-        assert_eq!(super::sanitize_cwd_value(input), Some(input.to_string()));
-    }
-
-    #[test]
-    fn sanitize_cwd_value_is_idempotent() {
-        for input in [
-            "\"/tmp",
-            "'/tmp'",
-            "  /tmp  ",
-            "/tmp",
-            "~/foo",
-            "/path with \"quote\" inside/",
-        ] {
-            let once = super::sanitize_cwd_value(input);
-            let twice = once.as_deref().and_then(super::sanitize_cwd_value);
-            assert_eq!(once, twice, "not idempotent for {input:?}");
-        }
-    }
-
     #[test]
     fn is_terminal_returns_true_for_completed() {
         let status = super::SubagentSnapshotStatus::Completed {

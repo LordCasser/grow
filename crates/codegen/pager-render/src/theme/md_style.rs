@@ -148,7 +148,7 @@ fn build_style() -> MarkdownStyle {
         link_url: fg(theme.md_muted),
         link_title: fg(theme.md_heading_h5),
         code_outer: fg(theme.md_code).dimmed().hidden(),
-        code_language: fg(theme.md_heading_h3).hidden(),
+        code_language: fg(theme.md_muted),
         code_untagged: fg(theme.md_text),
         code_background: bg(theme.md_code_bg),
         table_outer: fg(theme.md_heading_h2).hidden(),
@@ -194,5 +194,18 @@ mod tests {
         let theme = super::super::Theme::terminal_default();
         assert_eq!(fg(theme.md_text).get_fg_color(), None);
         assert_eq!(bg(theme.md_code_bg).get_bg_color(), None);
+    }
+
+    #[test]
+    fn code_language_label_is_visible_and_oscura_display_name_is_mapped() {
+        let style = build_style();
+        assert!(
+            !style.code_language.get_effects().contains(anstyle::Effects::HIDDEN),
+            "code_language should remain visible on fenced code blocks"
+        );
+        assert_eq!(
+            super::super::display_name_for_canonical("oscura-midnight"),
+            "Oscura Midnight"
+        );
     }
 }

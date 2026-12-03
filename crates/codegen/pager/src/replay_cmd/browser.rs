@@ -1,12 +1,7 @@
 //! Passive transcript browsing, using the same content viewers as AgentView.
 
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::{Modifier, Style},
-    text::Line,
-};
+use ratatui::{buffer::Buffer, layout::Rect, text::Line};
 
 use crate::motion::FrameStamp;
 use crate::scrollback::block::{BlockContent, RenderBlock};
@@ -24,26 +19,13 @@ use crate::scrollback::{ScratchBuffer, ScrollbackPane};
 use crate::theme::Theme;
 use crate::views::block_viewer::{BlockViewerPane, ViewerKind};
 use crate::views::modal_window::{
-    ModalSizing, ModalWindowConfig, ModalWindowOutcome, ModalWindowState, handle_modal_mouse,
-    render_modal_window,
+    ModalSizing, ModalWindowConfig, ModalWindowOutcome, handle_modal_mouse, render_modal_window,
 };
 
 pub(super) enum BrowseAction {
     None,
     Back,
     Child(String),
-    Workflow(String),
-}
-
-struct WorkflowPicker {
-    modal: ModalWindowState,
-    title: String,
-    summary: String,
-    children: Vec<(String, String)>,
-    selected: usize,
-    scroll: usize,
-    rows: Vec<Rect>,
-    pressed: Option<usize>,
 }
 
 #[derive(Default)]
@@ -61,10 +43,8 @@ pub(super) struct Browser {
     selection_boundaries: ResolvedSelectionBoundaries,
     scratch: ScratchBuffer,
     help_previous_viewer: Option<BlockViewerPane>,
-    help_previous_picker: Option<WorkflowPicker>,
     help_open: bool,
     feedback: Option<String>,
-    workflow_picker: Option<WorkflowPicker>,
 }
 
 impl Browser {
@@ -72,13 +52,6 @@ impl Browser {
         use crate::views::shortcuts_bar::HintItem;
         if let Some(viewer) = &self.viewer {
             return viewer.shortcuts_hints();
-        }
-        if self.workflow_picker.is_some() {
-            return vec![
-                HintItem::paired(crate::key!(Up), crate::key!(Down), "选择"),
-                HintItem::new(crate::key!(Enter), "打开过程"),
-                HintItem::new(crate::key!(Esc), "返回"),
-            ];
         }
         if self.search.is_some() {
             return vec![
@@ -95,17 +68,15 @@ impl Browser {
         ]
     }
     pub(super) fn owns_input(&self) -> bool {
-        self.viewer.is_some() || self.search.is_some() || self.workflow_picker.is_some()
+        self.viewer.is_some() || self.search.is_some()
     }
 
     pub(super) fn has_search_or_help(&self) -> bool {
-        self.search.is_some() || self.viewer.is_some() || self.workflow_picker.is_some()
+        self.search.is_some() || self.viewer.is_some()
     }
 
     pub(super) fn hint(&self) -> String {
-        if self.workflow_picker.is_some() {
-            "↑/↓ 选择子 Agent  Enter 打开过程  Esc/q 返回  F8 暂停".to_owned()
-        } else if let Some(viewer) = &self.viewer {
+        if let Some(viewer) = &self.viewer {
             let mut hint = "Esc/q 关闭详情  / 搜索  v 选择  y 复制  w 换行".to_owned();
             if matches!(
                 viewer.kind,
@@ -143,43 +114,12 @@ impl Browser {
         self.hovered = None;
         self.cancel_pending_pointer();
         self.selection_visible_start = None;
-        if let Some(picker) = &mut self.workflow_picker {
-            picker.rows.clear();
-            picker.modal.popup_area = None;
-            picker.modal.close_button_rect = None;
-        }
     }
 
     pub(super) fn cancel_pending_pointer(&mut self) {
         self.pressed = None;
         self.pending_text = None;
         self.drag = None;
-        if let Some(picker) = &mut self.workflow_picker {
-            picker.pressed = None;
-        }
-    }
-
-    pub(super) fn open_workflow_picker(
-        &mut self,
-        state: &ScrollbackState,
-        children: Vec<(String, String)>,
-    ) {
-        let Some(entry) = state.selected().and_then(|index| state.entry(index)) else {
-            return;
-        };
-        let RenderBlock::Workflow(workflow) = &entry.block else {
-            return;
-        };
-        self.workflow_picker = Some(WorkflowPicker {
-            modal: ModalWindowState::new(),
-            title: format!("Workflow · {}", workflow.name),
-            summary: format!("{} · {:?}", workflow.objective, workflow.status),
-            children,
-            selected: 0,
-            scroll: 0,
-            rows: Vec::new(),
-            pressed: None,
-        });
     }
 
     pub(super) fn open_help(&mut self, status: &str) {
@@ -187,7 +127,6 @@ impl Browser {
             return;
         }
         self.help_previous_viewer = self.viewer.take();
-        self.help_previous_picker = self.workflow_picker.take();
         self.help_open = true;
         let help = format!(
             "{status}\n\nRead-only replay. F8 pauses from any view. Space pauses in the transcript; +/- changes speed. ] advances to the next saved record. Tab selects an entry; Enter opens its details or subagent. / searches the already visible transcript. Esc/q closes one layer or returns to the parent; Press Ctrl+D twice within one second to exit; Ctrl+C never exits. End follows the latest content. Recorded links and tools are never executed."
@@ -314,92 +253,6 @@ impl Browser {
                 viewer.render_text_drag_overlay(buf);
             }
         }
-        if let Some(picker) = &mut self.workflow_picker {
-            let theme = Theme::current();
-            let config = ModalWindowConfig {
-                title: &picker.title,
-                tabs: None,
-                shortcuts: &[],
-                sizing: ModalSizing {
-                    width_pct: 0.8,
-                    max_width: 100,
-                    min_width: 30,
-                    v_margin: 2,
-                    h_pad: 2,
-                    v_pad: 0,
-                    footer_lines: 0,
-                },
-                fold_info: None,
-            };
-            picker.rows.clear();
-            if let Some(modal) = render_modal_window(buf, area, &mut picker.modal, &config, &theme)
-            {
-                let content = modal.content;
-                if content.height > 0 {
-                    buf.set_stringn(
-                        content.x,
-                        content.y,
-                        &picker.summary,
-                        content.width as usize,
-                        Style::default().fg(theme.text_secondary).bg(theme.bg_base),
-                    );
-                }
-                if picker.children.is_empty() && content.height > 2 {
-                    buf.set_stringn(
-                        content.x,
-                        content.y + 2,
-                        "当前播放位置没有已出现的子 Agent；关闭后可重新查看。",
-                        content.width as usize,
-                        Style::default().fg(theme.gray).bg(theme.bg_base),
-                    );
-                }
-                let available = content.height.saturating_sub(2) as usize;
-                if available > 0 {
-                    if picker.selected < picker.scroll {
-                        picker.scroll = picker.selected;
-                    }
-                    if picker.selected >= picker.scroll.saturating_add(available) {
-                        picker.scroll = picker.selected + 1 - available;
-                    }
-                }
-                for (index, (id, title)) in picker
-                    .children
-                    .iter()
-                    .enumerate()
-                    .skip(picker.scroll)
-                    .take(available)
-                {
-                    let Ok(row) = u16::try_from(index - picker.scroll) else {
-                        break;
-                    };
-                    let y = content.y.saturating_add(2).saturating_add(row);
-                    if y >= content.bottom() {
-                        break;
-                    }
-                    let style = if index == picker.selected {
-                        Style::default()
-                            .fg(theme.accent_assistant)
-                            .bg(theme.bg_base)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.text_primary).bg(theme.bg_base)
-                    };
-                    buf.set_stringn(
-                        content.x,
-                        y,
-                        format!(
-                            "{} {} · {}",
-                            if index == picker.selected { "›" } else { " " },
-                            title,
-                            id
-                        ),
-                        content.width as usize,
-                        style,
-                    );
-                    picker.rows.push(Rect::new(content.x, y, content.width, 1));
-                }
-            }
-        }
     }
 
     fn reveal_match(search: &ScrollbackSearchState, state: &mut ScrollbackState) {
@@ -437,9 +290,6 @@ impl Browser {
             ));
             return BrowseAction::None;
         }
-        if let RenderBlock::Workflow(workflow) = &entry.block {
-            return BrowseAction::Workflow(workflow.run_id.clone());
-        }
         self.viewer = BlockViewerPane::for_entry(entry).or_else(|| {
             // Passive fallback exposes saved text, never opens paths or external viewers.
             entry
@@ -455,73 +305,6 @@ impl Browser {
             || matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)))
         {
             self.feedback = None;
-        }
-        if let Some(picker) = &mut self.workflow_picker {
-            let mut close = false;
-            let mut child = None;
-            match event {
-                Event::Key(key) => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => close = true,
-                    KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                        picker.selected = picker.selected.saturating_sub(1)
-                    }
-                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                        picker.selected =
-                            (picker.selected + 1).min(picker.children.len().saturating_sub(1))
-                    }
-                    KeyCode::Enter => {
-                        child = picker
-                            .children
-                            .get(picker.selected)
-                            .map(|(id, _)| id.clone())
-                    }
-                    _ => {}
-                },
-                Event::Mouse(mouse) => {
-                    if handle_modal_mouse(&mut picker.modal, mouse.kind, mouse.column, mouse.row)
-                        == ModalWindowOutcome::CloseRequested
-                    {
-                        close = true;
-                    }
-                    match mouse.kind {
-                        MouseEventKind::Down(MouseButton::Left) => {
-                            picker.pressed = picker
-                                .rows
-                                .iter()
-                                .position(|rect| rect.contains((mouse.column, mouse.row).into()))
-                                .map(|visible| picker.scroll + visible);
-                            if let Some(index) = picker.pressed {
-                                picker.selected = index;
-                            }
-                        }
-                        MouseEventKind::Up(MouseButton::Left) => {
-                            let released = picker
-                                .rows
-                                .iter()
-                                .position(|rect| rect.contains((mouse.column, mouse.row).into()))
-                                .map(|visible| picker.scroll + visible);
-                            if picker.pressed.take() == released {
-                                child = released.and_then(|index| {
-                                    picker.children.get(index).map(|(id, _)| id.clone())
-                                });
-                            }
-                        }
-                        MouseEventKind::ScrollUp => {
-                            picker.selected = picker.selected.saturating_sub(1)
-                        }
-                        MouseEventKind::ScrollDown => {
-                            picker.selected =
-                                (picker.selected + 1).min(picker.children.len().saturating_sub(1))
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-            if close || child.is_some() {
-                self.workflow_picker = None;
-            }
-            return child.map_or(BrowseAction::None, BrowseAction::Child);
         }
         if let Some(viewer) = &mut self.viewer {
             let close = match &event {
@@ -559,9 +342,6 @@ impl Browser {
                 } else {
                     None
                 };
-                if self.help_open {
-                    self.workflow_picker = self.help_previous_picker.take();
-                }
                 self.help_open = false;
             } else {
                 let text = viewer.drag_copy_text.take().or_else(|| {
@@ -839,27 +619,6 @@ mod tests {
     use super::*;
     use crate::scrollback::text_selection::RangeHit;
     use crossterm::event::KeyEvent;
-
-    #[test]
-    fn workflow_picker_opens_only_a_supplied_recorded_child() {
-        let mut state = ScrollbackState::new();
-        state.push_block(RenderBlock::Workflow(
-            crate::scrollback::blocks::WorkflowBlock::started("run", "workflow", "inspect"),
-        ));
-        state.set_selected(Some(0));
-        let mut browser = Browser::default();
-        assert!(
-            matches!(browser.open_selected(&mut state), BrowseAction::Workflow(id) if id == "run")
-        );
-        browser.open_workflow_picker(&state, vec![("child".into(), "Child".into())]);
-        assert!(browser.owns_input());
-        let action = browser.handle(
-            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            &mut state,
-        );
-        assert!(matches!(action, BrowseAction::Child(id) if id == "child"));
-        assert!(!browser.owns_input());
-    }
 
     #[test]
     fn resize_invalidates_pointer_hits_without_losing_a_recorded_selection() {

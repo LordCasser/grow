@@ -135,8 +135,19 @@ pub async fn run_command_hook(
         }
         #[cfg(unix)]
         {
-            let mut c = tokio::process::Command::new("sh");
-            c.arg("-c").arg(command_str.as_ref());
+            let plan = match sandbox::plan_child_command("sh", std::path::Path::new(ctx.workspace_root)) {
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        HookRunnerResult::Failed(format!("sandbox plan for hook failed: {e}")),
+                        start.elapsed(),
+                    );
+                }
+            };
+            let mut c = tokio::process::Command::new(&plan.program);
+            c.args(&plan.prefix_args)
+                .arg("-c")
+                .arg(command_str.as_ref());
             c
         }
         #[cfg(not(unix))]
@@ -159,7 +170,18 @@ pub async fn run_command_hook(
                 elapsed,
             );
         }
-        tokio::process::Command::new(command_path)
+        let plan = match sandbox::plan_child_command(&command_path, std::path::Path::new(ctx.workspace_root)) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    HookRunnerResult::Failed(format!("sandbox plan for hook failed: {e}")),
+                    start.elapsed(),
+                );
+            }
+        };
+        let mut c = tokio::process::Command::new(&plan.program);
+        c.args(&plan.prefix_args);
+        c
     };
 
     // Detach from the controlling terminal so children (e.g. GPG pinentry)

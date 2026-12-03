@@ -554,7 +554,7 @@ pub(super) fn default_actions(screen_mode: crate::app::ScreenMode) -> Vec<Action
             id: ActionId::OpenExtensions,
             label: "extensions",
             description: "Open extensions",
-            // VS Code family: Ctrl+L is interject; plugins via /plugins (no chord here).
+            // VS Code family: Ctrl+L is interject; open MCPs/hooks/skills via /mcps, /hooks, /skills.
             default_key: if in_vscode_family {
                 key!(Null)
             } else {
@@ -567,7 +567,7 @@ pub(super) fn default_actions(screen_mode: crate::app::ScreenMode) -> Vec<Action
             hint_key_display: None,
             requires_confirmation: false,
             long_help: Some(
-                "Opens the extensions manager for MCP servers and plugins: see what's connected and the tools they add.\nUse it to confirm an integration loaded or browse available tools.\nDistinct from settings, which holds general app options.",
+                "Opens the extensions manager for MCP servers, hooks, and skills: inspect connected servers, toggle workspace hooks, and browse installed skills.\nDistinct from settings, which holds general app options.",
             ),
         },
         ActionDef {
@@ -680,7 +680,7 @@ pub(super) fn default_actions(screen_mode: crate::app::ScreenMode) -> Vec<Action
             hint_key_display: None,
             requires_confirmation: true,
             long_help: Some(
-                "Press Ctrl+D twice within one second to suspend owned session trees and exit.\nThe first press preserves drafts and running work. Repeated Quit during suspension joins the same request.\nSaving continues automatically. Press f to force quit at the risk of losing resume. If suspension fails, press r to retry. Ctrl+Q remains an alias outside VS Code.",
+                "Quits Grow immediately from the Welcome screen when idle. Inside an active session or dashboard, press Ctrl+D (or Ctrl+Q outside VS Code) twice within one second to suspend owned sessions and exit.\nRepeated Quit during suspension joins the same request. Press f to force quit at the risk of losing resume, or r to retry if suspension fails.",
             ),
         },
         ActionDef {
@@ -770,7 +770,7 @@ pub(super) fn default_actions(screen_mode: crate::app::ScreenMode) -> Vec<Action
             hint_key_display: None,
             requires_confirmation: false,
             long_help: Some(
-                "Opens the Behavior picker for Normal, Clarify, Plan, Workflow, or Goal.\nPress Ctrl+X, then B.",
+                "Opens the Behavior picker for Normal, Orchestrator, Plan, or Goal.\nPress Ctrl+X, then B.",
             ),
         },
         ActionDef {
@@ -884,7 +884,7 @@ pub(super) fn default_actions(screen_mode: crate::app::ScreenMode) -> Vec<Action
             hint_priority: None,
             hint_key_display: None,
             requires_confirmation: false,
-            long_help: Some("Open session commands: M Model, A Agent, E Effort, P Permission, B Behavior, C Close session, D Delete history.\nRepeat the prefix to stop session work; idle sessions stay open.\nDelete has its own confirmation."),
+            long_help: Some("Open session commands: M Model, A Agent, E Effort, P Permission, B Behavior, F Fork, T Trajectory, / Find, C Close, D Delete.\nRepeat the prefix to stop session work; idle sessions stay open.\nDelete has its own confirmation."),
         },
         ActionDef {
             id: ActionId::DashboardToggleGrouping,

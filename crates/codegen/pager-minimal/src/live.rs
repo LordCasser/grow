@@ -553,7 +553,7 @@ fn draw_tail(
 /// pager reducer before rendering, identically for visible and hidden agents.
 fn minimal_advance_phase_timer(
     agent: &mut pager::app::agent_view::AgentView,
-) -> Option<pager::acp::tracker::TurnActivity> {
+) -> Option<pager::stream::tracker::TurnActivity> {
     minimal_api::resolve_turn_activity(agent)
 }
 /// Render the one-line minimal status indicator above the prompt.
@@ -571,7 +571,7 @@ fn render_minimal_status(
     buf: &mut Buffer,
     area: Rect,
     agent: &pager::app::agent_view::AgentView,
-    activity: &Option<pager::acp::tracker::TurnActivity>,
+    activity: &Option<pager::stream::tracker::TurnActivity>,
     transcript_progress: Option<(usize, usize)>,
     theme: &Theme,
     frame: pager::motion::FrameStamp,
@@ -692,14 +692,13 @@ fn render_prompt_info(
         let behavior = minimal_api::effective_behavior_mode(agent);
         let behavior_label = match behavior {
             minimal_api::BehaviorId::Normal => "normal",
-            minimal_api::BehaviorId::Clarify => "clarify",
+            minimal_api::BehaviorId::Orchestrator => "orchestrator",
             minimal_api::BehaviorId::Plan => match minimal_api::plan_phase(agent) {
                 Some("awaiting_approval") => "plan · awaiting approval",
                 Some("executing") => "plan · executing",
                 Some("amending") => "plan · amending",
                 _ => "plan · drafting",
             },
-            minimal_api::BehaviorId::Workflow => "workflow",
             minimal_api::BehaviorId::Goal => "goal",
         };
         let behavior_color = if behavior == minimal_api::BehaviorId::Plan {
@@ -722,7 +721,7 @@ fn render_prompt_info(
         if let (Some(used), Some(total)) = (used, total)
             && total > 0
         {
-            let pct = token_estimation::usage_percentage(used, total);
+            let pct = client_support::tokens::usage_percentage(used, total);
             segs.push((
                 format!("{} / {} ({:.0}%)", fmt_tokens(used), fmt_tokens(total), pct),
                 base,
@@ -1069,7 +1068,7 @@ mod tests {
     }
     #[test]
     fn minimal_status_shows_rich_activity_and_idle_hint() {
-        use pager::acp::tracker::TurnActivity;
+        use pager::stream::tracker::TurnActivity;
         use pager::app::session::AgentState;
         let theme = Theme::current();
         let area = Rect::new(0, 0, 60, 1);
@@ -1212,7 +1211,7 @@ mod tests {
         let mut a = agent();
         minimal_api::set_agent_context_for_test(
             &mut a,
-            shell::session::ContextInfo {
+            grow_runtime::types::ContextInfo {
                 used: 276_000,
                 total: 2_000_000,
                 ..Default::default()
@@ -1241,7 +1240,7 @@ mod tests {
         minimal_api::set_agent_prompt_input_mode_for_test(&mut a, PromptInputMode::Bash);
         minimal_api::set_agent_context_for_test(
             &mut a,
-            shell::session::ContextInfo {
+            grow_runtime::types::ContextInfo {
                 used: 276_000,
                 total: 2_000_000,
                 ..Default::default()
@@ -1304,15 +1303,11 @@ mod tests {
         assert!(!text.contains("always-approve"), "normal: {text:?}");
         minimal_api::set_behavior_mode_for_test(&mut a, minimal_api::BehaviorId::Plan);
         assert!(render(&a).contains("plan"), "plan flag: {:?}", render(&a));
-        minimal_api::set_behavior_mode_for_test(&mut a, minimal_api::BehaviorId::Workflow);
-        assert!(
-            render(&a).contains("workflow"),
-            "workflow flag: {:?}",
-            render(&a)
-        );
+        minimal_api::set_behavior_mode_for_test(&mut a, minimal_api::BehaviorId::Goal);
+        assert!(render(&a).contains("goal"), "goal flag: {:?}", render(&a));
         minimal_api::set_permission_mode_for_test(
             &mut a,
-            shell::util::config::PermissionMode::AlwaysApprove,
+            grow_runtime::PermissionMode::AlwaysApprove,
         );
         let text = render(&a);
         assert!(
@@ -1321,7 +1316,7 @@ mod tests {
         );
         minimal_api::set_permission_mode_for_test(
             &mut a,
-            shell::util::config::PermissionMode::Auto,
+            grow_runtime::PermissionMode::Auto,
         );
         let text = render(&a);
         assert!(text.contains("auto"), "auto flag: {text:?}");

@@ -28,7 +28,31 @@ async fn embedded_mode_boots_without_hanging_on_blocked_backend() {
 
     let home = tempfile::tempdir().expect("home");
     let grow_home = home.path().join(".grow");
-    std::fs::create_dir_all(&grow_home).unwrap();
+    std::fs::create_dir_all(grow_home.join("state")).unwrap();
+    std::fs::write(
+        grow_home.join("config.toml"),
+        format!(
+            r#"[models]
+default = "mock/test-model"
+
+[provider.mock]
+api_backend = "chat_completions"
+
+[provider.mock.options]
+base_url = "{base}"
+api_key = "test-key-for-ci"
+
+[provider.mock.models."test-model"]
+context_window = 128000
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        grow_home.join("state").join("ui.json"),
+        r#"{"hints":{"project_picker_disabled":true}}"#,
+    )
+    .unwrap();
     let env = [
         ("HOME", home.path().to_str().unwrap()),
         ("GROW_HOME", grow_home.to_str().unwrap()),
@@ -42,7 +66,7 @@ async fn embedded_mode_boots_without_hanging_on_blocked_backend() {
         &binary,
         DEFAULT_ROWS,
         DEFAULT_COLS,
-        &["--no-leader"],
+        &[],
         &env,
         None,
     )

@@ -10,7 +10,7 @@ use crate::app::session::{AgentCommand, AgentId, AgentSession};
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::state::ScrollbackState;
-use acp_transport::protocol as acp;
+use crate::event_model;
 use std::time::Instant;
 /// Top-level `/fork` dispatcher. Resolves the worktree decision: an
 /// explicit `--worktree` / `--no-worktree` flag short-circuits to
@@ -203,15 +203,8 @@ pub(in crate::app::root::dispatch) fn dispatch_fork_resolved(
         agent
             .prompt
             .set_contextual_hints(app.contextual_hints.undo, app.contextual_hints.plan_mode);
-        agent.set_session_recap_available(app.session_recap_available);
 
-        agent.apply_app_scoped_gates(app.screen_mode, &app.active_announcements);
-
-        agent
-            .prompt
-            .slash_controller
-            .registry_mut()
-            .set_plugins_visible(!app.appearance.disable_plugins);
+        agent.apply_app_scoped_gates(app.screen_mode);
         agent.pending_fork_banner = Some(crate::app::agent_view::PendingForkBanner {
             parent_sid: parent_session_id.0.to_string(),
             worktree,
@@ -270,7 +263,7 @@ pub(in crate::app::root::dispatch) fn open_project_question(
 pub(in crate::app::root::dispatch) fn open_project_question_with_context(
     app: &mut AppView,
     prompt_text: String,
-    model_id: Option<shell::agent::models::ModelId>,
+    model_id: Option<grow_runtime::types::ModelId>,
     submit_prompt: bool,
     return_to_dashboard: bool,
     attach_to_dashboard: bool,
@@ -463,13 +456,23 @@ pub(in crate::app::root::dispatch) fn dispatch_project_selected(
     };
     super::super::dashboard::commit_cwd_snapshot(app, &path);
     effects.push(Effect::SetWorkingDir { path: path.clone() });
-    let (model_id, prompt_stash, submit_prompt, return_to_dashboard, attach_to_dashboard) = (
+    let (mut model_id, prompt_stash, submit_prompt, return_to_dashboard, attach_to_dashboard) = (
         pending.model_id,
         pending.prompt,
         pending.submit_prompt,
         pending.return_to_dashboard,
         pending.attach_to_dashboard,
     );
+    if model_id.is_none()
+        && let Some(agent) = app.agents.get_mut(&id)
+        && let Some((deferred_model, deferred_effort)) =
+            agent.session.deferred_model_switch.clone()
+    {
+        model_id = Some(deferred_model);
+        if deferred_effort.is_none() && app.cli_effort_token.is_none() {
+            agent.session.deferred_model_switch = None;
+        }
+    }
     if let Some(agent) = app.agents.get_mut(&id) {
         let changed = agent.session.cwd != path;
         agent.session.cwd = path.clone();
@@ -547,14 +550,13 @@ fn build_fork_placeholder(
         {
             let mut session = AgentSession::new(
                 new_id,
-                app.acp_tx.clone(),
                 None,
                 app.models.clone(),
                 parent_cwd.to_path_buf(),
                 inherit_permission_mode(app),
             );
             session.mark_forked_from(parent_id);
-            session.available_commands = app.bootstrap_acp_commands.clone();
+            session.available_commands = app.bootstrap_host_commands.clone();
             session.available_commands_generation = 1;
             session.deferred_model_switch = app.deferred_model_switch_from_cli();
             session
@@ -627,7 +629,7 @@ pub(in crate::app::root::dispatch) fn dispatch_startup_fork_session(
         crate::app::session_startup::parent_session_is_worktree(&parent_session_id, &cwd);
     effects.push(Effect::ForkSession {
         agent_id,
-        parent_session_id: acp::SessionId::new(parent_session_id),
+        parent_session_id: event_model::SessionId::new(parent_session_id),
         parent_cwd: cwd,
         parent_is_worktree,
         new_session_id,
@@ -638,7 +640,7 @@ pub(in crate::app::root::dispatch) fn dispatch_startup_fork_session(
 pub(in crate::app::root::dispatch) fn handle_worktree_forked(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     worktree_path: std::path::PathBuf,
     session_cwd: std::path::PathBuf,
     code_restored: bool,
@@ -685,7 +687,7 @@ pub(in crate::app::root::dispatch) fn handle_worktree_forked(
 pub(in crate::app::root::dispatch) fn handle_fork_session_ready(
     app: &mut AppView,
     agent_id: AgentId,
-    new_session_id: acp::SessionId,
+    new_session_id: event_model::SessionId,
     cwd: std::path::PathBuf,
 ) -> Vec<Effect> {
     let session_id_str = new_session_id.0.to_string();

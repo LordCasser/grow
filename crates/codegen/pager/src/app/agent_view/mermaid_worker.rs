@@ -1018,7 +1018,7 @@ impl AgentView {
             return Some(path);
         }
         let dir = crate::prompt_images::session_mermaid_dir(
-            self.session.session_id.as_ref(),
+            self.session.session_id.as_ref().map(|s| s.as_str()),
             &self.session.cwd,
         )?;
         Some(dir.join(key.cache_filename()))
@@ -1100,7 +1100,10 @@ impl AgentView {
                 self.session.session_id.as_ref().map(|s| s.0.as_ref()),
                 Some(serde_json::json!({ "action": action.log_label() })),
             );
-            self.show_toast("Diagram not ready yet");
+            self.show_toast_with_tone(
+                crate::scrollback::blocks::NoticeTone::Warning,
+                "Diagram not ready yet",
+            );
             return;
         };
 
@@ -1162,7 +1165,10 @@ impl AgentView {
                 self.session.session_id.as_ref().map(|s| s.0.as_ref()),
                 Some(serde_json::json!({ "action": action.log_label() })),
             );
-            self.show_toast("Could not render diagram");
+            self.show_toast_with_tone(
+                crate::scrollback::blocks::NoticeTone::Error,
+                "Could not render diagram",
+            );
         }
     }
 
@@ -1198,7 +1204,10 @@ impl AgentView {
                             self.session.session_id.as_ref().map(|s| s.0.as_ref()),
                             Some(serde_json::json!({ "action": action.log_label() })),
                         );
-                        self.show_toast("Could not render diagram");
+                        self.show_toast_with_tone(
+                crate::scrollback::blocks::NoticeTone::Error,
+                "Could not render diagram",
+            );
                     }
                 }
             }

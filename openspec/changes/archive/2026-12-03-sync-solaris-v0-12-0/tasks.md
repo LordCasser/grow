@@ -1,0 +1,8 @@
+## Tasks
+
+- [x] Sync `Cargo.lock` to local `solaris-agent` `0.12.0` and verify `Session::resume` is `Send` and binding-only `followUp` produces zero ghost turns.
+- [x] Replace `grow-runtime` tool-completion usage polling with native `WatchEvent(type: "usage")` handling in `project_solaris_watch_event` and persist Goal totals on `turn_failed`/`turn_cancelled` as well as `turn_completed`/`compaction_settled`.
+- [x] Adopt `WatchEvent(type: "tool")` `callId`, inline `rawArguments`, `errorCode`, `effectUncertain`, `interactionId`, `schedule` (`batchRef`, `ack`, `delivered`), on-demand `tool_facts_by_refs(..., include_arguments: true)`, `ToolCallLifecycle::Backgrounded`, `ToolCallSchedule`, and `tool_progress.summary` fallback (eliminating duplicate `BashOutputChunk` progress emission when Solaris `progress_fn` sink is attached).
+- [x] Replace `LiveToolGateState.artifact_sources` + `find_artifact_ref_in_str` with Solaris zero-disk-I/O `artifact_source(...)` across both live `read_artifact` watch events and cold-reopened `read_messages_page` history hydration.
+- [x] Update `pager` (`runtime_handler.rs`, `tracker.rs`, `headless.rs`) to correlate live tool events on `call_ref`, propagate updated `grow/tool` lifecycle/schedule metadata on `ToolCallUpdate`, prioritize active tools in `activity()`, and display truthful `Queued`/`Awaiting approval`/`Backgrounded`/`Cancelled` cues.
+- [x] Add targeted unit tests in `grow-runtime` and `pager`, run full workspace crate tests (`grow-runtime --lib`, `pager --lib`), rebuild `./target/release/grow`, run PTY E2E smoke tests, record `verification.md`, validate strictly, and archive.

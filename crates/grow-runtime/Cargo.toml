@@ -1,0 +1,79 @@
+[package]
+name = "grow-runtime"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "Thin local coding host orchestration layer for Grow v3 over solaris-agent."
+
+[dependencies]
+agent = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+client-support = { workspace = true }
+config = { workspace = true }
+config-types = { workspace = true }
+dirs = { workspace = true }
+dunce = { workspace = true }
+fast-worktree = { path = "../codegen/fast-worktree", features = ["metadata"] }
+fs2 = { workspace = true }
+futures = { workspace = true }
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+globset = { workspace = true }
+hooks = { path = "../codegen/hooks" }
+hunk-tracker = { path = "../codegen/hunk-tracker" }
+indexmap = { workspace = true, features = ["serde"] }
+mcp = { workspace = true }
+parking_lot = { workspace = true }
+ptyctl = { path = "../codegen/ptyctl" }
+reflink-copy = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+sandbox = { path = "../codegen/sandbox", default-features = false }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+shlex = { workspace = true }
+similar = { workspace = true }
+solaris-agent = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true, features = ["serde"] }
+tool-protocol = { workspace = true }
+tool-runtime = { workspace = true }
+tool-types = { workspace = true }
+tools = { workspace = true }
+tracing = { workspace = true }
+tree-sitter = "0.26.9"
+tree-sitter-bash = "0.25"
+tty-utils = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7", "serde"] }
+version = { workspace = true }
+wildmatch = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[features]
+default = ["sandbox-enforce"]
+sandbox-enforce = ["sandbox/enforce"]
+
+[dev-dependencies]
+ctor = { workspace = true }
+diagnostics = { workspace = true }
+pretty_assertions = { workspace = true }
+serial_test = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

@@ -683,9 +683,9 @@ fn fixture_homes(
     let home = unique_temp_dir(&format!("{tag}-home"));
     let grow = unique_temp_dir(&format!("{tag}-grow"));
     let workspace = unique_temp_dir(&format!("{tag}-ws"));
-    // Empty global sandbox config under fixture GROW_HOME so generic tests do
-    // not inherit the developer/runner's ~/.grow/sandbox.toml.
-    fs::write(grow.join("sandbox.toml"), "").expect("empty global sandbox.toml");
+    // Empty global config.toml under fixture GROW_HOME so generic tests do
+    // not inherit the developer/runner's ~/.grow/config.toml.
+    fs::write(grow.join("config.toml"), "").expect("empty global config.toml");
     (
         home.clone(),
         grow.clone(),
@@ -722,10 +722,10 @@ fn run_deny_case(
         .join(", ");
     fs::create_dir_all(tmp.join(".grow")).expect("mkdir .grow");
     fs::write(
-        tmp.join(".grow").join("sandbox.toml"),
-        format!("[profiles.{profile}]\nextends = \"workspace\"\ndeny = [{deny_list}]\n"),
+        tmp.join(".grow").join("config.toml"),
+        format!("[sandbox.profiles.{profile}]\nextends = \"workspace\"\ndeny = [{deny_list}]\n"),
     )
-    .expect("write sandbox.toml");
+    .expect("write config.toml");
 
     // Ensure Grow fixed slots exist so workspace-based custom profiles can
     // resolve hook write-deny without depending on the real user tree.

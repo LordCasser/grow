@@ -1,0 +1,6 @@
+# Tasks
+
+- [x] 1. Expose provider-level default `api_backend` and `base_url` via `RuntimeConfig::provider_default_groups`, update `build_solaris_providers_and_key_map` to derive `primary_group` from provider defaults instead of alphabetical model order, and canonicalize synthetic Solaris model keys in `build_subagent_entry_from_conv`.
+- [x] 2. Unify `model_state_from_runtime_config` in `pager` to use `ModelInfo::from_resolved`, project pre-session `deferred_model_switch` into `AgentView` display/pickers, propagate pre-session model selection through project-picker `CreateSession`, and surface visible toast feedback for pre-session and mid-turn model/effort switches.
+- [x] 3. Add unit and integration tests in `grow-runtime` (mixed-protocol provider `magpie`/`neorouter` mapping, `conversation_spawn` with `magpie/grok-4.7-fast`, and subagent model canonicalization) and `pager` (bootstrap `ModelInfo` parity, pre-session display & toast, project-picker propagation, mid-turn queued toast).
+- [x] 4. Run `grow-runtime --lib`, `pager --lib`, release build, `pty_e2e_smoke`, record `verification.md`, validate strictly with `openspec validate --all --strict --no-interactive`, and archive the change.

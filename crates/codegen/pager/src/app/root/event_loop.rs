@@ -2,33 +2,35 @@
 //!
 //! A thin `tokio::select!` loop. All input routing, rendering, and state
 //! management is delegated to [`AppView`]. The event loop only handles
-//! IO plumbing: terminal events, ACP channel, spawned task results,
+//! IO plumbing: terminal events, in-process runtime event broadcast, spawned task results,
 //! independent motion/UI/lifecycle/scroll deadlines, and hot-reloadable config changes.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use client_support::stderr::with_locked_stderr;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 use crate::appearance::ConfigWatcher;
+#[cfg(test)]
+use crate::event_model;
 use crate::theme::system_appearance::{self, SystemAppearanceWatcher};
 use crate::theme::{Theme, ThemeKind, cache as theme_cache};
 
-use acp_transport::acp_send;
-use acp_transport::protocol as acp;
-
 use super::super::actions::{Action, Effect, TaskResult};
 use super::{ActiveView, AppView, InputOutcome, PasteProvenance, TrustState};
-use crate::app::acp_handler;
 use crate::app::reader_thread::ReaderThread;
 use crate::app::root::dispatch;
 use crate::app::root::effects;
+use crate::app::runtime_handler;
 use crate::app::{PagerArgs, PagerTerminal};
 
-/// Maximum ACP messages processed before loop deadlines are checked again.
-const ACP_DRAIN_BATCH_MAX: usize = 32;
+/// Maximum runtime events processed before loop deadlines are checked again.
+const RUNTIME_DRAIN_BATCH_MAX: usize = 32;
 
 /// Maximum immediately buffered terminal events consumed in one drain.
 ///
@@ -89,165 +91,22 @@ pub(crate) struct RunResult {
     pub relaunch: Option<crate::app::root::ScreenModeRelaunch>,
 }
 
-/// In-flight reconnect re-initialization, tied to the agents whose reload
-/// windows it opened so completion lands on them even if the user switches
-/// views (or closes one) while the re-init runs.
-struct ReconnectReinit {
-    rx: tokio::sync::oneshot::Receiver<ReinitOutcome>,
-    /// Agents being reloaded, active tab first; empty when the reconnect
-    /// happened with no open sessions (init/auth are still re-run).
-    agent_ids: Vec<crate::app::session::AgentId>,
-    /// Reconnect generation that opened the reload windows.
-    generation: u64,
-}
-
-/// Result of a reconnect re-initialization task.
-struct ReinitOutcome {
-    /// Authoritative process-scoped state from the replacement leader.
-    /// `None` means initialize/authenticate failed and no load was attempted.
-    init: Option<ReconnectInitializeState>,
-    loads: Vec<AgentLoadOutcome>,
-}
-
-struct ReconnectInitializeState {
-    models: crate::acp::ModelState,
-    available_commands: Vec<acp::AvailableCommand>,
-    cancel_rewind_enabled: bool,
-    session_recap_available: bool,
-}
-
-/// Per-agent `session/load` outcome from the re-init task.
-struct AgentLoadOutcome {
-    agent_id: crate::app::session::AgentId,
-    success: bool,
-    models: Option<shell::agent::models::SessionModelState>,
-    agent_name: Option<String>,
-    /// Structured regular foreground owner from the reload response.
-    foreground: Option<crate::app::prompt_queue::ForegroundSnapshot>,
-    descendant_ownership: Option<shell::session::storage::DescendantOwnership>,
-    behavior: Option<shell::extensions::notification::BehaviorProjection>,
-    scheduler_snapshot: Option<shell::extensions::notification::SchedulerLoadSnapshot>,
-}
-
-/// Fields of the reconnect `session/load`, derived from the agent being
-/// reloaded. `None` when the agent has no session yet.
-struct ReconnectLoadPlan {
-    session_id: acp::SessionId,
-    /// The session's own cwd — its on-disk storage key — falling back to the
-    /// pager cwd only when unset. The pager cwd only matches sessions started
-    /// in it; worktree/cross-cwd sessions would fail to reload.
-    cwd: std::path::PathBuf,
-    /// Canonical `permissionMode` plus the optional reconnect `cursor`: the agent replays
-    /// only the post-cursor tail (as live updates) when it finds the eventId,
-    /// and full-replays when it doesn't.
-    meta: serde_json::Value,
-}
-
-fn restore_dashboard_peek_before_reload(
-    dashboard: &mut Option<crate::views::dashboard::DashboardState>,
-    agents: &mut indexmap::IndexMap<
-        crate::app::session::AgentId,
-        crate::app::agent_view::AgentView,
-    >,
-) {
-    if let Some(dashboard) = dashboard.as_mut() {
-        dashboard.restore_peek_viewport(agents);
-    }
-}
-
-fn plan_reconnect_load(
-    agent: &crate::app::agent_view::AgentView,
-    fallback_cwd: &std::path::Path,
-) -> Option<ReconnectLoadPlan> {
-    let session_id = agent.session.session_id.clone()?;
-    let cwd = if agent.session.cwd.as_os_str().is_empty() {
-        fallback_cwd.to_path_buf()
-    } else {
-        agent.session.cwd.clone()
-    };
-    let mode = if agent.session.is_always_approve() {
-        shell::util::config::PermissionMode::AlwaysApprove
-    } else if agent.session.is_auto() {
-        shell::util::config::PermissionMode::Auto
-    } else {
-        shell::util::config::PermissionMode::Ask
-    };
-    let mut meta = serde_json::json!({
-        "permissionMode": shell::util::config::permission_mode_canonical_str(mode),
-    });
-    if !agent.has_unconfirmed_sampling_preview()
-        && let Some(ref cursor) = agent.session.last_seen_event_id
-    {
-        meta["cursor"] = serde_json::Value::String(cursor.clone());
-    }
-    Some(ReconnectLoadPlan {
-        session_id,
-        cwd,
-        meta,
-    })
-}
-
-/// Resolve the two post-reconnect restore outcomes from the per-agent
-/// `session/load` results.
-///
-/// - `all_restored` (AND across every reloaded tab, plus `init_ok`) drives the
-///   user-facing toast: it reports whether the WHOLE reconnect came back.
-/// - `active_restored` is per-agent: the ACTIVE tab's OWN reload succeeded. It
-///   gates that tab's post-reconnect queue drain. Gating the drain on
-///   `all_restored` would let one failed background tab strand prompts queued
-///   on a healthy active tab — the drain (`dispatch_drain_queue`) only ever
-///   touches the active agent, so a background failure has no bearing on it.
-///
-/// `loads` maps each reloaded agent to its complete load outcome; an agent
-/// in `pending_agent_ids` but absent from `loads` is treated as failed
-/// (mirrors the `unwrap_or((false, _))` at the finalize site).
-fn reconnect_restore_outcome(
-    init_ok: bool,
-    pending_agent_ids: &[crate::app::session::AgentId],
-    loads: &std::collections::HashMap<crate::app::session::AgentId, AgentLoadOutcome>,
-    active_agent_id: Option<crate::app::session::AgentId>,
-) -> (bool, bool) {
-    let load_ok = |id: &crate::app::session::AgentId| -> bool {
-        loads.get(id).is_some_and(|outcome| outcome.success)
-    };
-    let all_restored = init_ok && pending_agent_ids.iter().all(load_ok);
-    let active_restored = init_ok
-        && active_agent_id.is_some_and(|aid| pending_agent_ids.contains(&aid) && load_ok(&aid));
-    (all_restored, active_restored)
-}
-
 /// Compute the folder-trust verdict for the session cwd and seed
-/// [`AppView::trust_state`]. Pager-side mirror of the agent's resolve: read the
-/// local store, scan for repo-local code-exec config, and run the pure
-/// [`decide`](workspace::folder_trust::decide) precedence.
-///
-/// `TrustOutcome::Prompt` (interactive + untrusted + repo configs present)
-/// becomes `TrustState::Pending` (show the question); everything else becomes
-/// `TrustState::Done`. The feature-off fast path (kill-switch / opt-out /
-/// local build) short-circuits before any I/O.
-fn seed_trust_state(app: &mut AppView, remote: Option<&shell::util::config::RemoteSettings>) {
-    use std::io::IsTerminal;
-    use workspace::folder_trust::{
-        TrustOutcome, decide, decide_inputs_with_interactive, feature_enabled,
+/// [`AppView::trust_state`].
+fn seed_trust_state(app: &mut AppView) {
+    use grow_runtime::trust::{
+        TrustOutcome, decide, decide_inputs_with_interactive, feature_enabled, workspace_key,
     };
-    use workspace::trust::workspace_key;
+    use std::io::IsTerminal;
 
-    let feature = feature_enabled(remote);
+    let feature = feature_enabled(None);
     if !feature {
         app.trust_state = TrustState::Done;
         return;
     }
 
-    // The cwd the user launched in == the process cwd == `app.cwd` (set at
-    // construction), matching the `--trust` grant's `std::env::current_dir()`.
     let cwd = app.cwd.clone();
     let key = workspace_key(&cwd);
-    // Reuse the canonical gather (store trust + repo-config scan) but pass the
-    // pager's stdin-only interactivity: the TUI prompts via the rendered
-    // question + crossterm keyboard, NOT stderr (the pager redirects native
-    // stderr at startup, so the engine's `stdin && stderr` would be false here
-    // and the question would never show). TTY stdin => user can answer;
-    // otherwise fail closed (no prompt).
     let inputs = decide_inputs_with_interactive(&cwd, &key, std::io::stdin().is_terminal());
     app.trust_state = match decide(feature, &inputs) {
         TrustOutcome::Prompt => TrustState::Pending {
@@ -324,7 +183,7 @@ fn suspend_for_child(
         .then(|| crossterm::cursor::position().ok())
         .flatten();
     if screen_mode.is_fullscreen() {
-        shell::util::with_locked_stderr(|stderr| {
+        with_locked_stderr(|stderr| {
             let _ = crossterm::execute!(stderr, crossterm::terminal::LeaveAlternateScreen);
         });
     }
@@ -332,7 +191,7 @@ fn suspend_for_child(
     run_child();
     let _ = crossterm::terminal::enable_raw_mode();
     if screen_mode.is_fullscreen() {
-        shell::util::with_locked_stderr(|stderr| {
+        with_locked_stderr(|stderr| {
             let _ = crossterm::execute!(stderr, crossterm::terminal::EnterAlternateScreen);
         });
     }
@@ -841,11 +700,12 @@ fn run_pending_suspends(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     terminal: &mut PagerTerminal,
-    connection: crate::acp::AcpConnection,
+    runtime: Arc<grow_runtime::RuntimeController>,
+    mut runtime_rx: broadcast::Receiver<grow_runtime::RuntimeEventEnvelope>,
+    raw_config: &toml::Value,
     config_watcher: &mut ConfigWatcher,
     args: &PagerArgs,
     session_cwd: Option<std::path::PathBuf>,
-    remote_settings: Option<shell::util::config::RemoteSettings>,
     term_state: TerminalState,
     materialized: crate::app::session_startup::MaterializedStartup,
     screen_mode_control_handoffs: Vec<crate::app::session::SessionControlHandoff>,
@@ -855,8 +715,6 @@ pub(crate) async fn run(
     mut writer_event_rx: tokio::sync::mpsc::UnboundedReceiver<crate::render::draw::WriterEvent>,
     reader_thread: &mut ReaderThread,
 ) -> anyhow::Result<RunResult> {
-    // Initialize tracing capture. Until the tracing pane is integrated, its
-    // completion channel is drained directly by the event loop.
     if args.log_sampling {
         // SAFETY: called before any threads are spawned by init_tracing.
         unsafe { std::env::set_var("GROW_LOG_SAMPLING", "1") };
@@ -912,47 +770,34 @@ pub(crate) async fn run(
                 "agent_connect_us",
                 term_state.agent_connect.as_micros() as u64,
             );
-        if let Some(timings) = &connection.embedded_timings {
-            timer
-                .with_field("embedded_config_us", timings.config.as_micros() as u64)
-                .with_field("embedded_spawn_us", timings.spawn.as_micros() as u64)
-                .with_field(
-                    "embedded_initialize_us",
-                    timings.initialize.as_micros() as u64,
-                );
-        }
     }
 
-    crate::unified_log::init(connection.tx.clone());
+    crate::unified_log::init();
     crate::unified_log::info("pager started", None, None);
-    let reconnect_connect_flags = connection.connect_flags.clone();
-    let mut app = AppView::new(
-        connection.tx,
-        connection.models,
-        connection.available_commands,
+    // Prime all appearance & scroll caches once from the already-parsed `raw_config`
+    // BEFORE `AppView::new()` so neither `ScrollConfig::from_settings()` nor the
+    // appearance setup below re-reads `config.toml` from disk.
+    let initial_ui = load_initial_ui_config_from(raw_config);
+    crate::appearance::cache::prime_from_toml(&initial_ui, raw_config);
+    crate::appearance::cache::set_show_thinking_blocks(
+        grow_runtime::ui_settings::resolve_show_thinking_blocks(Some(raw_config)),
     );
+    crate::appearance::cache::set_group_tool_verbs(
+        grow_runtime::ui_settings::resolve_group_tool_verbs(Some(raw_config)),
+    );
+
+    let models = runtime_handler::model_state_from_runtime_config(&runtime.config_snapshot());
+    let mut app = AppView::new(runtime, models, Vec::new());
     app.screen_mode_control_handoffs = screen_mode_control_handoffs
         .into_iter()
         .map(|handoff| (handoff.session_id.clone(), handoff))
         .collect();
     let mut tracing_rx = tracing_handle.rx;
     let mut tracing_open = true;
-    // Startup terminal height for the auto-compact derivation; kept fresh by
-    // `Event::Resize` from here on. 0 (probe failure) never forces compact.
     app.last_known_terminal_rows = crossterm::terminal::size().map(|(_, r)| r).unwrap_or(0);
-    // Leader mode: a live `leader_status_rx` means the pager is connected via a
-    // leader. The dashboard itself is NOT gated on this flag (it renders local
-    // sessions regardless); `leader_mode` only controls whether we additionally
-    // poll the leader roster (see the roster-poll arm below).
-    app.leader_mode = connection.leader_status_rx.is_some();
+    app.leader_mode = false;
     app.screen_mode = term_state.screen_mode;
-    // `AppView::new` precedes the terminal's resolved screen mode. Rebuild the
-    // registry at this I/O boundary; the later config-aware rebuild preserves
-    // this mode while adding the optional mouse-reporting action.
     app.registry = crate::actions::ActionRegistry::defaults_for(term_state.screen_mode);
-    // Agent/dashboard prompts pick the mode up at their creation sites
-    // (`apply_app_scoped_gates` / `ensure_dashboard_state`); the welcome prompt
-    // already exists, so inject here.
     if app.screen_mode.is_minimal() && term_state.relaunched_into_minimal {
         app.minimal_state.welcome_pending = true;
     }
@@ -961,33 +806,27 @@ pub(crate) async fn run(
     } else if term_state.relaunched_into_fullscreen && !app.screen_mode.is_minimal() {
         app.screen_mode_switch_hint = Some("Switched to fullscreen mode · /minimal to go back");
     }
-    let remote_permission_mode = remote_settings
-        .as_ref()
-        .and_then(|s| s.permission_mode.as_deref());
-    let launch_permission = shell::util::config::effective_permission_mode_for_launch(
+    let launch_permission_mode = crate::app::resolve_launch_permission_mode(
         args.permission_mode_flag.as_deref(),
-        remote_permission_mode,
+        raw_config,
     );
-    app.default_permission_mode = launch_permission.mode;
-    // Hoisted so it can be re-applied after `load_initial_ui_config()` replaces
-    // `current_ui` below.
-    if launch_permission.mode.is_auto() {
+    app.default_permission_mode = launch_permission_mode;
+    if launch_permission_mode.is_auto() {
         app.current_ui.permission_mode = Some("auto".into());
     }
-    // One effective-config read for launch-mode ownership + the display
-    // resolve below (the launch resolvers above keep their own internal read).
-    let launch_effective_ui = shell::config::load_effective_config()
-        .ok()
-        .and_then(|root| root.get("ui").cloned());
-    // Soft-default owns the mode only when neither CLI nor effective TOML
-    // claimed it; while owned, `settings/update` pushes may re-arm it.
     let cli_owns_mode = args.permission_mode_flag.is_some();
-    let toml_owns_mode = launch_effective_ui
-        .as_ref()
-        .and_then(shell::util::config::permission_mode_from_ui_if_set)
+    let toml_owns_mode = raw_config
+        .get("ui")
+        .and_then(|u| u.get("permission_mode"))
+        .and_then(toml::Value::as_str)
+        .and_then(grow_runtime::PermissionMode::from_canonical)
         .is_some();
     app.permission_mode_from_soft_default = !cli_owns_mode && !toml_owns_mode;
-    app.require_plan_approval = shell::util::config::load_require_plan_approval();
+    app.require_plan_approval = raw_config
+        .get("ui")
+        .and_then(|u| u.get("require_plan_approval"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
     app.plan_mode = !args.no_plan;
     app.subagents = !args.no_subagents;
     app.ask_user = !args.no_ask_user;
@@ -995,12 +834,8 @@ pub(crate) async fn run(
     if let Some(ref agent) = args.agent {
         match crate::headless::resolve_agent_arg(agent) {
             crate::headless::ResolvedAgent::FilePath(path) => {
-                match shell::agent::config::AgentDefinition::from_file(&path) {
-                    Ok(def) => app.agent_override = Some(def.to_json_value()),
-                    Err(e) => {
-                        tracing::warn!("--agent: failed to load agent file: {e}");
-                    }
-                }
+                app.agent_override =
+                    Some(serde_json::Value::String(path.to_string_lossy().into_owned()));
             }
             crate::headless::ResolvedAgent::Name(name) => {
                 app.agent_override = Some(serde_json::Value::String(name));
@@ -1028,13 +863,9 @@ pub(crate) async fn run(
     app.cli_model_override = args
         .model
         .as_deref()
-        .map(shell::agent::models::ModelId::new);
+        .map(grow_runtime::types::ModelId::new);
     app.cli_effort_token = args.reasoning_effort.clone();
-    app.show_resolved_model = remote_settings
-        .as_ref()
-        .and_then(|settings| settings.show_resolved_model)
-        .unwrap_or(true);
-    app.plugin_cta_enabled = config::env_bool("GROW_PLUGIN_CTA").unwrap_or(false);
+    app.show_resolved_model = true;
     app.session_picker_grouped = std::env::var("GROW_SESSION_PICKER_GROUPED")
         .ok()
         .and_then(|value| match value.as_str() {
@@ -1042,109 +873,42 @@ pub(crate) async fn run(
             "0" | "false" => Some(false),
             _ => None,
         })
-        .or_else(|| {
-            shell::config::load_effective_config()
-                .ok()
-                .and_then(|cfg| cfg.get("cli")?.get("session_picker_grouped")?.as_bool())
-        })
-        .or_else(|| {
-            remote_settings
-                .as_ref()
-                .and_then(|settings| settings.session_picker_grouped)
-        })
+        .or_else(|| raw_config.get("cli")?.get("session_picker_grouped")?.as_bool())
         .unwrap_or(true);
-    app.cancel_rewind_enabled = connection.cancel_rewind_enabled;
-    apply_session_recap_available(&mut app, connection.session_recap_available);
+    app.cancel_rewind_enabled = config::env_bool("GROW_CANCEL_REWIND")
+        .or_else(|| raw_config.get("features")?.get("cancel_rewind")?.as_bool())
+        .unwrap_or(true);
+    apply_session_recap_available(&mut app, true);
 
     let post_render_effects = Vec::new();
 
-    // Load persisted per-ID hidden state
-    app.hidden_announcement_ids = announcements::read_hidden_announcement_ids().await;
-
-    // Load the effective local configuration once for announcements, tips,
-    // and feature flags.
-
-    // Full merge when every layer parses; partial merge below if any layer fails.
-    let effective_config = match shell::config::load_effective_config() {
-        Ok(raw) => Some(raw),
-        Err(e) => {
-            tracing::debug!(error = %e, "failed to load effective config, using partial layers");
-            None
-        }
-    };
-    // Load notification config from [ui.notifications] in config.toml.
-    if let Some(ref raw) = effective_config {
-        app.notification_service = crate::notifications::NotificationService::new(
-            crate::notifications::load_notification_config(raw),
-        );
-    }
-
-    // Resolve the local config together with environment and backend settings.
-    crate::appearance::cache::set_show_thinking_blocks(
-        shell::util::config::resolve_show_thinking_blocks(
-            effective_config.as_ref(),
-            remote_settings.as_ref(),
-        )
-        .value,
+    app.notification_service = crate::notifications::NotificationService::new(
+        crate::notifications::load_notification_config(raw_config),
     );
-    crate::appearance::cache::set_group_tool_verbs(
-        shell::util::config::resolve_group_tool_verbs(
-            effective_config.as_ref(),
-            remote_settings.as_ref(),
-        )
-        .value,
-    );
+
     {
-        use shell::util::config::{
-            resolve_announcements, resolve_slash_command_tags, resolve_tips,
-        };
-
-        let empty_config = toml::Value::Table(toml::map::Map::new());
-        let announcements =
-            resolve_announcements(effective_config.as_ref().unwrap_or(&empty_config));
-        app.active_announcements = announcements::filter_expired(announcements);
-        if !app.active_announcements.is_empty() {
-            // rand >= 0.10 moved `random_range` to the `RngExt` trait.
-            use rand::RngExt;
-            let idx = rand::rng().random_range(0..app.active_announcements.len());
-            app.announcement = app.active_announcements.get(idx).cloned();
-        }
-        app.sync_session_announcement_slash_gate();
-
-        app.tips = resolve_tips(effective_config.as_ref());
-
+        app.tips = grow_runtime::ui_settings::resolve_tips(Some(raw_config));
         if !app.tips.is_empty() {
-            let grow_home = tools::util::grow_home::grow_home();
-            app.tip = shell::util::tips::pick_and_advance(&app.tips, &grow_home);
+            use rand::RngExt;
+            let idx = rand::rng().random_range(0..app.tips.len());
+            app.tip = app.tips.get(idx).cloned();
         }
-
-        // Mutate the shared map in place so every adopter sees the local result.
-        let empty_toml = toml::Value::Table(Default::default());
-        let tags_config = effective_config.as_ref().unwrap_or(&empty_toml);
-        *app.command_tags.borrow_mut() = resolve_slash_command_tags(tags_config);
+        *app.command_tags.borrow_mut() =
+            grow_runtime::ui_settings::resolve_slash_command_tags(Some(raw_config));
     }
 
-    let hints = shell::util::config::resolve_hints(effective_config.as_ref());
-    app.project_picker_disabled = hints.project_picker_disabled;
-    // Per-tip contextual hints resolve from `[ui.contextual_hints]` (loaded into
-    // `app.current_ui` further below) + the remote tier; the resolve + prompt
-    // propagation happen after `current_ui` is hydrated.
-    app.remote_contextual_hints = remote_settings
-        .as_ref()
-        .and_then(|s| s.contextual_hints.clone());
-    app.new_session_worktree_mode = hints.new_session_worktree_mode.into();
-    app.fork_worktree_mode = hints.fork_worktree_mode.into();
-    // Ephemeral-tip seen counts are intentionally NOT hydrated: the cap is
-    // per-session (in-memory `app.tip_seen_counts`), so each run starts fresh.
+    let ui_state = config::ui_state::load_ui_state();
+    app.project_picker_disabled = ui_state
+        .hints
+        .get("project_picker_disabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let (new_wt, fork_wt) =
+        grow_runtime::ui_settings::WorktreeHintMode::resolve_pair_from_json(&ui_state.hints);
+    app.new_session_worktree_mode = new_wt.into();
+    app.fork_worktree_mode = fork_wt.into();
 
-    // Cache whether cwd is inside a git repo (avoids repeated stat() in draw).
-    app.cwd_has_git_ancestor = app.cwd.ancestors().any(|p| p.join(".git").exists());
-
-    // Probe / auto-cadence / terminal diagnostics — see `display_refresh_startup`.
-    let motion = crate::app::display_refresh_startup::start(
-        effective_config.as_ref(),
-        remote_settings.as_ref(),
-    );
+    let motion = crate::app::display_refresh_startup::start(Some(raw_config));
     let min_draw_interval = motion.min_draw_interval;
     let scroll_cadence = motion.scroll_cadence;
 
@@ -1228,13 +992,13 @@ pub(crate) async fn run(
     crate::appearance::set_tab_width(initial_config.scrollback.display.tab_width);
     app.set_appearance(initial_config);
 
-    // Seed app state from disk once at the I/O boundary so dispatch
-    // stays sans-IO.
-    app.current_ui = load_initial_ui_config();
+    // Seed app state from the already-parsed `raw_config` once at the I/O boundary
+    // so dispatch stays sans-IO without re-reading `config.toml` from disk.
+    app.current_ui = initial_ui;
     // Field-tolerant: a whole-`UiConfig` default (malformed unrelated `[ui]`
     // field) must not wipe a valid `show_timeline` or leave appearance /
     // cache / `current_ui` disagreeing — `/timeline` and the rail all read
-    // the same canonical value after this sync + `prime` below.
+    // the same canonical value after this sync.
     let show_timeline = crate::appearance::cache::load_show_timeline();
     app.current_ui.show_timeline = Some(show_timeline);
     if app.appearance.show_timeline != show_timeline {
@@ -1245,127 +1009,59 @@ pub(crate) async fn run(
     // Single-key load so a malformed unrelated `[ui]` field cannot wipe this.
     let page_flip_on_send = crate::appearance::cache::load_page_flip_on_send();
     app.current_ui.page_flip_on_send = Some(page_flip_on_send);
-    // Disk load replaces `current_ui`. Assign one policy-clamped resolved
-    // launch mode unconditionally (CLI > TOML > remote > Ask) so disk Auto
-    // cannot win over `--permission-mode ask`, and a policy-clamped remote
-    // AlwaysApprove cannot leave the UI claiming AlwaysApprove while
-    // enforcement is Ask.
-    let display_mode = shell::util::config::permission_mode_canonical_str(launch_permission.mode);
-    app.current_ui.permission_mode = Some(display_mode.to_string());
+    app.current_ui.permission_mode = Some(launch_permission_mode.as_str().to_string());
     super::dispatch::downgrade_displayed_auto_if_gated(&mut app);
-    // Seed `/auto` feature-gate visibility from the resolved gate (so `/auto`
-    // is offered on the welcome prompt when available).
     app.sync_permission_mode_slash_gate();
-    // Resolve the per-tip contextual hints now that `current_ui` is hydrated and
-    // propagate the prompt-relevant tips to any agents built at startup. New
-    // agents adopt the gates at creation; settings toggles re-apply at runtime.
     let resolved_hints =
-        shell::util::config::resolve_contextual_hints(&app.current_ui.contextual_hints);
+        grow_runtime::ui_settings::ResolvedContextualHints::from_toml(Some(raw_config));
     app.apply_contextual_hints(resolved_hints);
 
-    // Resolve visibility of the explicit `/toggle-mouse-reporting` command.
-    let mouse_toggle = shell::util::config::resolve_mouse_reporting_toggle(
-        effective_config.as_ref(),
-        &app.current_ui,
-    );
-    app.registry = crate::actions::ActionRegistry::defaults_for(term_state.screen_mode);
-    // Cache the resolved flag so the `/toggle-mouse-reporting` slash command can
-    // gate its visibility/execution without re-reading config on every keystroke.
+    let mouse_toggle_enabled =
+        grow_runtime::ui_settings::resolve_mouse_reporting_toggle(Some(raw_config));
     crate::app::MOUSE_REPORTING_TOGGLE_ENABLED
-        .store(mouse_toggle.value, std::sync::atomic::Ordering::Release);
+        .store(mouse_toggle_enabled, std::sync::atomic::Ordering::Release);
     crate::unified_log::info(
         "mouse_reporting_toggle.startup",
         None,
         Some(serde_json::json!({
-            "enabled": mouse_toggle.value,
-            "source": mouse_toggle.source.to_string(),
+            "enabled": mouse_toggle_enabled,
             "ui_config_field": app.current_ui.mouse_reporting_toggle,
             "slash_command": "/toggle-mouse-reporting",
             "note": "mouse reporting has no configuration shortcut; use the explicit command",
         })),
     );
-    let config_session_bools = load_initial_config_session_bools();
+    let config_session_bools = load_initial_config_session_bools_from(raw_config);
     app.show_tips = config_session_bools.show_tips;
     app.auto_update = config_session_bools.auto_update;
     app.ask_user_question_timeout_enabled = config_session_bools.ask_user_question_timeout_enabled;
     app.ask_user_question_allow_non_blocking =
         config_session_bools.ask_user_question_allow_non_blocking;
-    app.subagent_permission_mode = effective_config
-        .as_ref()
-        .and_then(|root| {
-            root.get("subagents")?
-                .get("permission_mode")?
-                .clone()
-                .try_into()
-                .ok()
-        })
+    app.subagent_permission_mode = raw_config
+        .get("subagents")
+        .and_then(|s| s.get("permission_mode"))
+        .cloned()
+        .and_then(|v| v.try_into().ok())
         .unwrap_or_default();
-    // Prime thread-local caches so first render doesn't hit disk.
-    crate::appearance::cache::prime(&app.current_ui);
-    // Re-derive the render-value compact flag from the hydrated `current_ui`:
-    // the seed above used the pre-hydration disk read, which layered/remote
-    // config can contradict — the canonical single-writer corrects it (and
-    // fans out to any startup agents) before the first draw.
     app.apply_effective_compact();
 
-    // Apply the scroll settings from the caches (seeded by `prime` above;
-    // GROW_SCROLL_SPEED/_MODE/_LINES + GROW_INVERT_SCROLL env overrides
-    // apply on first load).
-    app.scroll_config = crate::input::mouse::ScrollConfig::from_settings();
-
-    // Fire-and-forget XTVERSION query; must sit immediately before the input
-    // reader thread is spawned so no earlier stdin consumer eats the reply.
     crate::terminal::xtversion::probe_at_startup();
 
-    // Read terminal events on a dedicated thread and forward them over an mpsc
-    // channel. The main `select!` consumes via `input_rx.recv()`, which is
-    // cancellation-safe: when another arm wins, the recv future is dropped and
-    // re-created without losing the wakeup. Polling crossterm's `EventStream`
-    // directly in the select is NOT safe -- dropping its `next()` future
-    // mid-poll (a losing arm) strands its background waker (crossterm #936), so
-    // input on an idle screen was not serviced until an unrelated arm happened
-    // to re-poll (every ~20s via recap_poll). The always-on tracing_rx tick
-    // used to mask this by re-polling ~30Hz; this removes that dependency.
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<TimedInputEvent>();
-    // Set true around tty handoffs (e.g. $EDITOR) so the reader stops touching
-    // stdin and the inheriting child process keeps every keystroke. The handoff
-    // does not proceed until `reader_parked` acknowledges this pause.
     let input_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Set by the reader once it has parked (stopped calling crossterm) so the
-    // $EDITOR handoff can wait for it: poll/read share one global lock, so the
-    // main-thread drain must be the sole crossterm caller.
     let reader_parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     *reader_thread = ReaderThread::spawn(input_tx, input_paused.clone(), reader_parked.clone());
-    let mut acp_rx = connection.rx;
-    let connection_cancel = connection.cancel;
-    let mut leader_status_rx = connection.leader_status_rx;
     let mut tasks: JoinSet<TaskResult> = JoinSet::new();
-    // Independent clocks: motion only requests frames; transient UI state and
-    // session lifecycle each have their own reducer deadline.
     let mut tick_interval = tick_interval;
     let mut animation_deadline: Option<Instant> = None;
     let mut ui_state_deadline: Option<Instant> = None;
 
-    // Leader-mode roster poll (FleetView dashboard). Only fires while the
-    // dashboard is open AND we're connected via a leader. Armed to fire
-    // immediately at loop start so an already-open dashboard refreshes
-    // without waiting a full interval.
     const ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(1);
     let mut roster_poll_at: Option<Instant> = Some(Instant::now());
 
-    // Pre-generate the automatic "return-from-away" recap while the terminal is
-    // unfocused, so it's already in the scrollback (instant) when the user
-    // returns. The arm is a cheap no-op while focused / not-yet-eligible; the
-    // heavy lifting (the model call) only fires once per away period via
-    // `should_pregenerate_away_recap`.
     const RECAP_POLL_INTERVAL: Duration = Duration::from_secs(20);
     let mut recap_poll_at: Option<Instant> = Some(Instant::now() + RECAP_POLL_INTERVAL);
 
-    // Seed the folder-trust verdict BEFORE the first render and before any
-    // session is created (no repo-local MCP/LSP/hooks/plugins have loaded yet).
-    // Feature-off (kill-switch / opt-out / local build) resolves `Trusted`, so
-    // this stays `TrustState::Done`.
-    seed_trust_state(&mut app, remote_settings.as_ref());
+    seed_trust_state(&mut app);
 
     let mut presenter = Presenter::new();
     // A timed-out handoff stays queued but cannot synchronously retry until
@@ -1377,13 +1073,17 @@ pub(crate) async fn run(
     // Initial render
     presenter.request_presentation(&mut app, terminal, false);
 
-    let effs = dispatch::dispatch(Action::RequestBundleStatus, &mut app);
-    if process_effects(effs, &mut tasks, &mut app) {
-        return Ok(make_run_result(&app));
+    // Kick off background MCP server warmup strictly AFTER Frame 1 is queued for
+    // presentation so child-process `fork`/`exec` bursts never contend with first paint.
+    {
+        let warmup_rt = std::sync::Arc::clone(&app.runtime);
+        let warmup_cwd = app.cwd.clone();
+        tokio::spawn(async move {
+            warmup_rt.sync_mcp_servers_background(&warmup_cwd).await;
+        });
     }
-    // Fetch changelog off the render path so the welcome screen
-    // can display bullets and /release-notes uses the cached result.
-    let effs = vec![super::super::actions::Effect::FetchChangelog];
+
+    let effs = dispatch::dispatch(Action::RequestBundleStatus, &mut app);
     if process_effects(effs, &mut tasks, &mut app) {
         return Ok(make_run_result(&app));
     }
@@ -1540,17 +1240,6 @@ pub(crate) async fn run(
 
     // Cadences resolved once above (env > auto > 16ms). AppView/Default stays hermetic.
     app.scroll_state.set_redraw_cadence(scroll_cadence);
-    // ACP batch bound: large enough to keep the hundreds-buffered streaming
-    // case batched (draws stay cadence-throttled regardless), small enough that
-    // loop-top work (suspends, deadline re-derivation) never waits on an
-    // unbounded drain during a token firehose.
-    let mut reconnect_reinit: Option<ReconnectReinit> = None;
-    let mut reconnect_abort_handle: Option<tokio::task::AbortHandle> = None;
-    // Highest `Connected` generation already handled. Starts at 0 — the
-    // initial pre-reconnect watch value — so startup never triggers a reload;
-    // any greater generation is a reconnect, even when the intermediate
-    // `Reconnecting` state was coalesced away by the watch channel.
-    let mut last_leader_generation: u64 = 0;
 
     // Persistent CSI fragment filter — carries parsing state across
     // drain_and_process calls so a mouse report split across batches is still
@@ -1558,6 +1247,7 @@ pub(crate) async fn run(
     // land in the same batch.
     let mut csi_filter = crate::app::csi_filter::CsiFragmentFilter::new();
     let mut pending_paste = Vec::new();
+    let mut last_focused_runtime_sid: Option<crate::event_model::SessionId> = None;
 
     // Swallows the fire-and-forget XTVERSION reply whenever it arrives;
     // armed only when the startup query is still unanswered.
@@ -1720,22 +1410,12 @@ pub(crate) async fn run(
         tokio::select! {
             biased;
 
-            // Leader disconnect: the bridge fires cancel when the IPC
-            // channel closes.  Without this arm the loop would hang
-            // because AppView holds the client-side tx, keeping acp_rx open.
-            _ = connection_cancel.cancelled() => {
-                break;
-            }
-
             // Graceful-quit request from the signal handler. Kept high in the
-            // biased order so a SIGTERM quit isn't starved by an ACP firehose.
+            // biased order so a SIGTERM quit isn't starved by an event firehose.
             _ = quit_notify.notified() => {
                 if dispatch_os_quit(&mut app, &mut tasks) {
                     break;
                 }
-                // Suspension is asynchronous. Keep the event loop alive so its
-                // TaskResult can confirm suspension (or leave the UI open on
-                // an unconfirmed result) before terminal teardown.
             }
 
             writer_event = writer_event_rx.recv() => {
@@ -1767,34 +1447,16 @@ pub(crate) async fn run(
                 app.sync_local_drafts(std::time::Instant::now());
             }
 
-            // Biased order: cancellation/quit, writer acks/failures, ACP,
-            // task/progress results, updates, input, and render/poll timers all
-
-            // Gated on empty terminal input: a token firehose keeps this arm
-            // ready at every biased poll, so without the gate buffered
-            // wheel/key events sat in input_rx until the stream went quiet.
-            // Safe: whenever the gate disables this arm, the input arm below
-            // is immediately ready, and it drains its whole backlog per
-            // iteration, so ACP resumes on the next loop (no reverse starve).
-            // Gating, not reordering: moving input above ACP would flip the
-            // starvation direction (streaming redraws starving behind held
-            // keys), and cancel/quit must stay above the firehose regardless.
-            msg = acp_rx.recv(), if input_rx.is_empty()
+            ev_res = runtime_rx.recv(), if input_rx.is_empty()
                 && pending_paste_deadline(&pending_paste).is_none_or(|at| at > Instant::now()) => {
-                let Some(msg) = msg else { break };
                 let mut apply_timer = diagnostics::instrumentation::timer("pager.acp.apply_batch");
                 apply_timer.with_field("loading", app.active_agent().is_some_and(|agent| agent.session.loading_replay));
-                // A continuously-ready ACP stream must not outrank an expired
-                // animation deadline. Check once before every bounded batch.
                 if take_due_deadline(&mut animation_deadline, Instant::now()) {
                     presenter.request_throttled(Instant::now(), automatic_draw_interval(&app, min_draw_interval));
                     schedule_animation_frame(&mut animation_deadline, &app, tick_interval);
                 }
                 let now = Instant::now();
                 if take_due_deadline(&mut ui_state_deadline, now) {
-                    // Repaint even when the reducer has no stored mutation:
-                    // derived wall-clock pixels (Dashboard age/freshness) can
-                    // change exactly at this deadline.
                     app.maintain_ui(now.into_std());
                     presenter.request_throttled(now, automatic_draw_interval(&app, min_draw_interval));
                     schedule_ui_maintenance(&mut ui_state_deadline, &mut app, tick_interval);
@@ -1806,7 +1468,18 @@ pub(crate) async fn run(
                 {
                     break;
                 }
-                let mut state_changed = acp_handler::handle(msg, &mut app);
+
+                let mut state_changed = false;
+                let mut lagged = false;
+                match ev_res {
+                    Ok(ev) => {
+                        state_changed |= runtime_handler::handle_runtime_event(ev, &mut app);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        lagged = true;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
                 if !app.pending_effects.is_empty() {
                     let effs = std::mem::take(&mut app.pending_effects);
                     if process_effects(effs, &mut tasks, &mut app) {
@@ -1814,22 +1487,60 @@ pub(crate) async fn run(
                     }
                 }
 
-                // Drain immediately-ready ACP messages before drawing.
-                // During streaming, dozens of messages queue per frame;
-                // batching avoids per-message draws that starve terminal input.
-                // Bounded, and cut short the moment input arrives, so wheel/key
-                // events wait at most one batch — never a whole token flood.
-                // Starts at 1: the recv() above consumed this batch's first message.
                 let mut drained = 1;
-                while drained < ACP_DRAIN_BATCH_MAX && input_rx.is_empty() {
-                    let Ok(msg) = acp_rx.try_recv() else { break };
-                    drained += 1;
-                    state_changed |= acp_handler::handle(msg, &mut app);
-                    if !app.pending_effects.is_empty() {
-                        let effs = std::mem::take(&mut app.pending_effects);
-                        if process_effects(effs, &mut tasks, &mut app) {
-                            return Ok(make_run_result(&app));
+                let mut should_exit = false;
+                while drained < RUNTIME_DRAIN_BATCH_MAX && input_rx.is_empty() {
+                    match runtime_rx.try_recv() {
+                        Ok(ev) => {
+                            drained += 1;
+                            state_changed |= runtime_handler::handle_runtime_event(ev, &mut app);
+                            if !app.pending_effects.is_empty() {
+                                let effs = std::mem::take(&mut app.pending_effects);
+                                if process_effects(effs, &mut tasks, &mut app) {
+                                    should_exit = true;
+                                    break;
+                                }
+                            }
                         }
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                            lagged = true;
+                            break;
+                        }
+                        Err(
+                            broadcast::error::TryRecvError::Empty
+                            | broadcast::error::TryRecvError::Closed,
+                        ) => break,
+                    }
+                }
+                if should_exit {
+                    break;
+                }
+                if lagged {
+                    let mut lag_effects = Vec::new();
+                    for sid in app.runtime.open_session_ids().await {
+                        if let Ok(snap) = app.runtime.snapshot_for(Some(&sid)).await {
+                            state_changed |= runtime_handler::handle_runtime_event(
+                                grow_runtime::RuntimeEventEnvelope::session(
+                                    sid.clone(),
+                                    grow_runtime::RuntimeEvent::Snapshot(Box::new(snap)),
+                                ),
+                                &mut app,
+                            );
+                            for agent in app.agents.values_mut() {
+                                if agent
+                                    .session
+                                    .session_id
+                                    .as_ref()
+                                    .is_some_and(|bound| bound.0.as_ref() == sid.as_str())
+                                {
+                                    agent.request_latest_history_page(&mut lag_effects);
+                                }
+                            }
+                        }
+                    }
+                    if !lag_effects.is_empty() && process_effects(lag_effects, &mut tasks, &mut app)
+                    {
+                        break;
                     }
                 }
                 apply_timer.with_field("count", drained as u64);
@@ -1837,8 +1548,6 @@ pub(crate) async fn run(
                 if state_changed {
                     schedule_animation_frame(&mut animation_deadline, &app, tick_interval);
                     resize_debounce_at = None;
-                    // Cap paint rate so terminal input isn't starved during
-                    // heavy ACP streaming.
                     let now = Instant::now();
                     presenter.request_throttled(now, automatic_draw_interval(&app, min_draw_interval));
                 }
@@ -2020,19 +1729,9 @@ pub(crate) async fn run(
 
             _ = roster_poll => {
                 roster_poll_at = None;
-                // Only poll while the dashboard is open. When it is not active
-                // we deliberately do NOT re-arm, so the loop isn't woken once
-                // per second forever. In leader mode we poll the live FleetView
-                // roster; outside leader mode we poll the local on-disk
-                // idle-session list so the dashboard still shows idle sessions.
                 let dashboard_open = matches!(app.active_view, ActiveView::AgentDashboard);
                 if dashboard_open {
-                    let eff = if leader_status_rx.is_some() {
-                        Effect::FetchRoster
-                    } else {
-                        Effect::FetchDashboardSessions
-                    };
-                    if process_effects(vec![eff], &mut tasks, &mut app) {
+                    if process_effects(vec![Effect::FetchDashboardSessions], &mut tasks, &mut app) {
                         break;
                     }
                     roster_poll_at = Some(Instant::now() + ROSTER_POLL_INTERVAL);
@@ -2108,448 +1807,16 @@ pub(crate) async fn run(
                 }
             }
 
-            // Leader connection status changes (reconnect lifecycle).
-            Ok(()) = async {
-                match leader_status_rx.as_mut() {
-                    Some(rx) => rx.changed().await.map_err(|_| ()),
-                    None => std::future::pending::<Result<(), ()>>().await,
-                }
-            } => {
-                use crate::acp::leader_bridge::ConnectionStatus;
-
-                let Some(rx) = leader_status_rx.as_mut() else {
-                    // Guard: the async block above pends when None, but
-                    // defensive code should never .unwrap() in production.
-                    continue;
-                };
-                let status = rx.borrow_and_update().clone();
-                match status {
-                    ConnectionStatus::Reconnecting { attempt } => {
-                        // Unified-log marker: an IPC reconnect mints a new leader-side
-                        // ClientId, which orphans responses to this client's in-flight
-                        // RPCs and drops outbound lines held across the swap — the
-                        // root trigger of the stuck-cancel bug.
-                        // Without this marker the reconnect is invisible in the
-                        // unified log (it only surfaced as ghost `session loaded`
-                        // replays with no matching `session.load.start`).
-                        crate::unified_log::warn(
-                            "leader.ipc.reconnecting",
-                            None,
-                            Some(serde_json::json!({ "attempt": attempt })),
-                        );
-                        app.show_toast(&format!(
-                            "Disconnected. Reconnecting... (attempt {attempt})"
-                        ));
-                        presenter.request(false);
-                    }
-                    ConnectionStatus::Connected { generation }
-                        if generation > last_leader_generation =>
-                    {
-                        crate::unified_log::warn(
-                            "leader.ipc.reconnected",
-                            None,
-                            Some(serde_json::json!({
-                                "generation": generation,
-                                "open_sessions": app
-                                    .agents
-                                    .values()
-                                    .filter_map(|a| {
-                                        a.session.session_id.as_ref().map(|s| s.0.to_string())
-                                    })
-                                    .collect::<Vec<_>>(),
-                            })),
-                        );
-                        last_leader_generation = generation;
-                        app.reconnect_pending = true;
-                        // Cancel any in-flight re-init from a previous reconnect
-                        // cycle and restore those agents' stashed transcripts —
-                        // their load requests rode the now-dead connection.
-                        if let Some(handle) = reconnect_abort_handle.take() {
-                            handle.abort();
-                        }
-                        if let Some(prev) = reconnect_reinit.take() {
-                            restore_dashboard_peek_before_reload(
-                                &mut app.dashboard,
-                                &mut app.agents,
-                            );
-                            for prev_id in prev.agent_ids {
-                                if let Some(agent) = app.agents.get_mut(&prev_id) {
-                                    agent.finish_session_reload(prev.generation, false);
-                                }
-                            }
-                        }
-
-                        // Open a reload window on EVERY agent with a session
-                        // (active tab first so the visible one restores
-                        // fastest): a freshly (re-)elected leader has no
-                        // sessions in memory, so reloading only the active
-                        // session would leave every other tab on a session id
-                        // the new leader has never seen ("unknown session id"
-                        // on its next prompt). Replay is staged into fresh
-                        // state per agent and each existing transcript stays
-                        // recoverable until its load outcome is known.
-                        let fallback_cwd = app.cwd.clone();
-                        let active_agent_id = match app.active_view {
-                            ActiveView::Agent(id) => Some(id),
-                            _ => None,
-                        };
-                        let mut agent_ids: Vec<crate::app::session::AgentId> =
-                            app.agents.keys().copied().collect();
-                        agent_ids.sort_by_key(|id| Some(*id) != active_agent_id);
-                        let mut reload_agent_ids = Vec::new();
-                        let mut load_plans = Vec::new();
-                        restore_dashboard_peek_before_reload(
-                            &mut app.dashboard,
-                            &mut app.agents,
-                        );
-                        for id in agent_ids {
-                            let Some(agent) = app.agents.get_mut(&id) else {
-                                continue;
-                            };
-                            let Some(plan) = plan_reconnect_load(agent, &fallback_cwd) else {
-                                continue;
-                            };
-                            let permission_mode = plan.meta["permissionMode"]
-                                .as_str()
-                                .map(shell::util::config::parse_permission_mode_canonical)
-                                .unwrap_or(shell::util::config::PermissionMode::Ask);
-                            agent.session.permission_mode = permission_mode;
-                            agent.begin_session_reload(generation);
-                            reload_agent_ids.push(id);
-                            load_plans.push((id, plan));
-                        }
-                        crate::minimal_api::restart_minimal_transcript_after_reload(
-                            &mut app, &reload_agent_ids,
-                        );
-                        let any_reload = !reload_agent_ids.is_empty();
-                        // Per-agent mode was re-seeded from reload metadata; keep
-                        // `/auto` feature-gate slash visibility in sync.
-                        app.sync_permission_mode_slash_gate();
-
-                        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                        reconnect_reinit = Some(ReconnectReinit {
-                            rx: done_rx,
-                            agent_ids: reload_agent_ids,
-                            generation,
-                        });
-
-                        let acp_tx = app.acp_tx.clone();
-                        let reconnect_flags = reconnect_connect_flags.clone();
-                        let join_handle = tokio::spawn(async move {
-                            // 30 s for initialize/authenticate plus a budget per
-                            // session/load (each load replays history and may
-                            // respawn MCP servers on the new leader).
-                            let timeout = Duration::from_secs(
-                                (30 + 30 * load_plans.len() as u64).min(300),
-                            );
-
-                            // Inner result: `None` = init/auth failure (no
-                            // load was attempted); `Some(loads)` = per-agent
-                            // load outcomes with the optional mid-turn running
-                            // prompt id from each reload response.
-                            let ok = tokio::time::timeout(timeout, async {
-                                let (
-                                    models,
-                                    is_shell,
-                                    auth_methods,
-                                    default_auth_method_id,
-                                    available_commands,
-                                    cancel_rewind_enabled,
-                                    session_recap_available,
-                                ) = match crate::acp::initialize(&acp_tx, &reconnect_flags).await {
-                                    Ok(initialized) => initialized,
-                                    Err(error) => {
-                                        tracing::error!(%error, "reconnect: re-initialize failed");
-                                        return None;
-                                    }
-                                };
-                                if !is_shell {
-                                    tracing::error!("reconnect: replacement endpoint is not Grow Shell");
-                                    return None;
-                                }
-                                if let Err(error) = crate::acp::authenticate(
-                                    &acp_tx,
-                                    &auth_methods,
-                                    default_auth_method_id.as_ref(),
-                                )
-                                .await
-                                {
-                                    tracing::error!(%error, "reconnect: authenticate failed");
-                                    return None;
-                                }
-                                let initialize = ReconnectInitializeState {
-                                    models,
-                                    available_commands,
-                                    cancel_rewind_enabled,
-                                    session_recap_available,
-                                };
-
-                                let mut loads = Vec::with_capacity(load_plans.len());
-                                for (agent_id, plan) in load_plans {
-                                    let mcp_servers =
-                                        shell::util::config::load_mcp_servers(&plan.cwd);
-                                    let load_req = acp::LoadSessionRequest::new(plan.session_id.clone(), plan.cwd).mcp_servers(mcp_servers).meta(plan.meta.as_object().cloned());
-                                    match acp_send(load_req, &acp_tx).await {
-                                        Ok(resp) => {
-                                            let agent_name = resp
-                                                .meta
-                                                .as_ref()
-                                                .and_then(|meta| meta.get("grow/agentName"))
-                                                .and_then(serde_json::Value::as_str)
-                                                .map(str::to_owned);
-                                            loads.push(AgentLoadOutcome {
-                                                agent_id,
-                                                success: true,
-                                                models: shell::agent::models::SessionModelState::from_config_options(
-                                                    resp.config_options,
-                                                ),
-                                                agent_name,
-                                                descendant_ownership: crate::acp::meta::session_load_descendant_ownership(
-                                                    resp.meta.as_ref(), &plan.session_id,
-                                                ),
-                                                foreground:
-                                                    effects::parse_session_load_foreground(
-                                                        resp.meta.as_ref(),
-                                                    ),
-                                                behavior: crate::app::session::AgentSession::behavior_projection_from_meta(
-                                                    resp.meta.as_ref(),
-                                                ),
-                                                scheduler_snapshot: crate::acp::meta::session_load_scheduler_snapshot(
-                                                    resp.meta.as_ref(),
-                                                ),
-                                            });
-                                        }
-                                        Err(e) => {
-                                            tracing::error!(error = %e, "reconnect: reload session failed");
-                                            // Keep restoring the remaining sessions —
-                                            // one broken session must not doom the rest.
-                                            loads.push(AgentLoadOutcome {
-                                                agent_id,
-                                                success: false,
-                                                models: None,
-                                                agent_name: None,
-                                                foreground: None,
-                                                descendant_ownership: None,
-                                                behavior: None,
-                                                scheduler_snapshot: None,
-                                            });
-                                        }
-                                    }
-                                }
-                                Some((initialize, loads))
-                            })
-                            .await;
-
-                            let outcome = match ok {
-                                Ok(Some((init, loads))) => ReinitOutcome {
-                                    init: Some(init),
-                                    loads,
-                                },
-                                Ok(None) => ReinitOutcome {
-                                    init: None,
-                                    loads: Vec::new(),
-                                },
-                                Err(_) => {
-                                    tracing::error!("reconnect re-initialization timed out");
-                                    ReinitOutcome {
-                                        init: None,
-                                        loads: Vec::new(),
-                                    }
-                                }
-                            };
-                            let _ = done_tx.send(outcome);
-                        });
-                        reconnect_abort_handle = Some(join_handle.abort_handle());
-
-                        app.show_toast(if any_reload {
-                            "Reconnected. Reloading session..."
-                        } else {
-                            "Reconnected. Re-initializing..."
-                        });
-                        presenter.request(false);
-                    }
-                    ConnectionStatus::Failed { ref error } => {
-                        app.show_toast(&format!("Connection failed: {error}"));
-                        presenter.request(false);
-                    }
-                    _ => {}
-                }
-            }
-
-            // Reconnect re-initialization completed (or failed).
-            result = async {
-                match reconnect_reinit.as_mut() {
-                    Some(pending) => (&mut pending.rx).await,
-                    None => std::future::pending::<Result<ReinitOutcome, _>>().await,
-                }
-            } => {
-                let Some(pending) = reconnect_reinit.take() else {
-                    continue;
-                };
-                reconnect_abort_handle = None;
-                app.reconnect_pending = false;
-
-                let outcome = match result {
-                    Ok(outcome) => outcome,
-                    Err(_) => {
-                        tracing::error!("reconnect re-init task failed (sender dropped)");
-                        ReinitOutcome { init: None, loads: Vec::new() }
-                    }
-                };
-                let init_ok = outcome.init.is_some();
-                if let Some(initialized) = outcome.init {
-                    if let Some(current) = initialized.models.current.clone() {
-                        let state = shell::agent::models::SessionModelState::new(
-                            current,
-                            initialized.models.available.values().cloned().collect(),
-                        );
-                        crate::app::acp_handler::apply_models_state_update(state, &mut app);
-                    } else {
-                        app.models = initialized.models;
-                    }
-                    app.bootstrap_acp_commands = initialized.available_commands.clone();
-                    for agent in app.agents.values_mut() {
-                        agent.session.available_commands = initialized.available_commands.clone();
-                        agent.session.available_commands_generation = agent
-                            .session
-                            .available_commands_generation
-                            .saturating_add(1);
-                    }
-                    app.cancel_rewind_enabled = initialized.cancel_rewind_enabled;
-                    apply_session_recap_available(
-                        &mut app,
-                        initialized.session_recap_available,
-                    );
-                }
-
-                // Finalize the reload windows on the agents the re-init was
-                // started for — NOT whatever view is active now (see
-                // `SessionReload` for the outcome handling). Each window
-                // resolves on ITS load outcome (one broken session must not
-                // discard the other tabs' replayed transcripts), then a
-                // mid-reconnect running turn is adopted, mirroring the
-                // `SessionLoaded` adoption in dispatch.rs.
-                let mut loads: std::collections::HashMap<_, _> = outcome
-                    .loads
-                    .into_iter()
-                    .map(|load| (load.agent_id, load))
-                    .collect();
-                // Resolved BEFORE the finalize loop drains `loads` via `remove`
-                // (see `reconnect_restore_outcome`).
-                let active_agent_id = match app.active_view {
-                    ActiveView::Agent(id) => Some(id),
-                    _ => None,
-                };
-                let (restored, _active_restored) = reconnect_restore_outcome(
-                    init_ok,
-                    &pending.agent_ids,
-                    &loads,
-                    active_agent_id,
-                );
-                restore_dashboard_peek_before_reload(&mut app.dashboard, &mut app.agents);
-                let mut reconnect_effects = Vec::new();
-                let cli_effort_token = app.cli_effort_token.clone();
-                for id in &pending.agent_ids {
-                    let load = loads.remove(id);
-                    let ok = load.as_ref().is_some_and(|load| load.success);
-                    let foreground = load
-                        .as_ref()
-                        .and_then(|load| load.foreground.as_ref())
-                        .map(|snapshot| snapshot.prompt_id.clone());
-                    let finalized = if let Some(agent) = app.agents.get_mut(id) {
-                        let finalized = agent.finalize_reload_and_maybe_adopt(
-                            pending.generation,
-                            ok,
-                            foreground,
-                        );
-                        if finalized && ok {
-                            if let Some(models) = load.as_ref().and_then(|load| load.models.clone()) {
-                                agent.session.models = Some(models).into();
-                            }
-                            if let Some(agent_name) = load
-                                .as_ref()
-                                .and_then(|load| load.agent_name.as_ref())
-                            {
-                                agent.session.apply_agent_name(Some(agent_name.clone()));
-                            }
-                            if let Some(behavior) = load.as_ref().and_then(|load| load.behavior.clone()) {
-                                crate::app::acp_handler::hydrate_behavior_projection(agent, behavior);
-                            }
-                            if let Some(snapshot) =
-                                load.as_ref().and_then(|load| load.scheduler_snapshot.clone())
-                            {
-                                agent.session.apply_scheduler_snapshot(snapshot);
-                            }
-                        }
-                        finalized && ok
-                    } else {
-                        false
-                    };
-                    if finalized {
-                        // Root replay only contains direct-child birth facts;
-                        // restore every descendant's later model/effort/Agent
-                        // controls before reconciling local pending controls.
-                        reconnect_effects.extend(
-                            crate::app::subagent::schedule_descendant_state_restore(
-                                &mut app,
-                                *id,
-                                load.and_then(|load| load.descendant_ownership),
-                                None,
-                            ),
-                        );
-                        if let Some(agent) = app.agents.get_mut(id) {
-                            reconnect_effects.extend(
-                                dispatch::reconcile_controls_after_reconnect(
-                                    *id,
-                                    agent,
-                                    cli_effort_token.as_deref(),
-                                ),
-                            );
-                            let drain = dispatch::maybe_drain_queue(agent);
-                            reconnect_effects.extend(drain.effects);
-                            if let Some(session_id) = agent.session.session_id.clone() {
-                                let revision = agent.session.begin_agent_metadata_read();
-                                reconnect_effects.push(Effect::FetchSessionAgentName {
-                                    agent_id: *id,
-                                    session_id: session_id.clone(),
-                                    revision,
-                                });
-                                reconnect_effects.push(Effect::RefreshAvailableCommands {
-                                    agent_id: *id,
-                                    session_id,
-                                });
-                            }
-                        }
-                    }
-                }
-
-                if process_effects(reconnect_effects, &mut tasks, &mut app) {
-                    return Ok(make_run_result(&app));
-                }
-
-                if pending.agent_ids.is_empty() {
-                    // Nothing was reloaded (no open sessions at reconnect).
-                    app.show_toast("Reconnected.");
-                } else if restored {
-                    app.show_toast("Session restored. In-progress tools and terminals were lost.");
-                } else {
-                    app.show_toast("Session restore failed. Kept the existing transcript.");
-                }
-
-                // Re-trigger the queue drain suppressed during the outage: every
-                // normal trigger (PromptResponse, DrainQueue, send-prompt,
-                // session-created) early-returns while `reconnect_pending` is set
-                // and defers here, and the agent was just force-idled above. Gate
-                // on the active tab's own restore (see `reconnect_restore_outcome`):
-                // a failed active restore suppresses the drain, since sending into
-                // an unrestored session would be wrong.
-
-                presenter.request(false);
-            }
-
         }
 
         app.reconcile_activity_phases(Instant::now().into_std());
+        if let Some(active_sid) = app.active_agent().and_then(|a| a.session.session_id.clone())
+            && last_focused_runtime_sid.as_ref() != Some(&active_sid)
+        {
+            last_focused_runtime_sid = Some(active_sid.clone());
+            app.pending_effects
+                .push(Effect::FocusSession { session_id: active_sid });
+        }
         presenter.present_if_dirty(&mut app, terminal);
         if process_draw_effects(&mut tasks, &mut app) {
             break;
@@ -2562,9 +1829,7 @@ pub(crate) async fn run(
     Ok(make_run_result(&app))
 }
 
-/// Atomically claim an expired animation deadline. The ACP arm calls this
-/// before every bounded drain, so a continuously-ready stream cannot starve
-/// animation indefinitely.
+/// Atomically claim an expired animation deadline.
 fn take_due_deadline(tick_at: &mut Option<Instant>, now: Instant) -> bool {
     if tick_at.is_some_and(|deadline| now >= deadline) {
         *tick_at = None;
@@ -2578,17 +1843,24 @@ fn lifecycle_deadline_due(deadline: Option<std::time::Instant>, now: std::time::
     deadline.is_some_and(|deadline| now >= deadline)
 }
 
-/// Load `UiConfig` from the shell's layered config at startup.
+/// Decode `UiConfig` from an already-parsed effective config.
 /// Falls back to `UiConfig::default()` on any failure.
-pub(crate) fn load_initial_ui_config() -> shell::agent::config::UiConfig {
-    use shell::agent::config::UiConfig;
-    let Ok(root) = shell::config::load_effective_config() else {
-        return UiConfig::default();
-    };
+pub(crate) fn load_initial_ui_config_from(root: &toml::Value) -> client_support::ui_config::UiConfig {
+    use client_support::ui_config::UiConfig;
     let Some(ui_value) = root.get("ui").cloned() else {
         return UiConfig::default();
     };
     ui_value.try_into::<UiConfig>().unwrap_or_default()
+}
+
+/// Load `UiConfig` from layered config at startup.
+/// Falls back to `UiConfig::default()` on any failure.
+#[allow(dead_code)]
+pub(crate) fn load_initial_ui_config() -> client_support::ui_config::UiConfig {
+    let Ok(root) = config::load_effective_config_disk_only() else {
+        return client_support::ui_config::UiConfig::default();
+    };
+    load_initial_ui_config_from(&root)
 }
 
 /// Config `Option<bool>` mirrors seeded once at startup. `None` = no
@@ -2601,10 +1873,7 @@ struct InitialConfigSessionBools {
     ask_user_question_allow_non_blocking: Option<bool>,
 }
 
-fn load_initial_config_session_bools() -> InitialConfigSessionBools {
-    let Ok(root) = shell::config::load_effective_config() else {
-        return InitialConfigSessionBools::default();
-    };
+fn load_initial_config_session_bools_from(root: &toml::Value) -> InitialConfigSessionBools {
     let cli_bool = |key: &str| -> Option<bool> { root.get("cli")?.get(key)?.as_bool() };
     InitialConfigSessionBools {
         show_tips: cli_bool("show_tips"),
@@ -2622,6 +1891,14 @@ fn load_initial_config_session_bools() -> InitialConfigSessionBools {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn load_initial_config_session_bools() -> InitialConfigSessionBools {
+    let Ok(root) = config::load_effective_config_disk_only() else {
+        return InitialConfigSessionBools::default();
+    };
+    load_initial_config_session_bools_from(&root)
+}
+
 /// Whether to pre-generate the automatic "return-from-away" recap right now.
 ///
 /// True only when the terminal has been unfocused past the recap threshold
@@ -2637,12 +1914,6 @@ fn load_initial_config_session_bools() -> InitialConfigSessionBools {
 /// Dashboard created later is seeded in `dispatch_open_dashboard`.
 fn apply_session_recap_available(app: &mut AppView, available: bool) {
     app.session_recap_available = available;
-    for agent in app.agents.values_mut() {
-        agent.set_session_recap_available(available);
-    }
-    if let Some(dashboard) = app.dashboard.as_mut() {
-        dashboard.set_recap_visible(available);
-    }
 }
 
 fn active_session_recap_due(app: &AppView) -> bool {
@@ -3372,11 +2643,8 @@ fn process_effects(
     app: &mut AppView,
 ) -> bool {
     let flags = effects::SessionFlags {
-        ask_user: app.ask_user,
-        restore_code: app.restore_code,
         agent_override: app.agent_override.clone(),
         permission_mode: super::dispatch::inherit_permission_mode(app),
-        screen_mode_label: Some(app.screen_mode.meta_label()),
         resume_local_miss: app.resume_local_miss.clone(),
     };
     for eff in effs {
@@ -3404,9 +2672,6 @@ fn process_effects(
                     );
                     if image_input {
                         app.mark_input_ram_only(agent_id, prompt_id.clone());
-                        if let Some(agent) = app.agents.get_mut(&agent_id) {
-                            agent.show_toast("Image drafts cannot be restored after restart until the session accepts them.");
-                        }
                     }
                     let binding_epoch = app
                         .agents
@@ -3500,7 +2765,7 @@ fn process_effects(
         // From this point every ACP prompt variant belongs to the request
         // lifecycle, not to the Pager's unsent-draft recovery domain.
         app.transfer_local_draft_ownership(&eff);
-        let (quit, _meta) = effects::execute(eff, tasks, &app.acp_tx, &app.cwd, &flags);
+        let (quit, _meta) = effects::execute(eff, tasks, &app.runtime, &app.cwd, &flags);
         if quit {
             return true;
         }
@@ -3532,7 +2797,6 @@ fn dispatch_os_quit(app: &mut AppView, tasks: &mut JoinSet<TaskResult>) -> bool 
 mod tests {
     use super::*;
     use crossterm::event::{KeyEvent, KeyEventState};
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn non_blocking_preference_persists_and_initial_snapshot_reloads() {
@@ -3628,164 +2892,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn image_first_send_reaches_acp_and_preserves_failed_request() {
+    async fn image_first_send_preserves_failed_request_when_session_uninitialized() {
         if crate::test_util::run_with_isolated_grow_home(concat!(
             module_path!(),
-            "::image_first_send_reaches_acp_and_preserves_failed_request"
+            "::image_first_send_preserves_failed_request_when_session_uninitialized"
         )) {
             return;
         }
-        for steer in [false, true] {
-            for fail in [false, true] {
-                let mut app = crate::app::root::tests::test_app_with_agent();
-                let id = crate::app::session::AgentId(0);
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                app.acp_tx = tx;
-                let image =
-                    crate::prompt_images::from_clipboard_data(&crate::clipboard::ImageData {
-                        data: vec![1, 2, 3, 4],
-                        mime_type: "image/png".into(),
-                    });
-                let agent = app.agents.get_mut(&id).unwrap();
-                let action = if steer {
-                    agent.session.state = crate::app::session::AgentState::TurnRunning;
-                    agent.session.current_prompt_id = Some("existing-turn".into());
-                    Action::SteerPrompt {
-                        text: "describe [Image #1]".into(),
-                        images: vec![image],
-                        expected_turn_id: None,
-                        prompt_id: None,
-                    }
-                } else {
-                    agent.prompt.set_text("describe ");
-                    agent.prompt.set_cursor(agent.prompt.text().len());
-                    agent.prompt.insert_image(image).unwrap();
-                    Action::SendPrompt(agent.prompt.text().to_owned())
-                };
-                let sends = super::super::dispatch::dispatch(action, &mut app);
-                assert_eq!(sends.len(), 1);
-                let (_, session, prompt, _) = sends[0].prompt_rpc_identity().unwrap();
-                let session = session.0.to_string();
-                let prompt = prompt.to_owned();
-                let mut tasks = JoinSet::new();
-                assert!(!process_effects(sends, &mut tasks, &mut app));
-                let prepared = tasks.join_next().await.unwrap().unwrap();
-                assert!(matches!(
-                    &prepared,
-                    TaskResult::InputIntentCheckpointed { result: Ok(()), .. }
-                ));
-                assert!(
-                    rx.try_recv().is_err(),
-                    "preparation still requires binding validation"
-                );
-                let ready =
-                    super::super::dispatch::dispatch(Action::TaskComplete(prepared), &mut app);
-                assert!(matches!(
-                    ready.as_slice(),
-                    [Effect::ReadyInputIntent { .. }]
-                ));
-                assert!(!process_effects(ready, &mut tasks, &mut app));
-                let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let content = match request {
-                    acp_transport::AcpAgentMessage::Prompt(args) if !steer => {
-                        assert_eq!(args.request.session_id.0.as_ref(), session);
-                        assert_eq!(args.request.meta.as_ref().unwrap()["promptId"], prompt);
-                        let content = serde_json::to_value(&args.request.prompt).unwrap();
-                        if !fail {
-                            args.response_tx
-                                .send(Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)))
-                                .unwrap();
-                        }
-                        content
-                    }
-                    acp_transport::AcpAgentMessage::ExtMethod(args) if steer => {
-                        assert_eq!(args.request.method.as_ref(), "grow/steer");
-                        let payload: serde_json::Value =
-                            serde_json::from_str(args.request.params.get()).unwrap();
-                        assert_eq!(payload["sessionId"], session);
-                        assert_eq!(payload["expectedTurnId"], "existing-turn");
-                        assert_eq!(payload["interjectionId"], prompt);
-                        if !fail {
-                            args.response_tx
-                                .send(Ok(acp::ExtResponse::new(Arc::from(
-                                    serde_json::value::to_raw_value(&serde_json::json!({}))
-                                        .unwrap(),
-                                ))))
-                                .unwrap();
-                        }
-                        payload["content"].clone()
-                    }
-                    other => panic!("unexpected request: {other:?}"),
-                };
-                assert_eq!(content.as_array().unwrap().len(), 2);
-                assert!(content[0]["text"].as_str().unwrap().starts_with("describe"));
-                assert_eq!(content[1]["type"], "image");
-                assert_eq!(content[1]["data"], "AQIDBA==");
-                assert_eq!(content[1]["mimeType"], "image/png");
-                let response = tasks.join_next().await.unwrap().unwrap();
-                assert!(tasks.is_empty());
-                assert!(
-                    rx.try_recv().is_err(),
-                    "one explicit input sends only one request"
-                );
-                if fail {
-                    let recovery =
-                        super::super::dispatch::dispatch(Action::TaskComplete(response), &mut app);
-                    assert!(
-                        recovery.iter().all(|effect| matches!(
-                            effect,
-                            Effect::QueryInputAdmissionStatus { .. }
-                        ))
-                    );
-                    let agent = &app.agents[&id];
-                    if steer {
-                        let queued = agent.session.pending_prompts.front().unwrap();
-                        assert_eq!(queued.prompt_id.as_deref(), Some(prompt.as_str()));
-                        assert_eq!(
-                            queued.images[0].encoded_bytes.as_deref(),
-                            Some(&[1, 2, 3, 4][..])
-                        );
-                        assert!(queued.requires_review);
-                        assert_eq!(
-                            agent.session.current_prompt_id.as_deref(),
-                            Some("existing-turn")
-                        );
-                    } else {
-                        assert_eq!(
-                            agent.prompt.images[0].encoded_bytes.as_deref(),
-                            Some(&[1, 2, 3, 4][..])
-                        );
-                        assert_eq!(
-                            agent
-                                .session
-                                .in_flight_prompt
-                                .as_ref()
-                                .unwrap()
-                                .prompt_id
-                                .as_deref(),
-                            Some(prompt.as_str())
-                        );
-                    }
-                } else {
-                    assert!(matches!(
-                        response,
-                        TaskResult::PromptResponse { result: Ok(_), .. }
-                            | TaskResult::InterjectQueued { .. }
-                    ));
-                }
-            }
-        }
+        let mut app = crate::app::root::tests::test_app_with_agent();
+        let id = crate::app::session::AgentId(0);
+        let image = crate::prompt_images::from_clipboard_data(&crate::clipboard::ImageData {
+            data: vec![1, 2, 3, 4],
+            mime_type: "image/png".into(),
+        });
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.prompt.set_text("describe ");
+        agent.prompt.set_cursor(agent.prompt.text().len());
+        agent.prompt.insert_image(image).unwrap();
+        let action = Action::SendPrompt(agent.prompt.text().to_owned());
+
+        let sends = super::super::dispatch::dispatch(action, &mut app);
+        assert_eq!(sends.len(), 1);
+        let (_, _, prompt, _) = sends[0].prompt_rpc_identity().unwrap();
+        let prompt = prompt.to_owned();
+        let mut tasks = JoinSet::new();
+        assert!(!process_effects(sends, &mut tasks, &mut app));
+        let prepared = tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(
+            &prepared,
+            TaskResult::InputIntentCheckpointed { result: Ok(()), .. }
+        ));
+        let ready = super::super::dispatch::dispatch(Action::TaskComplete(prepared), &mut app);
+        assert!(matches!(
+            ready.as_slice(),
+            [Effect::ReadyInputIntent { .. }]
+        ));
+        assert!(!process_effects(ready, &mut tasks, &mut app));
+        let response = tasks.join_next().await.unwrap().unwrap();
+        assert!(tasks.is_empty());
+        let _ = super::super::dispatch::dispatch(Action::TaskComplete(response), &mut app);
+        let agent = &app.agents[&id];
+        assert_eq!(
+            agent.prompt.images[0].encoded_bytes.as_deref(),
+            Some(&[1, 2, 3, 4][..])
+        );
+        assert_eq!(
+            agent
+                .session
+                .in_flight_prompt
+                .as_ref()
+                .unwrap()
+                .prompt_id
+                .as_deref(),
+            Some(prompt.as_str())
+        );
     }
 
     #[tokio::test]
     async fn image_first_send_preparation_rejects_a_changed_binding() {
         let mut app = crate::app::root::tests::test_app_with_agent();
         let id = crate::app::session::AgentId(0);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        app.acp_tx = tx;
         let send = Effect::SendPromptBlocks {
             agent_id: id,
             session_id: app.agents[&id].session.session_id.clone().unwrap(),
@@ -3806,27 +2972,24 @@ mod tests {
             super::super::dispatch::dispatch(Action::TaskComplete(prepared), &mut app).is_empty()
         );
         assert!(tasks.is_empty());
-        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn text_first_send_checkpoint_io_failure_still_blocks_acp() {
+    async fn text_first_send_checkpoint_io_failure_still_blocks_runtime() {
         if crate::test_util::run_with_isolated_grow_home(concat!(
             module_path!(),
-            "::text_first_send_checkpoint_io_failure_still_blocks_acp"
+            "::text_first_send_checkpoint_io_failure_still_blocks_runtime"
         )) {
             return;
         }
         // A regular file at the draft directory forces an actual filesystem
         // error, independently of input capture or image policy.
-        std::fs::write(
-            tools::util::grow_home::grow_home().join("pager-drafts-v1"),
-            "blocked",
-        )
-        .unwrap();
+        let drafts_dir = config::grow_paths().drafts_dir();
+        if let Some(parent) = drafts_dir.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&drafts_dir, "blocked").unwrap();
         let mut app = crate::app::root::tests::test_app_with_agent();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        app.acp_tx = tx;
         let sends = super::super::dispatch::dispatch(
             Action::SendPrompt("describe [Image #1: /tmp/not-an-attachment.png]".into()),
             &mut app,
@@ -3842,7 +3005,6 @@ mod tests {
             super::super::dispatch::dispatch(Action::TaskComplete(failed), &mut app).is_empty()
         );
         assert!(tasks.is_empty());
-        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -3852,7 +3014,7 @@ mod tests {
             .get_mut(&crate::app::session::AgentId(0))
             .unwrap()
             .session
-            .session_id = Some(acp::SessionId::new("os-quit-session"));
+            .session_id = Some(event_model::SessionId::new("os-quit-session"));
         let mut tasks = JoinSet::new();
 
         assert!(!dispatch_os_quit(&mut app, &mut tasks));
@@ -3902,22 +3064,20 @@ mod tests {
     }
 
     #[test]
-    fn token_firehose_rechecks_expired_animation_within_one_acp_batch() {
+    fn token_firehose_rechecks_expired_animation_within_one_batch() {
         let start = Instant::now();
         let mut deadline = Some(start + Duration::from_millis(1));
         let mut messages_before_tick = 0;
 
-        // Model an ACP channel that is ready forever. The event loop calls the
-        // helper once per bounded batch before consuming that batch.
         for batch in 0..3 {
             let now = start + Duration::from_millis(batch as u64);
             if take_due_deadline(&mut deadline, now) {
                 break;
             }
-            messages_before_tick += ACP_DRAIN_BATCH_MAX;
+            messages_before_tick += RUNTIME_DRAIN_BATCH_MAX;
         }
 
-        assert_eq!(messages_before_tick, ACP_DRAIN_BATCH_MAX);
+        assert_eq!(messages_before_tick, RUNTIME_DRAIN_BATCH_MAX);
         assert!(deadline.is_none());
     }
 
@@ -3955,332 +3115,6 @@ mod tests {
             },
         );
         assert!(tty_suspend_armed(&app));
-    }
-
-    // ── plan_reconnect_load ──────────────────────────────────────────────
-
-    #[test]
-    fn plan_reconnect_load_requires_session_id() {
-        let agent = crate::test_util::make_agent_view(None, "/work/project");
-        assert!(plan_reconnect_load(&agent, std::path::Path::new("/pager/cwd")).is_none());
-    }
-
-    /// The session's own cwd keys its on-disk storage — the pager cwd
-    /// is only a fallback for agents without one.
-    #[test]
-    fn plan_reconnect_load_prefers_session_cwd_over_fallback() {
-        let agent = crate::test_util::make_agent_view(Some("sess-1"), "/work/worktree-a");
-        let plan = plan_reconnect_load(&agent, std::path::Path::new("/pager/cwd")).unwrap();
-        assert_eq!(plan.session_id.0.as_ref(), "sess-1");
-        assert_eq!(plan.cwd, std::path::PathBuf::from("/work/worktree-a"));
-
-        let agent = crate::test_util::make_agent_view(Some("sess-1"), "");
-        let plan = plan_reconnect_load(&agent, std::path::Path::new("/pager/cwd")).unwrap();
-        assert_eq!(plan.cwd, std::path::PathBuf::from("/pager/cwd"));
-    }
-
-    /// The reconnect cursor rides `_meta.cursor` when known and the session's
-    /// canonical permission mode always rides `_meta.permissionMode`.
-    #[test]
-    fn plan_reconnect_load_meta_carries_cursor_and_permission_mode() {
-        let mut agent = crate::test_util::make_agent_view(Some("sess-1"), "/work");
-        let plan = plan_reconnect_load(&agent, std::path::Path::new("/pager/cwd")).unwrap();
-        assert_eq!(plan.meta["permissionMode"], serde_json::json!("ask"));
-        assert!(
-            plan.meta.get("cursor").is_none(),
-            "no cursor key before any event was applied"
-        );
-        agent.session.last_seen_event_id = Some("sess-1-42".into());
-        agent.session.permission_mode = shell::util::config::PermissionMode::AlwaysApprove;
-        let plan = plan_reconnect_load(&agent, std::path::Path::new("/pager/cwd")).unwrap();
-        assert_eq!(
-            plan.meta["permissionMode"],
-            serde_json::json!("always-approve")
-        );
-        assert_eq!(plan.meta["cursor"], serde_json::json!("sess-1-42"));
-    }
-
-    #[test]
-    fn plan_reconnect_load_omits_cursor_for_unconfirmed_root_or_child_preview() {
-        fn mark_preview(agent: &mut crate::app::agent_view::AgentView) {
-            let meta = crate::acp::meta::NotificationMeta {
-                sampling_request_id: Some("request".into()),
-                sampling_attempt: Some(1),
-                ..Default::default()
-            };
-            assert!(agent.session.tracker.handle_update(
-                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                    acp::ContentBlock::Text(acp::TextContent::new("pending preview")),
-                )),
-                &meta,
-                &mut agent.scrollback,
-            ));
-        }
-
-        let mut root = crate::test_util::make_agent_view(Some("sess-root"), "/work");
-        root.session.last_seen_event_id = Some("sess-root-7".into());
-        mark_preview(&mut root);
-        assert!(root.has_unconfirmed_sampling_preview());
-        let plan = plan_reconnect_load(&root, std::path::Path::new("/pager/cwd")).unwrap();
-        assert!(
-            plan.meta.get("cursor").is_none(),
-            "a pending root preview requires canonical full replay"
-        );
-
-        let mut root = crate::test_util::make_agent_view(Some("sess-root"), "/work");
-        root.session.last_seen_event_id = Some("sess-root-7".into());
-        let mut child = crate::test_util::make_agent_view(Some("sess-child"), "/work");
-        mark_preview(&mut child);
-        root.subagent_views
-            .insert("sess-child".into(), Box::new(child));
-        assert!(root.has_unconfirmed_sampling_preview());
-        let plan = plan_reconnect_load(&root, std::path::Path::new("/pager/cwd")).unwrap();
-        assert!(
-            plan.meta.get("cursor").is_none(),
-            "a pending child preview requires the root session's full replay"
-        );
-    }
-
-    #[test]
-    fn plan_reconnect_load_meta_carries_auto_from_session() {
-        let mut agent = crate::test_util::make_agent_view(Some("sess-1"), "/work");
-        agent.session.permission_mode = shell::util::config::PermissionMode::Auto;
-        let plan = plan_reconnect_load(&agent, std::path::Path::new("/pager/cwd")).unwrap();
-        assert_eq!(plan.meta["permissionMode"], serde_json::json!("auto"));
-
-        // AlwaysApprove wins if stale UI projections disagree.
-        let mut agent = crate::test_util::make_agent_view(Some("sess-1"), "/work");
-        agent.session.permission_mode = shell::util::config::PermissionMode::AlwaysApprove;
-        let plan = plan_reconnect_load(&agent, std::path::Path::new("/pager/cwd")).unwrap();
-        assert_eq!(
-            plan.meta["permissionMode"],
-            serde_json::json!("always-approve")
-        );
-    }
-
-    /// Multi-agent reconnect must seed each tab's mode from its own session,
-    /// not a shared global mirror.
-    #[test]
-    fn plan_reconnect_load_multi_agent_uses_per_agent_auto() {
-        let mut active = crate::test_util::make_agent_view(Some("sess-active"), "/work");
-        active.session.permission_mode = shell::util::config::PermissionMode::Auto;
-        let background = crate::test_util::make_agent_view(Some("sess-bg"), "/work");
-        // Background session stays Ask.
-
-        let active_plan = plan_reconnect_load(&active, std::path::Path::new("/pager/cwd")).unwrap();
-        let background_plan =
-            plan_reconnect_load(&background, std::path::Path::new("/pager/cwd")).unwrap();
-
-        assert_eq!(
-            active_plan.meta["permissionMode"],
-            serde_json::json!("auto")
-        );
-        assert_eq!(
-            background_plan.meta["permissionMode"],
-            serde_json::json!("ask"),
-            "background Ask tab must reconnect independently of the active tab"
-        );
-    }
-
-    #[test]
-    fn reconnect_restores_dashboard_peek_before_replacing_scrollback() {
-        use crate::scrollback::block::RenderBlock;
-        use crate::views::dashboard::{DashboardRowId, DashboardState};
-        use indexmap::IndexMap;
-
-        let id = crate::app::session::AgentId(0);
-        let mut agent = crate::test_util::make_agent_view(Some("sess-1"), "/work");
-        agent
-            .scrollback
-            .push_block(RenderBlock::user_prompt("before reconnect"));
-        agent.scrollback.prepare_layout(80, 24);
-        agent.scrollback.set_selected(Some(0));
-        agent.scrollback.set_scroll_offset(0);
-        let mut agents = IndexMap::new();
-        agents.insert(id, agent);
-        let mut dashboard = Some(DashboardState::new());
-        dashboard
-            .as_mut()
-            .unwrap()
-            .begin_peek_viewport(DashboardRowId::TopLevel(id), &mut agents);
-        assert!(dashboard.as_ref().unwrap().peek_viewport.is_some());
-        assert!(agents[&id].scrollback.is_follow_mode());
-
-        restore_dashboard_peek_before_reload(&mut dashboard, &mut agents);
-
-        assert!(dashboard.as_ref().unwrap().peek_viewport.is_none());
-        assert_eq!(agents[&id].scrollback.selected(), Some(0));
-        assert!(!agents[&id].scrollback.is_follow_mode());
-    }
-
-    // ── reconnect_restore_outcome ────────────────────────────────────────
-
-    /// The regression guard: one background tab fails, the active tab
-    /// succeeds. The whole-reconnect flag goes false (toast says "failed"),
-    /// but the active tab's OWN drain must still fire — a failed background tab
-    /// must not strand prompts queued on the healthy active tab.
-    #[test]
-    fn reconnect_drain_gates_on_active_agent_not_all_agents() {
-        use crate::app::session::AgentId;
-        let active = AgentId(0);
-        let background = AgentId(1);
-        let mut loads = std::collections::HashMap::new();
-        loads.insert(
-            active,
-            AgentLoadOutcome {
-                agent_id: active,
-                success: true,
-                models: None,
-                agent_name: None,
-                foreground: None,
-                descendant_ownership: None,
-                behavior: None,
-                scheduler_snapshot: None,
-            },
-        );
-        loads.insert(
-            background,
-            AgentLoadOutcome {
-                agent_id: background,
-                success: false,
-                models: None,
-                agent_name: None,
-                foreground: None,
-                descendant_ownership: None,
-                behavior: None,
-                scheduler_snapshot: None,
-            },
-        );
-        let pending = vec![active, background];
-
-        let (all_restored, active_restored) =
-            reconnect_restore_outcome(true, &pending, &loads, Some(active));
-        assert!(
-            !all_restored,
-            "a failed background tab keeps the whole-reconnect flag false (toast)"
-        );
-        assert!(
-            active_restored,
-            "the active tab's own success still drains its queue"
-        );
-    }
-
-    /// The active tab's OWN reload failed: its drain stays suppressed even
-    /// though a background tab succeeded.
-    #[test]
-    fn reconnect_drain_blocked_when_active_agent_failed() {
-        use crate::app::session::AgentId;
-        let active = AgentId(0);
-        let background = AgentId(1);
-        let mut loads = std::collections::HashMap::new();
-        loads.insert(
-            active,
-            AgentLoadOutcome {
-                agent_id: active,
-                success: false,
-                models: None,
-                agent_name: None,
-                foreground: None,
-                descendant_ownership: None,
-                behavior: None,
-                scheduler_snapshot: None,
-            },
-        );
-        loads.insert(
-            background,
-            AgentLoadOutcome {
-                agent_id: background,
-                success: true,
-                models: None,
-                agent_name: None,
-                foreground: None,
-                descendant_ownership: None,
-                behavior: None,
-                scheduler_snapshot: None,
-            },
-        );
-        let pending = vec![active, background];
-
-        let (all_restored, active_restored) =
-            reconnect_restore_outcome(true, &pending, &loads, Some(active));
-        assert!(!all_restored);
-        assert!(
-            !active_restored,
-            "the active tab's own failure must block its drain"
-        );
-    }
-
-    /// Single-agent behavior is preserved: the lone active tab succeeds → both
-    /// flags true (toast "restored" + drain).
-    #[test]
-    fn reconnect_drain_single_agent_success_preserved() {
-        use crate::app::session::AgentId;
-        let active = AgentId(0);
-        let mut loads = std::collections::HashMap::new();
-        loads.insert(
-            active,
-            AgentLoadOutcome {
-                agent_id: active,
-                success: true,
-                models: None,
-                agent_name: None,
-                foreground: None,
-                descendant_ownership: None,
-                behavior: None,
-                scheduler_snapshot: None,
-            },
-        );
-        let pending = vec![active];
-
-        let (all_restored, active_restored) =
-            reconnect_restore_outcome(true, &pending, &loads, Some(active));
-        assert!(all_restored);
-        assert!(active_restored);
-    }
-
-    /// A failed init (`init_ok == false`, empty `loads`) suppresses everything.
-    #[test]
-    fn reconnect_drain_blocked_when_init_failed() {
-        use crate::app::session::AgentId;
-        let active = AgentId(0);
-        let loads = std::collections::HashMap::new();
-        let pending = vec![active];
-
-        let (all_restored, active_restored) =
-            reconnect_restore_outcome(false, &pending, &loads, Some(active));
-        assert!(!all_restored);
-        assert!(!active_restored);
-    }
-
-    /// No active agent (dashboard/welcome view): nothing to drain, even when
-    /// every reloaded tab restored.
-    #[test]
-    fn reconnect_drain_blocked_when_no_active_agent() {
-        use crate::app::session::AgentId;
-        let background = AgentId(1);
-        let mut loads = std::collections::HashMap::new();
-        loads.insert(
-            background,
-            AgentLoadOutcome {
-                agent_id: background,
-                success: true,
-                models: None,
-                agent_name: None,
-                foreground: None,
-                descendant_ownership: None,
-                behavior: None,
-                scheduler_snapshot: None,
-            },
-        );
-        let pending = vec![background];
-
-        let (all_restored, active_restored) =
-            reconnect_restore_outcome(true, &pending, &loads, None);
-        assert!(all_restored);
-        assert!(
-            !active_restored,
-            "no active agent → no active-tab drain to fire"
-        );
     }
 
     fn timed(event: Event, arrived_at: std::time::Instant) -> TimedInputEvent {
@@ -5863,7 +4697,7 @@ mod recap_session_tests {
         let mut second_app = crate::app::root::tests::test_app_with_agent();
         let mut second = second_app.agents.shift_remove(&AgentId(0)).unwrap();
         second.session.id = AgentId(1);
-        second.session.session_id = Some(acp::SessionId::new("second"));
+        second.session.session_id = Some(event_model::SessionId::new("second"));
         app.agents.insert(AgentId(1), second);
         let first_sid = app.agents[&AgentId(0)].session.session_id.clone().unwrap();
         app.notification_service.focus_tracker =

@@ -1349,7 +1349,7 @@
 
     #[test]
     fn slash_ranges_map_past_paste_element() {
-        use crate::acp::model_state::ModelState;
+        use crate::stream::model_state::ModelState;
 
         let mut pw = PromptWidget::new();
         pw.handle_paste("line1\nline2\nline3\nline4");
@@ -1411,7 +1411,7 @@
     #[test]
     fn refresh_slash_produces_snapshot_for_slash_input() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         pw.textarea.insert_str("/");
         pw.refresh_slash(&models);
@@ -1425,7 +1425,7 @@
     #[test]
     fn refresh_slash_inactive_for_normal_text() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         pw.textarea.insert_str("hello world");
         pw.refresh_slash(&models);
@@ -1438,7 +1438,7 @@
     #[test]
     fn sync_acp_commands_updates_registry_and_refreshes() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Type a slash command prefix.
         pw.textarea.insert_str("/flu");
@@ -1452,11 +1452,11 @@
         );
 
         // Sync ACP commands with "flush".
-        let acp_cmds = vec![agent_client_protocol::schema::v1::AvailableCommand::new(
+        let acp_cmds = vec![crate::event_model::AvailableCommand::new(
             "flush".to_string(),
             "Flush memory".to_string(),
         )];
-        pw.sync_acp_commands(&acp_cmds, None, &models);
+        pw.sync_host_commands(&acp_cmds, None, &models);
 
         // After sync: "flush" should appear in matches.
         let snap = pw.slash_snapshot();
@@ -1476,12 +1476,12 @@
         // and tool-gated commands like /loop disappear when their
         // tool isn't registered.
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
         let mut empty_tools = std::collections::HashSet::new();
         empty_tools.insert("read_file".to_string());
 
         // Sync with a toolset that omits scheduler_create.
-        pw.sync_acp_commands(&[], Some(&empty_tools), &models);
+        pw.sync_host_commands(&[], Some(&empty_tools), &models);
         // Now type /loop -- it should be filtered out of the dropdown.
         pw.textarea.insert_str("/loop");
         pw.refresh_slash(&models);
@@ -1497,7 +1497,7 @@
 
         // Add the tool back and resync -- /loop returns.
         empty_tools.insert("scheduler_create".to_string());
-        pw.sync_acp_commands(&[], Some(&empty_tools), &models);
+        pw.sync_host_commands(&[], Some(&empty_tools), &models);
         pw.refresh_slash(&models);
         let snap = pw.slash_snapshot();
         assert!(
@@ -1511,7 +1511,7 @@
     #[test]
     fn accept_completion_expands_a_prefix_to_the_canonical_command() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Use an unambiguous prefix: `/m` also matches marketplace, MCP and
         // memory commands and is deliberately not an alias for `/model`.
@@ -1534,7 +1534,7 @@
     #[test]
     fn accept_completion_adds_trailing_space_for_arg_command() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Type "/mod" → should match "/model" which takes_args.
         pw.textarea.insert_str("/mod");
@@ -1551,7 +1551,7 @@
     #[test]
     fn accept_inside_command_with_args_absorbs_existing_separator() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Cursor inside the command token with args already present.
         pw.textarea.insert_str("/mod grow-4");
@@ -1585,7 +1585,7 @@
     #[test]
     fn accept_never_absorbs_into_adjacent_paste_chip() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Snapshot taken while the composer is just the token…
         pw.textarea.insert_str("/mod");
@@ -1625,7 +1625,7 @@
     #[test]
     fn accept_completion_no_trailing_space_for_no_arg_command() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Type "/qu" → should match "/quit" which does NOT take args.
         pw.textarea.insert_str("/qu");
@@ -1658,11 +1658,11 @@
         use std::sync::Arc;
 
         let mut pw = PromptWidget::new();
-        let mut models = crate::acp::model_state::ModelState::default();
-        let model_id = shell::agent::models::ModelId::new(Arc::from("grow-4.5"));
+        let mut models = crate::stream::model_state::ModelState::default();
+        let model_id = grow_runtime::types::ModelId::new(Arc::from("grow-4.5"));
         models.available.insert(
             model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id, "Grow 4.5".to_string()),
+            grow_runtime::types::ModelInfo::new(model_id, "Grow 4.5".to_string()),
         );
 
         // Type "/model gr" and position cursor at end (in args).
@@ -1691,7 +1691,7 @@
     #[test]
     fn compact_completable_with_no_args() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Type "/comp" → matches "/compact".
         pw.textarea.insert_str("/comp");
@@ -1713,10 +1713,10 @@
     #[test]
     fn sync_acp_commands_preserves_builtins() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Sync ACP commands (should not remove builtins).
-        pw.sync_acp_commands(&[], None, &models);
+        pw.sync_host_commands(&[], None, &models);
 
         pw.textarea.insert_str("/qu");
         pw.refresh_slash(&models);
@@ -1732,46 +1732,46 @@
 
     #[test]
     fn sync_acp_then_refresh_ordering() {
-        // Regression: sync_acp_commands must update registry BEFORE
+        // Regression: sync_host_commands must update registry BEFORE
         // refreshing snapshot. If reversed, the snapshot would use
         // the old registry and miss the new commands.
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         // Start with text that would match a new ACP command.
         pw.textarea.insert_str("/ses");
 
-        // Sync adds "session-info" — sync_acp_commands internally
+        // Sync adds "session-info" — sync_host_commands internally
         // calls refresh_slash, so the snapshot should already show it.
-        let acp_cmds = vec![agent_client_protocol::schema::v1::AvailableCommand::new(
+        let acp_cmds = vec![crate::event_model::AvailableCommand::new(
             "session-info".to_string(),
             "Show session info".to_string(),
         )];
-        pw.sync_acp_commands(&acp_cmds, None, &models);
+        pw.sync_host_commands(&acp_cmds, None, &models);
 
         let snap = pw.slash_snapshot();
         assert!(
             snap.matches.iter().any(|r| r.display == "/session-info"),
-            "sync_acp_commands should refresh snapshot with new commands"
+            "sync_host_commands should refresh snapshot with new commands"
         );
     }
 
     #[test]
     fn repeated_sync_does_not_corrupt_registry() {
-        // Regression: calling sync_acp_commands multiple times should
+        // Regression: calling sync_host_commands multiple times should
         // not accumulate duplicates or lose builtins.
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
-        let acp_cmds = vec![agent_client_protocol::schema::v1::AvailableCommand::new(
+        let acp_cmds = vec![crate::event_model::AvailableCommand::new(
             "flush".to_string(),
             "Flush memory".to_string(),
         )];
 
         // Sync three times.
-        pw.sync_acp_commands(&acp_cmds, None, &models);
-        pw.sync_acp_commands(&acp_cmds, None, &models);
-        pw.sync_acp_commands(&acp_cmds, None, &models);
+        pw.sync_host_commands(&acp_cmds, None, &models);
+        pw.sync_host_commands(&acp_cmds, None, &models);
+        pw.sync_host_commands(&acp_cmds, None, &models);
 
         // Should have exactly all pager-local builtins + 1 ACP ("flush").
         // We compute the expected count from `builtin_commands()` so the
@@ -1787,7 +1787,7 @@
     fn empty_prompt_does_not_show_slash_dropdown() {
         // Regression: empty prompt should never show the slash dropdown.
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         pw.refresh_slash(&models);
         let snap = pw.slash_snapshot();
@@ -1922,7 +1922,7 @@
         // Regression: after typing "/" and getting suggestions, clearing
         // the text should close the dropdown.
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         pw.textarea.insert_str("/");
         pw.refresh_slash(&models);
@@ -3074,7 +3074,7 @@
     #[test]
     fn typing_slash_before_image_keeps_slash_menu_open() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         pw.insert_image(test_image()).unwrap();
         pw.textarea.set_cursor(0);
@@ -3098,7 +3098,7 @@
     #[test]
     fn typing_space_after_slash_before_image_keeps_slash_menu_open() {
         let mut pw = PromptWidget::new();
-        let models = crate::acp::model_state::ModelState::default();
+        let models = crate::stream::model_state::ModelState::default();
 
         pw.insert_image(test_image()).unwrap();
         pw.textarea.set_cursor(0);
@@ -3285,8 +3285,8 @@
     // ── File search Right Arrow (drill-down) ────────────────────────────
 
     /// Build a `FuzzyMatchResult` for use in test fixtures.
-    fn fuzzy_result(path: &str, is_dir: bool) -> workspace::file_system::FuzzyMatchResult {
-        workspace::file_system::FuzzyMatchResult {
+    fn fuzzy_result(path: &str, is_dir: bool) -> crate::views::file_search::FuzzyMatchResult {
+        crate::views::file_search::FuzzyMatchResult {
             path: nucleo::Utf32String::from(path),
             score: 100,
             indices: Vec::new(),
@@ -4462,7 +4462,7 @@
         // blend as `render_info_line`'s model name), no bold, no inverse.
         let theme = Theme::current();
         let expected_fg =
-            crate::render::color::blend_color(theme.bg_base, theme.text_secondary, 0.6)
+            crate::render::color::blend_color(theme.bg_base, theme.text_secondary, 0.78)
                 .unwrap_or(theme.gray);
         let title_cell = buf.cell((26, 0)).unwrap().style();
         assert_eq!(title_cell.fg, Some(expected_fg));
@@ -4560,5 +4560,75 @@
         assert!(
             any_cell_with_bg(&buf, theme.paste_bg),
             "without the remap the chip keeps its own background"
+        );
+    }
+
+    #[test]
+    fn focused_empty_prompt_shows_placeholder_until_typed_or_suggested() {
+        let area = Rect::new(0, 0, 60, 3);
+        let style = PromptStyle {
+            focused: true,
+            ..PromptStyle::default()
+        };
+
+        let mut pw = PromptWidget::new();
+        let mut buf = Buffer::empty(area);
+        pw.draw(&mut buf, area, None, &style, None);
+        let row = buf_text_at(&buf, 0, area.width, 1);
+        assert!(
+            row.contains("Build anything"),
+            "focused empty prompt should show placeholder: {row:?}"
+        );
+
+        // Active ghost suggestion takes precedence over placeholder.
+        pw.set_ghost_text(Some("fix the failing test".into()));
+        let mut buf = Buffer::empty(area);
+        pw.draw(&mut buf, area, None, &style, None);
+        let row = buf_text_at(&buf, 0, area.width, 1);
+        assert!(
+            !row.contains("Build anything") && row.contains("fix the failing test"),
+            "ghost suggestion should replace placeholder: {row:?}"
+        );
+
+        // Typing text hides placeholder.
+        pw.set_ghost_text(None);
+        pw.textarea.insert_str("hello");
+        let mut buf = Buffer::empty(area);
+        pw.draw(&mut buf, area, None, &style, None);
+        let row = buf_text_at(&buf, 0, area.width, 1);
+        assert!(
+            !row.contains("Build anything") && row.contains("hello"),
+            "typed input must replace placeholder: {row:?}"
+        );
+    }
+
+    #[test]
+    fn bottom_border_renders_vim_badge_and_multiline_separator() {
+        let area = Rect::new(0, 0, 72, 3);
+        let style = PromptStyle {
+            focused: true,
+            show_borders: true,
+            ..PromptStyle::default()
+        };
+        let info = PromptInfo {
+            agent_name: "grow",
+            model_name: "deepseek-flash",
+            flags: &[],
+            multiline: true,
+            vim_mode: true,
+            usage_warning: None,
+            usage_warning_critical: false,
+        };
+        let mut pw = PromptWidget::new();
+        let mut buf = Buffer::empty(area);
+        pw.draw(&mut buf, area, None, &style, Some(&info));
+        let bottom = buf_text_at(&buf, 0, area.width, 2);
+        assert!(
+            bottom.contains(" VIM "),
+            "bottom-left border must render subtle VIM badge: {bottom:?}"
+        );
+        assert!(
+            bottom.contains("deepseek-flash · multiline"),
+            "multiline indicator must be separated with ·: {bottom:?}"
         );
     }

@@ -12,7 +12,17 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use acp_transport::AcpResult;
+/// Raw JSON extension response payload delivered over local interaction oneshot channels.
+#[derive(Debug, Clone)]
+pub struct ExtResponse(pub std::sync::Arc<serde_json::value::RawValue>);
+
+impl ExtResponse {
+    pub fn new(raw: std::sync::Arc<serde_json::value::RawValue>) -> Self {
+        Self(raw)
+    }
+}
+
+pub type ExtResponseResult = Result<ExtResponse, crate::event_model::Error>;
 use markdown::StreamingMarkdownRenderer;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -133,6 +143,24 @@ pub enum LocalQuestionKind {
     },
 }
 
+impl LocalQuestionKind {
+    /// Lifecycle notice emitted when a client-local modal is displaced by an
+    /// incoming runtime `AskUser` interaction.
+    pub fn displacement_notice(&self) -> &'static str {
+        match self {
+            Self::Fork { .. } => "/fork cancelled because another question opened.",
+            Self::NewSession => "/new cancelled because another question opened.",
+            Self::DoctorFix { .. } => "/doctor fix cancelled because another question opened.",
+            Self::ProjectSelect { .. } => {
+                "Project selection cancelled because another question opened."
+            }
+            Self::AdvisoryReply { .. } => {
+                "Advisory reply cancelled because another question opened."
+            }
+        }
+    }
+}
+
 // ── State ──────────────────────────────────────────────────────────────
 
 /// Complete state for the question view overlay.
@@ -185,7 +213,7 @@ pub struct QuestionViewState {
     /// pager serializes the response and sends it here. `take()` ensures
     /// we never send twice.
     pub response_tx: Option<
-        tokio::sync::oneshot::Sender<AcpResult<agent_client_protocol::schema::v1::ExtResponse>>,
+        tokio::sync::oneshot::Sender<ExtResponseResult>,
     >,
     /// Mode context from the ext-method request. Controls whether the
     /// bottom panel (Chat about this / Skip interview) is shown.
@@ -244,7 +272,7 @@ impl QuestionViewState {
         questions: Vec<Question>,
         stashed_prompt: StashedPrompt,
         response_tx: Option<
-            tokio::sync::oneshot::Sender<AcpResult<agent_client_protocol::schema::v1::ExtResponse>>,
+            tokio::sync::oneshot::Sender<ExtResponseResult>,
         >,
         mode: AskUserQuestionMode,
     ) -> Self {
@@ -1056,10 +1084,7 @@ impl QuestionViewState {
         };
         let raw = serde_json::value::to_raw_value(&response)
             .expect("AskUserQuestionExtResponse serialization should not fail");
-        tx.send(Ok(agent_client_protocol::schema::v1::ExtResponse::new(
-            raw.into(),
-        )))
-        .ok();
+        tx.send(Ok(ExtResponse::new(raw.into()))).ok();
         true
     }
 }

@@ -4,7 +4,7 @@
 //!
 //! - `String` keys throughout (not `&'static str`) for ACP command support.
 //! - `RegistrySource` tracks ownership (Builtin vs Acp) for replacement logic.
-//! - `set_acp_commands()` replaces ACP-sourced entries without touching builtins.
+//! - `set_host_commands()` replaces ACP-sourced entries without touching builtins.
 //! - `rebuild_triggers()` regenerates the trigger list after mutations.
 
 use std::collections::{HashMap, HashSet};
@@ -12,17 +12,15 @@ use std::sync::Arc;
 
 use tools::implementations::skills::types::SkillScope;
 
-use super::acp_command::AcpSlashCommand;
+use super::host_command::HostSlashCommand;
 use super::command::{CommandKind, CommandSource, SlashCommand};
 use super::mode_support::ModeSupport;
 
-fn client_collision_qualified_name(
-    cmd: &agent_client_protocol::schema::v1::AvailableCommand,
-) -> Option<String> {
+fn client_collision_qualified_name(cmd: &crate::event_model::AvailableCommand) -> Option<String> {
     let meta = cmd.meta.as_ref()?;
     meta.get("path").and_then(|v| v.as_str())?;
     let scope: SkillScope = serde_json::from_value(meta.get("scope")?.clone()).ok()?;
-    if scope == SkillScope::Plugin {
+    if scope.as_ref() == "plugin" {
         return None;
     }
     Some(format!("{}:{}", scope.as_ref(), cmd.name))
@@ -33,8 +31,8 @@ fn client_collision_qualified_name(
 pub enum RegistrySource {
     /// Pager-local builtin (e.g., /quit, /model).
     Builtin,
-    /// Advertised by the shell/agent via ACP AvailableCommandsUpdate.
-    Acp,
+    /// Advertised by the runtime host via AvailableCommandsUpdate.
+    Host,
 }
 
 /// A command trigger consumed by the fuzzy matcher. Each command has one
@@ -98,15 +96,13 @@ impl CommandTrigger {
 /// Registry of all known slash commands.
 ///
 /// Owns the command objects and provides lookup by canonical name or alias.
-/// Supports dynamic mutation via `set_acp_commands()` for runtime
+/// Supports dynamic mutation via `set_host_commands()` for runtime
 /// ACP command catalog updates.
 pub struct CommandRegistry {
     commands: Vec<Arc<dyn SlashCommand>>,
     sources: Vec<RegistrySource>,
     key_to_index: HashMap<String, usize>,
     triggers: Vec<CommandTrigger>,
-    /// Deny list of canonical command names (mode-support gating).
-    restricted: HashSet<String>,
     /// Commands hidden by name (not shown in dropdown, not executable).
     hidden: HashSet<String>,
     /// Commands hidden from the completion menu ONLY (no dropdown row, no
@@ -122,10 +118,8 @@ pub struct CommandRegistry {
     ///
     /// Semantics (fail-closed):
     /// - `None`: the toolset is not yet known (no session yet, or the
-    ///   shell hasn't sent an `AvailableCommandsUpdate` carrying a tools
-    ///   list). Commands with non-empty `required_tools()` are HIDDEN.
-    ///   Otherwise the user could submit `/loop` from the home screen
-    ///   and start a session whose model can't actually run it.
+    ///   runtime hasn't advertised a tool list). Commands with non-empty
+    ///   `required_tools()` are HIDDEN.
     /// - `Some(set)`: the agent has advertised exactly this toolset.
     ///   Commands whose `required_tools()` are not all present in the
     ///   set are hidden, the same way `hidden` hides commands by name.
@@ -141,25 +135,16 @@ impl CommandRegistry {
     pub fn new(builtins: Vec<Arc<dyn SlashCommand>>) -> Self {
         let n = builtins.len();
         let sources = vec![RegistrySource::Builtin; n];
-        // Fail-closed until the matching `set_*_visible` call reveals them.
+        // `/dashboard` is fail-closed until `set_dashboard_visible(true)`.
         let mut hidden = HashSet::new();
-        hidden.insert("agents".to_string());
-        hidden.insert("recap".to_string());
-        // `/auto` is fail-closed: hidden until `set_auto_mode_available(true)`.
-        hidden.insert("auto".to_string());
-        // `/share` starts menu-hidden (still dispatchable) until
-        // `set_share_visible(true)`. Menu-only so typed `/share` can
-        // surface a client disable message rather than host execution.
-        let mut menu_hidden = HashSet::new();
-        menu_hidden.insert("share".to_string());
+        hidden.insert("dashboard".to_string());
         let mut reg = Self {
             commands: builtins,
             sources,
             key_to_index: HashMap::new(),
             triggers: Vec::new(),
             hidden,
-            menu_hidden,
-            restricted: HashSet::new(),
+            menu_hidden: HashSet::new(),
             available_tools: None,
         };
         reg.rebuild_triggers();
@@ -192,21 +177,13 @@ impl CommandRegistry {
     /// typed invocation, ignoring the menu-only gate (`menu_hidden`).
     ///
     /// Still returns `None` for hard-hidden commands (feature gates like
-    /// `/agents`, or `/auto` when the auto permission-mode
-    /// feature is unavailable — those must stay fail-closed), and commands
-    /// whose `required_tools()` are not all in the advertised toolset.
-    ///
-    /// Rationale: `menu_hidden` means "don't OFFER this in completion",
-    /// not "this command doesn't exist". A fully-typed submission must still
-    /// reach the pager's own handler rather than fall through as an unknown
-    /// command (the shell may advertise a same-named command with different
-    /// semantics).
+    /// `/dashboard`), and commands whose `required_tools()` are not all in
+    /// the advertised toolset.
     pub fn get_for_dispatch(&self, key: &str) -> Option<&Arc<dyn SlashCommand>> {
         self.key_to_index
             .get(key)
             .and_then(|idx| self.commands.get(*idx))
             .filter(|cmd| !self.hidden.contains(cmd.name()))
-            .filter(|cmd| !self.restricted_match(cmd))
             .filter(|cmd| self.tools_satisfied(cmd))
     }
 
@@ -217,76 +194,6 @@ impl CommandRegistry {
             .iter()
             .find(|cmd| cmd.name() == key || cmd.aliases().contains(&key))
             .map_or(ModeSupport::Both, |cmd| cmd.mode_support())
-    }
-
-    /// Normalize a deny-list entry: trim, strip one leading `/`, lowercase.
-    /// Lets callers write `usage`, `/usage`, or `Usage` interchangeably.
-    fn normalize_deny_name(name: &str) -> String {
-        name.trim().trim_start_matches('/').to_lowercase()
-    }
-
-    /// True when the command's canonical name or an alias is on the deny list.
-    fn restricted_match(&self, cmd: &Arc<dyn SlashCommand>) -> bool {
-        if self.restricted.is_empty() {
-            return false;
-        }
-        self.restricted.contains(&cmd.name().to_lowercase())
-            || cmd
-                .aliases()
-                .iter()
-                .any(|alias| self.restricted.contains(&alias.to_lowercase()))
-    }
-
-    /// Replace the restricted-command deny list (e.g. tier restrictions).
-    ///
-    /// Entries are normalized via [`Self::normalize_deny_name`]. Restricted
-    /// commands stay visible in the dropdown/completion (discoverability)
-    /// but disappear from `get()` — invoking one shows the SuperGrok upsell
-    /// instead of executing (see the `dispatch_send_prompt_inner` hook).
-    /// Pass an empty slice to clear the deny list (e.g. after a tier
-    /// upgrade mid-session).
-    pub fn set_restricted_commands(&mut self, names: &[String]) {
-        self.restricted = names
-            .iter()
-            .map(|n| Self::normalize_deny_name(n))
-            .filter(|n| !n.is_empty())
-            .collect();
-        self.rebuild_triggers();
-    }
-
-    /// True when `key` (canonical name or alias, `/` and case ignored)
-    /// names a command the tier deny list blocks from [`Self::get`]. Lets
-    /// the dispatcher distinguish a restricted invocation (upsell) from a
-    /// genuinely unknown one (reported locally and never sent to the model).
-    ///
-    /// Deliberately scans `commands` instead of `key_to_index`: a
-    /// restricted command can still be missing from the key map for
-    /// *other* reasons (`tools_satisfied` drops tool-gated commands until
-    /// the toolset handshake lands), and a typed invocation must upsell
-    /// even then.
-    pub fn is_restricted(&self, key: &str) -> bool {
-        if self.restricted.is_empty() {
-            return false;
-        }
-        let key = Self::normalize_deny_name(key);
-        self.commands
-            .iter()
-            .filter(|cmd| self.restricted_match(cmd))
-            .any(|cmd| {
-                cmd.name().to_lowercase() == key
-                    || cmd
-                        .aliases()
-                        .iter()
-                        .any(|alias| alias.to_lowercase() == key)
-            })
-    }
-
-    /// Current deny list (normalized). Used to mirror the gate onto child
-    /// registries (subagent views), same as the `set_*_visible` gates.
-    pub fn restricted_commands(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.restricted.iter().cloned().collect();
-        names.sort();
-        names
     }
 
     /// True when `cmd.required_tools()` is empty, or the toolset is
@@ -330,42 +237,7 @@ impl CommandRegistry {
         self.commands.len()
     }
 
-    /// Show or hide the /hooks and /plugins commands.
-    /// When hidden, they won't appear in the dropdown or be executable.
-    pub fn set_plugins_visible(&mut self, visible: bool) {
-        let names = ["hooks", "plugins"];
-        if visible {
-            for name in &names {
-                self.hidden.remove(*name);
-            }
-        } else {
-            for name in &names {
-                self.hidden.insert((*name).to_string());
-            }
-        }
-        self.rebuild_triggers();
-    }
-
     /// Update the set of tool names the agent has registered.
-    ///
-    /// Called by the ACP plumbing whenever the shell advertises a new
-    /// toolset (typically via `AvailableCommandsUpdate.meta.tools`).
-    /// Commands whose `required_tools()` aren't all in `tools` are
-    /// hidden from the dropdown and `get()`. Pass an empty set to
-    /// hide every tool-gated command.
-    ///
-    /// API note: once `Some` has been set this method only replaces
-    /// the set -- it cannot transition the registry back to the
-    /// `None` "tool list unknown, show everything" bootstrap state.
-    /// In practice the drain pipeline never delivers a clear; older
-    /// shells that drop `meta.tools` mid-session will see stale
-    /// gating until the next update with a tools list arrives. If a
-    /// real clear path is needed, change the signature to
-    /// `Option<HashSet<String>>` and rewire `sync_acp_commands`.
-    ///
-    /// Triggers a full `rebuild_triggers()`. Prefer `set_acp_state`
-    /// when also updating ACP commands so both mutations share one
-    /// rebuild.
     pub fn set_available_tools(&mut self, tools: HashSet<String>) {
         self.apply_available_tools(tools);
         self.rebuild_triggers();
@@ -375,49 +247,13 @@ impl CommandRegistry {
         self.available_tools = Some(tools);
     }
 
-    /// Show or hide `/share` in the completion menu.
-    ///
-    /// Menu-only: when not visible the command is absent from dropdown /
-    /// triggers but still resolves via [`Self::get_for_dispatch`], so a
-    /// fully typed `/share` reaches the pager handler (e.g. temporary
-    /// client disable) instead of falling through as an unknown command.
-    pub fn set_share_visible(&mut self, visible: bool) {
-        self.hidden.remove("share");
-        if visible {
-            self.menu_hidden.remove("share");
-        } else {
-            self.menu_hidden.insert("share".to_string());
-        }
-        self.rebuild_triggers();
-    }
-
     /// Show or hide the `/dashboard` command (feature-flag gating).
     ///
     /// The command is hidden by default (see [`Self::new`]) and revealed here
     /// when the dashboard feature flag (`dashboard_enabled()`) is on. When
     /// hidden it won't appear in the dropdown or be executable.
     pub fn set_dashboard_visible(&mut self, visible: bool) {
-        self.set_command_visible("agents", visible);
-    }
-
-    /// Show or hide the `/recap` command (shell `sessionRecap` gate).
-    /// Hidden by default in [`Self::new`]; revealed from initialize meta.
-    pub fn set_recap_visible(&mut self, visible: bool) {
-        self.set_command_visible("recap", visible);
-    }
-
-    /// Gate `/auto` on the auto permission-mode feature.
-    ///
-    /// When `available` is false, `/auto` is hard-hidden (fail-closed: neither
-    /// offered nor executable). `/always-approve` is always offered — both
-    /// commands are true toggles and stay on the menu while already active.
-    pub fn set_auto_mode_available(&mut self, available: bool) {
-        if available {
-            self.hidden.remove("auto");
-        } else {
-            self.hidden.insert("auto".to_string());
-        }
-        self.rebuild_triggers();
+        self.set_command_visible("dashboard", visible);
     }
 
     /// Test-only: put `name` in (or out of) the menu-only hide set so unit
@@ -438,15 +274,15 @@ impl CommandRegistry {
     /// `tools = None` means the new payload didn't carry tool info --
     /// keep the previous `available_tools` value. `tools = Some(set)`
     /// replaces the gated set. This is the preferred entry point from
-    /// the per-tick ACP sync; calling `set_acp_commands` and
+    /// the per-tick ACP sync; calling `set_host_commands` and
     /// `set_available_tools` separately is equivalent but causes two
     /// `rebuild_triggers()` per generation bump.
-    pub fn set_acp_state(
+    pub fn set_runtime_state(
         &mut self,
-        commands: &[agent_client_protocol::schema::v1::AvailableCommand],
+        commands: &[crate::event_model::AvailableCommand],
         tools: Option<HashSet<String>>,
     ) {
-        self.apply_acp_commands(commands);
+        self.apply_host_commands(commands);
         if let Some(tools) = tools {
             self.apply_available_tools(tools);
         }
@@ -459,25 +295,25 @@ impl CommandRegistry {
     /// with any builtin canonical name are silently
     /// skipped.
     ///
-    /// Triggers a full `rebuild_triggers()`. Prefer `set_acp_state`
+    /// Triggers a full `rebuild_triggers()`. Prefer `set_runtime_state`
     /// when also updating the agent's tool list so both mutations
     /// share one rebuild.
-    pub fn set_acp_commands(
+    pub fn set_host_commands(
         &mut self,
-        commands: &[agent_client_protocol::schema::v1::AvailableCommand],
+        commands: &[crate::event_model::AvailableCommand],
     ) {
-        self.apply_acp_commands(commands);
+        self.apply_host_commands(commands);
         self.rebuild_triggers();
     }
 
-    fn apply_acp_commands(
+    fn apply_host_commands(
         &mut self,
-        commands: &[agent_client_protocol::schema::v1::AvailableCommand],
+        commands: &[crate::event_model::AvailableCommand],
     ) {
         // Remove old ACP-sourced commands.
         let mut i = 0;
         while i < self.commands.len() {
-            if self.sources[i] == RegistrySource::Acp {
+            if self.sources[i] == RegistrySource::Host {
                 self.commands.remove(i);
                 self.sources.remove(i);
             } else {
@@ -521,13 +357,13 @@ impl CommandRegistry {
                     let mut renamed = acp_cmd.clone();
                     renamed.name = qualified;
                     self.commands
-                        .push(Arc::new(AcpSlashCommand::from(&renamed)));
-                    self.sources.push(RegistrySource::Acp);
+                        .push(Arc::new(HostSlashCommand::from(&renamed)));
+                    self.sources.push(RegistrySource::Host);
                 }
                 continue;
             }
-            self.commands.push(Arc::new(AcpSlashCommand::from(acp_cmd)));
-            self.sources.push(RegistrySource::Acp);
+            self.commands.push(Arc::new(HostSlashCommand::from(acp_cmd)));
+            self.sources.push(RegistrySource::Host);
         }
     }
 
@@ -734,158 +570,41 @@ mod tests {
         assert_eq!(registry.command_count(), 1);
 
         // Add ACP commands.
-        let acp_cmds = vec![agent_client_protocol::schema::v1::AvailableCommand::new(
+        let acp_cmds = vec![crate::event_model::AvailableCommand::new(
             "flush".to_string(),
             "Flush memory".to_string(),
         )];
-        registry.set_acp_commands(&acp_cmds);
+        registry.set_host_commands(&acp_cmds);
         assert_eq!(registry.command_count(), 2);
         assert!(registry.get("flush").is_some());
 
         // Replace ACP commands -- flush should be gone, builtin stays.
-        registry.set_acp_commands(&[]);
+        registry.set_host_commands(&[]);
         assert_eq!(registry.command_count(), 1);
         assert!(registry.get("exit").is_some());
         assert!(registry.get("flush").is_none());
     }
 
     #[test]
-    fn set_share_visible_hides_and_restores_share_command() {
-        let share: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "share" });
-        let other: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "exit" });
-        let mut registry = CommandRegistry::new(vec![share, other]);
-
-        // Default: /share is menu-hidden (offered nowhere) but still dispatchable.
-        assert!(registry.get("share").is_none());
-        assert!(
-            registry.get_for_dispatch("share").is_some(),
-            "typed /share must still resolve while menu-hidden"
-        );
-        assert!(!registry.triggers().iter().any(|t| t.canonical == "share"));
-
-        // Revealing /share restores menu lookup and triggers.
-        registry.set_share_visible(true);
-        assert!(registry.get("share").is_some());
-        assert!(registry.get_for_dispatch("share").is_some());
-        assert!(registry.triggers().iter().any(|t| t.canonical == "share"));
-        // Other commands are unaffected.
-        assert!(registry.get("exit").is_some());
-
-        // Hiding again is menu-only: no offer, typed path still works.
-        registry.set_share_visible(false);
-        assert!(registry.get("share").is_none());
-        assert!(registry.get_for_dispatch("share").is_some());
-        assert!(!registry.triggers().iter().any(|t| t.canonical == "share"));
-    }
-
-    #[test]
-    fn restricted_commands_hide_and_restore() {
-        let usage: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "usage" });
-        let other: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "exit" });
-        let mut registry = CommandRegistry::new(vec![usage, other]);
-        assert!(registry.get("usage").is_some());
-
-        registry.set_restricted_commands(&["usage".to_string()]);
-        // Execution is blocked …
-        assert!(registry.get("usage").is_none());
-        // … but the command stays listed (dropdown/completion
-        // discoverability — invoking shows the upsell instead).
-        assert!(registry.triggers().iter().any(|t| t.canonical == "usage"));
-        // Other commands unaffected.
-        assert!(registry.get("exit").is_some());
-        assert_eq!(registry.restricted_commands(), vec!["usage"]);
-
-        // Clearing the deny list restores execution.
-        registry.set_restricted_commands(&[]);
-        assert!(registry.get("usage").is_some());
-        assert!(registry.restricted_commands().is_empty());
-    }
-
-    #[test]
-    fn restricted_entries_are_normalized() {
-        let usage: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "usage" });
-        let mut registry = CommandRegistry::new(vec![usage]);
-
-        // Leading slash, whitespace, and case are all tolerated; empty
-        // entries are dropped rather than denying the "" name.
-        registry.set_restricted_commands(&[" /Usage ".to_string(), String::new(), "/".to_string()]);
-        assert!(registry.get("usage").is_none());
-        assert_eq!(registry.restricted_commands(), vec!["usage"]);
-    }
-
-    /// `is_restricted` scans the command list (not `key_to_index`, which
-    /// can be missing tool-gated commands pre-handshake), normalizes canonical
-    /// names, and never matches unknown names.
-    #[test]
-    fn is_restricted_resolves_canonical_names() {
-        let usage: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "usage" });
-        let mut registry = CommandRegistry::new(vec![usage]);
-        assert!(!registry.is_restricted("usage"), "empty deny list");
-
-        registry.set_restricted_commands(&["usage".to_string()]);
-        assert!(registry.get("usage").is_none(), "hidden from get()");
-        assert!(registry.is_restricted("usage"));
-        assert!(registry.is_restricted("/Usage"), "normalized lookup");
-        assert!(
-            !registry.is_restricted("cost"),
-            "alternative name is unknown"
-        );
-        assert!(!registry.is_restricted("frobnicate"), "unknown name");
-    }
-
-    #[test]
-    fn restricted_wins_over_visible_setters() {
-        let share: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "share" });
-        let mut registry = CommandRegistry::new(vec![share]);
-
-        registry.set_restricted_commands(&["share".to_string()]);
-        // A later `set_share_visible(true)` must NOT resurrect a
-        // restricted command — deny wins over every visibility gate.
-        registry.set_share_visible(true);
-        assert!(registry.get("share").is_none());
-    }
-
-    #[test]
-    fn restricted_applies_to_acp_commands() {
-        let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "exit" });
-        let mut registry = CommandRegistry::new(vec![builtin]);
-        registry.set_acp_commands(&[agent_client_protocol::schema::v1::AvailableCommand::new(
-            "flush".to_string(),
-            "Flush memory".to_string(),
-        )]);
-        assert!(registry.get("flush").is_some());
-
-        registry.set_restricted_commands(&["flush".to_string()]);
-        assert!(registry.get("flush").is_none());
-
-        // Deny list survives an ACP catalog resync.
-        registry.set_acp_commands(&[agent_client_protocol::schema::v1::AvailableCommand::new(
-            "flush".to_string(),
-            "Flush memory".to_string(),
-        )]);
-        assert!(registry.get("flush").is_none());
-    }
-
-    #[test]
     fn dashboard_command_hidden_by_default_and_toggleable() {
-        let dashboard: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "agents" });
+        let dashboard: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "dashboard" });
         let other: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "exit" });
         let mut registry = CommandRegistry::new(vec![dashboard, other]);
 
         // Fail-closed: hidden by default (until the feature flag reveals it).
-        assert!(registry.get("agents").is_none());
-        assert!(!registry.triggers().iter().any(|t| t.canonical == "agents"));
+        assert!(registry.get("dashboard").is_none());
+        assert!(!registry.triggers().iter().any(|t| t.canonical == "dashboard"));
         // Unrelated commands are unaffected.
         assert!(registry.get("exit").is_some());
 
         // Enabling the feature reveals it.
         registry.set_dashboard_visible(true);
-        assert!(registry.get("agents").is_some());
-        assert!(registry.triggers().iter().any(|t| t.canonical == "agents"));
+        assert!(registry.get("dashboard").is_some());
+        assert!(registry.triggers().iter().any(|t| t.canonical == "dashboard"));
 
         // Hiding again removes it.
         registry.set_dashboard_visible(false);
-        assert!(registry.get("agents").is_none());
+        assert!(registry.get("dashboard").is_none());
     }
 
     #[test]
@@ -893,21 +612,21 @@ mod tests {
         let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "quit" });
         let mut registry = CommandRegistry::new(vec![builtin]);
 
-        let acp_cmds = vec![agent_client_protocol::schema::v1::AvailableCommand::new(
+        let acp_cmds = vec![crate::event_model::AvailableCommand::new(
             "quit".to_string(),
             "Should be skipped".to_string(),
         )];
-        registry.set_acp_commands(&acp_cmds);
+        registry.set_host_commands(&acp_cmds);
         // Still only the builtin.
         assert_eq!(registry.command_count(), 1);
     }
 
-    fn acp_skill(name: &str, scope: &str) -> agent_client_protocol::schema::v1::AvailableCommand {
+    fn acp_skill(name: &str, scope: &str) -> crate::event_model::AvailableCommand {
         let meta = serde_json::json!({ "scope": scope, "path": "/x/SKILL.md" })
             .as_object()
             .cloned()
             .unwrap();
-        agent_client_protocol::schema::v1::AvailableCommand::new(
+        crate::event_model::AvailableCommand::new(
             name.to_string(),
             format!("{name} skill"),
         )
@@ -918,7 +637,7 @@ mod tests {
     fn acp_nonplugin_skill_colliding_with_builtin_is_requalified() {
         let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "login" });
         let mut registry = CommandRegistry::new(vec![builtin]);
-        registry.set_acp_commands(&[acp_skill("login", "local")]);
+        registry.set_host_commands(&[acp_skill("login", "local")]);
 
         assert!(registry.get("login").is_some());
         assert!(registry.is_builtin("login"));
@@ -942,12 +661,12 @@ mod tests {
             .as_object()
             .cloned()
             .unwrap();
-        let cmd = agent_client_protocol::schema::v1::AvailableCommand::new(
+        let cmd = crate::event_model::AvailableCommand::new(
             "login".to_string(),
             "malformed".to_string(),
         )
         .meta(meta);
-        registry.set_acp_commands(&[cmd]);
+        registry.set_host_commands(&[cmd]);
         assert_eq!(
             registry.command_count(),
             1,
@@ -960,7 +679,7 @@ mod tests {
     fn acp_skill_named_after_blocked_name_is_requalified() {
         let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "exit" });
         let mut registry = CommandRegistry::new(vec![builtin]);
-        registry.set_acp_commands(&[acp_skill("hooks-add", "local")]);
+        registry.set_host_commands(&[acp_skill("hooks-add", "local")]);
         assert!(registry.get("local:hooks-add").is_some());
         assert!(registry.get("hooks-add").is_none());
     }
@@ -969,7 +688,7 @@ mod tests {
     fn acp_plugin_skill_colliding_with_builtin_is_dropped_not_requalified() {
         let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "login" });
         let mut registry = CommandRegistry::new(vec![builtin]);
-        registry.set_acp_commands(&[acp_skill("login", "plugin")]);
+        registry.set_host_commands(&[acp_skill("login", "plugin")]);
 
         assert!(registry.get("login").is_some());
         assert!(registry.is_builtin("login"));
@@ -984,7 +703,7 @@ mod tests {
     fn acp_nonskill_colliding_with_builtin_is_dropped() {
         let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "login" });
         let mut registry = CommandRegistry::new(vec![builtin]);
-        registry.set_acp_commands(&[agent_client_protocol::schema::v1::AvailableCommand::new(
+        registry.set_host_commands(&[crate::event_model::AvailableCommand::new(
             "login".to_string(),
             "shell login".to_string(),
         )]);
@@ -1071,97 +790,57 @@ mod tests {
         assert!(reg.get("multi").is_some());
     }
 
-    /// Builds a registry with `always-approve`, `auto`, and a bystander `exit`.
-    fn permission_mode_registry() -> CommandRegistry {
-        let always_approve: Arc<dyn SlashCommand> = Arc::new(DummyCommand {
-            name: "always-approve",
-        });
-        let auto: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "auto" });
-        let exit: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "exit" });
-        CommandRegistry::new(vec![always_approve, auto, exit])
-    }
-
     /// Menu-only hide: command disappears from `get()` / triggers but a
     /// typed submission still resolves via `get_for_dispatch()`.
     #[test]
     fn menu_hidden_is_menu_only_and_still_dispatches() {
-        let mut reg = permission_mode_registry();
-        reg.set_auto_mode_available(true);
+        let permission: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "permission" });
+        let exit: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "exit" });
+        let mut reg = CommandRegistry::new(vec![permission, exit]);
 
-        reg.set_menu_hidden_for_test("always-approve", true);
+        reg.set_menu_hidden_for_test("permission", true);
         assert!(
-            reg.get("always-approve").is_none(),
+            reg.get("permission").is_none(),
             "menu lookup hides the command"
         );
         assert!(
             !reg.triggers()
                 .iter()
-                .any(|t| t.canonical == "always-approve"),
+                .any(|t| t.canonical == "permission"),
             "no completion trigger while menu-hidden"
         );
         assert!(
-            reg.get_for_dispatch("always-approve").is_some(),
+            reg.get_for_dispatch("permission").is_some(),
             "typed invocation must still resolve for dispatch"
         );
         // Bystanders unaffected.
         assert!(reg.get("exit").is_some());
-        assert!(reg.get("auto").is_some());
 
-        reg.set_menu_hidden_for_test("always-approve", false);
-        assert!(reg.get("always-approve").is_some());
+        reg.set_menu_hidden_for_test("permission", false);
+        assert!(reg.get("permission").is_some());
         assert!(
             reg.triggers()
                 .iter()
-                .any(|t| t.canonical == "always-approve")
+                .any(|t| t.canonical == "permission")
         );
-    }
-
-    /// The `/auto` feature gate stays HARD (fail-closed): gated off, `/auto`
-    /// is neither offered nor executable — `get_for_dispatch` must NOT
-    /// resurrect feature-hidden commands. `/always-approve` is ungated.
-    #[test]
-    fn auto_feature_gate_blocks_dispatch_resolution() {
-        let mut reg = permission_mode_registry();
-
-        // Fail-closed default from `new()`: /auto starts hard-hidden.
-        assert!(reg.get_for_dispatch("auto").is_none());
-        assert!(reg.get("auto").is_none());
-
-        // Gate on: offered and dispatchable. Always-approve always was.
-        reg.set_auto_mode_available(true);
-        assert!(reg.get("auto").is_some());
-        assert!(reg.get_for_dispatch("auto").is_some());
-        assert!(reg.get("always-approve").is_some());
-        assert!(reg.get_for_dispatch("always-approve").is_some());
-
-        // Gate off again: /auto gone everywhere; /always-approve stays.
-        reg.set_auto_mode_available(false);
-        assert!(reg.get("auto").is_none());
-        assert!(reg.get_for_dispatch("auto").is_none());
-        assert!(!reg.triggers().iter().any(|t| t.canonical == "auto"));
-        assert!(reg.get("always-approve").is_some());
-        assert!(reg.get_for_dispatch("always-approve").is_some());
     }
 
     /// `get_for_dispatch` only bypasses the menu-only hide: hard-hidden and
     /// tool-gated commands stay unresolvable for dispatch, exactly like `get()`.
     #[test]
     fn get_for_dispatch_respects_hard_gates() {
-        // Hard-hidden by name (e.g. /agents default).
-        let dashboard: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "agents" });
-        // Tier-restricted.
-        let usage: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "usage" });
+        // Hard-hidden by name (e.g. /dashboard default).
+        let dashboard: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "dashboard" });
         // Tool-gated (toolset unknown → fail-closed).
         let gated: Arc<dyn SlashCommand> = Arc::new(ToolGatedCommand {
             name: "loop",
             required: &["scheduler_create"],
         });
-        let mut reg = CommandRegistry::new(vec![dashboard, usage, gated]);
+        let mut reg = CommandRegistry::new(vec![dashboard, gated]);
         reg.set_dashboard_visible(false);
-        reg.set_restricted_commands(&["usage".to_string()]);
 
         assert!(
-            reg.get_for_dispatch("agents").is_none(),
+            reg.get_for_dispatch("dashboard").is_none(),
             "hard-hidden stays hard"
         );
         assert!(

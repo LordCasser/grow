@@ -25,8 +25,6 @@ fn count_extension_fetches(effects: &[Effect]) -> usize {
             matches!(
                 e,
                 Effect::FetchHooksList { .. }
-                    | Effect::FetchPluginsList { .. }
-                    | Effect::FetchMarketplaceList { .. }
                     | Effect::FetchMcpsList { .. }
                     | Effect::FetchSkillsList { .. }
             )

@@ -35,7 +35,7 @@ fn worktree_forked_sets_session_id_eagerly_and_emits_load() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::WorktreeForked {
             agent_id: id,
-            session_id: acp::SessionId::new("forked-sess-1"),
+            session_id: event_model::SessionId::new("forked-sess-1"),
             worktree_path,
             session_cwd: session_cwd.clone(),
             code_restored: false,
@@ -47,7 +47,7 @@ fn worktree_forked_sets_session_id_eagerly_and_emits_load() {
     // session_id set eagerly.
     assert_eq!(
         app.agents[&id].session.session_id,
-        Some(acp::SessionId::new("forked-sess-1"))
+        Some(event_model::SessionId::new("forked-sess-1"))
     );
     // loading_replay enabled so UI suppresses redraws during replay.
     assert!(app.agents[&id].session.loading_replay);
@@ -80,7 +80,7 @@ fn worktree_forked_with_restore_shows_summary_in_scrollback() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::WorktreeForked {
             agent_id: id,
-            session_id: acp::SessionId::new("forked-sess-2"),
+            session_id: event_model::SessionId::new("forked-sess-2"),
             worktree_path,
             session_cwd: session_cwd.clone(),
             code_restored: true,
@@ -128,7 +128,7 @@ fn worktree_forked_with_restore_failure_shows_warning_banner() {
     dispatch(
         Action::TaskComplete(TaskResult::WorktreeForked {
             agent_id: id,
-            session_id: acp::SessionId::new("forked-sess-fail"),
+            session_id: event_model::SessionId::new("forked-sess-fail"),
             worktree_path,
             session_cwd,
             code_restored: false,
@@ -185,7 +185,7 @@ fn fork_initiation_supersedes_open_reload_window() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::ForkSessionReady {
             agent_id: id,
-            new_session_id: acp::SessionId::new("sess-fork"),
+            new_session_id: event_model::SessionId::new("sess-fork"),
             cwd: std::path::PathBuf::from("/tmp"),
         }),
         &mut app,
@@ -212,15 +212,12 @@ fn fork_initiation_supersedes_open_reload_window() {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-fork"),
+            session_id: event_model::SessionId::new("sess-fork"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1201,10 +1198,29 @@ fn handle_ask_user_question_pushes_system_block_when_displaced_local_fork_modal(
     ));
     let scrollback_len_before = app.agents[&id].scrollback.len();
 
-    // Drive the real production handler.
-    let (args, _rx) = make_ask_user_question_args("acp-driven-question");
-    let handled = crate::app::acp_handler::handle_ask_user_question(args, &mut app);
-    assert!(handled, "handler must return true (ACP question accepted)");
+    // Drive the real production runtime event handler.
+    let handled = crate::app::runtime_handler::handle_runtime_event(
+        grow_runtime::RuntimeEventEnvelope::global(
+            grow_runtime::RuntimeEvent::InteractionRequested(
+                grow_runtime::events::InteractionPrompt::AskUser {
+                    interaction_id: "acp-driven-question".into(),
+                    conversation_id: "test-session".into(),
+                    prompt: "ACP-driven question".into(),
+                    questions: serde_json::json!([{
+                        "question": "ACP-driven question",
+                        "options": [{
+                            "label": "ok",
+                            "description": "ok"
+                        }],
+                        "multi_select": false
+                    }]),
+                    expires_at: None,
+                },
+            ),
+        ),
+        &mut app,
+    );
+    assert!(handled, "handler must return true (question accepted)");
 
     // The new ACP question replaced the local fork modal.
     let qv = app.agents[&id]
@@ -1356,7 +1372,7 @@ fn failed_fork_background_cleanup_and_bound_replacement_keep_current_ownership()
     let (mut app, _drafts) = failed_fork_test_app();
     let id = failed_fork_request(&mut app, false, None);
     let agent = app.agents.get_mut(&id).unwrap();
-    agent.bind_session_id(acp::SessionId::new("replacement"));
+    agent.bind_session_id(event_model::SessionId::new("replacement"));
     agent.session.state = AgentState::TurnRunning;
     dispatch(
         Action::TaskComplete(TaskResult::ForkSessionFailed {
@@ -1459,7 +1475,7 @@ fn failed_fork_initial_replay_keeps_unsubmitted_directive_without_deleting_copy(
     dispatch(
         Action::TaskComplete(TaskResult::ForkSessionReady {
             agent_id: id,
-            new_session_id: acp::SessionId::new("copied-before-load-failure"),
+            new_session_id: event_model::SessionId::new("copied-before-load-failure"),
             cwd: PathBuf::from("/tmp"),
         }),
         &mut app,
@@ -1468,7 +1484,7 @@ fn failed_fork_initial_replay_keeps_unsubmitted_directive_without_deleting_copy(
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoadFailed {
             agent_id: id,
-            session_id: acp::SessionId::new("copied-before-load-failure"),
+            session_id: event_model::SessionId::new("copied-before-load-failure"),
             error: "initial replay failed".into(),
         }),
         &mut app,

@@ -35,7 +35,7 @@ fn saved_session_directories(
     std::fs::read_dir(parent)
         .expect("session history directory")
         .map(|entry| entry.expect("session directory entry").path())
-        .filter(|path| path.join("summary.json").is_file())
+        .filter(|path| path.join("journal.jsonl").is_file() || path.join("summary.json").is_file())
         .collect()
 }
 

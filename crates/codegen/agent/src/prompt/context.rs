@@ -40,10 +40,6 @@ pub struct PromptContext {
     /// AGENTS.md files discovered during build, in precedence order
     /// (repo root → CWD; deeper files override).
     pub agents_md_files: Vec<AgentConfigFile>,
-    /// Whether the memory system is enabled for this session.
-    /// When true, the system prompt includes a `<memory>` section telling
-    /// the model it can use `memory_search` and `memory_get`.
-    pub memory_enabled: bool,
     /// Whether the agent is running in a non-interactive (headless / SDK /
     /// stdio / generic-ACP).
     pub is_non_interactive: bool,
@@ -63,7 +59,6 @@ impl Default for PromptContext {
             audience: PromptAudience::default(),
             prompt_body: None,
             agents_md_files: vec![],
-            memory_enabled: false,
             is_non_interactive: false,
             system_prompt_label: default_system_prompt_label(),
         }
@@ -89,7 +84,6 @@ impl PromptContext {
     /// tool context in `TemplateRenderer::render_with_extra()`.
     pub fn placeholders(&self) -> serde_json::Value {
         serde_json::json!({
-            "memory_enabled": self.memory_enabled,
             "is_non_interactive": self.is_non_interactive,
             "system_prompt_label": self.system_prompt_label.as_str(),
         })
@@ -164,7 +158,6 @@ mod tests {
             audience: PromptAudience::Primary,
             prompt_body: None,
             agents_md_files: vec![],
-            memory_enabled: false,
             is_non_interactive: false,
             system_prompt_label: default_system_prompt_label(),
         }
@@ -173,7 +166,7 @@ mod tests {
     fn test_placeholders_contains_agent_fields() {
         let ctx = test_context();
         let p = ctx.placeholders();
-        assert_eq!(p["memory_enabled"], false);
+        assert_eq!(p["is_non_interactive"], false);
         assert_eq!(p["system_prompt_label"], DEFAULT_SYSTEM_PROMPT_LABEL);
     }
     #[test]
@@ -182,20 +175,6 @@ mod tests {
         ctx.system_prompt_label = "Grow Internal".into();
         let p = ctx.placeholders();
         assert_eq!(p["system_prompt_label"], "Grow Internal");
-    }
-    #[test]
-    fn test_placeholders_include_session_extension_fields() {
-        let mut ctx = test_context();
-        ctx.memory_enabled = true;
-        let p = ctx.placeholders();
-        assert_eq!(p["memory_enabled"], true);
-    }
-    #[test]
-    fn test_placeholders_memory_enabled() {
-        let mut ctx = test_context();
-        ctx.memory_enabled = true;
-        let p = ctx.placeholders();
-        assert_eq!(p["memory_enabled"], true);
     }
     #[test]
     fn test_default_context() {
@@ -245,7 +224,6 @@ mod tests {
             audience: PromptAudience::Subagent,
             prompt_body: Some(subagent_prompts::GENERAL_PURPOSE_PROMPT.to_string()),
             agents_md_files: vec![],
-            memory_enabled: true,
             is_non_interactive: false,
             system_prompt_label: default_system_prompt_label(),
         }
@@ -320,21 +298,11 @@ mod tests {
         );
     }
     #[test]
-    fn child_prompt_placeholders_include_memory_and_workspace() {
-        let ctx = child_general_purpose_context();
-        let placeholders = ctx.placeholders();
-        assert_eq!(
-            placeholders.get("memory_enabled").and_then(|v| v.as_bool()),
-            Some(true)
-        );
-    }
-    #[test]
     fn parent_vs_child_section_differences() {
         let parent = test_context();
         let child = child_general_purpose_context();
         assert_eq!(parent.audience, super::PromptAudience::Primary);
         assert_eq!(child.audience, super::PromptAudience::Subagent);
-        assert!(child.memory_enabled);
         assert!(child.prompt_body.is_some());
         assert!(parent.prompt_body.is_none());
     }
@@ -344,9 +312,8 @@ mod tests {
         assert!(ctx.prompt_body.is_some());
         assert!(matches!(ctx.prompt_composition, PromptComposition::Extend));
         assert_eq!(ctx.audience, super::PromptAudience::Subagent);
-        assert!(ctx.memory_enabled);
         let p = ctx.placeholders();
-        assert!(p.get("memory_enabled").is_some());
+        assert!(p.get("is_non_interactive").is_some());
     }
     fn render_subagent_template(ctx: minijinja::Value) -> String {
         let mut env = minijinja::Environment::new();
@@ -370,7 +337,6 @@ mod tests {
     }
     fn base_template_ctx() -> minijinja::Value {
         minijinja::context! {
-            memory_enabled => true,
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
                     read => "hashline_read",
@@ -378,23 +344,9 @@ mod tests {
                     search => "hashline_grep",
                     execute => "run_terminal_cmd",
                     background_task_action => "get_command_output",
-                    memory_search => "memory_search",
-                    memory_get => "memory_get",
                 }
             },
         }
-    }
-    #[test]
-    fn child_rendered_prompt_includes_memory_section() {
-        let rendered = render_subagent_template(base_template_ctx());
-        assert!(
-            rendered.contains("<memory>"),
-            "should contain <memory> section"
-        );
-        assert!(
-            rendered.contains("memory_search"),
-            "should reference memory_search"
-        );
     }
     #[test]
     fn child_rendered_prompt_includes_project_instructions_like_main_agent() {
@@ -453,7 +405,6 @@ mod tests {
     #[test]
     fn child_rendered_prompt_omits_background_tasks_without_execute() {
         let ctx = minijinja::context! {
-            memory_enabled => false,
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
                     read => "hashline_read",
@@ -491,7 +442,6 @@ mod tests {
     #[test]
     fn child_rendered_prompt_omits_code_change_rules_without_edit_tools() {
         let ctx = minijinja::context! {
-            memory_enabled => false,
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
                     read => "hashline_read",
@@ -520,7 +470,6 @@ mod tests {
     #[test]
     fn rendered_prompt_size_read_only() {
         let ctx = minijinja::context! {
-            memory_enabled => false,
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
                     read => "hashline_read",
@@ -548,7 +497,6 @@ mod tests {
     #[test]
     fn child_rendered_prompt_omits_edit_references_without_edit_tool() {
         let ctx = minijinja::context! {
-            memory_enabled => false,
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
                     read => "read_file",
@@ -568,7 +516,6 @@ mod tests {
     #[test]
     fn child_rendered_prompt_omits_execute_references_without_execute_tool() {
         let ctx = minijinja::context! {
-            memory_enabled => false,
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
                     read => "read_file",
@@ -590,7 +537,6 @@ mod tests {
     #[test]
     fn child_rendered_prompt_omits_both_edit_and_execute_references() {
         let ctx = minijinja::context! {
-            memory_enabled => false,
             tools => minijinja::context! {
                 by_kind => minijinja::context! {
                     read => "read_file",
@@ -632,61 +578,40 @@ mod tests {
     }
 
     #[test]
-    fn observation_guidance_reaches_the_production_role_without_changing_the_head() {
-        use tools::types::tool::ToolKind;
+    fn conversation_coordination_lives_in_primary_head_without_legacy_v2_tool_names() {
+        let renderer = TemplateRenderer::new(Default::default(), Default::default());
+        for prompt_composition in [PromptComposition::Extend, PromptComposition::Full] {
+            let primary = PromptContext {
+                audience: PromptAudience::Primary,
+                prompt_composition: prompt_composition.clone(),
+                ..test_context()
+            };
+            let head = primary.render_with_renderer(&renderer).unwrap();
+            assert!(head.contains("<conversation_coordination>"), "{head}");
+            assert!(head.contains("`conversation_spawn`"), "{head}");
+            assert!(head.contains("`conversation_observe`"), "{head}");
+            assert!(head.contains("`conversation_ask`"), "{head}");
+            assert!(head.contains("`conversation_send`"), "{head}");
+            assert!(head.contains("`conversation_cancel`"), "{head}");
+            assert!(head.contains("A wait ending is not proof"), "{head}");
+            assert!(!head.contains("ask_subagent"), "{head}");
+            assert!(!head.contains("send_subagent_message"), "{head}");
+            assert!(!head.contains("wait_subagent"), "{head}");
 
-        for audience in [PromptAudience::Primary, PromptAudience::Subagent] {
-            for prompt_composition in [PromptComposition::Extend, PromptComposition::Full] {
-                let ctx = PromptContext {
-                    audience,
-                    prompt_composition,
-                    ..test_context()
-                };
-                let head = ctx.render().unwrap();
-                for names in [
-                    ["list_subagent", "get_subagent_status", "wait_subagent"],
-                    ["children", "child_details", "await_children"],
-                ] {
-                    let renderer = TemplateRenderer::new(
-                        [
-                            ToolKind::SubagentList,
-                            ToolKind::SubagentStatus,
-                            ToolKind::SubagentWait,
-                        ]
-                        .into_iter()
-                        .zip(names.map(str::to_owned))
-                        .collect(),
-                        Default::default(),
-                    );
-                    let role = ctx.render_role_with_renderer(&renderer).unwrap();
-                    for name in names {
-                        assert!(role.contains(&format!("`{name}`")), "{role}");
-                        assert!(!head.contains(&format!("`{name}`")), "{head}");
-                    }
-                    assert!(role.contains("A wait ending is not proof"), "{role}");
-                    assert!(role.contains("as soon as any selected child"), "{role}");
-                    assert!(
-                        role.contains("analyze its status and result immediately"),
-                        "{role}"
-                    );
-                    assert!(role.contains("only the remaining IDs"), "{role}");
-                    assert_eq!(ctx.render_with_renderer(&renderer).unwrap(), head);
-                }
+            let child = PromptContext {
+                audience: PromptAudience::Subagent,
+                prompt_composition,
+                ..test_context()
+            };
+            let child_head = child.render_with_renderer(&renderer).unwrap();
+            assert!(!child_head.contains("<conversation_coordination>"), "{child_head}");
+            assert!(!child_head.contains("ask_parent"), "{child_head}");
+            assert!(!child_head.contains("send_subagent_message"), "{child_head}");
+            assert!(child_head.contains("Deliver completed work in your final response"), "{child_head}");
 
-                let status_only = TemplateRenderer::new(
-                    [(ToolKind::SubagentStatus, "child_details".to_owned())].into(),
-                    Default::default(),
-                );
-                let role = ctx.render_role_with_renderer(&status_only).unwrap();
-                assert!(role.contains("`child_details`"));
-                assert!(!role.contains("A wait ending is not proof"));
-                assert!(!role.contains("list_subagent"));
-                assert!(!role.contains("wait_subagent"));
-                let empty = TemplateRenderer::new(Default::default(), Default::default());
-                let role = ctx.render_role_with_renderer(&empty).unwrap_or_default();
-                assert!(!role.contains("A wait ending is not proof"));
-                assert!(!role.contains("${"));
-            }
+            let role = child.render_role_with_renderer(&renderer).unwrap_or_default();
+            assert!(!role.contains("${"), "{role}");
+            assert!(!role.contains("wait_subagent"), "{role}");
         }
     }
 

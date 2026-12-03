@@ -657,7 +657,9 @@ fn render_permission(
     agent: &mut AgentView,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
-    let perm = minimal_api::agent_permission_queue(agent).front()?;
+    let queue = minimal_api::agent_permission_queue(agent);
+    let queue_len = queue.len();
+    let perm = queue.front()?;
     // Clone so the immutable borrow of `agent.prompt` ends before the mutable
     // `agent.prompt.draw` below.
     let followup = minimal_api::agent_prompt(agent).text().to_string();
@@ -669,6 +671,7 @@ fn render_permission(
         minimal_api::hovered_permission_item(agent),
         theme,
         true,
+        queue_len,
     );
     // Follow-up (reject-with-text) hosts an inline editor; draw it plainly
     // (minimal skips the full TUI's accent-bar/scrollbar chrome).

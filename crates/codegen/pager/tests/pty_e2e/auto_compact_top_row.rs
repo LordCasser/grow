@@ -121,11 +121,11 @@ async fn auto_compact_at_startup() {
         PtyHarness::spawn_with_content(&binary, SHORT_ROWS, DEFAULT_COLS, &content, &[])
             .expect("spawn pager with content");
 
-    // The welcome menu may be trimmed on a short spawn; the prompt marker
-    // always paints. The first char promotes to the agent view under test.
+    // The welcome screen paints at every height; the first char promotes to
+    // the agent view under test.
     harness
-        .wait_for_text("\u{276f}", WELCOME_TIMEOUT)
-        .expect("prompt marker");
+        .wait_for_text(WELCOME_SCREEN_SENTINEL, WELCOME_TIMEOUT)
+        .expect("welcome screen");
     harness
         .inject_keys(format!("{PROMPT}\r").as_bytes())
         .expect("submit prompt");

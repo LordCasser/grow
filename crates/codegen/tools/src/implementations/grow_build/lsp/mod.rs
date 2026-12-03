@@ -92,7 +92,7 @@ impl tool_runtime::Tool for LspTool {
                 .ok_or_else(|| {
                     tool_runtime::ToolError::custom(
                         "process_manager",
-                        "LSP tool is unavailable. Configure ~/.grow/lsp.json or <cwd>/.grow/lsp.json and ensure the language server can start.",
+                        "LSP tool is unavailable. Configure [lsp.servers.<name>] in ~/.grow/config.toml or <cwd>/.grow/config.toml and ensure the language server can start.",
                     )
                 })?
                 .clone();

@@ -1819,3 +1819,36 @@ Grow SHALL provide an opaque request-scoped conversation identity in the X-Sessi
 #### Scenario: Cold restoration starts a new continuation lane
 - **WHEN** a cold actor reconstructs a committed conversation
 - **THEN** it sends an independently identified request on its new lane containing committed portable history and its retained tail. Normal appends and retries of this lane keep their identity.
+
+### Requirement: Canonical five-dimensional usage accounting from Solaris engine
+Grow SHALL parse token and attempt usage exclusively from Solaris's canonical `Session::usage` schema (`totals.attempts`, `totals.tokens.{input, output, cacheRead, cacheWrite, reasoning, total}`, `byModel`, `byConversation`, `byPurpose`) across live prompt updates, `/usage` reports, and Goal token budgets.
+
+#### Scenario: Live usage, Goal budget, and `/usage` breakdowns reflect real engine totals
+- **WHEN** a session executes turns, sideband probes, compactions, or subagent conversations
+- **THEN** `PromptUsage`, Goal token budget checks, and `SessionUsageResponse` reflect accurate non-zero totals, model call counts, per-model breakdown, per-conversation breakdown, and per-purpose (`turn`/`probe`/`sideband`/`compaction`) breakdown.
+
+### Requirement: Single logical provider with native per-model transport overrides
+`grow-runtime` SHALL emit one logical Solaris provider declaration per Grow `[provider.<id>]` using Solaris `v0.14.0` per-model transport overrides (`type`, `auth`, `baseUrl`, `endpoint`) rather than splitting mixed-protocol providers into synthetic provider IDs. Top-level provider fields (`type`, `baseUrl`, `auth`, and optional sanitized `endpoint.headers`) SHALL derive from the provider's declared `[provider.<id>]` defaults and primary matching model entry. Per-model override keys on `provider.models[]` SHALL be emitted only when a model diverges from its provider-level defaults (and SHALL NEVER emit explicit `null` values), so single-protocol providers and default-backend models emit zero transport override keys. Every configured model — including models overriding `api_backend`, `base_url`, credentials, or `extra_headers` — SHALL retain its canonical `<provider>/<slug>` key across `switch_model`, `conversation_spawn`, `sideband`, `compaction`, `session_title`, `update_surface`, and `SubagentEntry`.
+
+#### Scenario: Mixed-protocol provider registers one logical provider and accepts canonical keys for every model
+- **WHEN** `[provider.magpie]` declares `api_backend = "responses"` and defines `gpt-6.2-sol` and `grok-4.7-fast` (inheriting `responses`) alongside `claude-opus-5-5` (overriding `api_backend = "messages"`)
+- **THEN** `build_solaris_providers` emits a single provider with `id = "magpie"` and `type = "openai-responses"`, omits transport override keys on `gpt-6.2-sol` and `grok-4.7-fast`, emits `"type": "anthropic-messages"` and `"auth": { "scheme": "x-api-key", "credentialRef": "magpie/claude-opus-5-5" }` on `claude-opus-5-5`, and both `switch_model` and `conversation_spawn` accept canonical `"magpie/grok-4.7-fast"` and `"magpie/claude-opus-5-5"` directly without synthetic provider IDs
+
+#### Scenario: Model overriding base URL or custom headers stays under its logical provider
+- **WHEN** a model under `[provider.router]` overrides `base_url` or `extra_headers` differently from the provider default
+- **THEN** the model remains inside `provider.id = "router"` with canonical key `"router/<slug>"`, emitting `"baseUrl"` (never colliding with `endpoint.url`) and/or `"endpoint": { "headers": ... }` (using `{}` when clearing inherited provider headers) only on the diverging model entry
+
+#### Scenario: Single-protocol provider emits zero model-level transport overrides
+- **WHEN** all models under `[provider.deepseek]` share the provider's protocol, `base_url`, credentials, and headers
+- **THEN** none of the `provider.models[]` entries include `type`, `auth`, `baseUrl`, `endpoint`, or `outputLimitField`, preserving identical `model_binding_hash` compatibility with existing v6 sessions
+
+### Requirement: Tool call arguments integrity and context-aware output budgets via Solaris v0.15.0
+Grow v3 运行时 SHALL 链接 `solaris-agent` `v0.15.0` 并沿用其默认 `ContextOptions` 自适应工具输出配额与 per-model `contextTokens` 声明。单次不超过 `256 KiB` 序列化字节的工具调用参数（含大文件 `write`/`edit`）SHALL 在会话历史与多轮 `anthropic-messages` 回放中保持完整合法 JSON 而不被截断或静默退化为 `{}`；常规工具输出 SHALL 按生效模型 `contextTokens` 的 10%（默认封顶 `256 KiB`、缺省兜底 `64 KiB`）动态内联交付，避免对大窗口模型在 `8 KiB` 处过早触发 `artifactRef` 外置。
+
+#### Scenario: Large write tool call persists and replays without corruption
+- **WHEN** 模型在 `anthropic-messages` 会话中发起参数超过 4 KiB（如 16 KiB 文件内容）的 `write` 工具调用并进入下一轮采样
+- **THEN** 持久化记录的 `toolCalls[].arguments`、下一轮回放给模型的 `tool_use.input` 与 `read_messages_page` 回读结果均保留完整合法 JSON 参数，不发生 4,096 字符截断或 `{}` 静默降级。
+
+#### Scenario: Modest tool output stays inline on 200K-context models
+- **WHEN** 生效模型声明 `contextTokens = 200_000` 且工具返回大于 `8 KiB` 且小于 `80_000 B`（如 16 KiB）的文本结果
+- **THEN** 工具回执直接完整内联交付给下一轮模型采样，不触发 `artifactRef` 外置截断。

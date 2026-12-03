@@ -12,7 +12,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::StatefulWidget;
-use workspace::permission::mcp_titleize_segment;
+use grow_runtime::permission::mcp_titleize_segment;
 
 use crate::clipboard::SystemClipboard;
 use crate::render::scrollbar::SCROLLBAR_TOTAL_COLS;
@@ -165,6 +165,10 @@ pub struct BlockViewerPane {
     was_running: bool,
     /// Task ID for BgTask viewers (for looking up stdout in central store).
     pub bg_task_id: Option<String>,
+    /// Cached `(len, modified)` stat signature for `BgTask` output file polling.
+    bg_file_sig: Option<(u64, Option<std::time::SystemTime>)>,
+    /// Last disk poll timestamp for large `BgTask` output files.
+    bg_last_file_poll: Option<std::time::Instant>,
     /// Last theme kind seen — used to detect theme switches and restyle.
     last_theme: ThemeKind,
     /// Modal chrome state (close button hover, popup area, etc.).
@@ -283,6 +287,8 @@ impl BlockViewerPane {
             last_generation: generation,
             was_running: entry.is_running,
             bg_task_id: None,
+            bg_file_sig: None,
+            bg_last_file_poll: None,
             last_theme: Theme::current_kind(),
             modal: ModalWindowState::new(),
             prepend_items: Vec::new(),
@@ -339,6 +345,8 @@ impl BlockViewerPane {
             last_generation: Self::extract_generation(&entry.block).unwrap_or(0),
             was_running: entry.is_running,
             bg_task_id: None,
+            bg_file_sig: None,
+            bg_last_file_poll: None,
             last_theme: Theme::current_kind(),
             modal: ModalWindowState::new(),
             prepend_items: Vec::new(),
@@ -395,6 +403,8 @@ impl BlockViewerPane {
             last_generation: last_output_len as u64, // reuse generation field for output length
             was_running: entry.is_running,
             bg_task_id: None,
+            bg_file_sig: None,
+            bg_last_file_poll: None,
             last_theme: Theme::current_kind(),
             modal: ModalWindowState::new(),
             prepend_items: Vec::new(),
@@ -450,6 +460,8 @@ impl BlockViewerPane {
             last_generation: 0,
             was_running: false,
             bg_task_id: None,
+            bg_file_sig: None,
+            bg_last_file_poll: None,
             last_theme: Theme::current_kind(),
             modal: ModalWindowState::new(),
             prepend_items: Vec::new(),
@@ -459,23 +471,31 @@ impl BlockViewerPane {
         }
     }
 
-    /// Create a viewer for a web fetch block (fetched content).
+    /// Create a viewer for a web fetch block (fetched content or error reason).
     pub fn for_web_fetch(entry_id: EntryId, entry: &ScrollbackEntry) -> Option<Self> {
         let RenderBlock::ToolCall(ToolCallBlock::WebFetch(fetch)) = &entry.block else {
             return None;
         };
 
         let theme = Theme::current();
-        let content = fetch.output.as_deref().unwrap_or("");
-        let lines: Vec<Line<'static>> = content
-            .lines()
-            .map(|line| {
-                Line::from(Span::styled(
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if let Some(err) = fetch.error.as_deref().filter(|s| !s.is_empty()) {
+            let error_style = Style::default().fg(theme.accent_error);
+            for line in err.lines() {
+                lines.push(Line::from(Span::styled(line.to_string(), error_style)));
+            }
+        }
+        if let Some(content) = fetch.output.as_deref().filter(|s| !s.is_empty()) {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            for line in content.lines() {
+                lines.push(Line::from(Span::styled(
                     line.to_string(),
                     Style::default().fg(theme.text_primary),
-                ))
-            })
-            .collect();
+                )));
+            }
+        }
 
         Some(Self::for_static_content(
             entry_id,
@@ -608,6 +628,17 @@ impl BlockViewerPane {
             label,
         )));
 
+        // Error details if the search failed
+        if let Some(err) = st.error.as_deref().filter(|s| !s.is_empty()) {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            let error_style = Style::default().fg(theme.accent_error);
+            for line in err.lines() {
+                lines.push(Line::from(Span::styled(line.to_string(), error_style)));
+            }
+        }
+
         // Tool list
         for (i, tool) in st.results.iter().enumerate() {
             lines.push(Line::from(""));
@@ -634,48 +665,54 @@ impl BlockViewerPane {
         ))
     }
 
-    /// Create a viewer for a use_tool block.
+    /// Create a viewer for a use_tool / MCP tool call block.
     ///
-    /// Preamble renders the styled header ("server action").
-    /// Body shows input parameters, then the full output.
+    /// Preamble renders the styled header (`Server · tool  (mcp__server__tool)`).
+    /// Body shows full untruncated input parameters, error, and output.
     pub fn for_use_tool(entry_id: EntryId, entry: &ScrollbackEntry) -> Option<Self> {
         let RenderBlock::ToolCall(ToolCallBlock::UseTool(ut)) = &entry.block else {
             return None;
         };
 
         let theme = Theme::current();
-        let label = Style::default().fg(theme.text_secondary);
-        let value = Style::default().fg(theme.text_primary);
-
-        let mut lines: Vec<Line<'static>> = Vec::new();
-
-        // Input parameters
-        for (k, v) in &ut.input_args {
-            lines.push(Line::from(vec![
-                Span::styled(format!("{k}: "), label),
-                Span::styled(v.clone(), value),
-            ]));
-        }
-
-        // Output or error
-        let content = ut.output.as_deref().or(ut.error.as_deref());
-        if let Some(text) = content {
-            if !ut.input_args.is_empty() {
-                lines.push(Line::from(""));
-            }
-            let style = if ut.error.is_some() && ut.output.is_none() {
-                Style::default().fg(theme.accent_error)
-            } else {
-                value
-            };
-            for line in text.lines() {
-                lines.push(Line::from(Span::styled(line.to_string(), style)));
-            }
-        }
+        let lines = crate::scrollback::blocks::tool::structured::build_structured_viewer_lines(
+            &ut.input_args,
+            ut.error.as_deref(),
+            ut.output.as_deref(),
+            &theme,
+        );
 
         Some(Self::for_static_content(
             entry_id,
             ViewerKind::UseTool,
+            lines,
+        ))
+    }
+
+    /// Create a structured detail viewer for non-communication `Other` and `Skill`
+    /// tool call blocks (built-in workspace tools, system-control primitives, skills).
+    ///
+    /// Preamble renders the styled block header; body shows full untruncated
+    /// `Input` parameters, `Error`, and `Output`.
+    pub fn for_other_tool(entry_id: EntryId, entry: &ScrollbackEntry) -> Option<Self> {
+        let block = match &entry.block {
+            RenderBlock::ToolCall(ToolCallBlock::Other(b) | ToolCallBlock::Skill(b)) => b,
+            _ => return None,
+        };
+
+        let theme = Theme::current();
+        let lines = crate::scrollback::blocks::tool::structured::build_structured_viewer_lines(
+            &block.input_args,
+            block.error.as_deref(),
+            block.output.as_deref(),
+            &theme,
+        );
+        if lines.is_empty() && block.summary.is_empty() {
+            return None;
+        }
+        Some(Self::for_static_content(
+            entry_id,
+            ViewerKind::PlainText,
             lines,
         ))
     }
@@ -699,7 +736,7 @@ impl BlockViewerPane {
         list_state.set_clipboard_provider(Box::new(SystemClipboard));
 
         let theme = Theme::current();
-        let items = Self::build_execute_items(Some(stdout).filter(|s| !s.is_empty()), &theme);
+        let items = Self::build_bg_task_items(stdout, is_running, &theme);
 
         let list_style = ListPaneStyle {
             selection_bg: theme.bg_highlight,
@@ -722,9 +759,11 @@ impl BlockViewerPane {
             copy_meta_pending: false,
             copy_content_pending: false,
             diff_meta: Vec::new(),
-            last_generation: stdout.len() as u64,
+            last_generation: Self::bg_task_generation(stdout, is_running),
             was_running: is_running,
             bg_task_id: Some(task_id.to_string()),
+            bg_file_sig: None,
+            bg_last_file_poll: None,
             last_theme: Theme::current_kind(),
             modal: ModalWindowState::new(),
             prepend_items: Vec::new(),
@@ -796,6 +835,8 @@ impl BlockViewerPane {
             last_generation: 0,
             was_running: false,
             bg_task_id: None,
+            bg_file_sig: None,
+            bg_last_file_poll: None,
             last_theme: Theme::current_kind(),
             modal: ModalWindowState::new(),
             prepend_items: Vec::new(),
@@ -845,15 +886,12 @@ impl BlockViewerPane {
                 },
                 &notice.detail_text(),
             )),
-            RenderBlock::ToolCall(ToolCallBlock::Other(block)) => Some(Self::for_plain_text(
-                &block.name,
-                &format!(
-                    "{}\n{}\n{}",
-                    block.summary,
-                    block.error.as_deref().unwrap_or_default(),
-                    block.output.as_deref().unwrap_or_default()
-                ),
-            )),
+            RenderBlock::ToolCall(ToolCallBlock::Skill(_)) => {
+                Self::for_other_tool(entry.id, entry)
+            }
+            RenderBlock::ToolCall(ToolCallBlock::Other(_)) => {
+                Self::for_other_tool(entry.id, entry)
+            }
             _ => None,
         }
     }
@@ -882,18 +920,90 @@ impl BlockViewerPane {
         self.process_pending_copy(entry)
     }
 
+    /// Deterministic content fingerprint for background task stdout and
+    /// running state. Never returns `u64::MAX`, keeping `u64::MAX` reserved
+    /// for theme-switch invalidation.
+    fn bg_task_generation(stdout: &str, is_running: bool) -> u64 {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let prime: u64 = 0x100000001b3;
+        for byte in (stdout.len() as u64).to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(prime);
+        }
+        hash ^= u64::from(is_running);
+        hash = hash.wrapping_mul(prime);
+        for &byte in stdout.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(prime);
+        }
+        if hash == u64::MAX { u64::MAX - 1 } else { hash }
+    }
+
+    /// Build content lines for a background task viewer, rendering a muted
+    /// placeholder while output is empty so the modal never appears broken.
+    fn build_bg_task_items(stdout: &str, is_running: bool, theme: &Theme) -> Vec<ContentLine> {
+        if !stdout.is_empty() {
+            return Self::build_execute_items(Some(stdout), theme);
+        }
+        let placeholder = if is_running {
+            "(waiting for output…)"
+        } else {
+            "(no output)"
+        };
+        vec![ContentLine {
+            content: Line::from(Span::styled(placeholder.to_owned(), theme.muted())),
+            plain_text: placeholder.to_owned(),
+            id: 0,
+            bg: None,
+        }]
+    }
+
+    /// Whether a running `BgTask` viewer should keep frame ticks alive.
+    pub fn is_running_bg_task(&self) -> bool {
+        self.kind == ViewerKind::BgTask && self.was_running
+    }
+
+    /// Stat-gated disk poll check for `ViewerKind::BgTask`.
+    ///
+    /// Returns `true` when `force` is set or `output_file`'s `(len, mtime)`
+    /// changed (throttled to 200 ms for logs above 256 KiB).
+    pub fn should_poll_bg_task_file(&mut self, output_file: &str, force: bool) -> bool {
+        if output_file.is_empty() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(output_file) else {
+            return false;
+        };
+        let sig = (meta.len(), meta.modified().ok());
+        if !force {
+            if self.bg_file_sig == Some(sig) {
+                return false;
+            }
+            if sig.0 > 256 * 1024
+                && self
+                    .bg_last_file_poll
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200))
+            {
+                return false;
+            }
+        }
+        self.bg_file_sig = Some(sig);
+        self.bg_last_file_poll = Some(std::time::Instant::now());
+        true
+    }
+
     /// Update a BgTask viewer with new stdout content.
     ///
     /// Called from the tick path when stdout in the central store has changed.
     /// Returns `true` if a redraw is needed.
     pub fn tick_bg_task(&mut self, stdout: &str, is_running: bool) -> bool {
         let mut needs_redraw = false;
-        let current_len = stdout.len() as u64;
+        let current_gen = Self::bg_task_generation(stdout, is_running);
 
-        if current_len != self.last_generation {
-            self.last_generation = current_len;
+        if current_gen != self.last_generation {
+            self.last_generation = current_gen;
             let theme = Theme::current();
-            self.items = Self::build_execute_items(Some(stdout).filter(|s| !s.is_empty()), &theme);
+            self.items = Self::build_bg_task_items(stdout, is_running, &theme);
             self.list_state.invalidate_layout();
             needs_redraw = true;
         }
@@ -929,13 +1039,20 @@ impl BlockViewerPane {
             .collect()
     }
 
-    /// Create a viewer for an edit block (diff content).
+    /// Create a viewer for an edit block (diff content, or error text if failed).
     pub fn for_edit(entry_id: EntryId, entry: &ScrollbackEntry) -> Option<Self> {
         let RenderBlock::ToolCall(ToolCallBlock::Edit(edit)) = &entry.block else {
             return None;
         };
         if edit.hunks.is_empty() {
-            return None;
+            let error = edit.error.as_deref().filter(|s| !s.is_empty())?;
+            let theme = Theme::current();
+            let error_style = Style::default().fg(theme.accent_error);
+            let lines: Vec<Line<'static>> = error
+                .lines()
+                .map(|l| Line::from(Span::styled(l.to_string(), error_style)))
+                .collect();
+            return Some(Self::for_static_content(entry_id, ViewerKind::Edit, lines));
         }
 
         let config = ListPaneConfig {
@@ -974,6 +1091,8 @@ impl BlockViewerPane {
             last_generation: 0,
             was_running: false,
             bg_task_id: None,
+            bg_file_sig: None,
+            bg_last_file_poll: None,
             last_theme: Theme::current_kind(),
             modal: ModalWindowState::new(),
             prepend_items: Vec::new(),
@@ -1264,8 +1383,13 @@ impl BlockViewerPane {
             ViewerKind::Grep => {
                 hints.push(HintItem::new(crate::key!('Y'), "copy pattern"));
             }
-            ViewerKind::BgTask => {}
-            ViewerKind::IntegrationSearch | ViewerKind::UseTool | ViewerKind::PlainText => {}
+            ViewerKind::UseTool => {
+                hints.push(HintItem::new(crate::key!('Y'), "copy tool"));
+            }
+            ViewerKind::BgTask => {
+                hints.push(HintItem::new(crate::key!('Y'), "copy cmd"));
+            }
+            ViewerKind::IntegrationSearch | ViewerKind::PlainText => {}
         }
         hints
     }
@@ -1317,10 +1441,12 @@ impl BlockViewerPane {
         if matches!(
             self.kind,
             ViewerKind::Execute
+                | ViewerKind::BgTask
                 | ViewerKind::Edit
                 | ViewerKind::Read
                 | ViewerKind::Grep
                 | ViewerKind::WebFetch
+                | ViewerKind::UseTool
         ) && key.code == KeyCode::Char('Y')
             && key.modifiers == KeyModifiers::SHIFT
             && self.list_state.input_mode().is_none()
@@ -2243,5 +2369,89 @@ mod tests {
         assert!(viewer.tick(&finished));
         assert_eq!(viewer.list_state.selected_id(), Some(0));
         assert_eq!(viewer.list_state.scroll_offset(), 2);
+    }
+
+    #[test]
+    fn structured_viewer_opens_for_use_tool_system_other_and_skill_blocks() {
+        let mut mcp = crate::scrollback::blocks::UseToolCallBlock::new("mcp__atlas__project");
+        mcp.input_args = vec![("action".into(), "open".into()), ("path".into(), "/work/linux".into())];
+        mcp.output = Some("{\"ok\":true}".into());
+        let mcp_entry = ScrollbackEntry::new(RenderBlock::ToolCall(ToolCallBlock::UseTool(mcp)));
+        let mcp_viewer = BlockViewerPane::for_entry(&mcp_entry).expect("MCP viewer");
+        assert_eq!(mcp_viewer.kind, ViewerKind::UseTool);
+        let mcp_text: String = mcp_viewer.items.iter().map(|i| i.plain_text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(mcp_text.contains("Input"), "{mcp_text}");
+        assert!(mcp_text.contains("action: open"), "{mcp_text}");
+        assert!(mcp_text.contains("Output"), "{mcp_text}");
+        assert!(mcp_text.contains("\"ok\": true"), "{mcp_text}");
+
+        let sys = OtherToolCallBlock::new("Worktree diff → Coder", "Done")
+            .with_system_action()
+            .with_input_args(vec![("action".into(), "diff".into()), ("conversation_id".into(), "c-1".into())])
+            .with_output("diff --git a/src/lib.rs b/src/lib.rs");
+        let sys_entry = ScrollbackEntry::new(RenderBlock::ToolCall(ToolCallBlock::Other(sys)));
+        let sys_viewer = BlockViewerPane::for_entry(&sys_entry).expect("system tool viewer");
+        let sys_text: String = sys_viewer.items.iter().map(|i| i.plain_text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(sys_text.contains("action: diff"), "{sys_text}");
+        assert!(sys_text.contains("conversation_id: c-1"), "{sys_text}");
+        assert!(sys_text.contains("diff --git"), "{sys_text}");
+
+        let mut skill_tc = ToolCallBlock::skill_call(
+            Some("commit"),
+            None,
+            Some("--amend"),
+            Some("/skills/commit/SKILL.md"),
+            Some("Follow commit guidelines."),
+            crate::scrollback::blocks::tool::SkillDisplayStatus::Loaded,
+            None,
+        );
+        if let ToolCallBlock::Skill(ref mut s) = skill_tc {
+            s.input_args = vec![("id".into(), "commit".into()), ("args".into(), "--amend".into())];
+        }
+        let skill_entry = ScrollbackEntry::new(RenderBlock::ToolCall(skill_tc));
+        let skill_viewer = BlockViewerPane::for_entry(&skill_entry).expect("skill viewer must open");
+        let skill_text: String = skill_viewer.items.iter().map(|i| i.plain_text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(skill_text.contains("id: commit"), "{skill_text}");
+        assert!(skill_text.contains("Follow commit guidelines."), "{skill_text}");
+    }
+
+    #[test]
+    fn bg_task_viewer_handles_placeholders_rolling_tail_and_copy_cmd() {
+        let mut viewer =
+            BlockViewerPane::for_bg_task(EntryId::new(0), "bg-1", "", true);
+        assert_eq!(viewer.kind, ViewerKind::BgTask);
+        assert!(viewer.is_running_bg_task());
+        assert_eq!(viewer.items.len(), 1);
+        assert_eq!(viewer.items[0].plain_text, "(waiting for output…)");
+        assert!(
+            viewer
+                .shortcuts_hints()
+                .iter()
+                .any(|h| h.label == "copy cmd")
+        );
+
+        // Same-length rolling tail change must still be detected and redrawn.
+        assert!(viewer.tick_bg_task("aaaa", true));
+        assert_eq!(viewer.items[0].plain_text, "aaaa");
+        assert!(!viewer.tick_bg_task("aaaa", true));
+        assert!(viewer.tick_bg_task("bbbb", true));
+        assert_eq!(viewer.items[0].plain_text, "bbbb");
+
+        // Running -> finished with empty stdout transitions placeholder cleanly.
+        let mut empty_viewer =
+            BlockViewerPane::for_bg_task(EntryId::new(0), "bg-2", "", true);
+        assert!(empty_viewer.tick_bg_task("", false));
+        assert!(!empty_viewer.is_running_bg_task());
+        assert_eq!(empty_viewer.items[0].plain_text, "(no output)");
+
+        // `Y` copies the task command via synthetic RenderBlock::BgTask metadata.
+        assert!(viewer.handle_key(&KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)));
+        let synth = ScrollbackEntry::new(RenderBlock::BgTask(
+            crate::scrollback::blocks::BgTaskBlock::started("docker build -t poc .", "bg-1"),
+        ));
+        assert_eq!(
+            viewer.process_pending_copy(&synth).as_deref(),
+            Some("docker build -t poc .")
+        );
     }
 }

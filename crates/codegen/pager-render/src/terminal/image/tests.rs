@@ -149,7 +149,7 @@ fn overlay_conversion_pixel_budget_checks_jpeg_headers_without_decoding() {
         header[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
         header[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
         let dimensions =
-            tools::util::image_validate::validate_image_bytes_unrestricted(&header, false).unwrap();
+            client_support::image_validate::validate_image_bytes_unrestricted(&header, false).unwrap();
         assert_eq!(
             (dimensions.0, dimensions.1),
             (u32::from(width), u32::from(height))

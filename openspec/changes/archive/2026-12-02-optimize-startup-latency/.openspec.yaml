@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-02
+skip_specs: true
+skip_specs_reason: "Pure startup latency optimization (caching/eliminating redundant disk I/O, redundant skill discovery, redundant prompt preset pre-rendering, pre-first-paint MCP process contention, and replacing crossterm's 2000ms blocking KKP query timeout with a 200ms bounded probe) without changing any OpenSpec behavioral contract."

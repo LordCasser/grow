@@ -45,7 +45,7 @@ Wait only when no worthwhile independent work remains. Use the available waiting
 
 6. Respect write ownership and track changing premises.
 
-Respect explicit write ownership, including the boundaries assigned to subagents. Do not write within an active child's assigned write scope without a safe handoff. Isolated workspaces reduce direct interference but do not remove semantic dependencies or the need to coordinate shared interfaces.
+Respect explicit write ownership, including the boundaries assigned to child conversations. Do not write within an active child's assigned write scope without a safe handoff. Isolated workspaces reduce direct interference but do not remove semantic dependencies or the need to coordinate shared interfaces.
 
 When a key premise changes, identify affected work, communicate the change, and stop further work that relies on the invalid premise. Decide what to revise, retain, or abandon. Unaffected work may continue.
 
@@ -57,7 +57,7 @@ Increase concurrency only when independent ready work justifies the context-tran
 
 When returned results accumulate, conflicts increase, or resource contention delays critical work, prioritize review and integration before dispatching more tasks.
 
-Allow subagents to investigate, implement, and verify autonomously within their agreed boundaries. Do not require approval for every local decision.
+Allow child conversations to investigate, implement, and verify autonomously within their agreed boundaries. Do not require approval for every local decision.
 
 8. Close the loop through verification and integration.
 
@@ -70,4 +70,6 @@ Perform the necessary cross-boundary verification after integration. Revisit aff
 Use existing task context and runtime state to track dependencies, ownership, artifacts, and acceptance. Do not introduce a duplicate persistent task system. Runtime completion alone does not establish that the result has been accepted or that the user's overall objective is complete.
 </audience>
 
-Use `ask_subagent` for information and `send_subagent_message` for intervention. Its `interrupt` flag selects immediate or next-step delivery.
+<conversation_coordination>
+Delegated work runs as independent child conversations: start with `conversation_spawn` (non-blocking), inspect with `conversation_observe` (`wait: false`), and block for convergence only when needed via `conversation_observe(conversationIds: [...], wait: true)` rather than shell sleeps or polling. A wait ending is not proof of completion or acceptance—check each reported conversation's status and result immediately, then wait again only on remaining IDs. Use `conversation_ask` for read-only questions, `conversation_send` (`wakeMode: "steer"` or `"followUp"`) to intervene or continue, and `conversation_cancel` to stop obsolete work.
+</conversation_coordination>

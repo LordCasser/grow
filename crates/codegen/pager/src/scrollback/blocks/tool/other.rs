@@ -1,9 +1,13 @@
 //! OtherToolCallBlock - unknown/generic tool types.
 
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 
 use tools::implementations::grow_build::ask_user_question::Question;
 
+use super::structured::{
+    format_inline_arg_summary, format_structured_copy_text, render_structured_error_lines,
+    render_structured_input_lines, render_structured_output_lines,
+};
 use crate::appearance::AppearanceConfig;
 use crate::render::wrapping::word_wrap_lines;
 use crate::scrollback::block::BlockContent;
@@ -12,6 +16,11 @@ use crate::scrollback::types::{
     AccentStyle, BlockBackground, BlockContext, BlockLine, BlockOutput, DisplayMode,
 };
 use crate::theme::Theme;
+
+const MAX_INLINE_LINES: usize = 10;
+const TRUNCATED_INLINE_LINES: usize = 3;
+const MAX_INLINE_ARGS_EXPANDED: usize = 6;
+const MAX_INLINE_ARGS_TRUNCATED: usize = 2;
 
 /// Identity of a passive inquiry row rendered with the normal tool chrome.
 /// Its durable start/approval/end events are not three separate UI rows.
@@ -93,6 +102,9 @@ pub struct OtherToolCallBlock {
     pub name: String,
     /// Summary/target.
     pub summary: String,
+    /// Structured input parameters extracted from `raw_input` for display on
+    /// expand and inside the full detail viewer (`Enter`).
+    pub input_args: Vec<(String, String)>,
     /// Error message if the tool call failed (None = success).
     pub error: Option<String>,
     /// Optional output.
@@ -120,6 +132,17 @@ pub struct OtherToolCallBlock {
     communication_body: Option<CommunicationBody>,
     /// Complete protocol result/input data shown only in the detail viewer.
     communication_data: Option<String>,
+    /// True for Solaris SDK / host system control primitives (`conversation_ask`,
+    /// `conversation_send`, `conversation_cancel`, `conversation_consulted`,
+    /// `worktree_land`, `search_skills`, `recall_context`, `read_artifact`).
+    /// System actions render with `theme.accent_system` cues and are never folded
+    /// into ordinary `"Running N tools"` verb groups.
+    pub system_action: bool,
+    /// Target conversation ID for cross-conversation / worktree system rows
+    /// (`conversation_send`, `conversation_ask`, `conversation_consulted`,
+    /// `conversation_cancel`, `worktree_land`), enabling live title refresh
+    /// when sideband summarization settles or historical replay hydrates.
+    pub target_conversation_id: Option<String>,
     /// Image references detected in the tool output.
     image_refs: Vec<crate::prompt_images::ScrollbackImageRef>,
 }
@@ -170,6 +193,7 @@ impl OtherToolCallBlock {
         Self {
             name: name.into(),
             summary: summary.into(),
+            input_args: Vec::new(),
             error: None,
             output: None,
             started_at: None,
@@ -180,8 +204,76 @@ impl OtherToolCallBlock {
             communication_preview: None,
             communication_body: None,
             communication_data: None,
+            system_action: false,
+            target_conversation_id: None,
             image_refs: Vec::new(),
         }
+    }
+
+    /// Mark this block as a Solaris SDK / host system control action.
+    pub fn with_system_action(mut self) -> Self {
+        self.system_action = true;
+        self
+    }
+
+    /// Attach structured input arguments for expanded inline and detail-viewer display.
+    pub fn with_input_args(mut self, args: Vec<(String, String)>) -> Self {
+        self.input_args = args;
+        self
+    }
+
+    /// Plain text representation suitable for clipboard copy (`y`).
+    pub fn copy_text(&self) -> Option<String> {
+        if self.input_args.is_empty() && self.output.is_none() && self.error.is_none() {
+            return None;
+        }
+        let header = if self.summary.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}  {}", self.name, self.summary)
+        };
+        Some(format_structured_copy_text(
+            &header,
+            &self.input_args,
+            self.error.as_deref(),
+            self.output.as_deref(),
+        ))
+    }
+
+    /// Record the target conversation ID for cross-conversation system rows so
+    /// late-arriving conversation titles can update this row header in place.
+    pub fn with_target_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
+        let cid = conversation_id.into();
+        if !cid.trim().is_empty() {
+            self.target_conversation_id = Some(cid);
+        }
+        self
+    }
+
+    /// Replace the target label inside a cross-conversation header
+    /// (`"… → <target>"` or `"Consulted by <target>"`). Returns `true` when changed.
+    pub(crate) fn retarget_conversation_label(&mut self, new_target: &str) -> bool {
+        let new_target = new_target.trim();
+        if new_target.is_empty() {
+            return false;
+        }
+        let updated = if let Some((prefix, _)) = self.name.split_once(" → ") {
+            format!("{prefix} → {new_target}")
+        } else if self.name.starts_with("Consulted by ") {
+            format!("Consulted by {new_target}")
+        } else {
+            return false;
+        };
+        if updated == self.name {
+            return false;
+        }
+        self.name = updated;
+        true
+    }
+
+    /// Whether this block represents a Solaris SDK / host system control action.
+    pub fn is_system_action(&self) -> bool {
+        self.system_action
     }
 
     /// Set error (marks as failed).
@@ -223,6 +315,7 @@ impl OtherToolCallBlock {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_immutable_event_id(mut self, event_id: impl Into<String>) -> Self {
         self.immutable_event_id = Some(event_id.into());
         self
@@ -286,12 +379,11 @@ impl OtherToolCallBlock {
     fn is_communication(&self) -> bool {
         self.communication_body.is_some()
             || self.communication_preview.is_some()
-            || self.name.starts_with("set_subagent_model → ")
+            || self.name.starts_with("Ask conversation → ")
+            || self.name.starts_with("Send to conversation → ")
+            || self.name.starts_with("Consulted by ")
             || self.name.starts_with("ask_session → ")
             || self.name.starts_with("get_inquiry → ")
-            || self.name.starts_with("ask_parent → ")
-            || self.name.starts_with("ask_subagent → ")
-            || self.name.starts_with("send_subagent_message → ")
     }
 
     /// Set error (mutable) — compute elapsed time if not already set (Phase 2).
@@ -341,9 +433,23 @@ impl OtherToolCallBlock {
         } else {
             theme.primary()
         };
-        let bold_style = text_style.add_modifier(ratatui::style::Modifier::BOLD);
+        let bold_style = if self.system_action {
+            theme
+                .fg(theme.accent_system)
+                .add_modifier(ratatui::style::Modifier::BOLD)
+        } else {
+            text_style.add_modifier(ratatui::style::Modifier::BOLD)
+        };
 
-        if let Some((label, content)) = self.name.split_once(": ") {
+        if self.system_action
+            && let Some((action, target)) = self.name.split_once(" → ")
+        {
+            vec![
+                Span::styled(action.to_string(), bold_style),
+                Span::styled(" → ".to_string(), theme.muted()),
+                Span::styled(target.to_string(), text_style),
+            ]
+        } else if let Some((label, content)) = self.name.split_once(": ") {
             vec![
                 Span::styled(format!("{} ", label), bold_style),
                 Span::styled(content.to_string(), text_style),
@@ -353,22 +459,37 @@ impl OtherToolCallBlock {
         }
     }
 
-    fn collapsed_line(&self, theme: &Theme, muted: bool, width: Option<usize>) -> Line<'static> {
+    fn collapsed_line(
+        &self,
+        theme: &Theme,
+        muted: bool,
+        width: Option<usize>,
+        cwd: Option<&std::path::Path>,
+    ) -> Line<'static> {
         let mut spans = self.title_spans(theme, muted);
+        let used: usize = spans
+            .iter()
+            .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+            .sum();
 
         if !self.summary.is_empty() {
             if let Some(w) = width {
                 // Only include summary if there's room.
-                let used: usize = spans
-                    .iter()
-                    .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
-                    .sum();
                 let summary = format!("  {}", self.summary);
                 if used + unicode_width::UnicodeWidthStr::width(summary.as_str()) <= w {
                     spans.push(Span::styled(summary, theme.muted()));
                 }
             } else {
                 spans.push(Span::styled(format!("  {}", self.summary), theme.muted()));
+            }
+        } else if !self.input_args.is_empty() && !self.is_communication() && self.advisory.is_none()
+        {
+            let remaining = width.map_or(60, |w| w.saturating_sub(used + 2));
+            if remaining >= 6 {
+                let preview = format_inline_arg_summary(&self.input_args, cwd, remaining);
+                if !preview.is_empty() {
+                    spans.push(Span::styled(format!("  {preview}"), theme.muted()));
+                }
             }
         }
 
@@ -519,7 +640,12 @@ impl BlockContent for OtherToolCallBlock {
 
         // Inline image blocks render the header and a filepath line on every terminal.
         if let Some(media_path) = self.media_ref_path() {
-            let header = self.collapsed_line(&theme, muted_collapsed, Some(ctx.content_width()));
+            let header = self.collapsed_line(
+                &theme,
+                muted_collapsed,
+                Some(ctx.content_width()),
+                ctx.cwd.as_deref(),
+            );
             let max_w = ctx.content_width();
             // Percent-decode for display only (e.g. `%2F` → `/`); the stored
             // path is unchanged so Open / copy-path still target the file.
@@ -574,8 +700,13 @@ impl BlockContent for OtherToolCallBlock {
                     self.communication_header_lines(&theme, muted_collapsed, content_width)
                 } else {
                     vec![
-                        self.collapsed_line(&theme, muted_collapsed, Some(content_width))
-                            .into(),
+                        self.collapsed_line(
+                            &theme,
+                            muted_collapsed,
+                            Some(content_width),
+                            ctx.cwd.as_deref(),
+                        )
+                        .into(),
                     ]
                 };
                 if let Some(card) = &self.advisory {
@@ -606,8 +737,10 @@ impl BlockContent for OtherToolCallBlock {
                 BlockOutput { lines }
             }
             DisplayMode::Truncated | DisplayMode::Expanded => {
-                let mut lines: Vec<BlockLine> =
-                    vec![self.collapsed_line(&theme, false, None).into()];
+                let mut lines: Vec<BlockLine> = vec![
+                    self.collapsed_line(&theme, false, None, ctx.cwd.as_deref())
+                        .into(),
+                ];
 
                 if let Some(card) = &self.advisory {
                     // Advisory card: the agent's provisional recommendation,
@@ -703,20 +836,45 @@ impl BlockContent for OtherToolCallBlock {
                     return BlockOutput { lines };
                 }
 
+                let content_width = ctx.content_width();
+                let cwd = ctx.cwd.as_deref();
+                let max_args = if ctx.mode == DisplayMode::Truncated {
+                    MAX_INLINE_ARGS_TRUNCATED
+                } else {
+                    MAX_INLINE_ARGS_EXPANDED
+                };
+                let max_inline = if ctx.mode == DisplayMode::Truncated {
+                    TRUNCATED_INLINE_LINES
+                } else {
+                    MAX_INLINE_LINES
+                };
+
+                let qa_lines = self
+                    .output
+                    .as_deref()
+                    .map(parse_ask_user_qa_pairs)
+                    .unwrap_or_default();
+
+                if qa_lines.is_empty() && !self.input_args.is_empty() {
+                    lines.extend(render_structured_input_lines(
+                        &self.input_args,
+                        cwd,
+                        max_args,
+                        content_width,
+                        &theme,
+                    ));
+                }
+
                 if let Some(error) = &self.error {
-                    lines.extend(
-                        word_wrap_lines(
-                            error.lines().map(|line| Line::from(line.to_owned())),
-                            width,
-                        )
-                        .into_iter()
-                        .map(BlockLine::styled),
-                    );
+                    lines.extend(render_structured_error_lines(
+                        error,
+                        max_inline,
+                        content_width,
+                        &theme,
+                    ));
                 }
 
                 if let Some(output) = &self.output {
-                    // Try to render as structured Q&A (AskUserQuestion output).
-                    let qa_lines = parse_ask_user_qa_pairs(output);
                     if !qa_lines.is_empty() {
                         for (i, (question, answer)) in qa_lines.iter().enumerate() {
                             // "  1. question text"
@@ -744,20 +902,13 @@ impl BlockContent for OtherToolCallBlock {
                             lines.push(BlockLine::styled(a_line));
                         }
                     } else {
-                        // Generic output rendering (non-Q&A tools).
-                        lines.push(Line::from("").into());
-
-                        let styled_lines: Vec<Line<'static>> = output
-                            .lines()
-                            .map(|line| Line::from(Span::styled(line.to_string(), theme.muted())))
-                            .collect();
-
-                        let wrapped =
-                            word_wrap_lines(styled_lines, width.saturating_sub(2).max(20));
-
-                        for wrapped_line in wrapped {
-                            lines.push(BlockLine::styled(wrapped_line));
-                        }
+                        lines.extend(render_structured_output_lines(
+                            output,
+                            cwd,
+                            max_inline,
+                            content_width,
+                            &theme,
+                        ));
                     }
                 }
 
@@ -783,16 +934,25 @@ impl BlockContent for OtherToolCallBlock {
             .is_some_and(|row| row.phase == CoordinationPhase::Terminal)
         {
             Some(AccentStyle::static_color(theme.accent_success))
+        } else if self.system_action {
+            Some(AccentStyle::static_color(theme.accent_system))
         } else {
             Some(AccentStyle::static_color(theme.accent_tool))
         }
     }
 
     fn bullet(&self, ctx: &BlockContext) -> Option<AccentStyle> {
-        // Failed: red bullet. Running/expanded: accent color. Collapsed: default.
+        // Failed: red bullet. System actions: running or accent_system bullet
+        // so they stand apart from ordinary tool calls even when collapsed.
+        let theme = Theme::current();
         if self.error.is_some() {
-            let theme = Theme::current();
             Some(AccentStyle::static_color(theme.accent_error))
+        } else if self.system_action {
+            if ctx.is_running {
+                Some(AccentStyle::animated(theme.accent_running))
+            } else {
+                Some(AccentStyle::static_color(theme.accent_system))
+            }
         } else if self.coordination.is_some() {
             self.accent(ctx)
         } else if ctx.mode == DisplayMode::Collapsed {
@@ -815,7 +975,10 @@ impl BlockContent for OtherToolCallBlock {
     }
 
     fn is_foldable(&self) -> bool {
-        self.communication_body.is_some() || self.output.is_some() || self.error.is_some()
+        self.communication_body.is_some()
+            || !self.input_args.is_empty()
+            || self.output.is_some()
+            || self.error.is_some()
     }
 
     fn default_display_mode(&self) -> DisplayMode {
@@ -823,7 +986,7 @@ impl BlockContent for OtherToolCallBlock {
     }
 
     fn next_fold_mode(&self, current: DisplayMode, is_running: bool) -> DisplayMode {
-        if is_running && self.coordination.is_none() && !self.is_communication() {
+        if is_running && self.coordination.is_none() && !self.is_communication() && !self.system_action {
             match current {
                 DisplayMode::Truncated => DisplayMode::Expanded,
                 _ => DisplayMode::Truncated,
@@ -837,7 +1000,7 @@ impl BlockContent for OtherToolCallBlock {
     }
 
     fn collapse_mode(&self, is_running: bool) -> DisplayMode {
-        if is_running && self.coordination.is_none() && !self.is_communication() {
+        if is_running && self.coordination.is_none() && !self.is_communication() && !self.system_action {
             DisplayMode::Truncated
         } else {
             DisplayMode::Collapsed
@@ -877,6 +1040,16 @@ impl BlockContent for OtherToolCallBlock {
             return Some(img.path.clone());
         }
         None
+    }
+
+    fn preamble(&self, ctx: &BlockContext) -> Option<Text<'static>> {
+        let theme = Theme::current();
+        Some(Text::from(vec![self.collapsed_line(
+            &theme,
+            false,
+            None,
+            ctx.cwd.as_deref(),
+        )]))
     }
 }
 
@@ -1149,36 +1322,17 @@ mod ask_answer_tests {
     use crate::scrollback::block::RenderBlock;
     use crate::scrollback::blocks::ToolCallBlock;
     use crate::scrollback::state::ScrollbackState;
-    use indexmap::IndexMap;
-    use std::collections::HashMap;
-    use tools::implementations::grow_build::ask_user_question::{
-        QuestionAnnotation, format::format_accepted_tool_result,
-    };
 
     #[test]
     fn accepted_ask_row_shows_freeform_text_and_keeps_selected_labels() {
-        let mut answers = IndexMap::new();
-        answers.insert("你的决定？".to_string(), vec!["Other".to_string()]);
-        answers.insert("部署方式？".to_string(), vec!["手动".to_string()]);
-        answers.insert("输出格式？".to_string(), vec!["Markdown".to_string()]);
-
-        let annotations = HashMap::from([
-            (
-                "你的决定？".to_string(),
-                QuestionAnnotation {
-                    preview: None,
-                    notes: Some("先检查 Wi-Fi 与 modem 的关系".to_string()),
-                },
-            ),
-            (
-                "部署方式？".to_string(),
-                QuestionAnnotation {
-                    preview: Some("手动执行步骤".to_string()),
-                    notes: Some("保留回滚命令".to_string()),
-                },
-            ),
-        ]);
-        let result = format_accepted_tool_result(&answers, &Some(annotations));
+        let result = concat!(
+            "User has answered your questions: ",
+            "\"你的决定？\"=\"Other\" user notes: 先检查 Wi-Fi 与 modem 的关系, ",
+            "\"部署方式？\"=\"手动\" selected preview:\n手动执行步骤 user notes: 保留回滚命令, ",
+            "\"输出格式？\"=\"Markdown\". ",
+            "You can now continue with the user's answers in mind.",
+        )
+        .to_string();
         let expected = vec![
             (
                 "你的决定？".to_string(),

@@ -458,3 +458,47 @@ A steer delivered to an active Turn SHALL allow a visible assistant progress rep
 
 - **WHEN** the same Turn later attempts an actual final while required delivery is still unresolved
 - **THEN** the existing planning completion gate applies, including stopping on unchanged blockers after a previous completion reminder.
+
+### Requirement: DraftQueue preserves multimodal image attachments across busy admission
+When a user submits a prompt containing image attachments while a turn is active and the prompt enters `DraftQueue`, Grow SHALL preserve those attachments and reconstruct `ContentPart::Image` blocks when the draft drains on idle or is promoted via steer.
+
+#### Scenario: Busy multimodal submission retains images on drain
+- **WHEN** a user submits text plus an image while the root conversation is active
+- **THEN** the enqueued `DraftQueueItem` retains the image attachment and delivers both text and image when drained or steered.
+
+### Requirement: Authoritative control updates clear in-flight control latches and drain idle prompt queues
+When Pager applies an authoritative `RuntimeEvent::BehaviorChanged`, `RuntimeEvent::AgentChanged`, `RuntimeEvent::ModelChanged`, or `RuntimeEvent::QueueUpdated`, it SHALL resolve any satisfied in-flight control slot (`controls.behavior`, `controls.agent`, `controls.sampling`, including effort-only patches and explicit effort matches) and satisfied `deferred_session_mode` admission latch, apply deferred authoritative controls, and invoke `maybe_drain_queue` so queued prompts dispatch immediately once the session is idle.
+
+#### Scenario: Switching to Orchestrator behavior and sending prompts while idle drains immediately
+- **WHEN** the user switches Behavior to `Orchestrator` and receives `RuntimeEvent::BehaviorChanged { behavior: BehaviorId::Orchestrator }`, then submits prompts while the session is idle
+- **THEN** `controls.behavior.in_flight` and matching `deferred_session_mode` are cleared upon `BehaviorChanged`, and subsequent prompts drain immediately instead of remaining stuck in the local queue.
+
+#### Scenario: Effort-only switch resolves sampling control latch and drains queued prompt
+- **WHEN** the user changes reasoning effort (an `effort_patch` sampling control) and receives the matching `RuntimeEvent::ModelChanged`
+- **THEN** `resolve_sampling_control` clears `controls.sampling.in_flight` and any queued prompt drains immediately while idle.
+
+### Requirement: DraftQueue reorder is atomic and failed admissions preserve queued items
+`DraftQueue` mutations MUST be atomic on invalid input, failed steer or idle submissions MUST restore popped drafts to the front of the queue, and prompts released from edit-hold or enqueued across an active-to-idle transition MUST drain immediately once the root conversation is idle.
+
+#### Scenario: Invalid reorder leaves queue order and contents untouched
+- **WHEN** `DraftQueue::reorder` receives duplicate IDs or an unknown item ID
+- **THEN** it returns an error and preserves all existing queue items in their original order
+
+#### Scenario: Releasing an edit hold while idle drains the prompt immediately
+- **WHEN** the last held draft item in `DraftQueue` has its edit hold released or saved while the root conversation is already `idle`
+- **THEN** the runtime immediately drains and submits the ready draft instead of stranding it in the queue
+
+#### Scenario: Failed idle submission restores the draft to the front of the queue
+- **WHEN** submitting a popped `DraftQueueItem` fails at an idle boundary or interjection
+- **THEN** the item is re-inserted at the front of `DraftQueue` and `RuntimeEvent::QueueUpdated` is emitted so the user's text is not lost
+
+### Requirement: Busy-turn Enter queues as step-boundary steer while Send now triggers immediate model interrupt without splitting thinking blocks
+While a turn is active, plain Enter SHALL enqueue the prompt into `DraftQueue` above the composer (remaining editable/removable/holdable) and automatically steer the active turn via Solaris `"steer"` at the next completed tool-step boundary (or submit at the `Idle` boundary if the turn finishes without tools), without preempting active thinking or running tools. Explicitly promoting a queued prompt (empty-composer second Enter or QueuePane "Send now") or directly interjecting (`Ctrl+Enter` / subagent steer) SHALL dispatch Solaris `"interrupt"` with `cancel_running_tools: false` to preempt an in-flight model thinking/streaming call immediately without cancelling running tools or discarding other queued drafts. When Pager renders the interjected user prompt, it SHALL seal the interrupted `sampling_attempt` so late buffered deltas from the aborted request are dropped and never split a single Thinking block across the user prompt bubble.
+
+#### Scenario: Send now during active thinking preempts immediately without splitting the thinking block
+- **WHEN** a model call is actively streaming thinking deltas (`req-1`) and the user triggers Send now (second Enter, QueuePane Send now, or `Ctrl+Enter`)
+- **THEN** `grow-runtime` dispatches Solaris `"interrupt"` (`cancel_running_tools: false`) aborting `req-1` immediately and starting `req-2` with the user's message, while Pager finishes the partial thinking block above the user bubble, seals `req-1` against late buffered deltas, and renders `req-2` cleanly below the user bubble
+
+#### Scenario: Plain Enter queued during active turn steers cleanly at the next tool-step boundary
+- **WHEN** the user presses Enter once while a turn is active so the message enters `DraftQueue` (not held for edit) and the active turn completes a tool call before the next sampling step
+- **THEN** `grow-runtime` pops the ready draft and injects it via Solaris `"steer"` before the next `BoundaryCommit`, delivering the user's guidance to the next model step without interrupting the active thinking or running tool

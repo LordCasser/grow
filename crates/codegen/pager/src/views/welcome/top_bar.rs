@@ -4,7 +4,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
 
 use std::path::{Path, PathBuf};
 
@@ -12,29 +11,25 @@ use crate::git_info;
 use crate::render::line_utils::truncate_line;
 use crate::theme::Theme;
 
-pub fn render_top_bar(
-    area: Rect,
-    buf: &mut Buffer,
-    theme: &Theme,
-    announcement: Option<&announcements::Announcement>,
-) {
-    let line = truncate_line(location_line(theme), area.width as usize);
+pub fn render_top_bar(area: Rect, buf: &mut Buffer, theme: &Theme) {
+    let badge = format!("grow v{}", version::VERSION);
+    let badge_width = badge.len() as u16;
+    let show_badge = area.width >= badge_width + 20;
+    let left_limit = if show_badge {
+        area.width.saturating_sub(badge_width + 3) as usize
+    } else {
+        area.width as usize
+    };
+    let line = truncate_line(location_line(theme), left_limit);
     let line_width = line.width() as u16;
     buf.set_line(area.x, area.y, &line, line_width.min(area.width));
-
-    if let Some(a) = announcement
-        && let Some(text) = a.message.as_deref()
-        && area.height > 1
-    {
-        let text_style = Style::default().fg(theme.text_primary);
-        let line = Line::from(Span::styled(text, text_style));
-        Paragraph::new(line).render(
-            Rect {
-                y: area.y + 1,
-                height: area.height.saturating_sub(1),
-                ..area
-            },
-            buf,
+    if show_badge && line_width + badge_width + 3 <= area.width {
+        let bx = area.x + area.width - badge_width;
+        buf.set_span(
+            bx,
+            area.y,
+            &Span::styled(badge, Style::default().fg(theme.gray_dim)),
+            badge_width,
         );
     }
 }

@@ -1,250 +1,130 @@
 use pretty_assertions::assert_eq;
 
-#[test]
-fn lifecycle_tracking_is_independent_of_wait_flag() {
-    let mut pending = std::collections::HashSet::new();
-    let mut completed = std::collections::HashSet::new();
-    super::track_background_lifecycle(
-        super::ExtEvent::TaskBackgrounded {
-            task_id: "t1".into(),
-            is_monitor: false,
-        },
-        &mut pending,
-        &mut completed,
-    );
-    super::track_background_lifecycle(
-        super::ExtEvent::SubagentSpawned {
-            subagent_id: "s1".into(),
-        },
-        &mut pending,
-        &mut completed,
-    );
-    assert!(pending.contains(&super::BackgroundWork::Task("t1".into())));
-    assert!(pending.contains(&super::BackgroundWork::Subagent("s1".into())));
+use super::*;
 
-    super::track_background_lifecycle(
-        super::ExtEvent::TaskCompleted {
-            task_id: "t1".into(),
-        },
-        &mut pending,
-        &mut completed,
-    );
-    super::track_background_lifecycle(
-        super::ExtEvent::SubagentFinished {
-            subagent_id: "s1".into(),
-        },
-        &mut pending,
-        &mut completed,
-    );
-    assert!(pending.is_empty());
+fn s(v: &str) -> String {
+    v.to_owned()
 }
 
 #[test]
-fn completion_before_backgrounded_never_rearms_pending() {
-    let mut pending = std::collections::HashSet::new();
-    let mut completed = std::collections::HashSet::new();
-    super::track_background_lifecycle(
-        super::ExtEvent::TaskCompleted {
-            task_id: "t1".into(),
-        },
-        &mut pending,
-        &mut completed,
-    );
-    super::track_background_lifecycle(
-        super::ExtEvent::TaskBackgrounded {
-            task_id: "t1".into(),
-            is_monitor: false,
-        },
-        &mut pending,
-        &mut completed,
-    );
-    assert!(pending.is_empty());
-}
-
-/// A late/duplicate `task_backgrounded` must not resurrect a completed task.
-#[test]
-fn duplicate_backgrounded_after_completion_stays_dead() {
-    let mut pending = std::collections::HashSet::new();
-    let mut completed = std::collections::HashSet::new();
-    let bg = || super::ExtEvent::TaskBackgrounded {
-        task_id: "t1".into(),
-        is_monitor: false,
+fn interaction_resolution_auto_approves_only_in_always_approve_mode() {
+    let prompt = InteractionPrompt::ToolApproval {
+        interaction_id: "int-1".into(),
+        conversation_id: "main".into(),
+        call_id: "call-1".into(),
+        tool_name: "bash".into(),
+        arguments: serde_json::json!({"command": "cargo test"}),
+        reason: "Approve bash".into(),
+        diff_preview: None,
+        expires_at: None,
+        non_bypassable: false,
     };
-    super::track_background_lifecycle(bg(), &mut pending, &mut completed);
-    assert!(pending.contains(&super::BackgroundWork::Task("t1".into())));
-    super::track_background_lifecycle(
-        super::ExtEvent::TaskCompleted {
-            task_id: "t1".into(),
-        },
-        &mut pending,
-        &mut completed,
-    );
-    assert!(pending.is_empty());
-    super::track_background_lifecycle(bg(), &mut pending, &mut completed);
-    assert!(
-        pending.is_empty(),
-        "a backgrounded for an already-completed id must not re-arm pending"
-    );
-}
 
-/// The same tombstone dedup applies to background subagents.
-#[test]
-fn duplicate_subagent_spawn_after_finish_stays_dead() {
-    let mut pending = std::collections::HashSet::new();
-    let mut completed = std::collections::HashSet::new();
-    let spawn = || super::ExtEvent::SubagentSpawned {
-        subagent_id: "s1".into(),
-    };
-    super::track_background_lifecycle(spawn(), &mut pending, &mut completed);
-    super::track_background_lifecycle(
-        super::ExtEvent::SubagentFinished {
-            subagent_id: "s1".into(),
-        },
-        &mut pending,
-        &mut completed,
-    );
-    assert!(pending.is_empty());
-    super::track_background_lifecycle(spawn(), &mut pending, &mut completed);
-    assert!(
-        pending.is_empty(),
-        "a spawn for an already-finished subagent id must not re-arm pending"
-    );
-}
-
-#[test]
-fn reap_request_for_task_kills_with_session_scope() {
-    let session_id = acp::SessionId::new("sess-1");
-    let work = super::BackgroundWork::Task("task-42".into());
-    let request = super::reap_request_for_work(&work, &session_id).unwrap();
-    assert_eq!(request.method.as_ref(), "grow/task/kill");
-    let params: serde_json::Value = serde_json::from_str(request.params.get()).unwrap();
-    assert_eq!(params["sessionId"], "sess-1");
-    assert_eq!(params["taskId"], "task-42");
-}
-
-/// A numeric `task_id` is coerced to its string form, tracked, and reaped on exit.
-#[test]
-fn numeric_task_id_is_decoded_tracked_and_reaped() {
-    let payload = serde_json::json!({
-        "sessionId": "sess-1",
-        "update": { "sessionUpdate": "task_backgrounded", "task_id": 4242 },
-    });
-    let raw = serde_json::value::to_raw_value(&payload).unwrap();
-    let (tx, _rx) = tokio::sync::oneshot::channel();
-    let notif = acp_transport::AcpArgs {
-        request: acp::ExtNotification::new("grow/task_backgrounded", raw.into()),
-        response_tx: tx,
-    }
-    .boxed();
-    let event = super::handle_ext_notification(&notif);
-    let mut pending = std::collections::HashSet::new();
-    let mut completed = std::collections::HashSet::new();
-    super::track_background_lifecycle(event, &mut pending, &mut completed);
-    let work = super::BackgroundWork::Task("4242".into());
-    assert!(
-        pending.contains(&work),
-        "numeric task_id tracked as the coerced string id"
-    );
-    let session_id = acp::SessionId::new("sess-1");
-    let request = super::reap_request_for_work(&work, &session_id).unwrap();
-    assert_eq!(request.method.as_ref(), "grow/task/kill");
-    let params: serde_json::Value = serde_json::from_str(request.params.get()).unwrap();
-    assert_eq!(params["taskId"], "4242");
-    assert_eq!(params["sessionId"], "sess-1");
-}
-
-#[test]
-fn reap_request_for_subagent_cancels_with_typed_id() {
-    let session_id = acp::SessionId::new("sess-1");
-    let work = super::BackgroundWork::Subagent("sub-7".into());
-    let request = super::reap_request_for_work(&work, &session_id).unwrap();
-    assert_eq!(request.method.as_ref(), "grow/subagent/cancel");
-    let params: serde_json::Value = serde_json::from_str(request.params.get()).unwrap();
-    assert_eq!(params["subagentId"], "sub-7");
-}
-
-/// A `task_backgrounded` delivered right at prompt completion is still recorded by the drain.
-#[test]
-fn drain_records_task_backgrounded_delivered_at_exit() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<acp_transport::AcpClientMessage>();
-    let payload = serde_json::json!({
-        "sessionId": "sess-1",
-        "update": { "sessionUpdate": "task_backgrounded", "task_id": "late-1" },
-    });
-    let raw = serde_json::value::to_raw_value(&payload).unwrap();
-    let (resp_tx, _resp_rx) = tokio::sync::oneshot::channel();
-    tx.send(acp_transport::AcpClientMessage::ExtNotification(
-        acp_transport::AcpArgs {
-            request: acp::ExtNotification::new("grow/task_backgrounded", raw.into()),
-            response_tx: resp_tx,
-        },
-    ))
-    .unwrap();
-
-    let mut emitter = HeadlessEmitter::new(OutputFormat::Json, false);
-    let mut pending = std::collections::HashSet::new();
-    let mut completed = std::collections::HashSet::new();
-    let mut ttf_logged = false;
-    super::drain_pending_acp_messages(
-        &mut rx,
-        &mut emitter,
-        std::time::Instant::now(),
-        &mut ttf_logged,
-        shell::util::config::PermissionMode::Ask,
-        &acp::SessionId::new("sess-1"),
-        &mut pending,
-        &mut completed,
-    );
-    assert!(
-        pending.contains(&super::BackgroundWork::Task("late-1".into())),
-        "drain-to-empty records a task_backgrounded buffered at exit"
-    );
-}
-
-#[test]
-fn headless_parent_always_approve_does_not_approve_child_ask() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<acp_transport::AcpClientMessage>();
-    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-    let request = acp::RequestPermissionRequest::new(
-        acp::SessionId::new("child-session"),
-        acp::ToolCallUpdate::new(
-            acp::ToolCallId::new("capability-call"),
-            acp::ToolCallUpdateFields::default(),
-        ),
-        vec![acp::PermissionOption::new(
-            acp::PermissionOptionId::new("allow-once"),
-            "Allow once",
-            acp::PermissionOptionKind::AllowOnce,
-        )],
-    );
-    tx.send(acp_transport::AcpClientMessage::RequestPermission(
-        acp_transport::AcpArgs {
-            request,
-            response_tx,
-        },
-    ))
-    .unwrap();
-
-    let mut emitter = HeadlessEmitter::new(OutputFormat::Json, false);
-    let mut pending = std::collections::HashSet::new();
-    let mut completed = std::collections::HashSet::new();
-    let mut ttf_logged = false;
-    super::drain_pending_acp_messages(
-        &mut rx,
-        &mut emitter,
-        std::time::Instant::now(),
-        &mut ttf_logged,
-        shell::util::config::PermissionMode::AlwaysApprove,
-        &acp::SessionId::new("root-session"),
-        &mut pending,
-        &mut completed,
-    );
-
-    let response = response_rx.blocking_recv().unwrap().unwrap();
+    let (id_ask, res_ask) = interaction_resolution_for_headless(&prompt, PermissionMode::Ask);
+    assert_eq!(id_ask, "int-1");
     assert!(matches!(
-        response.outcome,
-        acp::RequestPermissionOutcome::Cancelled
+        res_ask,
+        InteractionResolution::ToolApproval {
+            approved: false,
+            ..
+        }
     ));
+
+    let (_, res_auto) = interaction_resolution_for_headless(&prompt, PermissionMode::Auto);
+    assert!(matches!(
+        res_auto,
+        InteractionResolution::ToolApproval {
+            approved: false,
+            ..
+        }
+    ));
+
+    let (_, res_yolo) = interaction_resolution_for_headless(&prompt, PermissionMode::AlwaysApprove);
+    assert!(matches!(
+        res_yolo,
+        InteractionResolution::ToolApproval { approved: true, .. }
+    ));
+
+    let protected = InteractionPrompt::ToolApproval {
+        interaction_id: "int-2".into(),
+        conversation_id: "main".into(),
+        call_id: "call-2".into(),
+        tool_name: "write_file".into(),
+        arguments: serde_json::json!({"file_path": "/home/user/.grow/config.toml"}),
+        reason: "Editing Grow configuration always requires explicit Diff approval".into(),
+        diff_preview: Some("+[models]".into()),
+        expires_at: None,
+        non_bypassable: true,
+    };
+    let (_, res_protected_yolo) =
+        interaction_resolution_for_headless(&protected, PermissionMode::AlwaysApprove);
+    assert!(matches!(
+        res_protected_yolo,
+        InteractionResolution::ToolApproval {
+            approved: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn interaction_resolution_answers_ask_user_without_blocking() {
+    let prompt = InteractionPrompt::AskUser {
+        interaction_id: "ask-42".into(),
+        conversation_id: "main".into(),
+        prompt: "Which branch?".into(),
+        questions: serde_json::json!({"question": "Which branch?"}),
+        expires_at: None,
+    };
+    let (id, res) = interaction_resolution_for_headless(&prompt, PermissionMode::Ask);
+    assert_eq!(id, "ask-42");
+    assert!(matches!(
+        res,
+        InteractionResolution::AskUser { answer } if answer == serde_json::json!({})
+    ));
+}
+
+#[test]
+fn tool_lifecycle_mapping_pairs_tool_use_and_terminal_result() {
+    let mut seen = std::collections::HashSet::new();
+    let mut r = reducer_for(OutputFormat::StreamingMessagesJson).unwrap();
+    r.begin(SessionContext {
+        session_id: "sess-1".into(),
+        model: Some("openai/gpt-5".into()),
+        cwd: "/repo".into(),
+        permission_mode: Some("ask".into()),
+        mcp_servers: Vec::new(),
+        include_partial_messages: false,
+        context_window: Some(128_000),
+    });
+
+    let mut out = Vec::new();
+    for ev in map_tool_lifecycle_events(
+        &mut seen,
+        "call-1",
+        "bash",
+        ToolCallLifecycle::Completed,
+        Some(serde_json::json!({"command": "echo hi"})),
+        Some("hi\n".into()),
+        false,
+    ) {
+        out.extend(r.reduce(ev));
+    }
+    out.extend(r.finish(&TurnEnd {
+        stop_reason: "end_turn",
+        session_id: "sess-1",
+        request_id: "turn-1",
+        usage: None,
+        structured_output: None,
+        result_text: "",
+        duration_ms: 10,
+    }));
+
+    assert!(out.iter().any(|l| l["type"] == "assistant"));
+    let user = out.iter().find(|l| l["type"] == "user").expect("tool_result line");
+    assert_eq!(user["message"]["content"][0]["tool_use_id"], "call-1");
+    assert_eq!(user["message"]["content"][0]["content"], "hi\n");
+    assert_eq!(user["message"]["content"][0]["is_error"], false);
 }
 
 /// `begin_session` before the model/effort apply lets a post-open error carry the real context.
@@ -288,45 +168,13 @@ fn post_open_error_carries_real_session_context() {
     assert_eq!(init["cwd"], "/work/dir");
 }
 
-use super::*;
-use workspace::permission::types::{RuleAction, ToolFilter};
-
-fn s(v: &str) -> String {
-    v.to_owned()
-}
-
-/// Headless materialization is never chat and carries the pre-sandbox pin flag through.
 #[test]
-fn headless_materialize_ctx_stays_non_chat() {
-    use crate::app::session_startup::TitleResolution;
-    for has_worktree in [false, true] {
-        for pinned in [false, true] {
-            let ctx = headless_materialize_ctx(has_worktree, pinned);
-            assert_eq!(ctx.has_worktree, has_worktree);
-            assert_eq!(
-                ctx.title_resolution,
-                if pinned {
-                    TitleResolution::PinnedPreSandbox
-                } else {
-                    TitleResolution::Allowed
-                }
-            );
-        }
-    }
-}
-
-#[test]
-fn strict_valid_rules_parse_deny_before_allow() {
+fn strict_valid_rules_parse_deny_and_allow() {
     let allow = vec![s("Bash(npm*)")];
     let deny = vec![s("Bash(rm*)"), s("Edit(/etc/**)")];
     let rules = parse_permission_rules_strict(&allow, &deny).unwrap();
-    assert_eq!(rules.len(), 3);
-    assert_eq!(rules[0].action, RuleAction::Deny);
-    assert!(matches!(rules[0].tool, ToolFilter::Bash));
-    assert_eq!(rules[1].action, RuleAction::Deny);
-    assert!(matches!(rules[1].tool, ToolFilter::Edit));
-    assert_eq!(rules[2].action, RuleAction::Allow);
-    assert!(matches!(rules[2].tool, ToolFilter::Bash));
+    assert_eq!(rules.deny, vec!["bash(rm*)", "search_replace(/etc/**)"]);
+    assert_eq!(rules.allow, vec!["bash(npm*)"]);
 }
 
 #[test]
@@ -358,39 +206,24 @@ fn lenient_skips_invalid_keeps_valid() {
     let allow = vec![s("Bash(npm*)")];
     let deny = vec![s("EnterWorktree(foo)"), s("Bash(rm*)")];
     let rules = parse_permission_rules_lenient(&allow, &deny);
-    assert_eq!(rules.len(), 2);
-    assert_eq!(rules[0].action, RuleAction::Deny);
-    assert_eq!(rules[0].pattern.as_deref(), Some("rm*"));
-    assert_eq!(rules[1].action, RuleAction::Allow);
-    assert_eq!(rules[1].pattern.as_deref(), Some("npm*"));
+    assert_eq!(rules.deny, vec!["bash(rm*)"]);
+    assert_eq!(rules.allow, vec!["bash(npm*)"]);
 }
 
 #[test]
 fn empty_inputs_produce_empty_rules() {
     let rules = parse_permission_rules_strict(&[], &[]).unwrap();
-    assert!(rules.is_empty());
+    assert!(rules.allow.is_empty() && rules.deny.is_empty());
     let rules = parse_permission_rules_lenient(&[], &[]);
-    assert!(rules.is_empty());
+    assert!(rules.allow.is_empty() && rules.deny.is_empty());
 }
 
 #[test]
-fn domain_mode_web_fetch() {
-    let rules = parse_permission_rules_strict(&[], &[s("WebFetch(domain:evil.com)")]).unwrap();
-    assert_eq!(rules.len(), 1);
-    assert!(matches!(rules[0].tool, ToolFilter::WebFetch));
-    assert_eq!(
-        rules[0].pattern_mode,
-        workspace::permission::types::PatternMode::Domain
-    );
-    assert_eq!(rules[0].pattern.as_deref(), Some("evil.com"));
-}
-
-#[test]
-fn bash_colon_wildcard_deny_translates_to_prefix() {
-    let rules = parse_permission_rules_strict(&[], &[s("Bash(sed:*)")]).unwrap();
-    assert_eq!(rules.len(), 1);
-    assert!(matches!(rules[0].tool, ToolFilter::Bash));
-    assert_eq!(rules[0].pattern.as_deref(), Some("sed"));
+fn domain_mode_web_fetch_and_colon_wildcard_normalize() {
+    let rules =
+        parse_permission_rules_strict(&[], &[s("WebFetch(domain:evil.com)"), s("Bash(sed:*)")])
+            .unwrap();
+    assert_eq!(rules.deny, vec!["web_fetch(*evil.com*)", "bash(sed*)"]);
 }
 
 #[test]
@@ -398,7 +231,7 @@ fn structured_output_without_meta_errors_never_parses_text() {
     let mut emitter = HeadlessEmitter::new(OutputFormat::Json, true);
     emitter.text_buffer = r#"{"name":"alice","age":30}"#.into();
     emitter.set_structured_output_from_meta(serde_json::json!({}).as_object());
-    let result = emitter.build_json_result("EndTurn", "sess-1", "req-1");
+    let result = emitter.build_json_result("end_turn", "sess-1", "req-1");
     assert!(result["structuredOutput"].is_null());
     assert_eq!(
         result["structuredOutputError"],
@@ -413,7 +246,7 @@ fn structured_output_from_meta_wins_over_text_buffer() {
     emitter.set_structured_output_from_meta(
         serde_json::json!({"structuredOutput": {"name": "carol"}}).as_object(),
     );
-    let result = emitter.build_json_result("EndTurn", "sess-1", "req-1");
+    let result = emitter.build_json_result("end_turn", "sess-1", "req-1");
     assert_eq!(result["structuredOutput"]["name"], "carol");
     assert!(result.get("structuredOutputError").is_none());
 
@@ -424,7 +257,7 @@ fn structured_output_from_meta_wins_over_text_buffer() {
         })
         .as_object(),
     );
-    let result = emitter.build_json_result("EndTurn", "sess-1", "req-1");
+    let result = emitter.build_json_result("end_turn", "sess-1", "req-1");
     assert!(result["structuredOutput"].is_null());
     assert_eq!(
         result["structuredOutputError"],
@@ -514,4 +347,28 @@ fn parse_json_schema_rejects_non_objects_and_invalid_json() {
             .to_string()
             .contains("invalid JSON")
     );
+}
+
+#[test]
+fn json_emitter_truncates_failed_attempt_buffers_without_losing_prior_step() {
+    let mut emitter = HeadlessEmitter::new(OutputFormat::Json, false);
+
+    // Step 1 committed output.
+    emitter.note_attempt_boundary(Some("req-1"), Some(1));
+    emitter.on_thought_chunk("step1-thought ");
+    emitter.on_text_chunk("step1-text ");
+
+    // Step 2 attempt 1 partial output, then retry discards it.
+    emitter.note_attempt_boundary(Some("req-2"), Some(1));
+    emitter.on_thought_chunk("broken-thought");
+    emitter.on_text_chunk("broken-text");
+    emitter.discard_failed_attempt_buffers("req-2", 1);
+
+    // Step 2 attempt 2 succeeds cleanly.
+    emitter.note_attempt_boundary(Some("req-2"), Some(2));
+    emitter.on_thought_chunk("clean-thought");
+    emitter.on_text_chunk("clean-text");
+
+    assert_eq!(emitter.thought_buffer, "step1-thought clean-thought");
+    assert_eq!(emitter.text_buffer, "step1-text clean-text");
 }

@@ -2,7 +2,7 @@
 //!
 //! See the module-level docs in `mod.rs` for the architectural rationale.
 
-use shell::agent::config::UiConfig;
+use client_support::ui_config::UiConfig;
 use tools::implementations::grow_build::ask_user_question;
 
 // ---------------------------------------------------------------------------
@@ -232,21 +232,18 @@ pub struct PagerLocalSnapshot {
     /// Whether multiline input mode is active.
     pub multiline_mode: bool,
     /// Canonical permission mode on the active agent.
-    pub permission_mode: shell::util::config::PermissionMode,
+    pub permission_mode: grow_runtime::PermissionMode,
     /// Persisted child policy; independent of the active primary session.
-    pub subagent_permission_mode: workspace::permission::types::RequestPermissionMode,
+    pub subagent_permission_mode: grow_runtime::permission::RequestPermissionMode,
     /// Currently-selected model's canonical id, or `None` if no model has
     /// been selected yet.
     pub current_model_id: Option<String>,
     /// `(display_name, ModelId)` pairs from the active session's catalog.
     /// Cloned into the snapshot so the modal's validator/resolver is
     /// self-contained (the modal outlives the borrow on `app.agents`).
-    pub available_models: Vec<(String, shell::agent::models::ModelId)>,
+    pub available_models: Vec<(String, grow_runtime::types::ModelId)>,
     /// Effective primary-agent Behavior, including optimistic selection.
     pub behavior_mode: tools::types::BehaviorId,
-    /// Whether the active session exposes the Workflow tool. Used to hide the
-    /// Workflow Behavior rather than offering an unavailable mode.
-    pub workflows_available: bool,
     pub goal_available: bool,
     /// `[cli].show_tips` mirror. `None` = no TOML override → default `false`.
     pub show_tips: Option<bool>,
@@ -261,6 +258,9 @@ pub struct PagerLocalSnapshot {
     /// Mirrors `AppView::appearance.scrollback.scroll.respect_manual_folds`
     /// at snapshot time.
     pub respect_manual_folds: bool,
+    /// Mirrors `AppView::appearance.scrollback.blocks.edit.expanded_by_default`
+    /// at snapshot time.
+    pub edit_expanded_by_default: bool,
     /// Mirrors `AppView::auto_mode_gate` at snapshot time. When false the
     /// permission-mode picker hides the "Auto" choice when its feature gate
     /// is off.
@@ -276,12 +276,11 @@ impl Default for PagerLocalSnapshot {
     fn default() -> Self {
         Self {
             multiline_mode: false,
-            permission_mode: shell::util::config::PermissionMode::Ask,
+            permission_mode: grow_runtime::PermissionMode::Ask,
             subagent_permission_mode: Default::default(),
             current_model_id: None,
             available_models: Vec::new(),
             behavior_mode: tools::types::BehaviorId::Normal,
-            workflows_available: false,
             goal_available: false,
             show_tips: None,
             auto_update: None,
@@ -291,6 +290,8 @@ impl Default for PagerLocalSnapshot {
             // would be `0` (out-of-range) so we override.
             scroll_speed: 50,
             respect_manual_folds: crate::appearance::ScrollConfig::default().respect_manual_folds,
+            edit_expanded_by_default: crate::appearance::EditBlockConfig::default()
+                .expanded_by_default,
             auto_mode_gate: false,
             ask_user_question_timeout_enabled: None,
             ask_user_question_allow_non_blocking: None,
@@ -299,9 +300,9 @@ impl Default for PagerLocalSnapshot {
 }
 
 pub fn subagent_permission_mode_canonical(
-    mode: workspace::permission::types::RequestPermissionMode,
+    mode: grow_runtime::permission::RequestPermissionMode,
 ) -> &'static str {
-    use workspace::permission::types::RequestPermissionMode;
+    use grow_runtime::permission::RequestPermissionMode;
     match mode {
         RequestPermissionMode::Ask => "ask",
         RequestPermissionMode::Auto => "auto",
@@ -311,7 +312,7 @@ pub fn subagent_permission_mode_canonical(
 
 pub fn parse_subagent_permission_mode(
     value: &str,
-) -> Option<workspace::permission::types::RequestPermissionMode> {
+) -> Option<grow_runtime::permission::RequestPermissionMode> {
     toml::Value::String(value.to_owned()).try_into().ok()
 }
 
@@ -343,7 +344,7 @@ impl PagerLocalSnapshot {
     }
 
     /// Resolve a user-supplied catalog id (`provider/model`) to a `ModelId`.
-    pub fn resolve_model_name_or_id(&self, query: &str) -> Option<shell::agent::models::ModelId> {
+    pub fn resolve_model_name_or_id(&self, query: &str) -> Option<grow_runtime::types::ModelId> {
         self.available_models.iter().find_map(|(label, id)| {
             if label.eq_ignore_ascii_case(query) || id.0.as_ref().eq_ignore_ascii_case(query) {
                 Some(id.clone())
@@ -536,6 +537,7 @@ pub fn current_value_for(
             crate::appearance::cache::load_prompt_suggestions(),
         )),
         "respect_manual_folds" => Some(SettingValue::Bool(pager.respect_manual_folds)),
+        "edit_expanded_by_default" => Some(SettingValue::Bool(pager.edit_expanded_by_default)),
         // SHELL — canonicalized from `[ui].hunk_tracker_mode`.
         "hunk_tracker_mode" => Some(SettingValue::Enum(canonical_hunk_tracker_mode(
             ui.hunk_tracker_mode.as_deref(),
@@ -667,9 +669,9 @@ mod tests {
     #[test]
     fn model_settings_display_canonical_provider_qualified_ids() {
         let other_id =
-            shell::agent::models::ModelId::new(std::sync::Arc::from("other/deepseek-v4-pro"));
+            grow_runtime::types::ModelId::new(std::sync::Arc::from("other/deepseek-v4-pro"));
         let id =
-            shell::agent::models::ModelId::new(std::sync::Arc::from("deepseek/deepseek-v4-pro"));
+            grow_runtime::types::ModelId::new(std::sync::Arc::from("deepseek/deepseek-v4-pro"));
         let pager = PagerLocalSnapshot {
             current_model_id: Some(id.0.to_string()),
             available_models: vec![
@@ -1118,6 +1120,18 @@ mod tests {
                          the appearance config is the source of truth"
                     );
                 }
+                ("edit_expanded_by_default", SettingKind::Bool { default }) => {
+                    assert_eq!(
+                        *default, pager.edit_expanded_by_default,
+                        "edit_expanded_by_default default drifts from PagerLocalSnapshot::default()"
+                    );
+                    assert_eq!(
+                        *default,
+                        crate::appearance::EditBlockConfig::default().expanded_by_default,
+                        "edit_expanded_by_default default drifts from EditBlockConfig::default() — \
+                         the appearance config is the source of truth"
+                    );
+                }
                 _ => panic!(
                     "settings::defs::default_settings() contains PAGER entry `{}` with no \
                      matching arm in defaults_match_pager_state. Add an arm.",
@@ -1406,7 +1420,7 @@ mod tests {
         );
         // A user opt-out flips the read for that tip only.
         let ui = UiConfig {
-            contextual_hints: shell::agent::config::ContextualHints {
+            contextual_hints: client_support::ui_config::ContextualHints {
                 undo: Some(false),
                 ..Default::default()
             },
@@ -1466,7 +1480,7 @@ mod subagent_permission_setting_tests {
     use super::*;
     #[test]
     fn subagent_permission_setting_catalog_and_snapshot_are_independent() {
-        use workspace::permission::types::RequestPermissionMode;
+        use grow_runtime::permission::RequestPermissionMode;
         let registry = SettingsRegistry::defaults();
         let meta = registry.find("subagents.permission_mode").unwrap();
         assert_eq!(meta.category, SettingCategory::Agent);

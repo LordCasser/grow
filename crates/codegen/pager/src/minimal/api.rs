@@ -32,7 +32,7 @@ use ratatui::style::Color;
 
 pub use tools::types::BehaviorId;
 
-use crate::acp::tracker::TurnActivity;
+use crate::stream::tracker::TurnActivity;
 use crate::app::agent_view::AgentView;
 use crate::app::root::{ActiveView, AppView, SessionPickerEntry, TrustState};
 use crate::app::session::McpInitProgress;
@@ -230,17 +230,15 @@ pub fn agent_media_link_paths(agent: &AgentView) -> &[std::path::PathBuf] {
 }
 
 pub fn agent_current_model_name(agent: &AgentView) -> Option<String> {
-    agent.session.models.current_model_name()
+    agent.session.models_for_display().current_model_name()
 }
 
-pub fn agent_reasoning_effort(
-    agent: &AgentView,
-) -> Option<shell::sampling::types::ReasoningEffort> {
-    agent.session.models.reasoning_effort
+pub fn agent_reasoning_effort(agent: &AgentView) -> Option<grow_runtime::ReasoningEffort> {
+    agent.session.models_for_display().reasoning_effort
 }
 
 pub fn agent_model_context_window(agent: &AgentView) -> Option<u64> {
-    agent.session.models.get_context_window()
+    agent.session.models_for_display().get_context_window()
 }
 
 pub fn agent_is_always_approve(agent: &AgentView) -> bool {
@@ -449,13 +447,13 @@ pub struct TranscriptBuild {
     /// Root view identity used to reject a replaced/rebound root owner.
     pub root_view_agent_id: crate::app::session::AgentId,
     /// Root session identity at request time, including when the selected view is a child.
-    pub root_session_id: Option<acp_transport::protocol::SessionId>,
+    pub root_session_id: Option<crate::event_model::SessionId>,
     /// Exact view identity under the root; differs from `agent` for a child.
     pub view_agent_id: crate::app::session::AgentId,
     /// Captured child key, if the command was accepted by a child view.
     pub child_session_id: Option<String>,
     /// The selected view's session binding at request time.
-    pub session_id: Option<acp_transport::protocol::SessionId>,
+    pub session_id: Option<crate::event_model::SessionId>,
     /// Reload invalidated the snapshot; refresh from final state before pumping.
     pub restart_after_reload: bool,
     /// Snapshot of the entry IDs to render, in conversation order. IDs are
@@ -474,10 +472,10 @@ pub struct TranscriptBuild {
 pub struct TranscriptOwner {
     pub(crate) root_agent: crate::app::session::AgentId,
     pub(crate) root_view_agent_id: crate::app::session::AgentId,
-    pub(crate) root_session_id: Option<acp_transport::protocol::SessionId>,
+    pub(crate) root_session_id: Option<crate::event_model::SessionId>,
     pub(crate) view_agent_id: crate::app::session::AgentId,
     pub(crate) child_session_id: Option<String>,
-    pub(crate) session_id: Option<acp_transport::protocol::SessionId>,
+    pub(crate) session_id: Option<crate::event_model::SessionId>,
 }
 
 impl TranscriptBuild {
@@ -823,6 +821,7 @@ pub fn transcript_owner_agent_mut<'a>(
 }
 
 /// Invalidate before replay can begin and finish between two render frames.
+#[cfg(test)]
 pub(crate) fn restart_minimal_transcript_after_reload(app: &mut AppView, agents: &[AgentId]) {
     if let Some(build) = app.minimal_state.transcript.as_mut()
         && agents.contains(&build.agent)
@@ -1613,10 +1612,15 @@ pub fn test_agent_view(session_id: Option<&str>, cwd: std::path::PathBuf) -> Age
 /// Test-only Minimal frame fixture without a live ACP peer.
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_minimal_app() -> AppView {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = grow_runtime::RuntimeController::new(
+        std::path::PathBuf::from("/tmp"),
+        Some(std::env::temp_dir()),
+        grow_runtime::RuntimeConfig::default(),
+        None,
+    );
     AppView::new(
-        tx,
-        crate::acp::model_state::ModelState::default(),
+        runtime,
+        crate::stream::model_state::ModelState::default(),
         Vec::new(),
     )
 }
@@ -1675,7 +1679,7 @@ pub fn prompt_suggestions_mut(pw: &mut PromptWidget) -> &mut SuggestionControlle
 
 /// Test-only setter for the active session's canonical permission mode.
 #[cfg(any(test, feature = "test-support"))]
-pub fn set_permission_mode_for_test(v: &mut AgentView, mode: shell::util::config::PermissionMode) {
+pub fn set_permission_mode_for_test(v: &mut AgentView, mode: grow_runtime::PermissionMode) {
     v.session.set_permission_mode_for_test(mode);
 }
 
@@ -1687,7 +1691,7 @@ pub fn set_agent_state_for_test(v: &mut AgentView, state: crate::app::session::A
 
 /// Test-only setter for the session context projection.
 #[cfg(any(test, feature = "test-support"))]
-pub fn set_agent_context_for_test(v: &mut AgentView, context: shell::session::ContextInfo) {
+pub fn set_agent_context_for_test(v: &mut AgentView, context: grow_runtime::types::ContextInfo) {
     v.session.apply_full_context_info(context);
 }
 

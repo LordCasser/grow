@@ -546,11 +546,18 @@ impl ScriptedScenarioRunner {
             .collect();
 
         if let Some(config_toml) = &scenario.environment.config_toml {
-            let grow_home = content.home().join(".grow");
-            fs::create_dir_all(&grow_home)
-                .with_context(|| format!("create scenario GROW_HOME {}", grow_home.display()))?;
-            fs::write(grow_home.join("config.toml"), config_toml)
-                .context("write scenario config.toml")?;
+            if config_toml.contains("[provider.") || config_toml.contains("[models]") {
+                let grow_home = content.home().join(".grow");
+                fs::create_dir_all(&grow_home).with_context(|| {
+                    format!("create scenario GROW_HOME {}", grow_home.display())
+                })?;
+                fs::write(grow_home.join("config.toml"), config_toml)
+                    .context("write scenario config.toml")?;
+            } else {
+                content
+                    .append_config(config_toml)
+                    .context("append scenario config.toml")?;
+            }
         }
 
         let env_refs: Vec<(&str, &str)> = scenario

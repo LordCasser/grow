@@ -57,7 +57,9 @@ fn reset_permission_setting_changes_default_not_active_session() {
 /// their queued permissions silently get rejected.
 #[test]
 fn set_always_approve_mode_on_drains_permission_queue_with_allow_once() {
-    use crate::views::permission_view::{PermissionFocus, PermissionViewState};
+    use crate::views::permission_view::{
+        PermissionFocus, PermissionRequestArgs, PermissionViewState,
+    };
     use std::sync::Arc;
 
     let mut app = test_app_with_agent();
@@ -67,28 +69,28 @@ fn set_always_approve_mode_on_drains_permission_queue_with_allow_once() {
     // `find(|o| o.kind == AllowOnce)` so we need ≥1 AllowOnce
     // option for the test to exercise the happy path.
     let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
-    let request = acp::RequestPermissionRequest::new(
-        acp::SessionId::new(Arc::from("test-session")),
-        acp::ToolCallUpdate::new(
-            acp::ToolCallId::new(Arc::from("tc-1")),
-            acp::ToolCallUpdateFields::default(),
+    let request = event_model::RequestPermissionRequest::new(
+        event_model::SessionId::new(Arc::from("test-session")),
+        event_model::ToolCallUpdate::new(
+            event_model::ToolCallId::new(Arc::from("tc-1")),
+            event_model::ToolCallUpdateFields::default(),
         ),
         vec![
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new(Arc::from("opt-allow-once")),
+            event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(Arc::from("opt-allow-once")),
                 "Allow once",
-                acp::PermissionOptionKind::AllowOnce,
+                event_model::PermissionOptionKind::AllowOnce,
             ),
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new(Arc::from("opt-reject")),
+            event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(Arc::from("opt-reject")),
                 "Reject",
-                acp::PermissionOptionKind::RejectOnce,
+                event_model::PermissionOptionKind::RejectOnce,
             ),
         ],
     );
     let options = request.options.clone();
     agent.push_permission(PermissionViewState {
-        request: acp_transport::AcpArgs {
+        request: PermissionRequestArgs {
             request,
             response_tx,
         },
@@ -127,9 +129,9 @@ fn set_always_approve_mode_on_drains_permission_queue_with_allow_once() {
     // enables always-approve, which is the exact security failure mode
     // this test prevents.
     match response_rx.try_recv() {
-        Ok(Ok(acp::RequestPermissionResponse {
+        Ok(Ok(event_model::RequestPermissionResponse {
             outcome:
-                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome {
+                event_model::RequestPermissionOutcome::Selected(event_model::SelectedPermissionOutcome {
                     option_id,
                     ..
                 }),
@@ -137,7 +139,7 @@ fn set_always_approve_mode_on_drains_permission_queue_with_allow_once() {
         })) => {
             assert_eq!(
                 option_id,
-                acp::PermissionOptionId::new(Arc::from("opt-allow-once")),
+                event_model::PermissionOptionId::new(Arc::from("opt-allow-once")),
                 "the drain must select the AllowOnce option (NOT Cancelled / RejectOnce)",
             );
         }
@@ -162,7 +164,7 @@ fn permission_select_clears_double_click_tracker_for_next_prompt() {
     agent.last_permission_click = Some((Instant::now(), 1));
 
     let _ = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(Arc::from("opt-allow-once"))),
+        Action::PermissionSelect(event_model::PermissionOptionId::new(Arc::from("opt-allow-once"))),
         &mut app,
     );
 
@@ -187,18 +189,16 @@ fn malformed_child_selection_cannot_enable_parent_always_approve() {
     let mut response_rx = enqueue_permission_with_enable_always_approve(&mut app);
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
     let child = agent.permission_queue.front_mut().unwrap();
-    child.request.request.session_id = acp::SessionId::new("child-session");
+    child.request.request.session_id = event_model::SessionId::new("child-session");
     child.options.retain(|option| {
-        option.option_id.0.as_ref() != workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID
+        option.option_id.0.as_ref() != grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID
     });
     child.request.request.options = child.options.clone();
-    // A stale child marker without a corresponding view is treated as root by
-    // the existing mode-toggle routing heuristic.
     agent.active_subagent = Some("stale-child-session".into());
 
     let effects = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(Arc::from(
-            workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
+        Action::PermissionSelect(event_model::PermissionOptionId::new(Arc::from(
+            grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
         ))),
         &mut app,
     );
@@ -240,7 +240,7 @@ fn root_turn_drain_preserves_child_permission() {
         .unwrap()
         .request
         .request
-        .session_id = acp::SessionId::new("child-session");
+        .session_id = event_model::SessionId::new("child-session");
 
     drain_root_permission_queue(agent);
 
@@ -258,7 +258,7 @@ fn draining_root_request_behind_child_preserves_front_followup_state() {
     let _root_rx = enqueue_permission_with_enable_always_approve(&mut app);
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
     let child = agent.permission_queue.front_mut().unwrap();
-    child.request.request.session_id = acp::SessionId::new("child-session");
+    child.request.request.session_id = event_model::SessionId::new("child-session");
     child.focus = crate::views::permission_view::PermissionFocus::FollowupInput;
     agent.prompt.set_text("child feedback draft");
     agent.last_permission_click = Some((Instant::now(), child.id));
@@ -286,7 +286,7 @@ fn enabling_parent_always_approve_preserves_queued_child_ask() {
         .unwrap()
         .request
         .request
-        .session_id = acp::SessionId::new("child-session");
+        .session_id = event_model::SessionId::new("child-session");
 
     let _ = dispatch(
         Action::SetPermissionMode(PermissionModeKind::AlwaysApprove),
@@ -315,7 +315,7 @@ fn permission_select_toasts_when_requester_disconnected() {
     drop(response_rx);
 
     let _ = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(Arc::from("opt-allow-once"))),
+        Action::PermissionSelect(event_model::PermissionOptionId::new(Arc::from("opt-allow-once"))),
         &mut app,
     );
 
@@ -370,15 +370,15 @@ fn closing_requester_cancels_pending_permission_without_authorizing() {
     assert!(app.agents[&AgentId(0)].permission_queue.is_empty());
     assert!(matches!(
         response_rx.try_recv(),
-        Ok(Ok(acp::RequestPermissionResponse {
-            outcome: acp::RequestPermissionOutcome::Cancelled,
+        Ok(Ok(event_model::RequestPermissionResponse {
+            outcome: event_model::RequestPermissionOutcome::Cancelled,
             ..
         }))
     ));
 
     let effects = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(std::sync::Arc::from(
-            workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
+        Action::PermissionSelect(event_model::PermissionOptionId::new(std::sync::Arc::from(
+            grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
         ))),
         &mut app,
     );
@@ -597,7 +597,7 @@ fn permission_select_reject_does_not_steer_sticky_cursor() {
 
     set_last_used_permission(DefaultSelectedPermission::AlwaysAllowAllSessions);
     let _ = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(Arc::from("opt-allow-once"))),
+        Action::PermissionSelect(event_model::PermissionOptionId::new(Arc::from("opt-allow-once"))),
         &mut app,
     );
     assert_eq!(
@@ -607,7 +607,7 @@ fn permission_select_reject_does_not_steer_sticky_cursor() {
     );
 
     let _ = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(Arc::from("opt-reject-once"))),
+        Action::PermissionSelect(event_model::PermissionOptionId::new(Arc::from("opt-reject-once"))),
         &mut app,
     );
     assert_eq!(

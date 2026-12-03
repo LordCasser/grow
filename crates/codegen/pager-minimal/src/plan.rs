@@ -267,6 +267,7 @@ pub fn render_preview(
         &cwd,
         theme,
         comment_count,
+        true,
     );
     None
 }

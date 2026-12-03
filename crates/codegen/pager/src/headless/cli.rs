@@ -2,8 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use acp_transport::protocol as acp;
 use clap::ValueEnum;
+use grow_runtime::{ContentPart, PermissionRules};
+
+use crate::event_model;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -30,7 +32,7 @@ pub fn parse_json_schema(input: &str) -> anyhow::Result<serde_json::Value> {
 #[derive(Debug, Clone)]
 pub enum HeadlessPrompt {
     Text(String),
-    Blocks(Vec<acp::ContentBlock>),
+    Blocks(Vec<event_model::ContentBlock>),
 }
 
 impl HeadlessPrompt {
@@ -81,20 +83,50 @@ impl HeadlessPrompt {
         Ok(Self::Blocks(blocks))
     }
 
-    pub fn into_content_blocks(self) -> Vec<acp::ContentBlock> {
+    pub fn into_content_blocks(self) -> Vec<event_model::ContentBlock> {
         match self {
-            Self::Text(text) => vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
+            Self::Text(text) => vec![event_model::ContentBlock::Text(event_model::TextContent::new(text))],
             Self::Blocks(blocks) => blocks,
+        }
+    }
+
+    pub fn into_content_parts(self) -> Vec<ContentPart> {
+        match self {
+            Self::Text(text) => vec![ContentPart::text(text)],
+            Self::Blocks(blocks) => {
+                let mut parts = Vec::with_capacity(blocks.len());
+                for block in blocks {
+                    match block {
+                        event_model::ContentBlock::Text(t) => parts.push(ContentPart::text(t.text)),
+                        event_model::ContentBlock::Image(img) => {
+                            parts.push(ContentPart::image(img.mime_type, img.data));
+                        }
+                        event_model::ContentBlock::Resource(res) => {
+                            if let Some(text) = res.text {
+                                parts.push(ContentPart::text(text));
+                            }
+                        }
+                        event_model::ContentBlock::ResourceLink(link) => {
+                            parts.push(ContentPart::text(link.uri));
+                        }
+                        event_model::ContentBlock::Audio(_) => {}
+                    }
+                }
+                if parts.is_empty() {
+                    parts.push(ContentPart::text(""));
+                }
+                parts
+            }
         }
     }
 }
 
 /// Parse ACP content blocks from an array (`[...]`) or typed wrapper (`{"type":"acp","content":[...]}`).
-fn parse_prompt_json(json_str: &str) -> anyhow::Result<Vec<acp::ContentBlock>> {
+fn parse_prompt_json(json_str: &str) -> anyhow::Result<Vec<event_model::ContentBlock>> {
     let value: serde_json::Value =
         serde_json::from_str(json_str).map_err(|e| anyhow::anyhow!("Invalid JSON: {e}"))?;
 
-    let blocks: Vec<acp::ContentBlock> = match value {
+    let blocks: Vec<event_model::ContentBlock> = match value {
         serde_json::Value::Array(_) => serde_json::from_value(value)
             .map_err(|e| anyhow::anyhow!("Invalid ACP content blocks: {e}"))?,
 
@@ -130,22 +162,10 @@ fn parse_prompt_json(json_str: &str) -> anyhow::Result<Vec<acp::ContentBlock>> {
     Ok(blocks)
 }
 
-/// Parse a comma-separated list into a vec, or None if empty.
-pub(crate) fn parse_comma_list(s: Option<&str>) -> Option<Vec<String>> {
-    s.and_then(|s| {
-        let v: Vec<String> = s
-            .split(',')
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if v.is_empty() { None } else { Some(v) }
-    })
-}
-
 pub fn parse_permission_rules_strict(
     allow: &[String],
     deny: &[String],
-) -> anyhow::Result<Vec<workspace::permission::types::PermissionRule>> {
+) -> anyhow::Result<PermissionRules> {
     let (rules, errors) = parse_permission_rules_inner(allow, deny);
     if !errors.is_empty() {
         let msgs: Vec<String> = errors
@@ -157,10 +177,7 @@ pub fn parse_permission_rules_strict(
     Ok(rules)
 }
 
-pub fn parse_permission_rules_lenient(
-    allow: &[String],
-    deny: &[String],
-) -> Vec<workspace::permission::types::PermissionRule> {
+pub fn parse_permission_rules_lenient(allow: &[String], deny: &[String]) -> PermissionRules {
     let (rules, errors) = parse_permission_rules_inner(allow, deny);
     for (flag, rule, err) in errors {
         eprintln!("warning: {flag} \"{rule}\": {err}, skipping");
@@ -168,79 +185,97 @@ pub fn parse_permission_rules_lenient(
     rules
 }
 
-// Deny before allow is cosmetic: the policy evaluator is order-independent (deny > ask > allow).
 pub(crate) fn parse_permission_rules_inner(
     allow: &[String],
     deny: &[String],
-) -> (
-    Vec<workspace::permission::types::PermissionRule>,
-    Vec<(&'static str, String, String)>,
-) {
-    use workspace::permission::rules::parse_permission_rule;
-    use workspace::permission::types::RuleAction;
-
-    let mut rules = Vec::new();
+) -> (PermissionRules, Vec<(&'static str, String, String)>) {
+    let mut rules = PermissionRules::default();
     let mut errors = Vec::new();
     for rule_str in deny {
-        match parse_permission_rule(rule_str, RuleAction::Deny) {
-            Ok(rule) => rules.push(rule),
-            Err(e) => errors.push(("--deny", rule_str.clone(), e.to_string())),
+        match normalize_permission_rule(rule_str) {
+            Ok(rule) => rules.deny.push(rule),
+            Err(err) => errors.push(("--deny", rule_str.clone(), err)),
         }
     }
     for rule_str in allow {
-        match parse_permission_rule(rule_str, RuleAction::Allow) {
-            Ok(rule) => rules.push(rule),
-            Err(e) => errors.push(("--allow", rule_str.clone(), e.to_string())),
+        match normalize_permission_rule(rule_str) {
+            Ok(rule) => rules.allow.push(rule),
+            Err(err) => errors.push(("--allow", rule_str.clone(), err)),
         }
     }
     (rules, errors)
 }
 
-pub(crate) enum ResolvedAgent {
+fn normalize_permission_rule(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty permission rule".to_string());
+    }
+    if let Some((tool_raw, rest)) = trimmed.split_once('(') {
+        let Some(arg_raw) = rest.strip_suffix(')') else {
+            return Err("unclosed '(' in permission rule".to_string());
+        };
+        let tool_name = normalize_rule_tool_name(tool_raw.trim())?;
+        let arg = arg_raw.trim();
+        if arg.is_empty() {
+            return Err("empty argument pattern inside '()'".to_string());
+        }
+        let normalized_arg = if let Some(prefix) = arg.strip_suffix(":*") {
+            format!("{prefix}*")
+        } else if let Some(domain) = arg.strip_prefix("domain:") {
+            format!("*{domain}*")
+        } else {
+            arg.to_string()
+        };
+        return Ok(format!("{tool_name}({normalized_arg})"));
+    }
+    if trimmed.contains(')') {
+        return Err("unexpected ')' in permission rule".to_string());
+    }
+    normalize_rule_tool_name(trimmed)
+}
+
+fn normalize_rule_tool_name(tool: &str) -> Result<String, String> {
+    if tool.is_empty() {
+        return Err("missing tool name".to_string());
+    }
+    match tool {
+        "Bash" | "bash" => Ok("bash".to_string()),
+        "Read" => Ok("read_file".to_string()),
+        "Edit" => Ok("search_replace".to_string()),
+        "Write" => Ok("write_file".to_string()),
+        "Grep" => Ok("grep".to_string()),
+        "Glob" | "ListDir" => Ok("list_dir".to_string()),
+        "WebFetch" => Ok("web_fetch".to_string()),
+        "WebSearch" => Ok("web_search".to_string()),
+        "Lsp" => Ok("lsp".to_string()),
+        "Skill" => Ok("load_skill".to_string()),
+        "EnterWorktree" | "ExitWorktree" => {
+            Err(format!("unsupported permission rule tool '{tool}'"))
+        }
+        other => {
+            // Accept snake_case tool names, `Grow:*`, `mcp__*`, and wildcards (`*`);
+            // reject unknown PascalCase tool identifiers so typos fail closed in strict mode.
+            let first = other.chars().next().unwrap_or_default();
+            if first.is_ascii_uppercase() && !other.starts_with("Grow:") && !other.contains('*') {
+                return Err(format!("unknown tool '{other}'"));
+            }
+            Ok(other.to_string())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedAgent {
     FilePath(PathBuf),
     Name(String),
 }
 
-pub(crate) fn resolve_agent_arg(agent: &str) -> ResolvedAgent {
+pub fn resolve_agent_arg(agent: &str) -> ResolvedAgent {
     let path = std::path::Path::new(agent);
     if path.exists() && path.is_file() {
         ResolvedAgent::FilePath(dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
     } else {
         ResolvedAgent::Name(agent.to_string())
-    }
-}
-
-pub(crate) fn parse_cli_agents(
-    json: &str,
-) -> anyhow::Result<Vec<shell::agent::config::AgentDefinition>> {
-    let map: std::collections::HashMap<String, serde_json::Value> =
-        serde_json::from_str(json).map_err(|e| anyhow::anyhow!("--agents: invalid JSON: {e}"))?;
-    let mut agents = Vec::with_capacity(map.len());
-    for (name, mut value) in map {
-        if let serde_json::Value::Object(ref mut obj) = value {
-            if !obj.contains_key("promptBody")
-                && let Some(prompt) = obj.remove("prompt")
-            {
-                obj.insert("promptBody".to_string(), prompt);
-            }
-            obj.entry("name".to_string())
-                .or_insert_with(|| serde_json::Value::String(name.clone()));
-            obj.entry("description".to_string())
-                .or_insert_with(|| serde_json::Value::String(name.clone()));
-        }
-        let mut def = shell::agent::config::AgentDefinition::from_json(&value)
-            .map_err(|e| anyhow::anyhow!("--agents: failed to parse '{name}': {e}"))?;
-        def.name = name;
-        agents.push(def);
-    }
-    Ok(agents)
-}
-
-pub(crate) fn apply_agent_flag(agent: &Option<String>, config: &mut shell::agent::config::Config) {
-    if let Some(agent) = agent {
-        match resolve_agent_arg(agent) {
-            ResolvedAgent::FilePath(path) => config.agent_profile_path = Some(path),
-            ResolvedAgent::Name(name) => config.agent.name = Some(name),
-        }
     }
 }

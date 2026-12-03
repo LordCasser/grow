@@ -4,30 +4,23 @@ use super::super::turn::{PROMPT_STATUS_CAPACITY_RETRY_DELAY, PROMPT_STATUS_QUERY
 use super::*;
 
 #[test]
-fn demote_dispatch_keeps_turn_session_and_execute_guards() {
+fn demote_dispatch_shows_async_react_notice_without_side_effects() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
 
     assert!(dispatch(Action::DemoteToBackground, &mut app).is_empty());
-
-    crate::app::agent_view::test_fixtures::add_running_execute(app.agents.get_mut(&id).unwrap());
-    let effects = dispatch(Action::DemoteToBackground, &mut app);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::DemoteToBackground {
-            session_id,
-            tool_call_id,
-        }] if session_id.0.as_ref() == "test-session" && tool_call_id == "exec-1"
-    ));
-
-    app.agents.get_mut(&id).unwrap().session.state = AgentState::Idle;
-    assert!(dispatch(Action::DemoteToBackground, &mut app).is_empty());
+    assert!(
+        app.agents[&id]
+            .toast
+            .as_ref()
+            .is_some_and(|(s, _)| s.message.contains("Solaris Async ReAct"))
+    );
 }
 
 /// Regression (leader mode): a queued prompt's parked `session/prompt` RPC
 /// can resolve as an *error* — e.g. its `respond_to` is dropped on the
 /// leader when the prompt is removed from the shared queue, surfacing as
-/// `Internal error: "session failed to respond"`. An `acp::Error` carries
+/// `Internal error: "session failed to respond"`. An `event_model::Error` carries
 /// no `promptId`, so before the Err-arm gate this error was misattributed
 /// to the running turn and rendered as a spurious "Turn failed", detonating
 /// an unrelated in-flight turn. The handler now gates the Err arm on the
@@ -114,91 +107,6 @@ fn queued_prompt_rpc_error_does_not_kill_running_turn() {
 }
 
 #[test]
-fn cta_install_done_skills_only_settles_installed_without_fetch() {
-    use crate::app::agent_view::CtaPhase;
-    use extension_types::OutcomeStatus;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let cta = &mut app.agents.get_mut(&id).unwrap().plugin_cta;
-        cta.phase = CtaPhase::Installing {
-            plugin_relative_path: "plugins/figma".into(),
-            name: "figma".into(),
-        };
-        cta.expects_mcp = false;
-    }
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::CtaPluginInstallDone {
-            agent_id: id,
-            plugin_name: "figma".into(),
-            result: Ok(cta_outcome(OutcomeStatus::Success, "installed")),
-        }),
-        &mut app,
-    );
-    // No MCP fetch, no "Setting up…" flash: straight to Installed.
-    assert_eq!(
-        app.agents[&id].plugin_cta.phase,
-        CtaPhase::Installed {
-            name: "figma".into()
-        }
-    );
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchPluginCtaMcps { .. }))
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::DismissCtaInstalled { .. }))
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchPluginCtaCatalog { .. }))
-    );
-}
-
-#[test]
-fn cta_reload_done_skills_only_settles_installed_without_fetch() {
-    use crate::app::agent_view::CtaPhase;
-    use extension_types::OutcomeStatus;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let cta = &mut app.agents.get_mut(&id).unwrap().plugin_cta;
-        cta.phase = CtaPhase::AwaitingReload {
-            name: "figma".into(),
-        };
-        cta.expects_mcp = false;
-    }
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::CtaPluginReloadDone {
-            agent_id: id,
-            plugin_name: "figma".into(),
-            result: Ok(cta_outcome(OutcomeStatus::Success, "reloaded")),
-        }),
-        &mut app,
-    );
-    assert_eq!(
-        app.agents[&id].plugin_cta.phase,
-        CtaPhase::Installed {
-            name: "figma".into()
-        }
-    );
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchPluginCtaMcps { .. }))
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::DismissCtaInstalled { .. }))
-    );
-}
-
-#[test]
 fn cancel_turn_without_subagents_cancels_immediately() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
@@ -262,38 +170,26 @@ fn cancel_turn_without_trigger_hint_sends_none() {
 
 #[test]
 fn cancel_turn_leaves_shared_queue_for_agent_to_drain() {
-    use crate::app::prompt_queue::QueueEntryWire;
-    // Prompts typed while a turn runs live on the server-authoritative
-    // shared queue (broadcast to all attached clients). The agent owns the
-    // drain: on cancel the FRONT queued prompt runs next (promoted
-    // server-side), so the pager must NOT pull it back into the input or
-    // mutate the queue locally — the `grow/queue/changed` rebroadcast is the
-    // source of truth.
+    use grow_runtime::queue::DraftQueueItem;
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
         agent.session.state = AgentState::TurnRunning;
         agent.session.shared_queue = vec![
-            QueueEntryWire {
+            DraftQueueItem {
                 id: "q1".into(),
-                version: 3,
-                owner: None,
-                last_editor: None,
-                kind: "prompt".into(),
+                version: 1,
                 text: "first queued".into(),
-                position: 0,
-                combined_texts: None,
+                attachments: Vec::new(),
+                held_by_edit_id: None,
             },
-            QueueEntryWire {
+            DraftQueueItem {
                 id: "q2".into(),
-                version: 4,
-                owner: None,
-                last_editor: None,
-                kind: "prompt".into(),
+                version: 1,
                 text: "second queued".into(),
-                position: 1,
-                combined_texts: None,
+                attachments: Vec::new(),
+                held_by_edit_id: None,
             },
         ];
         assert!(agent.prompt.text().is_empty());
@@ -861,7 +757,7 @@ fn cancelling_running_status_rearms_without_unlocking() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-cancelling".into()),
@@ -909,7 +805,7 @@ fn cancelling_unknown_or_error_preserves_target_without_draining() {
         let _ = dispatch(
             Action::TaskComplete(TaskResult::PromptStatusResolved {
                 agent_id: id,
-                session_id: acp::SessionId::new("test-session"),
+                session_id: event_model::SessionId::new("test-session"),
                 binding_epoch: 0,
                 query_generation: 1,
                 prompt_id: Some("pid-cancelling".into()),
@@ -955,7 +851,7 @@ fn late_prompt_status_reply_does_not_clear_a_newer_query_generation() {
     let _ = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: newer_generation - 1,
             prompt_id: Some("pid-cancelling".into()),
@@ -991,7 +887,7 @@ fn prompt_status_from_a_different_control_epoch_cannot_finalize_cancelled_turn()
     dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-cancelling".into()),
@@ -1103,7 +999,7 @@ fn child_lifecycle_terminal_without_prompt_identity_does_not_finalize_turn() {
     dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new(child_session_id),
+            session_id: event_model::SessionId::new(child_session_id),
             binding_epoch: 0,
             query_generation: generation,
             prompt_id: None,
@@ -1137,7 +1033,7 @@ fn cancelling_terminal_status_uses_first_wins_finalizer() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-cancelling".into()),
@@ -1262,7 +1158,7 @@ fn running_turn_with_stale_activity_queries_prompt_status() {
                 - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
                 - std::time::Duration::from_secs(1),
         );
-        agent.session.last_activity = Some(crate::acp::tracker::TurnActivity::Responding);
+        agent.session.last_activity = Some(crate::stream::tracker::TurnActivity::Responding);
     }
 
     let effects = poll_stalled_prompt_submissions(&mut app, std::time::Instant::now())
@@ -1343,7 +1239,7 @@ fn running_status_response_rearms_from_observation_time() {
     let _ = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-running".into()),
@@ -1401,7 +1297,7 @@ fn nonterminal_watchdog_answers_never_end_a_running_turn() {
         let effects = dispatch(
             Action::TaskComplete(TaskResult::PromptStatusResolved {
                 agent_id: id,
-                session_id: acp::SessionId::new("test-session"),
+                session_id: event_model::SessionId::new("test-session"),
                 binding_epoch: 0,
                 query_generation: 1,
                 prompt_id: Some("pid-running".into()),
@@ -1458,7 +1354,7 @@ fn running_watchdog_terminal_response_finalizes_via_first_wins_finalizer() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-terminal".into()),
@@ -1513,7 +1409,7 @@ fn queued_prompt_status_observes_without_claiming_or_rearming_a_turn() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-queued".into()),
@@ -1586,7 +1482,7 @@ fn queued_prompt_status_resolves_submitting_state() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-queued".into()),
@@ -1721,7 +1617,7 @@ fn root_and_nested_watchdog_queries_survive_disconnect_and_replay_generation_cha
         let _ = dispatch(
             Action::TaskComplete(TaskResult::PromptStatusResolved {
                 agent_id: root_id,
-                session_id: acp::SessionId::new(session_id),
+                session_id: event_model::SessionId::new(session_id),
                 binding_epoch: 0,
                 query_generation,
                 prompt_id: Some(prompt_id.into()),
@@ -1739,7 +1635,7 @@ fn root_and_nested_watchdog_queries_survive_disconnect_and_replay_generation_cha
     );
     assert_eq!(
         app.agents[&root_id].session.prompt_status_waiting_reason,
-        Some(crate::acp::tracker::WaitingReason::ObservationUnknown)
+        Some(crate::stream::tracker::WaitingReason::ObservationUnknown)
     );
     assert!(app.agents[&root_id].session.state.is_cancelling());
 
@@ -1753,7 +1649,7 @@ fn root_and_nested_watchdog_queries_survive_disconnect_and_replay_generation_cha
     let _ = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: root_id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: root_query,
             prompt_id: Some("root-prompt".into()),
@@ -1790,7 +1686,7 @@ fn root_and_nested_watchdog_queries_survive_disconnect_and_replay_generation_cha
     let _ = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: root_id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: next_root_query,
             prompt_id: Some("root-prompt".into()),
@@ -1804,7 +1700,7 @@ fn root_and_nested_watchdog_queries_survive_disconnect_and_replay_generation_cha
     assert!(app.agents[&root_id].session.state.is_cancelling());
     assert_eq!(
         app.agents[&root_id].session.prompt_status_waiting_reason,
-        Some(crate::acp::tracker::WaitingReason::Settling)
+        Some(crate::stream::tracker::WaitingReason::Settling)
     );
 
     let terminal_at = std::time::Instant::now()
@@ -1828,7 +1724,7 @@ fn root_and_nested_watchdog_queries_survive_disconnect_and_replay_generation_cha
         let _ = dispatch(
             Action::TaskComplete(TaskResult::PromptStatusResolved {
                 agent_id: root_id,
-                session_id: acp::SessionId::new("test-session"),
+                session_id: event_model::SessionId::new("test-session"),
                 binding_epoch: 0,
                 query_generation: terminal_generation,
                 prompt_id: Some("root-prompt".into()),
@@ -1873,7 +1769,7 @@ fn terminal_prompt_status_uses_same_first_wins_finalizer() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-terminal".into()),
@@ -2031,7 +1927,7 @@ fn prompt_response_clears_cancel_turn_panel() {
     dispatch(
         Action::TaskComplete(TaskResult::PromptResponse {
             agent_id: id,
-            result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn).meta(
+            result: Ok(event_model::PromptResponse::new(event_model::StopReason::EndTurn).meta(
                 serde_json::json!({ "promptId": "prompt-1" })
                     .as_object()
                     .cloned(),
@@ -2069,7 +1965,7 @@ fn runtime_suspended_prompt_response_preserves_turn_and_stale_response_is_inert(
     let scrollback_before = app.agents[&id].scrollback.len();
 
     let suspended_response = |response_prompt_id: &str| {
-        acp::PromptResponse::new(acp::StopReason::Cancelled).meta(
+        event_model::PromptResponse::new(event_model::StopReason::Cancelled).meta(
             serde_json::json!({
                 "sessionId": "test-session",
                 "promptId": response_prompt_id,
@@ -2145,7 +2041,7 @@ fn cancel_after_first_activity_does_not_restore() {
     dispatch(
         Action::TaskComplete(TaskResult::PromptResponse {
             agent_id: id,
-            result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled).meta(
+            result: Ok(event_model::PromptResponse::new(event_model::StopReason::Cancelled).meta(
                 serde_json::json!({ "promptId": prompt_id })
                     .as_object()
                     .cloned(),
@@ -2729,7 +2625,7 @@ fn missing_session_reloads_the_current_root_once_and_preserves_its_draft() {
         })
     };
     assert!(dispatch(reject(sid.clone(), "old"), &mut app).is_empty());
-    assert!(dispatch(reject(acp::SessionId::new("other"), prompt_id), &mut app).is_empty());
+    assert!(dispatch(reject(event_model::SessionId::new("other"), prompt_id), &mut app).is_empty());
     let effects = dispatch(reject(sid.clone(), prompt_id), &mut app);
     let [
         Effect::ResyncSession {
@@ -2752,11 +2648,9 @@ fn missing_session_reloads_the_current_root_once_and_preserves_its_draft() {
             agent_id: id,
             session_id: sid,
             generation: *generation,
-            result: Ok(None),
             models: None,
-            descendant_ownership: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );

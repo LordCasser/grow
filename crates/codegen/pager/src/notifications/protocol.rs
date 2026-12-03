@@ -85,18 +85,18 @@ pub fn emit_notification(
 
     if ctx.is_tmux_backed() {
         let wrapped = tmux::tmux_passthrough(&sequence);
-        shell::util::with_locked_stderr(|stderr| {
+        client_support::stderr::with_locked_stderr(|stderr| {
             let _ = stderr.write_all(wrapped.as_bytes());
             let _ = stderr.flush();
         });
     } else if matches!(protocol, NotificationProtocol::Bel) {
-        shell::util::with_locked_stderr(|stderr| {
+        client_support::stderr::with_locked_stderr(|stderr| {
             let _ = stderr.write_all(BEL_BYTE);
             let _ = stderr.flush();
         });
     } else {
         let bytes = sequence.as_bytes();
-        shell::util::with_locked_stderr(|stderr| {
+        client_support::stderr::with_locked_stderr(|stderr| {
             let _ = stderr.write_all(bytes);
             let _ = stderr.flush();
         });

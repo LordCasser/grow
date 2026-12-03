@@ -85,7 +85,9 @@ pub fn plan_dispatch(
     event: HookEventName,
     envelope: &HookEventEnvelope,
 ) -> Vec<HookPlanEntry> {
-    plan_dispatch_with_policy(registry, event, envelope, crate::trust::is_hook_disabled)
+    plan_dispatch_with_policy(registry, event, envelope, |name| {
+        registry.is_hook_policy_disabled(name)
+    })
 }
 
 fn planned_skip(identity: &HookHandlerIdentity, reason: HookSkipReason) -> HookRunResult {

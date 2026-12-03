@@ -8,7 +8,7 @@
 //! - [`is_command_complete()`] -- two-bit completeness model.
 //! - [`CommandRegistry`] -- maps canonical names and optional aliases to commands.
 
-pub mod acp_command;
+pub mod host_command;
 pub mod command;
 pub mod commands;
 pub mod matcher;
@@ -22,7 +22,7 @@ use std::{
     ops::Range,
 };
 
-use crate::acp::model_state::ModelState;
+use crate::stream::model_state::ModelState;
 
 use matcher::FuzzyMatcher;
 use registry::{CommandRegistry, CommandTrigger, RegistrySource};
@@ -273,9 +273,6 @@ pub struct SlashController {
     /// surfaces — the agent dashboard's dispatch input — so the dropdown
     /// only offers pager-global commands. Defaults to `false`.
     hide_session_scoped: bool,
-    /// Offer `/announcements` when session announcements (critical or promo) exist.
-    has_session_announcements: bool,
-    workflows_available: bool,
     agent_catalog: Vec<command::AgentArg>,
     current_agent: Option<String>,
     behavior_mode: tools::types::BehaviorId,
@@ -322,8 +319,6 @@ impl SlashController {
             matcher: FuzzyMatcher::new(),
             cwd,
             hide_session_scoped: false,
-            has_session_announcements: false,
-            workflows_available: false,
             agent_catalog: Vec::new(),
             current_agent: None,
             behavior_mode: tools::types::BehaviorId::Normal,
@@ -353,19 +348,6 @@ impl SlashController {
         command_tags: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>,
     ) {
         self.command_tags = command_tags;
-    }
-
-    /// Gate `/announcements` on presence of session announcements (critical or promo).
-    pub fn set_has_session_announcements(&mut self, has: bool) {
-        self.has_session_announcements = has;
-    }
-
-    pub fn has_session_announcements(&self) -> bool {
-        self.has_session_announcements
-    }
-
-    pub fn set_workflows_available(&mut self, available: bool) {
-        self.workflows_available = available;
     }
 
     pub fn set_agent_catalog(&mut self, agents: Vec<command::AgentArg>) {
@@ -409,8 +391,6 @@ impl SlashController {
             auto_permission_available: self.auto_permission_available,
             current_permission: &self.current_permission,
             cwd: &self.cwd,
-            has_session_announcements: self.has_session_announcements,
-            workflows_available: self.workflows_available,
             screen_mode: self.screen_mode,
         }
     }
@@ -467,12 +447,14 @@ impl SlashController {
         &self.registry
     }
 
-    /// Gate `/auto` on the auto permission-mode feature. When unavailable,
-    /// `/auto` is hard-hidden. `/always-approve` is always offered; both
-    /// commands are true toggles (re-running the active mode turns it off).
+    /// Record whether the `auto` permission policy is available for `/permission auto`.
     pub fn set_auto_mode_available(&mut self, available: bool) {
         self.auto_permission_available = available;
-        self.registry.set_auto_mode_available(available);
+    }
+
+    /// Whether the `auto` permission policy is currently available.
+    pub fn auto_mode_available(&self) -> bool {
+        self.auto_permission_available
     }
 
     /// Suppress (or restore) session-scoped commands in completion.
@@ -1481,7 +1463,7 @@ pub fn scan_inline_slash_tokens(text: &str, cursor: usize) -> Vec<InlineSlashTok
 mod tests {
     use std::sync::Arc;
 
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
 
     use super::registry::CommandRegistry;
     use super::*;
@@ -1751,10 +1733,10 @@ mod tests {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
         let state = SlashState::default();
         let mut models = ModelState::default();
-        let model_id = shell::agent::models::ModelId::new(Arc::from("example"));
+        let model_id = grow_runtime::types::ModelId::new(Arc::from("example"));
         models.available.insert(
             model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id, "Example".to_string()),
+            grow_runtime::types::ModelInfo::new(model_id, "Example".to_string()),
         );
 
         let text = "/model e";
@@ -1923,7 +1905,7 @@ mod tests {
             "/new",
             "/theme",
             "/settings",
-            "/agents",
+            "/dashboard",
             "/resume",
             "/model",
             "/plan",
@@ -1939,12 +1921,10 @@ mod tests {
             "/compact",
             "/fork",
             "/rewind",
-            "/context",
             "/copy",
             "/export",
             "/rename",
             "/btw",
-            "/session-info",
             "/find",
             "/doctor",
         ] {
@@ -2015,7 +1995,7 @@ mod tests {
 
     /// Fuzzy queries also exclude session-scoped commands while keeping
     /// global ones that match the same prefix (`/compact` is hidden,
-    /// `/compact-mode` stays).
+    /// `/config-agents` stays).
     #[test]
     fn hide_session_scoped_filters_fuzzy_query() {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
@@ -2031,11 +2011,10 @@ mod tests {
             .map(|r| r.display.clone())
             .collect();
         assert!(!names.iter().any(|d| d == "/compact"));
-        assert!(!names.iter().any(|d| d == "/context"));
         assert!(!names.iter().any(|d| d == "/copy"));
-        // The pager-global /compact-mode also fuzzy-matches "co" and stays.
+        // The pager-global /config-agents also fuzzy-matches "co" and stays.
         assert!(
-            names.iter().any(|d| d == "/compact-mode"),
+            names.iter().any(|d| d == "/config-agents"),
             "global commands matching the query must remain, got {names:?}"
         );
     }
@@ -2063,15 +2042,13 @@ mod tests {
         );
     }
 
-    /// `/model`, `/plan`, `/multiline`, and `/workflow` opt in via
+    /// `/model`, `/plan`, and `/multiline` opt in via
     /// `offered_when_session_less`, so they stay recognized on the dashboard
-    /// even though they're session-scoped. Workflow availability is enabled
-    /// here to model the dashboard's unknown (not yet authoritative) snapshot.
+    /// even though they're session-scoped.
     #[test]
     fn session_less_opt_in_commands_recognized_on_dashboard() {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
         ctrl.set_hide_session_scoped(true);
-        ctrl.set_workflows_available(true);
         let state = SlashState::default();
         let models = ModelState::default();
 
@@ -2091,12 +2068,6 @@ mod tests {
         assert!(
             state.snapshot().command_recognized,
             "/multiline must be recognized on the dashboard"
-        );
-
-        ctrl.refresh(&state, "/workflow", 8, &models);
-        assert!(
-            state.snapshot().command_recognized,
-            "/workflow must be recognized on the dashboard"
         );
     }
 
@@ -2215,7 +2186,7 @@ mod tests {
             insert_text: "/Privacy ".to_string(),
             indices: Vec::new(),
             tag: None,
-            kind: Some(CommandKind::View),
+            kind: Some(CommandKind::Inspect),
             source: Some(CommandSource::BuiltIn),
         };
         // Without smart-case, starts_with("p") fails on "Privacy" and ghost disappears
@@ -2314,30 +2285,36 @@ mod tests {
         assert_eq!(ghost.full_name, "privacy");
     }
 
-    /// Gate open → both `/always-approve` and `/auto` offered + dispatchable.
-    /// Gate closed → `/auto` hard-hidden; `/always-approve` still offered.
+    /// Gate open → `/permission` offers `ask`, `auto`, and `always-approve`.
+    /// Gate closed → `auto` disappears; `ask` and `always-approve` stay offered.
     #[test]
     fn set_auto_mode_available_gates_only_auto() {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
-        let visible = |ctrl: &SlashController, name: &str| ctrl.registry().get(name).is_some();
-        let dispatchable =
-            |ctrl: &SlashController, name: &str| ctrl.registry().get_for_dispatch(name).is_some();
+        let models = ModelState::default();
+        let suggested = |ctrl: &SlashController, arg: &str| {
+            let cmd = ctrl
+                .registry()
+                .get("permission")
+                .expect("/permission must be registered");
+            let ctx = ctrl.app_ctx(&models);
+            cmd.suggest_args(&ctx, "")
+                .unwrap_or_default()
+                .iter()
+                .any(|item| item.insert_text == arg)
+        };
 
         ctrl.set_auto_mode_available(true);
-        assert!(visible(&ctrl, "always-approve"));
-        assert!(visible(&ctrl, "auto"));
-        assert!(dispatchable(&ctrl, "always-approve"));
-        assert!(dispatchable(&ctrl, "auto"));
+        assert!(suggested(&ctrl, "ask"));
+        assert!(suggested(&ctrl, "always-approve"));
+        assert!(suggested(&ctrl, "auto"));
 
         ctrl.set_auto_mode_available(false);
-        assert!(visible(&ctrl, "always-approve"));
-        assert!(!visible(&ctrl, "auto"));
-        assert!(dispatchable(&ctrl, "always-approve"));
-        assert!(!dispatchable(&ctrl, "auto"));
+        assert!(suggested(&ctrl, "ask"));
+        assert!(suggested(&ctrl, "always-approve"));
+        assert!(!suggested(&ctrl, "auto"));
     }
 
-    /// With the gate open, both permission-mode toggles appear in completion
-    /// for full-list, prefix, and exact-name queries.
+    /// With the gate open, `/permission` and its policy arguments appear in completion.
     #[test]
     fn permission_mode_toggles_appear_in_completion_when_available() {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
@@ -2346,12 +2323,9 @@ mod tests {
         ctrl.set_auto_mode_available(true);
 
         for (query, display) in [
-            ("/", "/always-approve"),
-            ("/alw", "/always-approve"),
-            ("/always-approve", "/always-approve"),
-            ("/", "/auto"),
-            ("/au", "/auto"),
-            ("/auto", "/auto"),
+            ("/", "/permission"),
+            ("/perm", "/permission"),
+            ("/permission", "/permission"),
         ] {
             ctrl.refresh(&state, query, query.len(), &models);
             let snapshot = state.snapshot();
@@ -2360,15 +2334,22 @@ mod tests {
                 "{display} missing from completion for query {query:?}"
             );
         }
+
+        ctrl.refresh(&state, "/permission ", "/permission ".len(), &models);
+        let arg_rows = state.snapshot().matches;
+        assert!(arg_rows.iter().any(|row| row.insert_text == "ask"));
+        assert!(arg_rows.iter().any(|row| row.insert_text == "auto"));
+        assert!(arg_rows.iter().any(|row| row.insert_text == "always-approve"));
     }
 
-    /// No-arg toggles are complete so Enter submits immediately.
+    /// `/permission` invocations with valid arguments are complete for Enter.
     #[test]
     fn permission_mode_toggles_are_complete_for_enter() {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
         ctrl.set_auto_mode_available(true);
-        assert!(is_command_complete("/always-approve", ctrl.registry()));
-        assert!(is_command_complete("/auto", ctrl.registry()));
+        assert!(is_command_complete("/permission", ctrl.registry()));
+        assert!(is_command_complete("/permission always-approve", ctrl.registry()));
+        assert!(is_command_complete("/permission auto", ctrl.registry()));
     }
 
     #[test]
@@ -2413,8 +2394,8 @@ mod tests {
             CommandRegistry::new(vec![Arc::new(TieCmd("prompts"))]),
             std::path::PathBuf::from("."),
         );
-        ctrl.registry_mut().set_acp_commands(&[
-            agent_client_protocol::schema::v1::AvailableCommand::new(
+        ctrl.registry_mut().set_host_commands(&[
+            crate::event_model::AvailableCommand::new(
                 "pager-headless".to_string(),
                 String::new(),
             ),
@@ -2540,13 +2521,13 @@ mod tests {
         .as_object()
         .cloned()
         .expect("skill meta is an object");
-        let skill_cmd = agent_client_protocol::schema::v1::AvailableCommand::new(
+        let skill_cmd = crate::event_model::AvailableCommand::new(
             "skill-cmd".to_string(),
             String::new(),
         )
         .meta(skill_meta);
-        ctrl.registry_mut().set_acp_commands(&[
-            agent_client_protocol::schema::v1::AvailableCommand::new(
+        ctrl.registry_mut().set_host_commands(&[
+            crate::event_model::AvailableCommand::new(
                 "acp-command".to_string(),
                 String::new(),
             ),

@@ -131,15 +131,13 @@ use ratatui::text::Line;
 use ratatui::widgets::Widget;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
-mod cta;
-mod goal;
 mod history_navigation;
 mod history_timeline;
 pub(in crate::app) use history_timeline::{
-    ensure_visible_history_timeline, resume_visible_history_timeline, visible_history_session,
+    ensure_visible_history_timeline, resume_visible_history_timeline,
 };
+mod follow_ups;
 mod history_window;
-pub(crate) use history_window::HistoryPageOutcome;
 mod input;
 pub(crate) use input::ExternalPromptEditorAccess;
 /// Off-thread full-file syntax highlight upgrade for edit diffs.
@@ -157,7 +155,7 @@ pub(crate) mod mouse;
 mod notices;
 mod panes;
 mod paste;
-mod plan;
+pub(crate) mod plan;
 mod prompt;
 mod queue;
 pub(crate) mod queue_edit;
@@ -169,17 +167,14 @@ mod session;
 mod shell_completion;
 pub(in crate::app) mod turn_completion;
 mod viewer;
-mod workflow_ingest;
-mod workflows_overlay;
 use super::actions;
-use crate::app::root::dispatch;
 
 /// Context parked on a placeholder while the project picker owns input.
 /// Keeping it on the placeholder makes directory selection complete only
 /// that one pending create operation, including its prompt and routing.
 #[derive(Debug)]
 pub(crate) struct PendingProjectCreate {
-    pub model_id: Option<shell::agent::models::ModelId>,
+    pub model_id: Option<grow_runtime::types::ModelId>,
     pub prompt: Option<StashedPrompt>,
     /// Whether the parked composer is an already-submitted prompt or merely
     /// a draft that must be restored after the directory is chosen.
@@ -220,19 +215,14 @@ pub struct HitArea {
 pub struct BannerSlotParams<'a> {
     /// Reserved slot height (0 = no slot this frame).
     pub(crate) height: u16,
-    pub(crate) announcements: &'a [announcements::Announcement],
-    pub(crate) hidden_ids: &'a std::collections::BTreeSet<String>,
     /// Session tip, only when it owns the slot.
     pub(crate) tip: Option<&'a str>,
 }
 impl BannerSlotParams<'static> {
     /// No banner slot this frame.
     pub fn none() -> Self {
-        static EMPTY_IDS: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         Self {
             height: 0,
-            announcements: &[],
-            hidden_ids: &EMPTY_IDS,
             tip: None,
         }
     }
@@ -278,54 +268,39 @@ pub enum PromptInputMode {
     Normal,
     /// Bash mode (`!` prefix): Enter sends `Action::SendBashCommand`.
     Bash,
-    /// Remember mode (`#` prefix, green accent): Enter sends `Action::SendRememberNote`.
-    Remember,
 }
 impl PromptInputMode {
     pub fn accent_color(self, theme: &Theme) -> Option<ratatui::style::Color> {
         match self {
             PromptInputMode::Normal => None,
             PromptInputMode::Bash => Some(theme.command),
-            PromptInputMode::Remember => Some(theme.accent_remember),
         }
     }
     pub fn prefix_override(self, theme: &Theme) -> Option<(&'static str, ratatui::style::Color)> {
         match self {
             PromptInputMode::Normal => None,
             PromptInputMode::Bash => Some(("! ", theme.command)),
-            PromptInputMode::Remember => Some(("# ", theme.accent_remember)),
         }
     }
-    pub fn placeholder_override(self, multiline: bool) -> Option<&'static str> {
-        match self {
-            PromptInputMode::Normal | PromptInputMode::Bash => None,
-            PromptInputMode::Remember => {
-                if multiline {
-                    Some("Save a memory note... (Enter for newline, Shift+Enter to save)")
-                } else {
-                    Some("Save a memory note... (Shift+Enter for multiline)")
-                }
-            }
-        }
+    pub fn placeholder_override(self, _multiline: bool) -> Option<&'static str> {
+        None
     }
     pub fn prompt_info_override(self) -> Option<&'static str> {
         match self {
             PromptInputMode::Normal => None,
             PromptInputMode::Bash => Some("Run shell command"),
-            PromptInputMode::Remember => Some("Save memory note"),
         }
     }
     pub fn send_action(self, text: String) -> Action {
         match self {
             PromptInputMode::Normal => Action::SendPrompt(text),
             PromptInputMode::Bash => Action::SendBashCommand(text),
-            PromptInputMode::Remember => Action::SendRememberNote(text),
         }
     }
     pub fn is_exit_key(self, key: &KeyEvent) -> bool {
         match self {
             PromptInputMode::Normal => false,
-            PromptInputMode::Bash | PromptInputMode::Remember => {
+            PromptInputMode::Bash => {
                 let ctrl_w = key!('w', CONTROL).matches(key);
                 let ctrl_u = key!('u', CONTROL).matches(key);
                 let ctrl_c = key!('c', CONTROL).matches(key);
@@ -510,13 +485,9 @@ pub(crate) struct SessionReload {
     /// Pre-outage transcript.
     scrollback: ScrollbackState,
     /// Pre-outage streaming tracker (paired with `scrollback`).
-    tracker: crate::acp::tracker::AcpUpdateTracker,
+    tracker: crate::stream::tracker::StreamUpdateTracker,
     /// Pre-outage todo list (replayed Plan updates overwrite the live pane).
     todo: TodoPane,
-    workflow_blocks: std::collections::HashMap<String, crate::scrollback::entry::EntryId>,
-    workflow_runs: Vec<crate::app::session::WorkflowRunSnapshot>,
-    workflow_run_revisions: std::collections::HashMap<String, u64>,
-    cleared_workflow_runs: std::collections::HashSet<String>,
     /// Reconnect cursor as of window open, restored with the stash so a
     /// later reload doesn't skip events the restored transcript never got.
     last_seen_event_id: Option<String>,
@@ -543,79 +514,9 @@ pub(crate) struct SessionReload {
 
 pub(crate) struct ChildSamplingReload {
     scrollback: Option<ScrollbackState>,
-    tracker: Option<crate::acp::tracker::AcpUpdateTracker>,
+    tracker: Option<crate::stream::tracker::StreamUpdateTracker>,
     child_updates_replayed: Option<bool>,
     descendants: HashMap<String, ChildSamplingReload>,
-}
-/// Lifecycle of the inline plugin CTA. `Hidden`/`Matched` cover the idle and
-/// prompt-matched states; `Installing`/`Installed`/`Error` cover an in-TUI
-/// install triggered from the CTA. `AwaitingReload`/`AwaitingMcps` cover the
-/// post-install branch (reload plugins, then read MCP servers).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum CtaPhase {
-    #[default]
-    Hidden,
-    Matched {
-        plugin_relative_path: String,
-        name: String,
-    },
-    Installing {
-        plugin_relative_path: String,
-        name: String,
-    },
-    AwaitingReload {
-        name: String,
-    },
-    AwaitingMcps {
-        name: String,
-    },
-    Installed {
-        name: String,
-    },
-    Error {
-        plugin_relative_path: String,
-        name: String,
-        message: String,
-    },
-}
-impl CtaPhase {
-    /// True while the CTA shows an animated spinner (install or post-install
-    /// setup in progress). The frame loop keeps ticking in these phases so the
-    /// braille spinner advances.
-    pub fn is_spinner(&self) -> bool {
-        matches!(
-            self,
-            Self::Installing { .. } | Self::AwaitingReload { .. } | Self::AwaitingMcps { .. }
-        )
-    }
-}
-#[derive(Default)]
-pub struct PluginCtaState {
-    /// Featured-source, not-installed candidate plugins for CTA matching.
-    pub candidates: Vec<extension_types::MarketplacePluginEntry>,
-    /// Whether the featured marketplace source was present in the last catalog scan.
-    pub featured_source_present: bool,
-    /// Repository or local path backing the featured source.
-    pub featured_source_url: Option<String>,
-    /// Current CTA phase (recomputed when the prompt debounce expires).
-    pub phase: CtaPhase,
-    /// Generation counter for prompt-change debouncing (mirrors suggestions).
-    pub debounce_generation: u64,
-    /// `[Install]`/`[Retry]` affordance rect, rebuilt each frame the CTA is visible.
-    pub hit_connect: HitArea,
-    /// `[x]` dismiss affordance rect, rebuilt each frame the CTA is visible.
-    pub hit_dismiss: HitArea,
-    /// Whether the plugin being installed ships MCP servers (`has_mcp` of the
-    /// matched candidate, captured at Connect time). Gates the post-install
-    /// MCP-init settle poll: skills-only plugins settle immediately.
-    pub expects_mcp: bool,
-    /// Post-install MCP-list re-probe counter, reset on each `AwaitingMcps`
-    /// entry and bounded by the poll budget.
-    pub mcp_attempt: u32,
-    /// Dismissed plugin ids, cached from `config.toml` on catalog load so the
-    /// matched-debounce recompute never reads the config from disk on the UI
-    /// thread. Updated in-memory when the user dismisses via `[x]`.
-    pub dismissed: std::collections::HashSet<String>,
 }
 /// Follow-up suggestion chips for the latest assistant response
 /// (`grow/follow_ups`). Streaming-only: never persisted, does not survive a
@@ -657,6 +558,7 @@ pub struct AgentView {
     pub(crate) history_cut: Option<String>,
     pub(crate) history_generation: u64,
     history_window: history_window::HistoryWindow,
+    pub(in crate::app) history_conversation_id: String,
     pub(crate) history_latest_pending: bool,
     /// The resident scrollback is only a display window, even if its older
     /// cursor has been exhausted. Complete-history actions must reject it.
@@ -722,9 +624,6 @@ pub struct AgentView {
     pub(crate) modal_hovered_key: Option<char>,
     /// View-only scroll state for the Goal detail overlay.
     pub(crate) goal_detail_renderer: crate::views::goal_detail::GoalDetailRenderer,
-    pub workflow_blocks: std::collections::HashMap<String, crate::scrollback::entry::EntryId>,
-    pub show_workflows: bool,
-    pub workflows_view: crate::views::workflows::WorkflowsViewState,
     /// Live `stop`/`stop_failure` hook runs held for the turn's terminal
     /// marker (driver order: the hooks arrive before the `PromptResponse`
     /// that pushes it). Consumed or flushed by `push_turn_terminal_marker`;
@@ -865,6 +764,8 @@ pub struct AgentView {
     pub hit_goal_status: HitArea,
     pub hit_usage_status: HitArea,
     pub hit_goal_close: HitArea,
+    pub hit_goal_copy_objective: HitArea,
+    pub hit_goal_copy_report: HitArea,
     /// Compact/full-board projection toggle in the Goal detail footer.
     pub hit_bg_button: HitArea,
     #[allow(dead_code)]
@@ -883,14 +784,6 @@ pub struct AgentView {
     pub hit_watching_cue: HitArea,
     /// One-time Ctrl+G toast already fired for a watching-cue click.
     pub(crate) watching_cue_toast_shown: bool,
-    /// `[hide]` button on the announcement banner (click == `/announcements hide`).
-    pub hit_announcement_hide: HitArea,
-    /// `[label]` CTA button on the promo banner row (click opens its link).
-    pub hit_announcement_cta: HitArea,
-    /// `[label]` promo CTA appended after the cwd path in the status bar
-    /// (click opens its link; nulled under dropdowns / occluders like the
-    /// banner CTA).
-    pub hit_promo_cta: HitArea,
     /// Scrollbar track for the scrollback pane (for click-to-jump / drag).
     pub hit_scrollbar: HitArea,
     /// Whether a scrollbar drag is in progress on the scrollback scrollbar.
@@ -1013,16 +906,8 @@ pub struct AgentView {
     /// Target of the Shell-owned confirmation shown by `mode_switch_banner`.
     /// Enter reselects this target; any other key reselects the current Behavior.
     pub(crate) behavior_switch_target: Option<tools::types::BehaviorId>,
-    /// Session announcement banner (critical or promo) is showing (set at
-    /// start of `draw`). Ephemeral-tip occluder — unlike short-lived
-    /// mode-switch, an announcement can last the session, so tips must not
-    /// burn TTL/seen counts while hidden.
+    /// Session banner occluder flag (used by ephemeral-tip visibility gates).
     pub(crate) session_banner_active: bool,
-    /// A pinned (non-dismissible) promo announcement CTA is live this frame (set at
-    /// the start of `draw` from the same slot gate as the header CTA). When
-    /// true, `Ctrl+O` opens that CTA instead of toggling always-approve; the dispatch
-    /// re-resolves through the gate so a stale-by-one-frame value stays safe.
-    pub(crate) pinned_promo_cta_live: bool,
     /// Fullscreen block viewer. When `Some`, replaces the scrollback area.
     pub(crate) block_viewer: Option<BlockViewerPane>,
     /// Active scrollback search session. When `Some`, vim `/` (or `/find`) is
@@ -1035,6 +920,10 @@ pub struct AgentView {
     /// Active question view (from `AskUserQuestion` tool). When `Some`, the
     /// prompt area shows a structured question UI and input is modal.
     pub(crate) question_view: Option<QuestionViewState>,
+    /// FIFO queue of concurrent `AskUser` interactions waiting behind the active
+    /// `question_view`. Promoted automatically when the active question finishes
+    /// or settles so concurrent subagents never clobber one another.
+    pub(crate) question_queue: VecDeque<QuestionViewState>,
     /// Session-create context parked while the local project picker is open.
     pub(crate) pending_project_create: Option<PendingProjectCreate>,
     /// Scrollbar hit area for the question view (set during render).
@@ -1065,10 +954,10 @@ pub struct AgentView {
     /// MCP servers, cleared when `grow/mcp_initialized` arrives.
     /// Shown in the turn status line while the agent is idle.
     /// Last synced ACP command generation. When this differs from
-    /// `session.available_commands_generation`, `sync_acp_commands()`
+    /// `session.available_commands_generation`, `sync_host_commands()`
     /// is called on the prompt. Starts at 0 so bootstrap (generation 1)
     /// triggers an initial sync.
-    pub(crate) acp_synced_generation: u64,
+    pub(crate) host_commands_synced_generation: u64,
     /// Hovered permission option index (visual highlight only, like question view).
     pub(crate) hovered_permission_item: Option<usize>,
     pub(crate) last_permission_click: Option<(Instant, usize)>,
@@ -1229,9 +1118,6 @@ pub struct AgentView {
     /// complete. Kind-only: the payload is re-derived from the widget on
     /// reissue so the freshly attached image chip travels with it.
     pub(crate) deferred_send: Option<AgentDeferredSend>,
-    /// Cached official-marketplace candidates for the plugin CTA, populated on
-    /// session start independently of the Extensions modal.
-    pub plugin_cta: PluginCtaState,
     /// Follow-up suggestion chips for the latest assistant response
     /// (`grow/follow_ups`). `None` when no chips are shown. Set by
     /// [`AgentView::apply_follow_ups`]; cleared at each turn start.
@@ -1680,26 +1566,6 @@ pub(super) fn apply_settings_outcome(
         SettingsKeyOutcome::Unchanged => InputOutcome::Unchanged,
     }
 }
-/// Whether this key event represents `#` (hash).
-///
-/// Most terminals report `KeyCode::Char('#')` directly. Under the Kitty
-/// keyboard protocol the terminal sends the base key `3` with SHIFT
-/// modifier instead of the produced character (crossterm#968).
-fn is_hash_key(key: &KeyEvent) -> bool {
-    key.code == KeyCode::Char('#')
-        || (key.code == KeyCode::Char('3') && key.modifiers.contains(KeyModifiers::SHIFT))
-}
-/// Check `[features] remember_mode` in config.toml. Defaults to `false`.
-fn remember_mode_enabled() -> bool {
-    let path = tools::util::grow_home::grow_home().join("config.toml");
-    let Some(doc) = crate::config_toml_edit::read_config_document_for_edit(&path) else {
-        return false;
-    };
-    doc.get("features")
-        .and_then(|f| f.get("remember_mode"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
 fn resolve_action(action_id: Option<ActionId>) -> Option<InputOutcome> {
     let action = match action_id? {
         ActionId::SendPrompt => return None,
@@ -1836,16 +1702,16 @@ fn collect_citation_links(
 }
 /// Shared fixtures for the queue-routing tests here, the queued-prompt
 /// editing tests in `queue_edit.rs`, and the parked-wait tests in
-/// `dispatch/queue.rs` / `acp_handler.rs`.
+/// `dispatch/queue.rs` / `runtime_handler.rs`.
 #[cfg(test)]
 pub(crate) mod test_fixtures {
     use super::{AgentPane, AgentView};
-    use crate::acp::model_state::ModelState;
-    use crate::app::prompt_queue::QueueEntryWire;
+    use crate::stream::model_state::ModelState;
     use crate::app::session::{AgentId, AgentSession, AgentState};
+    use crate::event_model;
     use crate::scrollback::state::ScrollbackState;
-    use agent_client_protocol::schema::v1 as acp;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use grow_runtime::queue::DraftQueueItem;
     /// Simulate the authoritative QueueChanged(running) acknowledgement for a
     /// locally submitted prompt before driving tracker activity in tests.
     pub fn confirm_submitted_turn(agent: &mut AgentView) {
@@ -1868,18 +1734,18 @@ pub(crate) mod test_fixtures {
         timeout_ms: u64,
     ) {
         confirm_submitted_turn(agent);
-        use crate::acp::meta::NotificationMeta;
-        use crate::acp::tracker::{TurnActivity, WaitingReason};
+        use crate::stream::meta::NotificationMeta;
+        use crate::stream::tracker::{TurnActivity, WaitingReason};
         use std::sync::Arc;
         let meta = NotificationMeta::default();
         agent.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(
-                    acp::ToolCallId::new(Arc::from(tool_call_id)),
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(
+                    event_model::ToolCallId::new(Arc::from(tool_call_id)),
                     "get_command_output",
                 )
-                .kind(acp::ToolKind::Other)
-                .status(acp::ToolCallStatus::Pending)
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Pending)
                 .content(vec![])
                 .locations(vec![]),
             ),
@@ -1887,9 +1753,9 @@ pub(crate) mod test_fixtures {
             &mut agent.scrollback,
         );
         agent.session.handle_update(
-            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                acp::ToolCallId::new(Arc::from(tool_call_id)),
-                acp::ToolCallUpdateFields::new().raw_input(Some(serde_json::json!({
+            event_model::SessionUpdate::ToolCallUpdate(event_model::ToolCallUpdate::new(
+                event_model::ToolCallId::new(Arc::from(tool_call_id)),
+                event_model::ToolCallUpdateFields::new().raw_input(Some(serde_json::json!({
                     "task_ids": task_ids,
                     "timeout_ms": timeout_ms,
                 }))),
@@ -1919,29 +1785,9 @@ pub(crate) mod test_fixtures {
             );
         }
     }
-    /// Complete a wait tool call registered by
-    /// [`simulate_task_output_wait_call`], releasing its blocking-wait entry.
-    pub fn complete_task_output_wait_call(agent: &mut AgentView, tool_call_id: &str) {
-        use crate::acp::meta::NotificationMeta;
-        use std::sync::Arc;
-        let meta = NotificationMeta::default();
-        agent.session.handle_update(
-            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                acp::ToolCallId::new(Arc::from(tool_call_id)),
-                acp::ToolCallUpdateFields::new().status(Some(acp::ToolCallStatus::Completed)),
-            )),
-            &meta,
-            &mut agent.scrollback,
-        );
-    }
     /// Blocking-wait shorthand for [`simulate_task_output_wait_ms`].
     pub fn simulate_task_output_wait(agent: &mut AgentView, task_id: &str) {
         simulate_task_output_wait_ms(agent, task_id, 30_000);
-    }
-    /// Blocking multi-id task-output wait through the canonical tool contract.
-    pub fn simulate_task_output_wait_ids(agent: &mut AgentView, task_ids: &[&str]) {
-        assert!(!task_ids.is_empty(), "a task-output wait requires an id");
-        simulate_task_output_wait_call(agent, "wait-many-1", task_ids, 30_000);
     }
     /// A minimal running (foreground) subagent registry row, so tests can
     /// count it in `watchers()` snapshots.
@@ -1951,6 +1797,7 @@ pub(crate) mod test_fixtures {
         crate::app::subagent::SubagentInfo {
             subagent_id: Arc::from(format!("sa-{child_sid}")),
             child_session_id: Arc::from(child_sid),
+            parent_id: None,
             description: Arc::from("test"),
             subagent_type: Arc::from("general-purpose"),
             model: None,
@@ -1960,7 +1807,6 @@ pub(crate) mod test_fixtures {
             capability_mode: None,
             permission_mode: None,
             effective_permission_mode: None,
-            workflow_run_id: None,
             context_normalized: false,
             parent_prompt_id: None,
             started_at: Instant::now(),
@@ -1988,6 +1834,7 @@ pub(crate) mod test_fixtures {
             worktree_path: None,
             child_updates_replayed: false,
             history_unavailable: false,
+            last_finalized_turn_id: None,
         }
     }
     /// Count of "Worked for X" (`TurnCompleted`) marker blocks in the
@@ -2037,18 +1884,17 @@ pub(crate) mod test_fixtures {
             &agent.session.bg_tasks,
             &agent.session.subagent_sessions,
             &agent.session.scheduled_tasks,
-            &agent.session.workflow_runs,
         );
     }
     pub fn add_running_execute(agent: &mut AgentView) {
-        use crate::acp::meta::NotificationMeta;
+        use crate::stream::meta::NotificationMeta;
         use std::sync::Arc;
         agent.session.state = AgentState::TurnRunning;
         agent.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(acp::ToolCallId::new(Arc::from("exec-1")), "sleep 5")
-                    .kind(acp::ToolKind::Execute)
-                    .status(acp::ToolCallStatus::InProgress)
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(event_model::ToolCallId::new(Arc::from("exec-1")), "sleep 5")
+                    .kind(event_model::ToolKind::Execute)
+                    .status(event_model::ToolCallStatus::InProgress)
                     .content(vec![])
                     .locations(vec![]),
             ),
@@ -2057,30 +1903,25 @@ pub(crate) mod test_fixtures {
         );
     }
     pub fn make_running_agent() -> AgentView {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut session = {
             let mut session = AgentSession::new(
                 AgentId(0),
-                tx,
-                Some(acp::SessionId::new("test-session")),
+                Some(event_model::SessionId::new("test-session")),
                 ModelState::default(),
                 std::path::PathBuf::from("/tmp"),
-                shell::util::config::PermissionMode::Ask,
+                grow_runtime::PermissionMode::Ask,
             );
             session.state = AgentState::TurnRunning;
             session
         };
         session.enqueue_prompt("local one".to_string());
         let mut agent = AgentView::new(session, ScrollbackState::new());
-        agent.session.shared_queue = vec![QueueEntryWire {
+        agent.session.shared_queue = vec![DraftQueueItem {
             id: "p1".into(),
             version: 2,
-            owner: None,
-            last_editor: None,
-            kind: "prompt".into(),
             text: "server one".into(),
-            position: 0,
-            combined_texts: None,
+            attachments: Vec::new(),
+            held_by_edit_id: None,
         }];
         agent.queue.sync_from_merged(
             &agent.session.pending_prompts,
@@ -2093,16 +1934,14 @@ pub(crate) mod test_fixtures {
     }
     /// Minimal idle agent (no queue, no session id) shared by input tests.
     pub fn make_agent() -> AgentView {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AgentView::new(
             {
                 AgentSession::new(
                     AgentId(0),
-                    tx,
                     None,
                     ModelState::default(),
                     std::path::PathBuf::from("/tmp"),
-                    shell::util::config::PermissionMode::Ask,
+                    grow_runtime::PermissionMode::Ask,
                 )
             },
             ScrollbackState::new(),
@@ -2307,113 +2146,6 @@ pub(crate) mod test_fixtures {
         assert!(agent.follow_up_seen.is_empty());
         assert_eq!(agent.follow_up_next_gen, 0);
     }
-    fn wf_snapshot(run_id: &str, status: &str) -> crate::app::session::WorkflowRunSnapshot {
-        crate::app::session::WorkflowRunSnapshot {
-            run_id: run_id.to_string(),
-            definition_id: None,
-            definition_scope: None,
-            definition_hash: None,
-            name: "deep-research".to_string(),
-            objective: "obj".to_string(),
-            status: status.to_string(),
-            management_available: true,
-            phases: Vec::new(),
-            current_phase: None,
-            agents: Vec::new(),
-            agent_budget: None,
-            agents_used: 0,
-            agents_remaining: None,
-            agent_usage_incomplete: false,
-            active_agents: 0,
-            elapsed_ms: 1_000,
-            received_at: std::time::Instant::now(),
-            pause_message: None,
-            result_summary: None,
-        }
-    }
-    #[test]
-    fn reconnect_reload_failure_restores_workflow_projection() {
-        let mut agent = make_agent();
-        let block =
-            crate::scrollback::blocks::WorkflowBlock::started("wf-1", "deep-research", "obj");
-        let block_id = agent
-            .scrollback
-            .push_block(crate::scrollback::block::RenderBlock::Workflow(block));
-        agent.workflow_blocks.insert("wf-1".to_string(), block_id);
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-1", "active"));
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-1".to_string(), 4);
-        agent
-            .session
-            .cleared_workflow_runs
-            .insert("wf-old".to_string());
-        agent.begin_session_reload(1);
-        assert!(
-            agent.session.workflow_runs.is_empty(),
-            "staging clears the run list"
-        );
-        assert!(
-            agent.workflow_blocks.is_empty(),
-            "staging clears the block map"
-        );
-        assert!(agent.session.workflow_run_revisions.is_empty());
-        assert!(agent.session.cleared_workflow_runs.is_empty());
-        assert!(agent.finish_session_reload(1, false));
-        assert_eq!(
-            agent.session.workflow_runs.len(),
-            1,
-            "run list restored on failed reload"
-        );
-        assert_eq!(agent.session.workflow_runs[0].run_id, "wf-1");
-        assert_eq!(
-            agent.session.workflow_run_revisions.get("wf-1").copied(),
-            Some(4),
-            "revision highwater restored so a stale re-delivery is still deduped"
-        );
-        assert!(
-            agent.session.cleared_workflow_runs.contains("wf-old"),
-            "cleared tombstone set restored"
-        );
-        assert_eq!(
-            agent.workflow_blocks.get("wf-1").copied(),
-            Some(block_id),
-            "block map restored"
-        );
-        assert!(
-            agent.scrollback.get_by_id(block_id).is_some(),
-            "the restored block map points at a block that is back in the scrollback"
-        );
-    }
-    #[test]
-    fn reconnect_reload_success_drops_stashed_workflow_projection() {
-        let mut agent = make_agent();
-        agent
-            .session
-            .workflow_runs
-            .push(wf_snapshot("wf-1", "active"));
-        agent
-            .session
-            .workflow_run_revisions
-            .insert("wf-1".to_string(), 2);
-        agent
-            .session
-            .cleared_workflow_runs
-            .insert("wf-old".to_string());
-        agent.begin_session_reload(1);
-        agent.mark_reload_replay_seen();
-        assert!(agent.finish_session_reload(1, true));
-        assert!(
-            agent.session.workflow_runs.is_empty(),
-            "success keeps the rebuilt (here empty) run list, not the stash"
-        );
-        assert!(agent.session.workflow_run_revisions.is_empty());
-        assert!(agent.session.cleared_workflow_runs.is_empty());
-    }
     /// A load response reports an actor-owned regular foreground turn. Prompt
     /// id spelling is identity only: every reported live id is adoptable, and
     /// a durable terminal observed during replay is the sole rejection gate.
@@ -2449,54 +2181,54 @@ pub(crate) mod test_fixtures {
     /// thread-local, so parallel tests cannot interfere with the deltas.
     #[test]
     fn reload_finalize_and_abort_release_retained_memory() {
-        use crate::memory_release::test_support;
-        test_support::install_counting_hook();
+        use crate::memory_release::test_support as mem_test;
+        mem_test::install_counting_hook();
         let mut agent = make_agent();
         agent.begin_session_reload(1);
         agent.mark_reload_replay_seen();
-        let before = test_support::calls();
+        let before = mem_test::calls();
         assert!(agent.finish_session_reload(1, true));
         assert_eq!(
-            test_support::calls(),
+            mem_test::calls(),
             before + 1,
             "full-replay finalize must purge after the reload stash drops"
         );
         let mut cursor = make_agent();
         cursor.begin_session_reload(1);
-        let before = test_support::calls();
+        let before = mem_test::calls();
         assert!(cursor.finish_session_reload(1, true));
         assert_eq!(
-            test_support::calls(),
+            mem_test::calls(),
             before,
             "cursor-resolve finalize drops nothing heavy and must not purge"
         );
         let mut stale = make_agent();
         stale.begin_session_reload(2);
-        let before = test_support::calls();
+        let before = mem_test::calls();
         assert!(!stale.finish_session_reload(1, true));
         assert_eq!(
-            test_support::calls(),
+            mem_test::calls(),
             before,
             "a superseded finalize drops nothing and must not purge"
         );
-        let before = test_support::calls();
+        let before = mem_test::calls();
         stale.begin_session_reload(3);
         assert_eq!(
-            test_support::calls(),
+            mem_test::calls(),
             before + 1,
             "supersede must purge the discarded prior staging"
         );
-        let before = test_support::calls();
+        let before = mem_test::calls();
         stale.abort_session_reload();
         assert_eq!(
-            test_support::calls(),
+            mem_test::calls(),
             before + 1,
             "abort must purge after the discarded staging drops"
         );
-        let before = test_support::calls();
+        let before = mem_test::calls();
         stale.abort_session_reload();
         assert_eq!(
-            test_support::calls(),
+            mem_test::calls(),
             before,
             "abort without an open window must not purge"
         );
@@ -2831,15 +2563,13 @@ pub(crate) mod test_fixtures {
 /// literal.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_agent_view(session_id: Option<&str>, cwd: std::path::PathBuf) -> AgentView {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     AgentView::new(
         AgentSession::new(
             crate::app::session::AgentId(0),
-            tx,
-            session_id.map(agent_client_protocol::schema::v1::SessionId::new),
-            crate::acp::model_state::ModelState::default(),
+            session_id.map(crate::event_model::SessionId::new),
+            crate::stream::model_state::ModelState::default(),
             cwd,
-            shell::util::config::PermissionMode::Ask,
+            grow_runtime::PermissionMode::Ask,
         ),
         crate::scrollback::state::ScrollbackState::new(),
     )
@@ -2928,10 +2658,6 @@ mod prompt_input_mode_tests {
             PromptInputMode::Bash.accent_color(&theme),
             Some(theme.command)
         );
-        assert_eq!(
-            PromptInputMode::Remember.accent_color(&theme),
-            Some(theme.accent_remember)
-        );
     }
     #[test]
     fn prefix_override_returns_expected_for_each_variant() {
@@ -2941,10 +2667,6 @@ mod prompt_input_mode_tests {
             PromptInputMode::Bash.prefix_override(&theme),
             Some(("! ", theme.command))
         );
-        assert_eq!(
-            PromptInputMode::Remember.prefix_override(&theme),
-            Some(("# ", theme.accent_remember))
-        );
     }
     #[test]
     fn placeholder_override_returns_expected_for_each_variant() {
@@ -2952,14 +2674,6 @@ mod prompt_input_mode_tests {
         assert_eq!(PromptInputMode::Normal.placeholder_override(true), None);
         assert_eq!(PromptInputMode::Bash.placeholder_override(false), None);
         assert_eq!(PromptInputMode::Bash.placeholder_override(true), None);
-        assert_eq!(
-            PromptInputMode::Remember.placeholder_override(false),
-            Some("Save a memory note... (Shift+Enter for multiline)")
-        );
-        assert_eq!(
-            PromptInputMode::Remember.placeholder_override(true),
-            Some("Save a memory note... (Enter for newline, Shift+Enter to save)")
-        );
     }
     #[test]
     fn prompt_info_override_returns_expected_for_each_variant() {
@@ -2967,10 +2681,6 @@ mod prompt_input_mode_tests {
         assert_eq!(
             PromptInputMode::Bash.prompt_info_override(),
             Some("Run shell command")
-        );
-        assert_eq!(
-            PromptInputMode::Remember.prompt_info_override(),
-            Some("Save memory note")
         );
     }
     #[test]
@@ -2985,11 +2695,6 @@ mod prompt_input_mode_tests {
             PromptInputMode::Bash.send_action(t2.clone()),
             Action::SendBashCommand(t) if t == t2
         ));
-        let t3 = "remember this".to_string();
-        assert!(matches!(
-            PromptInputMode::Remember.send_action(t3.clone()),
-            Action::SendRememberNote(t) if t == t3
-        ));
     }
     #[test]
     fn is_exit_key_normal_never_exits() {
@@ -3003,16 +2708,15 @@ mod prompt_input_mode_tests {
         assert!(!PromptInputMode::Normal.is_exit_key(&enter));
     }
     #[test]
-    fn is_exit_key_bash_and_remember_share_full_exit_set() {
-        for mode in [PromptInputMode::Bash, PromptInputMode::Remember] {
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)));
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
-            assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
-            assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
-            assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
-            assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
-        }
+    fn is_exit_key_bash_uses_full_exit_set() {
+        let mode = PromptInputMode::Bash;
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)));
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        assert!(mode.is_exit_key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+        assert!(!mode.is_exit_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
     }
 }

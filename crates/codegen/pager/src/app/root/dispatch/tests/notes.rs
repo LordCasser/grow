@@ -422,3 +422,89 @@ fn btw_no_session_feedback_is_mode_specific() {
     );
     assert_eq!(fullscreen.agents[&id].scrollback.len(), 0);
 }
+
+#[test]
+fn auto_recap_complete_drops_stale_away_period_non_idle_and_adjacent_duplicate() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let session_id = app.agents[&id].session.session_id.clone().unwrap();
+
+    // Begin away period A.
+    app.notification_service.focus_tracker.on_focus_lost();
+    let away_a = app.notification_service.focus_tracker.away_period_id();
+    assert!(away_a.is_some());
+
+    // Begin away period B — away_a is now stale and must be dropped.
+    app.notification_service.focus_tracker.on_focus_gained();
+    app.notification_service.focus_tracker.on_focus_lost();
+    let away_b = app.notification_service.focus_tracker.away_period_id();
+    assert_ne!(away_a, away_b);
+
+    dispatch(
+        Action::TaskComplete(TaskResult::RecapComplete {
+            session_id: session_id.clone(),
+            auto: true,
+            away_period_id: away_a,
+            result: Ok(Some("Stale away period summary.".into())),
+        }),
+        &mut app,
+    );
+    assert_eq!(app.agents[&id].scrollback.len(), 0);
+
+    // Non-idle agent drops late auto recap.
+    app.agents.get_mut(&id).unwrap().session.state = AgentState::TurnRunning;
+    dispatch(
+        Action::TaskComplete(TaskResult::RecapComplete {
+            session_id: session_id.clone(),
+            auto: true,
+            away_period_id: away_b,
+            result: Ok(Some("Late summary while running.".into())),
+        }),
+        &mut app,
+    );
+    assert_eq!(app.agents[&id].scrollback.len(), 0);
+
+    // Idle agent with matching away_b accepts the first auto recap.
+    app.agents.get_mut(&id).unwrap().session.state = AgentState::Idle;
+    dispatch(
+        Action::TaskComplete(TaskResult::RecapComplete {
+            session_id: session_id.clone(),
+            auto: true,
+            away_period_id: away_b,
+            result: Ok(Some("We fixed the recap duplication.".into())),
+        }),
+        &mut app,
+    );
+    assert_eq!(app.agents[&id].scrollback.len(), 1);
+
+    // Adjacent duplicate auto recap on a fresh away period without any new block is dropped.
+    app.notification_service.focus_tracker.on_focus_gained();
+    app.notification_service.focus_tracker.on_focus_lost();
+    let away_c = app.notification_service.focus_tracker.away_period_id();
+    dispatch(
+        Action::TaskComplete(TaskResult::RecapComplete {
+            session_id: session_id.clone(),
+            auto: true,
+            away_period_id: away_c,
+            result: Ok(Some("Second duplicate auto recap.".into())),
+        }),
+        &mut app,
+    );
+    assert_eq!(
+        app.agents[&id].scrollback.len(),
+        1,
+        "adjacent duplicate auto recap must be suppressed"
+    );
+
+    // Manual /recap is still allowed explicitly.
+    dispatch(
+        Action::TaskComplete(TaskResult::RecapComplete {
+            session_id,
+            auto: false,
+            away_period_id: None,
+            result: Ok(Some("Explicit manual recap.".into())),
+        }),
+        &mut app,
+    );
+    assert_eq!(app.agents[&id].scrollback.len(), 2);
+}

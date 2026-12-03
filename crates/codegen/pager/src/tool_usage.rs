@@ -114,9 +114,7 @@ impl ToolCategory {
             ToolCallBlock::ListDir(_) => Self::ListDir,
             ToolCallBlock::WebFetch(_) => Self::WebFetch,
             ToolCallBlock::IntegrationSearch(_) | ToolCallBlock::UseTool(_) => Self::Other,
-            ToolCallBlock::MemorySearch(_)
-            | ToolCallBlock::Other(_)
-            | ToolCallBlock::Lifecycle(_) => Self::Other,
+            ToolCallBlock::Other(_) | ToolCallBlock::Lifecycle(_) => Self::Other,
         }
     }
 }
@@ -394,7 +392,6 @@ impl ToolUsageStats {
             ToolCallBlock::WebFetch(b) => b.is_success(),
             ToolCallBlock::IntegrationSearch(b) => b.is_success(),
             ToolCallBlock::UseTool(b) => b.is_success(),
-            ToolCallBlock::MemorySearch(b) => b.is_success(),
             ToolCallBlock::Skill(b) => b.is_success(),
             ToolCallBlock::Other(b) => b.is_success(),
             ToolCallBlock::Lifecycle(_) => true,
@@ -412,7 +409,6 @@ impl ToolUsageStats {
             ToolCallBlock::WebFetch(b) => b.elapsed_ms(),
             ToolCallBlock::IntegrationSearch(b) => b.elapsed_ms(),
             ToolCallBlock::UseTool(b) => b.elapsed_ms(),
-            ToolCallBlock::MemorySearch(b) => b.elapsed_ms(),
             ToolCallBlock::Skill(b) => b.elapsed_ms(),
             ToolCallBlock::Other(b) => b.elapsed_ms(),
             ToolCallBlock::Lifecycle(_) => None,

@@ -78,8 +78,6 @@ pub enum ToolKind {
     KillTaskAction,
     List,
     Skill,
-    MemorySearch,
-    MemoryGet,
     ContextRecall,
     Task,
     PlanControl,
@@ -90,7 +88,6 @@ pub enum ToolKind {
     Monitor,
     GoalRead,
     GoalLifecycleUpdate,
-    Workflow,
     Other,
 }
 impl ToolKind {

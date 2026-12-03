@@ -4,7 +4,7 @@
 
 # Grow
 
-Grow 是 Rust 终端 AI 编程 Agent。它提供三种交互入口：交互式 TUI、无界面的 headless 命令，以及面向编辑器和客户端的 ACP 服务。
+Grow 是基于 `solaris-agent` 内核构建的纯本地 Rust 终端 AI 编程 Agent，提供交互式 TUI（Fullscreen 与 Minimal 双模式）以及无界面的 `grow -p` Headless 自动化入口。
 
 Grow 采用 BYOK：模型、Provider、凭据和路由都由用户配置。会话与诊断默认保存在本地。Grow 不是 xAI 官方产品，也不内置模型、账号或推理端点。
 
@@ -91,7 +91,6 @@ grow -p "检查当前仓库并输出结论"          # headless 执行
 ```
 
 无界面输出和脚本用法见 [Headless Mode](crates/codegen/pager/docs/user-guide/14-headless-mode.md)。
-ACP 的 stdio 与 WebSocket 服务见 [Agent Mode](crates/codegen/pager/docs/user-guide/15-agent-mode.md)。
 
 ### TUI 控制入口
 
@@ -114,24 +113,7 @@ Agent 是角色与任务边界，Behavior 是主会话的推进方式，Permissi
 [Shortcuts](crates/codegen/pager/docs/user-guide/03-keyboard-shortcuts.md) 和
 [Slash Commands](crates/codegen/pager/docs/user-guide/04-slash-commands.md)。
 
-## Workflow 与 Goal
-
-### Workflow
-
-Workflow 用来把可复用的多步任务交给确定性的编排脚本：
-
-- `/workflow [prompt]` 进入 Workflow Behavior；也可以用 `/behavior workflow`。
-- 自然语言“执行 xxx workflow”会先按 `name`、`description`、`when_to_use` 搜索：唯一匹配直接使用，
-  有歧义时询问；无匹配时引导创建当前 session 的临时草稿。
-- `/workflow-run` 打开运行选择器。
-- `/workflow-run <name> [args]` 启动已注册 Definition；已保存 Definition 也可用动态 `/<name> [args]`。
-- `/workflows` 管理 Definitions 和 Runs。
-
-Workflow Definition 是 Rhai 脚本。编辑、验证、发布和运行见
-[Workflow Workspace](docs/architecture/workflow-workspace.md) 与
-[Workflow Rhai](docs/workflow-rhai.md)。
-
-### Goal
+## Goal
 
 Goal 保存一个可编辑、可暂停和可恢复的长期目标。常用命令为：
 
@@ -157,16 +139,13 @@ Goal 保存一个可编辑、可暂停和可恢复的长期目标。常用命令
   Permission 只决定已通过 Agent 和运行时能力约束的调用是否获批，彼此不替代。
 - **独立子会话**：subagent 使用独立 child session，有自己的生命周期和能力边界；父会话只接收其
   明确的结果。
-- **确定性 Workflow**：Rhai Definition 按确定性规则执行；每个 Run 固定 Definition 内容与启动
-  参数的不可变快照，修改 Definition 不会改变已启动的 Run。
 
 ## 扩展、配置与安全
 
 ### 扩展入口
 
-- [MCP Servers](crates/codegen/pager/docs/user-guide/07-mcp-servers.md)：连接外部工具和服务。
+- [MCP Servers](crates/codegen/pager/docs/user-guide/07-mcp-servers.md)：连接外部工具和服务（支持 `stdio` 与 `Streamable HTTP`）。
 - [Skills](crates/codegen/pager/docs/user-guide/08-skills.md)：复用提示和工作方法。
-- [Plugins](crates/codegen/pager/docs/user-guide/09-plugins.md)：打包 Skills、Commands、Agents、Hooks 和 MCP。
 - [Hooks](crates/codegen/pager/docs/user-guide/10-hooks.md)：在工具调用前后执行检查或回调。
 - [AGENTS.md 与项目规则](crates/codegen/pager/docs/user-guide/12-project-rules.md)：为目录提供项目约束。
 - [Subagents](crates/codegen/pager/docs/user-guide/16-subagents.md)：运行独立的子 Agent 会话。
@@ -174,8 +153,8 @@ Goal 保存一个可编辑、可暂停和可恢复的长期目标。常用命令
 ### 配置位置
 
 主配置是 `$GROW_HOME/config.toml`，默认路径为 `~/.grow/config.toml`，用于个人的 Provider、
-模型、认证、界面和会话设置。项目 `.grow/config.toml` 只在该项目范围内生效，用于项目侧的
-MCP、Plugin、Permission 与相关资源配置。
+模型、认证、界面和会话设置。受信任项目的 `.grow/config.toml` 只在该项目范围内生效，用于项目侧的
+MCP、Hooks、Permission 与相关资源配置。
 
 ### Permission 与 Sandbox
 
@@ -192,7 +171,7 @@ allow/ask/deny 规则可以按工具、命令或路径细化策略；Hooks 可�
 ### 数据与网络边界
 
 - 模型调用走用户配置的 Provider/model routes；Grow 不提供默认模型或默认推理端点。
-- MCP、Plugin 和更新检查在对应功能使用时可能联网。
+- MCP、`web_fetch` 和更新检查在对应功能使用时可能联网。
 - Grow 不主动上传 session 或 diagnostics；会话、状态和本地诊断留在本地文件中。
 
 ## 文档导航
@@ -205,12 +184,9 @@ allow/ask/deny 规则可以按工具、命令或路径细化策略；Hooks 可�
 - 会话与安全：[Sessions](crates/codegen/pager/docs/user-guide/17-sessions.md) ·
   [Permissions](crates/codegen/pager/docs/user-guide/22-permissions-and-safety.md) ·
   [Sandbox](crates/codegen/pager/docs/user-guide/18-sandbox.md)。
-- 自动化与集成：[Headless](crates/codegen/pager/docs/user-guide/14-headless-mode.md) ·
-  [ACP](crates/codegen/pager/docs/user-guide/15-agent-mode.md)。
-- 架构：[Agent Core Timeline](docs/architecture/agent-core-timeline.md) ·
-  [Behavior State](docs/architecture/behavior-state-overview.md) ·
-  [Goal Continuation](docs/architecture/goal-continuation.md) ·
-  [Workflow Workspace](docs/architecture/workflow-workspace.md) ·
+- 自动化：[Headless](crates/codegen/pager/docs/user-guide/14-headless-mode.md)。
+- 架构：[Grow v3 架构总览](docs/architecture/README.md) ·
+  [grow-runtime 宿主层](crates/grow-runtime/README.md) ·
   [Prompt Architecture](crates/codegen/agent/PROMPT_ARCHITECTURE.md)。
 
 ## 开发与许可证
@@ -233,9 +209,9 @@ git clone https://github.com/LordCasser/grow.git
 cd grow
 
 cargo check --locked -p cli
-cargo test --locked -p workspace --lib
-cargo test --locked -p shell --lib
+cargo test --locked -p grow-runtime
 cargo test --locked -p pager --lib
+cargo test --locked -p pager-minimal
 cargo build --locked --release -p cli --bin grow
 ```
 

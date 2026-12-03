@@ -38,7 +38,7 @@ pub struct ToolCapabilities {
     ///
     /// This is the descriptor-owned eligibility ceiling, not the permission
     /// requirement of every call. Call normalization projects frozen arguments
-    /// to the exact requirement (for example Workflow inspect is `Read`) and
+    /// to the exact requirement and
     /// must prove that requirement is covered by this ceiling. Unknown tools
     /// default to [`ToolAccess::All`] and fail closed until a trusted projector
     /// and actor eligibility are both present.

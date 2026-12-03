@@ -156,7 +156,7 @@ backup file so you can retrieve the text. Run `/doctor` for other copy options.
 #### Apple Terminal over SSH
 
 Apple Terminal does not support OSC 52, so a remote copy cannot reach the local
-clipboard. Each copy is still saved to a backup file (`~/.grow/last-copy.txt` by
+clipboard. Each copy is still saved to a backup file (`~/.grow/state/last-copy.txt` by
 default; override with `GROW_COPY_FILE`); the toast names that path when delivery
 is unverified or the clipboard is unreachable. You can also use `/copy <file>` or
 `/minimal`.

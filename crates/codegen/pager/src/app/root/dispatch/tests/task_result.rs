@@ -5,629 +5,14 @@ use super::super::task_result::{
     wrap_host_image_request_eligible,
 };
 use super::*;
+use crate::app::actions::ListScope;
 use crate::app::root::dispatch::ctx::find_agent_view_by_session_id;
 use crate::app::root::dispatch::session::load::dispatch_load_session;
-use shell::session::unified_list::ListScope;
-
-#[test]
-fn observational_history_page_is_owned_and_does_not_touch_live_controls() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let session_id = acp::SessionId::new("history-session");
-    let agent = app.agents.get_mut(&id).unwrap();
-    agent.session.session_id = Some(session_id.clone());
-    agent.session_binding_epoch = 7;
-    agent.history_cut = Some("cut".into());
-    agent.history_generation = 4;
-    agent.history_is_partial = true;
-    agent.history_page_request = Some(3);
-    agent.session.plan_mode_active = false;
-    let live_scrollback_len = agent.scrollback.len();
-    let usage = agent.session.session_usage.clone();
-    let event_seq = agent.session.last_applied_event_seq;
-
-    dispatch_task_result(
-        TaskResult::HistoryPageLoaded {
-            agent_id: id,
-            session_id: session_id.clone(),
-            binding_epoch: 7,
-            request_id: 3,
-            generation: 4,
-            query: shell::session::storage::HistoryPageQuery::Latest,
-            result: Ok(history_page(
-                &session_id,
-                "cut",
-                vec![history_text_row(&session_id, 2, 0, "older reply")],
-                Some("older".into()),
-                None,
-            )),
-        },
-        &mut app,
-    );
-    let agent = &app.agents[&id];
-    assert!(agent.history_page_viewer.is_none());
-    assert!(transcript_text(agent).contains("older reply"));
-    assert!(agent.scrollback.len() > live_scrollback_len);
-    assert_eq!(agent.history_older_cursor(), Some("older"));
-    assert!(agent.history_is_partial);
-    assert!(!agent.session.plan_mode_active);
-    assert_eq!(agent.session.session_usage, usage);
-    assert_eq!(agent.session.last_applied_event_seq, event_seq);
-
-    app.agents.get_mut(&id).unwrap().history_page_request = Some(4);
-    dispatch_task_result(
-        TaskResult::HistoryPageLoaded {
-            agent_id: id,
-            session_id,
-            binding_epoch: 7,
-            request_id: 3,
-            generation: 4,
-            query: shell::session::storage::HistoryPageQuery::Latest,
-            result: Ok(history_page(
-                &acp::SessionId::new("history-session"),
-                "cut",
-                vec![],
-                None,
-                None,
-            )),
-        },
-        &mut app,
-    );
-    let agent = &app.agents[&id];
-    assert_eq!(agent.history_page_request, Some(4));
-    assert_eq!(agent.history_older_cursor(), Some("older"));
-    assert!(agent.history_is_partial);
-}
-
-fn history_text_row(
-    session: &acp::SessionId,
-    record: u64,
-    part: u64,
-    text: &str,
-) -> shell::session::storage::HistoryRow {
-    use shell::session::storage::{HistoryEntity, HistoryRow, HistorySourceKey, SessionUpdate};
-    HistoryRow {
-        source: HistorySourceKey { record, part },
-        entity: Some(HistoryEntity::Message {
-            event_seq: record,
-            item_ordinal: part,
-        }),
-        fragment: None,
-        update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-            session.clone(),
-            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
-                acp::TextContent::new(text.to_string()),
-            ))),
-        ))),
-    }
-}
-
-fn history_page(
-    session: &acp::SessionId,
-    cut: &str,
-    rows: Vec<shell::session::storage::HistoryRow>,
-    older_cursor: Option<String>,
-    newer_cursor: Option<String>,
-) -> shell::session::storage::HistoryPageResponse {
-    shell::session::storage::HistoryPageResponse {
-        session_id: session.clone(),
-        cut: cut.to_string(),
-        rows,
-        range: None,
-        older_cursor,
-        newer_cursor,
-        target_source: None,
-        descendant_ownership: None,
-    }
-}
-
-fn transcript_text(agent: &crate::app::agent_view::AgentView) -> String {
-    (0..agent.scrollback.len())
-        .filter_map(|index| {
-            agent
-                .scrollback
-                .entry(index)
-                .and_then(|entry| entry.block.searchable_text())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-#[test]
-fn history_pages_merge_into_the_main_transcript_without_moving_the_live_tail() {
-    use shell::extensions::notification::{
-        SessionNotification as GrowNotification, SessionUpdate as GrowUpdate, ToolOutputFragment,
-    };
-    use shell::session::storage::{
-        HistoryEntity, HistoryFragment, HistoryFragmentCoordinate, HistoryPageQuery, HistoryRow,
-        HistorySourceKey, SessionUpdate,
-    };
-    use std::sync::Arc;
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let session_id = acp::SessionId::new("merged-history");
-    let agent = app.agents.get_mut(&id).unwrap();
-    agent.session.session_id = Some(session_id.clone());
-    agent.session_binding_epoch = 2;
-    agent.history_cut = Some("cut".into());
-    agent.history_generation = 9;
-    agent.history_page_request = Some(1);
-    let finished = acp::SessionUpdate::ToolCall(
-        acp::ToolCall::new(
-            acp::ToolCallId::new(Arc::<str>::from("running-tool")),
-            "finished-live",
-        )
-        .kind(acp::ToolKind::Execute)
-        .status(acp::ToolCallStatus::Completed),
-    );
-    let meta = crate::acp::meta::NotificationMeta::default();
-    let crate::app::agent_view::AgentView {
-        session,
-        scrollback,
-        ..
-    } = agent;
-    session.handle_update(finished, &meta, scrollback);
-    let live_tool = scrollback
-        .entry(scrollback.len() - 1)
-        .expect("live tool")
-        .id;
-    scrollback.push_block(crate::scrollback::block::RenderBlock::notice(
-        "live-tail\nkept-line\nbelow",
-    ));
-    scrollback.prepare_layout(40, 3);
-    let selected = scrollback.len() - 1;
-    scrollback.scroll_to_entry_top(selected);
-    scrollback.set_selected(Some(selected));
-    let entry_top = scrollback.capture_scroll_bookmark();
-    scrollback.set_scroll_offset(scrollback.scroll_offset() + 1);
-    let selected_id = scrollback.entry(selected).unwrap().id;
-    let anchor = scrollback.capture_scroll_bookmark();
-    assert_ne!(anchor, entry_top, "logical line inside the live tail");
-    let event_seq = session.last_applied_event_seq;
-    let usage = session.session_usage.clone();
-    let plan_mode = session.plan_mode_active;
-
-    let json = r#"{"content":[{"type":"content","content":{"type":"text","text":"joined-output"}}],"locations":[],"rawInput":null,"rawOutput":null}"#;
-    let split = 18;
-    assert!(json.is_char_boundary(split));
-    let utf8_total = "hello world";
-    let encoded_total = "abcdefghi";
-    let latest_rows = vec![
-        text_fragment(
-            &session_id,
-            10,
-            0,
-            HistoryFragmentCoordinate::Utf8Bytes,
-            4,
-            utf8_total.len() as u64,
-            utf8_total.len() as u64,
-            &utf8_total[4..],
-        ),
-        text_fragment(
-            &session_id,
-            11,
-            0,
-            HistoryFragmentCoordinate::EncodedResponseBytes,
-            encoded_piece_len(&encoded_total[..4]),
-            encoded_piece_len(encoded_total),
-            encoded_piece_len(encoded_total),
-            &encoded_total[4..],
-        ),
-        tool_fragment(
-            &session_id,
-            12,
-            split as u64,
-            json.len() as u64,
-            &json[split..],
-        ),
-        tool_update_row(&session_id, 14, "span-tool"),
-    ];
-    dispatch_task_result(
-        loaded_page(
-            id,
-            &session_id,
-            2,
-            1,
-            9,
-            HistoryPageQuery::Latest,
-            latest_rows,
-            Some("before".into()),
-            None,
-        ),
-        &mut app,
-    );
-    let agent = app.agents.get_mut(&id).unwrap();
-    agent.history_page_request = Some(2);
-    let before_rows = vec![
-        user_row(&session_id, 1, "same words"),
-        user_row(&session_id, 2, "same words"),
-        text_fragment(
-            &session_id,
-            10,
-            0,
-            HistoryFragmentCoordinate::Utf8Bytes,
-            0,
-            7,
-            utf8_total.len() as u64,
-            &utf8_total[..7],
-        ),
-        text_fragment(
-            &session_id,
-            11,
-            0,
-            HistoryFragmentCoordinate::EncodedResponseBytes,
-            0,
-            encoded_piece_len(&encoded_total[..6]),
-            encoded_piece_len(encoded_total),
-            &encoded_total[..6],
-        ),
-        tool_fragment(&session_id, 12, 0, json.len() as u64, &json[..30]),
-        tool_call_row(&session_id, 13, "span-tool"),
-        stale_progress_row(&session_id, 7),
-    ];
-    dispatch_task_result(
-        loaded_page(
-            id,
-            &session_id,
-            2,
-            2,
-            9,
-            HistoryPageQuery::Before {
-                cursor: "before".into(),
-            },
-            before_rows,
-            Some("older".into()),
-            None,
-        ),
-        &mut app,
-    );
-
-    let agent = &app.agents[&id];
-    let text = transcript_text(agent);
-    assert_eq!(text.matches("hello world").count(), 1);
-    assert_eq!(text.matches("abcdefghi").count(), 1);
-    assert_eq!(text.matches("joined-output").count(), 1);
-    // Two rows with distinct message ids stay two entities.
-    assert_eq!(text.matches("same words").count(), 2);
-    assert!(!text.contains("still-running"));
-    assert_eq!(text.matches("{\"content\"").count(), 0);
-    assert!(agent.scrollback.index_of_id(live_tool).unwrap() > 0);
-    assert_eq!(
-        agent
-            .scrollback
-            .entry(agent.scrollback.selected().unwrap())
-            .unwrap()
-            .id,
-        selected_id
-    );
-    assert_eq!(agent.scrollback.capture_scroll_bookmark(), anchor);
-    assert_eq!(agent.session.last_applied_event_seq, event_seq);
-    assert_eq!(agent.session.session_usage, usage);
-    assert_eq!(agent.session.plan_mode_active, plan_mode);
-    let live_index = agent.scrollback.index_of_id(live_tool).unwrap();
-    let (interval_first, interval_last) = agent.history_interval_entry_ids().unwrap();
-    assert!(agent.scrollback.index_of_id(interval_first).unwrap() < live_index);
-    assert!(agent.scrollback.index_of_id(interval_last).unwrap() < live_index);
-    assert!(
-        agent
-            .scrollback
-            .is_committed(agent.scrollback.entry(0).unwrap().id)
-    );
-    assert!(!agent.scrollback.is_committed(live_tool));
-
-    let again = transcript_text(agent);
-    app.agents.get_mut(&id).unwrap().history_page_request = Some(3);
-    dispatch_task_result(
-        loaded_page(
-            id,
-            &session_id,
-            2,
-            3,
-            9,
-            HistoryPageQuery::Latest,
-            vec![text_fragment(
-                &session_id,
-                10,
-                0,
-                HistoryFragmentCoordinate::Utf8Bytes,
-                4,
-                utf8_total.len() as u64,
-                utf8_total.len() as u64,
-                &utf8_total[4..],
-            )],
-            Some("before".into()),
-            None,
-        ),
-        &mut app,
-    );
-    let agent = &app.agents[&id];
-    assert_eq!(transcript_text(agent), again);
-    assert_eq!(agent.scrollback.index_of_id(live_tool), Some(live_index));
-
-    app.agents.get_mut(&id).unwrap().history_page_request = Some(4);
-    dispatch_task_result(
-        loaded_page(
-            id,
-            &session_id,
-            2,
-            4,
-            9,
-            HistoryPageQuery::After {
-                cursor: "newer".into(),
-            },
-            vec![history_text_row(&session_id, 0, 0, "gap-page")],
-            None,
-            None,
-        ),
-        &mut app,
-    );
-    app.agents.get_mut(&id).unwrap().history_page_request = Some(5);
-    dispatch_task_result(
-        TaskResult::HistoryPageLoaded {
-            agent_id: id,
-            session_id: session_id.clone(),
-            binding_epoch: 2,
-            request_id: 5,
-            generation: 9,
-            query: HistoryPageQuery::Latest,
-            result: Ok(history_page(
-                &session_id,
-                "other-cut",
-                vec![history_text_row(&session_id, 20, 0, "wrong-cut")],
-                None,
-                None,
-            )),
-        },
-        &mut app,
-    );
-    app.agents.get_mut(&id).unwrap().history_page_request = Some(6);
-    dispatch_task_result(
-        TaskResult::HistoryPageLoaded {
-            agent_id: id,
-            session_id: session_id.clone(),
-            binding_epoch: 99,
-            request_id: 6,
-            generation: 9,
-            query: HistoryPageQuery::Latest,
-            result: Ok(history_page(
-                &session_id,
-                "cut",
-                vec![history_text_row(&session_id, 21, 0, "wrong-binding")],
-                None,
-                None,
-            )),
-        },
-        &mut app,
-    );
-    app.agents.get_mut(&id).unwrap().history_page_request = Some(7);
-    dispatch_task_result(
-        TaskResult::HistoryPageLoaded {
-            agent_id: id,
-            session_id: session_id.clone(),
-            binding_epoch: 2,
-            request_id: 7,
-            generation: 1,
-            query: HistoryPageQuery::Latest,
-            result: Ok(history_page(
-                &session_id,
-                "cut",
-                vec![history_text_row(&session_id, 22, 0, "wrong-generation")],
-                None,
-                None,
-            )),
-        },
-        &mut app,
-    );
-    let agent = app.agents.get_mut(&id).unwrap();
-    assert_eq!(agent.history_page_request, Some(7));
-    agent.history_page_request = Some(8);
-    dispatch_task_result(
-        TaskResult::HistoryPageLoaded {
-            agent_id: id,
-            session_id: session_id.clone(),
-            binding_epoch: 2,
-            request_id: 8,
-            generation: 9,
-            query: HistoryPageQuery::Before {
-                cursor: "older".into(),
-            },
-            result: Err("page read failed".into()),
-        },
-        &mut app,
-    );
-    let agent = &app.agents[&id];
-    let text = transcript_text(agent);
-    assert!(!text.contains("gap-page"));
-    assert!(!text.contains("wrong-cut"));
-    assert!(!text.contains("wrong-binding"));
-    assert!(!text.contains("wrong-generation"));
-    assert_eq!(agent.history_older_cursor(), Some("older"));
-    assert!(agent.history_page_request.is_none());
-    assert_eq!(agent.scrollback.index_of_id(live_tool), Some(live_index));
-
-    fn encoded_piece_len(text: &str) -> u64 {
-        (serde_json::to_string(text).unwrap().len() - 2) as u64
-    }
-    fn text_fragment(
-        session: &acp::SessionId,
-        record: u64,
-        part: u64,
-        coordinate: HistoryFragmentCoordinate,
-        start: u64,
-        end: u64,
-        total: u64,
-        text: &str,
-    ) -> HistoryRow {
-        let mut meta = acp::Meta::new();
-        meta.insert(
-            "grow/historyResponseTotalBytes".into(),
-            serde_json::json!(total),
-        );
-        HistoryRow {
-            source: HistorySourceKey { record, part },
-            entity: Some(HistoryEntity::Message {
-                event_seq: record,
-                item_ordinal: part,
-            }),
-            fragment: Some(HistoryFragment {
-                coordinate,
-                start,
-                end_exclusive: end,
-                complete: start == 0 && end == total,
-            }),
-            update: SessionUpdate::Acp(Box::new(
-                acp::SessionNotification::new(
-                    session.clone(),
-                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new(text.to_string())),
-                    )),
-                )
-                .meta(Some(meta)),
-            )),
-        }
-    }
-    fn tool_fragment(
-        session: &acp::SessionId,
-        record: u64,
-        start: u64,
-        total: u64,
-        json: &str,
-    ) -> HistoryRow {
-        HistoryRow {
-            source: HistorySourceKey { record, part: 0 },
-            entity: Some(HistoryEntity::Tool {
-                tool_call_id: "frag-tool".into(),
-            }),
-            fragment: Some(HistoryFragment {
-                coordinate: HistoryFragmentCoordinate::ToolPayloadJsonBytes,
-                start,
-                end_exclusive: start + json.len() as u64,
-                complete: start == 0 && json.len() as u64 == total,
-            }),
-            update: SessionUpdate::Grow(Box::new(GrowNotification {
-                session_id: session.clone(),
-                update: GrowUpdate::ToolOutputFragment(ToolOutputFragment {
-                    tool_call_id: acp::ToolCallId::new("frag-tool"),
-                    source_position: record,
-                    digest: "same".into(),
-                    title: "Fragmented".into(),
-                    kind: acp::ToolKind::Other,
-                    status: acp::ToolCallStatus::Completed,
-                    byte_start: start,
-                    total_bytes: total,
-                    json: json.to_string(),
-                }),
-                meta: None,
-            })),
-        }
-    }
-    fn user_row(session: &acp::SessionId, record: u64, text: &str) -> HistoryRow {
-        // Independent occurrences carry distinct identities: one message's
-        // chunks share a messageId, so same-text rows stay two entities only
-        // with different ids.
-        let message_id = format!("same-user-{record}");
-        let mut meta = acp::Meta::new();
-        meta.insert("messageId".into(), serde_json::json!(message_id.clone()));
-        HistoryRow {
-            source: HistorySourceKey { record, part: 0 },
-            entity: Some(HistoryEntity::UserMessage { message_id }),
-            fragment: None,
-            update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-                session.clone(),
-                acp::SessionUpdate::UserMessageChunk(
-                    acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
-                        text.to_string(),
-                    )))
-                    .meta(Some(meta)),
-                ),
-            ))),
-        }
-    }
-    fn tool_call_row(session: &acp::SessionId, record: u64, tool_id: &str) -> HistoryRow {
-        HistoryRow {
-            source: HistorySourceKey { record, part: 0 },
-            entity: Some(HistoryEntity::Tool {
-                tool_call_id: tool_id.to_string(),
-            }),
-            fragment: None,
-            update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-                session.clone(),
-                acp::SessionUpdate::ToolCall(
-                    acp::ToolCall::new(acp::ToolCallId::new(Arc::<str>::from(tool_id)), "span")
-                        .kind(acp::ToolKind::Other)
-                        .status(acp::ToolCallStatus::Pending),
-                ),
-            ))),
-        }
-    }
-    fn tool_update_row(session: &acp::SessionId, record: u64, tool_id: &str) -> HistoryRow {
-        HistoryRow {
-            source: HistorySourceKey { record, part: 0 },
-            entity: Some(HistoryEntity::Tool {
-                tool_call_id: tool_id.to_string(),
-            }),
-            fragment: None,
-            update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-                session.clone(),
-                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                    acp::ToolCallId::new(Arc::<str>::from(tool_id)),
-                    acp::ToolCallUpdateFields::new().status(Some(acp::ToolCallStatus::Completed)),
-                )),
-            ))),
-        }
-    }
-    fn stale_progress_row(session: &acp::SessionId, record: u64) -> HistoryRow {
-        HistoryRow {
-            source: HistorySourceKey { record, part: 0 },
-            entity: Some(HistoryEntity::Tool {
-                tool_call_id: "running-tool".into(),
-            }),
-            fragment: None,
-            update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-                session.clone(),
-                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                    acp::ToolCallId::new(Arc::<str>::from("running-tool")),
-                    acp::ToolCallUpdateFields::new()
-                        .status(Some(acp::ToolCallStatus::Pending))
-                        .title(Some("still-running".into())),
-                )),
-            ))),
-        }
-    }
-    fn loaded_page(
-        agent_id: AgentId,
-        session_id: &acp::SessionId,
-        binding_epoch: u32,
-        request_id: u64,
-        generation: u64,
-        query: HistoryPageQuery,
-        rows: Vec<HistoryRow>,
-        older_cursor: Option<String>,
-        newer_cursor: Option<String>,
-    ) -> TaskResult {
-        TaskResult::HistoryPageLoaded {
-            agent_id,
-            session_id: session_id.clone(),
-            binding_epoch,
-            request_id,
-            generation,
-            query,
-            result: Ok(history_page(
-                session_id,
-                "cut",
-                rows,
-                older_cursor,
-                newer_cursor,
-            )),
-        }
-    }
-}
 
 #[test]
 fn plan_details_load_full_artifact_without_cached_body_and_preserve_todos() {
-    use shell::tools::todo::{TodoItem, TodoPriority, TodoStatus};
     use tools::implementations::grow_build::plan_control::PlanArtifactQueryResponse;
+    use tools::implementations::grow_build::todo::{TodoItem, TodoPriority, TodoStatus};
 
     let mut app = test_app_with_agent();
     let id = AgentId(0);
@@ -1094,8 +479,8 @@ fn doctor_target(app: &AppView, id: AgentId) -> crate::app::actions::DoctorFixTa
 fn begin_model_control(
     app: &mut AppView,
     id: AgentId,
-    model_id: shell::agent::models::ModelId,
-    effort: Option<shell::sampling::types::ReasoningEffort>,
+    model_id: grow_runtime::types::ModelId,
+    effort: Option<grow_runtime::ReasoningEffort>,
 ) -> crate::app::session::SessionControlToken {
     app.agents
         .get_mut(&id)
@@ -1110,28 +495,11 @@ fn begin_model_control(
         .0
 }
 
-fn apply_grow_session_update(
-    app: &mut AppView,
-    session_id: &str,
-    update: shell::extensions::notification::SessionUpdate,
-) -> bool {
-    let payload = shell::extensions::notification::SessionNotification {
-        session_id: acp::SessionId::new(session_id),
-        update,
-        meta: None,
-    };
-    let raw = serde_json::value::to_raw_value(&payload).unwrap();
-    crate::app::acp_handler::handle_session_notification(
-        &acp::ExtNotification::new("grow/session_notification", raw.into()),
-        app,
-    )
-}
-
 #[test]
 fn child_slash_rejection_is_rendered_in_the_child_view() {
     let mut app = test_app_with_agent();
     let root_id = AgentId(0);
-    let child_sid = acp::SessionId::new("child-command-session");
+    let child_sid = event_model::SessionId::new("child-command-session");
     let child = AgentView::new(
         make_test_agent_session(&app, root_id, child_sid.0.as_ref()),
         ScrollbackState::new(),
@@ -1148,10 +516,11 @@ fn child_slash_rejection_is_rendered_in_the_child_view() {
             agent_id: root_id,
             session_id: child_sid.clone(),
             request: crate::slash::HostCommandRequest::new(
-                "/workflow child",
-                "Run a child workflow",
+                "/goal child",
+                "Run a child goal command",
             ),
-            error: Some(acp::Error::invalid_request().data("command unavailable")),
+            receipt: None,
+            error: Some(event_model::Error::invalid_request().data("command unavailable")),
         },
         &mut app,
     );
@@ -1170,60 +539,41 @@ fn child_slash_rejection_is_rendered_in_the_child_view() {
         RenderBlock::Notice(notice)
             if notice.category == crate::scrollback::blocks::NoticeCategory::Command
                 && notice.tone == crate::scrollback::blocks::NoticeTone::Error
+                && notice.text.contains("command unavailable")
     ));
 }
 
 #[test]
-fn command_transport_loss_is_unknown_until_a_durable_result_arrives() {
+fn slash_command_executed_receipt_renders_success_command_notice() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let session_id = app.agents[&id].session.session_id.clone().unwrap();
-    let request = crate::slash::HostCommandRequest::new("/goal clear", "Clear Goal");
-    let baseline = app.agents[&id].scrollback.len();
+    let sid = event_model::SessionId::new("sess-goal-ok");
+    app.agents.get_mut(&id).unwrap().session.session_id = Some(sid.clone());
+
     dispatch_task_result(
         TaskResult::SlashCommandExecuted {
             agent_id: id,
-            session_id: session_id.clone(),
-            request: request.clone(),
-            error: Some(acp::Error::internal_error().data("connection lost")),
+            session_id: sid,
+            request: crate::slash::HostCommandRequest::new("/goal status", "Goal status"),
+            receipt: Some("No active Goal in this session.".into()),
+            error: None,
         },
         &mut app,
     );
-    assert_eq!(app.agents[&id].scrollback.len(), baseline);
-    assert!(
-        app.agents[&id]
-            .session
-            .live_status(300)
-            .unwrap()
-            .contains("outcome unknown")
-    );
-    apply_grow_session_update(
-        &mut app,
-        session_id.0.as_ref(),
-        shell::extensions::notification::SessionUpdate::UiNotice(
-            shell::extensions::notification::UiNotice {
-                correlation_id: request.invocation_id.clone(),
-                category: shell::extensions::notification::UiNoticeCategory::Command,
-                subject: Some(request.command.clone()),
-                description: None,
-                message: "Goal cleared.".into(),
-                tone: shell::extensions::notification::UiNoticeTone::Success,
-                details: None,
-            },
-        ),
-    );
-    assert!(app.agents[&id].session.live_status(300).is_none());
-    dispatch_task_result(
-        TaskResult::SlashCommandExecuted {
-            agent_id: id,
-            session_id,
-            request,
-            error: Some(acp::Error::internal_error().data("late connection error")),
-        },
-        &mut app,
-    );
-    assert_eq!(app.agents[&id].scrollback.len(), baseline + 1);
-    assert!(app.agents[&id].session.live_status(300).is_none());
+
+    let entry = app.agents[&id]
+        .scrollback
+        .iter_entries()
+        .last()
+        .expect("receipt notice")
+        .1;
+    assert!(matches!(
+        &entry.block,
+        RenderBlock::Notice(notice)
+            if notice.category == crate::scrollback::blocks::NoticeCategory::Command
+                && notice.tone == crate::scrollback::blocks::NoticeTone::Success
+                && notice.text == "No active Goal in this session."
+    ));
 }
 
 #[test]
@@ -1248,97 +598,6 @@ fn compact_rpc_acknowledgement_does_not_append_another_completion() {
             &mut app,
         );
         assert_eq!(app.agents[&id].scrollback.len(), baseline);
-    }
-}
-
-#[test]
-fn compact_cancel_rpc_does_not_echo_the_backend_terminal() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let sid = app.agents[&id].session.session_id.clone().unwrap();
-    let baseline = app.agents[&id].scrollback.len();
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .start_command(crate::app::session::AgentCommand::Compact);
-    apply_grow_session_update(
-        &mut app,
-        sid.0.as_ref(),
-        shell::extensions::notification::SessionUpdate::AutoCompactCancelled {
-            reason: shell::extensions::notification::AutoCompactCancelReason::UserCancelled,
-        },
-    );
-    dispatch_task_result(
-        TaskResult::CompactComplete {
-            agent_id: id,
-            track_foreground: true,
-            result: Err(shell::session::mark_control_terminal_published(
-                acp::Error::internal_error().data("compact cancelled"),
-            )),
-        },
-        &mut app,
-    );
-    assert_eq!(app.agents[&id].scrollback.len(), baseline + 1);
-    assert!(app.agents[&id].session.live_status(200).is_none());
-}
-
-#[test]
-fn compact_failure_rpc_keeps_the_published_terminal_without_unknown_feedback() {
-    for track_foreground in [false, true] {
-        let mut app = test_app_with_agent();
-        let id = AgentId(0);
-        let sid = app.agents[&id].session.session_id.clone().unwrap();
-        let baseline = app.agents[&id].scrollback.len();
-        if track_foreground {
-            app.agents
-                .get_mut(&id)
-                .unwrap()
-                .session
-                .start_command(crate::app::session::AgentCommand::Compact);
-        }
-        apply_grow_session_update(
-            &mut app,
-            sid.0.as_ref(),
-            shell::extensions::notification::SessionUpdate::AutoCompactFailed {
-                error: "no closed Surface range".into(),
-            },
-        );
-        dispatch_task_result(
-            TaskResult::CompactComplete {
-                agent_id: id,
-                track_foreground,
-                result: Err(shell::session::mark_control_terminal_published(
-                    acp::Error::internal_error().data("no closed Surface range"),
-                )),
-            },
-            &mut app,
-        );
-        assert_eq!(app.agents[&id].scrollback.len(), baseline + 1);
-        assert!(app.agents[&id].session.live_status(200).is_none());
-
-        if track_foreground {
-            app.agents
-                .get_mut(&id)
-                .unwrap()
-                .session
-                .start_command(crate::app::session::AgentCommand::Compact);
-        }
-        dispatch_task_result(
-            TaskResult::CompactComplete {
-                agent_id: id,
-                track_foreground,
-                result: Err(acp::Error::internal_error().data("connection lost")),
-            },
-            &mut app,
-        );
-        assert!(
-            app.agents[&id]
-                .session
-                .live_status(200)
-                .unwrap()
-                .contains("outcome unknown")
-        );
     }
 }
 
@@ -1771,31 +1030,6 @@ fn doctor_apply_success_only_renders_resolution_instructions() {
 }
 
 #[test]
-fn stale_workflows_result_does_not_repaint_replaced_session_modal() {
-    let mut app = test_app_with_agent();
-    app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal =
-        Some(crate::views::extensions_modal::ExtensionsModalState::new(
-            crate::views::extensions_modal::ExtensionsTab::Skills,
-        ));
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::WorkflowsListLoaded {
-            agent_id: AgentId(0),
-            session_id: acp::SessionId::new("old-session"),
-            result: Ok(vec![]),
-        }),
-        &mut app,
-    );
-    assert!(matches!(
-        app.agents[&AgentId(0)]
-            .extensions_modal
-            .as_ref()
-            .unwrap()
-            .workflows_data,
-        crate::views::extensions_modal::TabDataState::Loading
-    ));
-}
-
-#[test]
 fn x11_primary_hint_requires_canonical_full_miss_outcome() {
     use crate::app::actions::{ClipboardPasteCompletion, ClipboardPasteTarget};
     assert_eq!(
@@ -1988,237 +1222,6 @@ fn clipboard_failure_routes_to_originating_dashboard() {
     assert!(app.agents[&AgentId(0)].toast.is_none());
 }
 
-#[test]
-fn marketplace_list_loaded_sanitizes_components_at_ingestion() {
-    use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab, TabDataState};
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().extensions_modal =
-        Some(ExtensionsModalState::new(ExtensionsTab::Marketplace));
-
-    let mut entry = cta_entry("dirty", "not_installed");
-    entry.components = Some(extension_types::PluginComponents {
-        skills: vec![extension_types::ComponentItem {
-            name: "evil\u{1b}[31mskill".into(),
-            description: Some(format!("\u{7}{}", "d".repeat(300))),
-        }],
-        ..Default::default()
-    });
-    let response = extension_types::MarketplaceListResponse {
-        sources: vec![extension_types::MarketplaceScanResult {
-            source_name: "s".into(),
-            featured: false,
-            source_kind: "git".into(),
-            source_url_or_path: "https://example.com/repo.git".into(),
-            plugins: vec![entry],
-            error: None,
-        }],
-    };
-
-    dispatch(
-        Action::TaskComplete(TaskResult::MarketplaceListLoaded {
-            agent_id: id,
-            result: Ok(response),
-        }),
-        &mut app,
-    );
-
-    let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
-    let TabDataState::Loaded(ref data) = modal.marketplace_data else {
-        panic!("marketplace data not loaded");
-    };
-    let components = data.sources[0].plugins[0].components.as_ref().unwrap();
-    assert_eq!(components.skills[0].name, "evil[31mskill");
-    let desc = components.skills[0].description.as_deref().unwrap();
-    assert_eq!(desc.chars().count(), 120);
-    assert!(desc.chars().all(|c| c == 'd'));
-}
-
-#[test]
-fn plugins_action_success_sets_result_notice_and_autoreload_preserves_it() {
-    use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        // Simulate a per-row action (`u` update) in flight on row 2.
-        modal.pending_entry_index = Some(2);
-        app.agents.get_mut(&id).unwrap().extensions_modal = Some(modal);
-    }
-
-    // A successful update surfaces its message as a row-anchored result notice
-    // (the fix for "I can't tell what happened after r/u"), non-covering.
-    dispatch(
-        Action::TaskComplete(TaskResult::PluginsActionResult {
-            agent_id: id,
-            result: Ok(extension_types::ActionOutcome {
-                status: extension_types::OutcomeStatus::Success,
-                message: "user/abcd1234/my-plugin: updated".into(),
-                requires_reload: true,
-                requires_restart: false,
-            }),
-        }),
-        &mut app,
-    );
-    {
-        let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
-        let n = modal
-            .result_notice
-            .as_ref()
-            .expect("success must set a result notice");
-        assert_eq!(n.message, "user/abcd1234/my-plugin: updated");
-        assert_eq!(n.entry_index, Some(2), "anchored to the acted row");
-    }
-
-    // The auto-reload chained from `requires_reload` returns a generic message;
-    // it must NOT clobber the specific update notice already on screen.
-    dispatch(
-        Action::TaskComplete(TaskResult::PluginsActionResult {
-            agent_id: id,
-            result: Ok(extension_types::ActionOutcome {
-                status: extension_types::OutcomeStatus::Success,
-                message: "Plugin registry rebuilt: 5 plugin(s).".into(),
-                requires_reload: false,
-                requires_restart: false,
-            }),
-        }),
-        &mut app,
-    );
-    let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
-    let n = modal.result_notice.as_ref().expect("notice still present");
-    assert_eq!(
-        n.message, "user/abcd1234/my-plugin: updated",
-        "auto-reload must not clobber the triggering action's notice"
-    );
-}
-
-#[test]
-fn tab_wide_action_success_sets_tab_wide_result_notice() {
-    use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        // Tab-wide reload carries no row anchor.
-        modal.pending_entry_index = None;
-        app.agents.get_mut(&id).unwrap().extensions_modal = Some(modal);
-    }
-
-    dispatch(
-        Action::TaskComplete(TaskResult::PluginsActionResult {
-            agent_id: id,
-            result: Ok(extension_types::ActionOutcome {
-                status: extension_types::OutcomeStatus::Success,
-                message: "Plugin registry rebuilt: 7 plugin(s).".into(),
-                requires_reload: false,
-                requires_restart: false,
-            }),
-        }),
-        &mut app,
-    );
-    let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
-    let n = modal.result_notice.as_ref().expect("result notice set");
-    assert_eq!(n.entry_index, None, "tab-wide action → footer status line");
-    assert_eq!(n.message, "Plugin registry rebuilt: 7 plugin(s).");
-}
-
-#[test]
-fn uninstall_result_notice_is_footer_only_not_row_anchored() {
-    use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        // A row action was in flight, but it's an uninstall — the row goes away.
-        modal.pending_entry_index = Some(1);
-        modal.last_plugins_action = Some(extension_types::PluginsAction::Uninstall {
-            plugin_id: "user/ab12/gone".into(),
-            confirmed: true,
-        });
-        app.agents.get_mut(&id).unwrap().extensions_modal = Some(modal);
-    }
-
-    dispatch(
-        Action::TaskComplete(TaskResult::PluginsActionResult {
-            agent_id: id,
-            result: Ok(extension_types::ActionOutcome {
-                status: extension_types::OutcomeStatus::Success,
-                message: "Uninstalled repo \"user/ab12/gone\" (1 plugin(s): gone)".into(),
-                requires_reload: true,
-                requires_restart: false,
-            }),
-        }),
-        &mut app,
-    );
-    let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
-    let n = modal.result_notice.as_ref().expect("result notice set");
-    assert_eq!(
-        n.entry_index, None,
-        "uninstall removes the row → footer-only, no stale row checkmark"
-    );
-}
-
-#[test]
-fn confirmation_required_builds_plugins_confirmation_with_confirmed_true() {
-    use crate::views::extensions_modal::{
-        ConfirmationAction, ExtensionsModalState, ExtensionsTab, ModalMessage,
-    };
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let mut modal = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        modal.picker_state.selected = 2;
-        modal.pending_entry_index = Some(3);
-        modal.last_plugins_action = Some(extension_types::PluginsAction::Uninstall {
-            plugin_id: "user/ab12/gone".into(),
-            confirmed: false,
-        });
-        app.agents.get_mut(&id).unwrap().extensions_modal = Some(modal);
-    }
-
-    dispatch(
-        Action::TaskComplete(TaskResult::PluginsActionResult {
-            agent_id: id,
-            result: Ok(extension_types::ActionOutcome {
-                status: extension_types::OutcomeStatus::ConfirmationRequired,
-                message: "Uninstalling removes 2 plugins from this repository.".into(),
-                requires_reload: false,
-                requires_restart: false,
-            }),
-        }),
-        &mut app,
-    );
-
-    let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
-    match &modal.modal_message {
-        Some(ModalMessage::Confirmation {
-            message,
-            action,
-            pending_entry_index,
-        }) => {
-            // Server message only; footer owns y/cancel hints.
-            assert_eq!(
-                message,
-                "Uninstalling removes 2 plugins from this repository."
-            );
-            assert_eq!(*pending_entry_index, Some(3));
-            assert_eq!(
-                action,
-                &ConfirmationAction::Plugins(extension_types::PluginsAction::Uninstall {
-                    plugin_id: "user/ab12/gone".into(),
-                    confirmed: true,
-                })
-            );
-        }
-        other => panic!("expected Confirmation overlay, got {other:?}"),
-    }
-}
-
 /// Regression (Bugbot): a failed `grow/subagent/cancel` RPC must NOT
 /// finalize the row — the subagent may still be running. Only a shell
 /// response of "nothing live" finalizes it.
@@ -2226,7 +1229,7 @@ fn confirmation_required_builds_plugins_confirmation_with_confirmed_true() {
 fn kill_rpc_failure_does_not_finalize_but_nothing_live_does() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let sid = acp::SessionId::new("test-session".to_owned());
+    let sid = event_model::SessionId::new("test-session".to_owned());
     {
         let agent = app.agents.get_mut(&id).unwrap();
         let mut info = make_test_subagent("child-1", "sa-1");
@@ -2272,7 +1275,7 @@ fn kill_rpc_failure_does_not_finalize_but_nothing_live_does() {
 fn kill_nothing_live_with_status_stamps_real_terminal_status() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let sid = acp::SessionId::new("test-session".to_owned());
+    let sid = event_model::SessionId::new("test-session".to_owned());
     {
         let agent = app.agents.get_mut(&id).unwrap();
         let mut info = make_test_subagent("child-1", "sa-1");
@@ -2322,7 +1325,7 @@ fn running_status_shims_only_while_submitting() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-run".into()),
@@ -2371,7 +1374,7 @@ fn running_status_skips_shim_when_turn_already_running() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: 1,
             prompt_id: Some("pid-run".into()),
@@ -2399,7 +1402,7 @@ fn running_status_skips_shim_when_turn_already_running() {
 
 #[test]
 fn prompt_status_observations_project_waiting_copy_without_finalizing() {
-    use crate::acp::tracker::{TurnActivity, WaitingReason};
+    use crate::stream::tracker::{TurnActivity, WaitingReason};
     use crate::app::actions::PromptStatusWire;
 
     let mut app = test_app_with_agent();
@@ -2423,7 +1426,7 @@ fn prompt_status_observations_project_waiting_copy_without_finalizing() {
         let _ = dispatch(
             Action::TaskComplete(TaskResult::PromptStatusResolved {
                 agent_id: id,
-                session_id: acp::SessionId::new("test-session"),
+                session_id: event_model::SessionId::new("test-session"),
                 binding_epoch: 0,
                 query_generation: generation,
                 prompt_id: Some("pid-observe".into()),
@@ -2462,7 +1465,7 @@ fn prompt_status_observations_project_waiting_copy_without_finalizing() {
     let _ = dispatch(
         Action::TaskComplete(TaskResult::PromptStatusResolved {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
             query_generation: generation,
             prompt_id: None,
@@ -2490,7 +1493,7 @@ fn prompt_status_observations_project_waiting_copy_without_finalizing() {
 
 #[test]
 fn confirmed_running_or_queued_prompt_clears_observation_copy() {
-    use crate::acp::tracker::WaitingReason;
+    use crate::stream::tracker::WaitingReason;
     use crate::app::actions::PromptStatusWire;
 
     let mut app = test_app_with_agent();
@@ -2516,7 +1519,7 @@ fn confirmed_running_or_queued_prompt_clears_observation_copy() {
         let _ = dispatch(
             Action::TaskComplete(TaskResult::PromptStatusResolved {
                 agent_id: id,
-                session_id: acp::SessionId::new("test-session"),
+                session_id: event_model::SessionId::new("test-session"),
                 binding_epoch: 0,
                 query_generation: generation,
                 prompt_id: Some("pid-confirmed".into()),
@@ -2543,202 +1546,6 @@ fn cancel_complete_does_nothing() {
 }
 
 #[test]
-fn switch_model_rpc_waits_for_authoritative_projection_without_local_notice() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
-
-    // Set up available models so the display name can be resolved.
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .models
-        .available
-        .insert(
-            model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id.clone(), "Grow 4.5".to_string()),
-        );
-    let control_token = begin_model_control(&mut app, id, model_id.clone(), None);
-
-    let initial_scrollback = app.agents[&id].scrollback.len();
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            model_id: model_id.clone(),
-            effort: None,
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-
-    assert!(
-        app.agents[&id].session.model_switch_pending(),
-        "transport success must not commit or clear the Shell-owned control"
-    );
-    assert_ne!(
-        app.agents[&id].session.models.current,
-        Some(model_id.clone())
-    );
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::ModelChanged {
-            model_id: model_id.0.to_string(),
-            reasoning_effort: None,
-        },
-    ));
-    assert!(!app.agents[&id].session.model_switch_pending());
-    assert_eq!(
-        app.agents[&id].session.models.current,
-        Some(model_id.clone())
-    );
-    // The durable ControlStateUpdate owns the terminal Notice; neither the
-    // RPC nor ModelChanged projects a second terminal row.
-    assert_eq!(app.agents[&id].scrollback.len(), initial_scrollback);
-    // Session switch is session-scoped only — never writes [models].default.
-    assert!(
-        effects.is_empty(),
-        "session model switch must not PersistPreferredModel, got {effects:?}"
-    );
-}
-
-#[test]
-fn switch_agent_rpc_waits_for_authoritative_projection() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new("configured-model");
-    let agent = app.agents.get_mut(&id).unwrap();
-    agent.session.models.current = Some(model_id.clone());
-    agent.session.apply_agent_name(Some("builder".into()));
-    // Local dispatch marks pending; the RPC is transport correlation only.
-    let control_token = agent.session.begin_agent_switch("reviewer");
-    let before = agent.scrollback.len();
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SwitchAgentComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            agent_name: "reviewer".into(),
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-
-    assert!(effects.is_empty());
-    assert_eq!(app.agents[&id].session.agent_name(), Some("builder"));
-    assert_eq!(
-        app.agents[&id].session.agent_switch_target(),
-        Some("reviewer")
-    );
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::AgentChanged {
-            agent_name: "reviewer".into(),
-        },
-    ));
-    assert_eq!(app.agents[&id].session.agent_name(), Some("reviewer"));
-    assert!(app.agents[&id].session.agent_switch_target().is_none());
-    assert_eq!(app.agents[&id].session.models.current, Some(model_id));
-    assert_eq!(
-        app.agents[&id].scrollback.len(),
-        before,
-        "the RPC must not duplicate the durable ControlState notice"
-    );
-}
-
-#[test]
-fn late_session_agent_name_read_cannot_overwrite_completed_switch() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let old_revision = app
-        .agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .begin_agent_metadata_read();
-    let control_token = app
-        .agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .begin_agent_switch("reviewer");
-    dispatch(
-        Action::TaskComplete(TaskResult::SwitchAgentComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            agent_name: "reviewer".into(),
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-    assert_ne!(app.agents[&id].session.agent_name(), Some("reviewer"));
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::AgentChanged {
-            agent_name: "reviewer".into(),
-        },
-    ));
-    assert_eq!(app.agents[&id].session.agent_name(), Some("reviewer"));
-
-    dispatch(
-        Action::TaskComplete(TaskResult::SessionAgentNameResolved {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            revision: old_revision,
-            agent_name: Some("stale-agent".into()),
-        }),
-        &mut app,
-    );
-    assert_eq!(
-        app.agents[&id].session.agent_name(),
-        Some("reviewer"),
-        "a metadata read from before the switch must be discarded"
-    );
-}
-
-#[test]
-fn authoritative_agent_projection_releases_the_fenced_prompt() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let agent = app.agents.get_mut(&id).unwrap();
-    let control_token = agent.session.begin_agent_switch("reviewer");
-    agent.session.enqueue_prompt("next request".into());
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SwitchAgentComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            agent_name: "reviewer".into(),
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-
-    assert!(effects.is_empty());
-    assert!(app.pending_effects.is_empty());
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::AgentChanged {
-            agent_name: "reviewer".into(),
-        },
-    ));
-    assert!(matches!(
-        app.pending_effects.as_slice(),
-        [Effect::SendPrompt { text, .. }] if text == "next request"
-    ));
-}
-
-#[test]
 fn stale_switch_agent_completion_is_ignored() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
@@ -2757,7 +1564,7 @@ fn stale_switch_agent_completion_is_ignored() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchAgentComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token,
             agent_name: "reviewer".into(),
             result: control_rpc_accepted(),
@@ -2787,7 +1594,7 @@ fn switch_agent_complete_failure_writes_scrollback() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchAgentComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token,
             agent_name: "missing".into(),
             result: Err(local_control_failure("unknown agent: missing")),
@@ -2822,7 +1629,7 @@ fn shell_owned_control_failure_does_not_duplicate_a_local_notice() {
     dispatch(
         Action::TaskComplete(TaskResult::SwitchAgentComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token,
             agent_name: "missing".into(),
             result: Err(ControlRequestFailure {
@@ -2841,276 +1648,10 @@ fn shell_owned_control_failure_does_not_duplicate_a_local_notice() {
 }
 
 #[test]
-fn authoritative_switch_projections_update_the_exact_subagent_view() {
-    let mut app = test_app_with_agent();
-    let root_id = AgentId(0);
-    let child_sid = "child-session";
-    let mut child_session = make_test_agent_session(&app, AgentId(99), child_sid);
-    let model_id = shell::agent::models::ModelId::new("catalog/child-model");
-    child_session.models.available.insert(
-        model_id.clone(),
-        shell::agent::models::ModelInfo::new(model_id.clone(), "Child Model"),
-    );
-    let model_control_token = child_session
-        .enqueue_control(crate::app::session::PendingSessionControl::Model {
-            model_id: model_id.clone(),
-            effort: None,
-            effort_patch: false,
-        })
-        .expect("child model control")
-        .0;
-    let agent_control_token = child_session.begin_agent_switch("reviewer");
-    let child = AgentView::new(child_session, ScrollbackState::new());
-    app.agents
-        .get_mut(&root_id)
-        .unwrap()
-        .insert_subagent_view(child_sid.into(), Box::new(child));
-
-    dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: root_id,
-            session_id: acp::SessionId::new(child_sid),
-            control_token: model_control_token,
-            model_id: model_id.clone(),
-            effort: None,
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-    dispatch(
-        Action::TaskComplete(TaskResult::SwitchAgentComplete {
-            agent_id: root_id,
-            session_id: acp::SessionId::new(child_sid),
-            control_token: agent_control_token,
-            agent_name: "reviewer".into(),
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-
-    {
-        let child = &app.agents[&root_id].subagent_views[child_sid];
-        assert_ne!(child.session.models.current.as_ref(), Some(&model_id));
-        assert_ne!(child.session.agent_name(), Some("reviewer"));
-        assert!(child.session.model_switch_pending());
-        assert_eq!(child.session.agent_switch_target(), Some("reviewer"));
-    }
-    assert!(apply_grow_session_update(
-        &mut app,
-        child_sid,
-        shell::extensions::notification::SessionUpdate::ModelChanged {
-            model_id: model_id.0.to_string(),
-            reasoning_effort: None,
-        },
-    ));
-    assert!(apply_grow_session_update(
-        &mut app,
-        child_sid,
-        shell::extensions::notification::SessionUpdate::AgentChanged {
-            agent_name: "reviewer".into(),
-        },
-    ));
-
-    let root = app.agents.get(&root_id).unwrap();
-    assert_ne!(root.session.models.current.as_ref(), Some(&model_id));
-    assert_ne!(root.session.agent_name(), Some("reviewer"));
-    let child = &root.subagent_views[child_sid];
-    assert_eq!(child.session.models.current.as_ref(), Some(&model_id));
-    assert_eq!(child.session.agent_name(), Some("reviewer"));
-    assert!(!child.session.model_switch_pending());
-    assert!(child.session.agent_switch_target().is_none());
-}
-
-#[test]
-fn switch_model_complete_noop_waits_for_shell_notice_and_skips_persist() {
-    use shell::sampling::types::ReasoningEffort;
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
-
-    let agent = app.agents.get_mut(&id).unwrap();
-    let mut meta = serde_json::Map::new();
-    meta.insert("reasoningEfforts".into(), serde_json::json!(["high"]));
-    agent.session.models.available.insert(
-        model_id.clone(),
-        shell::agent::models::ModelInfo::new(model_id.clone(), "Grow 4.5".to_string())
-            .meta(Some(meta)),
-    );
-    agent.session.models.current = Some(model_id.clone());
-    agent.session.models.reasoning_effort = Some(ReasoningEffort::High);
-    let control_token = agent
-        .session
-        .enqueue_control(crate::app::session::PendingSessionControl::Model {
-            model_id: model_id.clone(),
-            effort: Some(ReasoningEffort::High),
-            effort_patch: false,
-        })
-        .expect("no-op model control")
-        .0;
-
-    let before = app.agents[&id].scrollback.len();
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            model_id: model_id.clone(),
-            effort: Some(ReasoningEffort::High),
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-
-    assert!(app.agents[&id].session.model_switch_pending());
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::ModelChanged {
-            model_id: model_id.0.to_string(),
-            reasoning_effort: Some("high".into()),
-        },
-    ));
-    assert!(!app.agents[&id].session.model_switch_pending());
-    assert_eq!(
-        app.agents[&id].scrollback.len(),
-        before,
-        "the Shell control event is the only owner of terminal feedback"
-    );
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::PersistPreferredModel { .. })),
-        "no persist effect for no-op switch"
-    );
-}
-
-#[test]
-fn switch_model_complete_resolves_effort_from_catalog_meta_session_only() {
-    use shell::sampling::types::ReasoningEffort;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("byok-model-47"));
-
-    let mut meta = serde_json::Map::new();
-    meta.insert("reasoningEfforts".into(), serde_json::json!(["xhigh"]));
-    meta.insert(
-        "reasoningEffort".into(),
-        serde_json::Value::String("xhigh".into()),
-    );
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .models
-        .available
-        .insert(
-            model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id.clone(), "BYOK Model 4.7".to_string())
-                .meta(serde_json::Value::Object(meta).as_object().cloned()),
-        );
-    let control_token = begin_model_control(&mut app, id, model_id.clone(), None);
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            model_id: model_id.clone(),
-            effort: None, // user typed `/model Blackbox 4.7` with no effort
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-
-    assert_eq!(app.agents[&id].session.models.reasoning_effort, None);
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::ModelChanged {
-            model_id: model_id.0.to_string(),
-            reasoning_effort: Some("xhigh".into()),
-        },
-    ));
-    assert_eq!(
-        app.agents[&id].session.models.reasoning_effort,
-        Some(ReasoningEffort::Xhigh)
-    );
-    // Session switch does not write config.toml defaults.
-    assert!(
-        effects.is_empty(),
-        "expected no PersistPreferredModel, got {effects:?}"
-    );
-}
-
-#[test]
-fn switch_to_non_reasoning_model_clears_session_effort() {
-    use shell::sampling::types::ReasoningEffort;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
-
-    // Simulate prior reasoning effort from a previous model.
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .models
-        .reasoning_effort = Some(ReasoningEffort::High);
-
-    // The new model does not publish a reasoningEfforts menu.
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .models
-        .available
-        .insert(
-            model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id.clone(), "Grow".to_string()),
-        );
-    let control_token = begin_model_control(&mut app, id, model_id.clone(), None);
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            model_id: model_id.clone(),
-            effort: None,
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-
-    assert_eq!(
-        app.agents[&id].session.models.reasoning_effort,
-        Some(ReasoningEffort::High),
-        "transport completion must not mutate committed sampling state",
-    );
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::ModelChanged {
-            model_id: model_id.0.to_string(),
-            reasoning_effort: None,
-        },
-    ));
-    assert_eq!(
-        app.agents[&id].session.models.reasoning_effort, None,
-        "reasoning_effort must be cleared when switching to a non-reasoning model",
-    );
-    assert!(
-        effects.is_empty(),
-        "session switch must not persist defaults, got {effects:?}"
-    );
-}
-
-#[test]
 fn switch_model_complete_failure_pushes_error_and_clears_pending() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("bad-model"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("bad-model"));
 
     let control_token = app
         .agents
@@ -3124,7 +1665,7 @@ fn switch_model_complete_failure_pushes_error_and_clears_pending() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token,
             model_id: model_id.clone(),
             effort: None,
@@ -3147,18 +1688,18 @@ fn failed_model_switch_preserves_local_selection() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
 
-    let prev_model = shell::agent::models::ModelId::new(std::sync::Arc::from("original-model"));
-    let new_model = shell::agent::models::ModelId::new(std::sync::Arc::from("cursor-model"));
+    let prev_model = grow_runtime::types::ModelId::new(std::sync::Arc::from("original-model"));
+    let new_model = grow_runtime::types::ModelId::new(std::sync::Arc::from("cursor-model"));
 
     // Set up catalog with both models.
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.models.available.insert(
         prev_model.clone(),
-        shell::agent::models::ModelInfo::new(prev_model.clone(), "Original".to_string()),
+        grow_runtime::types::ModelInfo::new(prev_model.clone(), "Original".to_string()),
     );
     agent.session.models.available.insert(
         new_model.clone(),
-        shell::agent::models::ModelInfo::new(new_model.clone(), "Cursor".to_string()),
+        grow_runtime::types::ModelInfo::new(new_model.clone(), "Cursor".to_string()),
     );
     // Local control correlation does not own a speculative selection. A failure
     // must therefore not overwrite the current local projection.
@@ -3170,7 +1711,7 @@ fn failed_model_switch_preserves_local_selection() {
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token,
             model_id: new_model.clone(),
             effort: None,
@@ -3188,271 +1729,10 @@ fn failed_model_switch_preserves_local_selection() {
 }
 
 #[test]
-fn model_switch_succeeds_without_changing_agent() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let model_a = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-build-a"));
-    let model_b = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-build-b"));
-
-    // Agent identity is not part of the model switch path.
-    let agent = app.agents.get_mut(&id).unwrap();
-    agent.session.models.available.insert(
-        model_a.clone(),
-        shell::agent::models::ModelInfo::new(model_a.clone(), "Grow A".to_string()),
-    );
-    agent.session.models.set_current(model_a, None);
-    agent.session.models.available.insert(
-        model_b.clone(),
-        shell::agent::models::ModelInfo::new(model_b.clone(), "Grow B".to_string()),
-    );
-    let control_token = agent
-        .session
-        .enqueue_control(crate::app::session::PendingSessionControl::Model {
-            model_id: model_b.clone(),
-            effort: None,
-            effort_patch: false,
-        })
-        .expect("model control")
-        .0;
-
-    // Shell returns Ok (same agent type, no mismatch).
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            model_id: model_b.clone(),
-            effort: None,
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-
-    assert_ne!(
-        app.agents[&id].session.models.current,
-        Some(model_b.clone())
-    );
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::ModelChanged {
-            model_id: model_b.0.to_string(),
-            reasoning_effort: None,
-        },
-    ));
-    // Authoritative model projection switches sampling without changing Agent.
-    assert_eq!(app.agents[&id].session.models.current, Some(model_b));
-    assert!(app.agents[&id].question_view.is_none());
-    // Session-only: no default-model persist.
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::PersistPreferredModel { .. })),
-        "got {effects:?}"
-    );
-}
-
-#[test]
-fn switch_model_stays_pending_until_authoritative_projection() {
-    // Full lifecycle: false -> dispatch -> RPC accepted (still pending) ->
-    // ModelChanged projection -> false.
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
-
-    // Initially false.
-    assert!(!app.agents[&id].session.model_switch_pending());
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .models
-        .available
-        .insert(
-            model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id.clone(), "Grow 4.5"),
-        );
-
-    // Action sets pending.
-    dispatch(
-        Action::SwitchModel {
-            model_id: model_id.clone(),
-            effort: None,
-        },
-        &mut app,
-    );
-    assert!(app.agents[&id].session.model_switch_pending());
-    let control_token = app.agents[&id].session.current_control_token_for_test();
-
-    // RPC completion is not the committed-state boundary.
-    dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
-            control_token,
-            model_id: model_id.clone(),
-            effort: None,
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-    assert!(app.agents[&id].session.model_switch_pending());
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::ModelChanged {
-            model_id: model_id.0.to_string(),
-            reasoning_effort: None,
-        },
-    ));
-    assert!(!app.agents[&id].session.model_switch_pending());
-}
-
-#[test]
-fn sampling_completion_order_keeps_the_latest_model_as_effort_base() {
-    use shell::sampling::types::ReasoningEffort;
-
-    fn seed(app: &mut AppView) -> (shell::agent::models::ModelId, shell::agent::models::ModelId) {
-        let old = shell::agent::models::ModelId::new("provider/old");
-        let new = shell::agent::models::ModelId::new("provider/new");
-        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-        agent.session.models.available.insert(
-            old.clone(),
-            shell::agent::models::ModelInfo::new(old.clone(), "Old"),
-        );
-        agent.session.models.available.insert(
-            new.clone(),
-            shell::agent::models::ModelInfo::new(new.clone(), "New").meta(
-                serde_json::json!({
-                    "reasoningEfforts": ["low", "high"],
-                    "reasoningEffort": "high"
-                })
-                .as_object()
-                .cloned(),
-            ),
-        );
-        agent.session.models.set_current(old.clone(), None);
-        (old, new)
-    }
-
-    fn deliver_model_changed(app: &mut AppView, model_id: &str, effort: &str) {
-        let payload = shell::extensions::notification::SessionNotification {
-            session_id: acp::SessionId::new("test-session"),
-            update: shell::extensions::notification::SessionUpdate::ModelChanged {
-                model_id: model_id.into(),
-                reasoning_effort: Some(effort.into()),
-            },
-            meta: None,
-        };
-        let request = acp::ExtNotification::new(
-            "grow/session_notification",
-            serde_json::value::to_raw_value(&payload).unwrap().into(),
-        );
-        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
-        assert!(crate::app::acp_handler::handle(
-            acp_transport::AcpClientMessage::ExtNotification(acp_transport::AcpArgs {
-                request,
-                response_tx,
-            }),
-            app,
-        ));
-    }
-
-    // Response first: the transport acknowledgement must not clear the
-    // desired model before its authoritative notification arrives.
-    let mut response_first = test_app_with_agent();
-    let (_, new) = seed(&mut response_first);
-    let effects = dispatch(
-        Action::SwitchModel {
-            model_id: new.clone(),
-            effort: None,
-        },
-        &mut response_first,
-    );
-    let token = match effects.as_slice() {
-        [Effect::SwitchModel { control_token, .. }] => *control_token,
-        other => panic!("expected model control, got {other:?}"),
-    };
-    dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session"),
-            control_token: token,
-            model_id: new.clone(),
-            effort: None,
-            result: control_rpc_accepted(),
-        }),
-        &mut response_first,
-    );
-    let effort_base = response_first.agents[&AgentId(0)]
-        .session
-        .models_for_control_intent()
-        .current
-        .expect("pending model remains the effort base");
-    let next = dispatch(
-        Action::SwitchModel {
-            model_id: effort_base,
-            effort: Some(ReasoningEffort::Low),
-        },
-        &mut response_first,
-    );
-    assert!(matches!(
-        next.as_slice(),
-        [Effect::SwitchModel { model_id, effort: Some(ReasoningEffort::Low), .. }]
-            if model_id == &new
-    ));
-
-    // Notification first: it commits the new model; the later transport
-    // acknowledgement is stale and cannot change the effort base.
-    let mut notification_first = test_app_with_agent();
-    let (_, new) = seed(&mut notification_first);
-    let effects = dispatch(
-        Action::SwitchModel {
-            model_id: new.clone(),
-            effort: None,
-        },
-        &mut notification_first,
-    );
-    let token = match effects.as_slice() {
-        [Effect::SwitchModel { control_token, .. }] => *control_token,
-        other => panic!("expected model control, got {other:?}"),
-    };
-    deliver_model_changed(&mut notification_first, new.0.as_ref(), "high");
-    dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: AgentId(0),
-            session_id: acp::SessionId::new("test-session"),
-            control_token: token,
-            model_id: new.clone(),
-            effort: None,
-            result: control_rpc_accepted(),
-        }),
-        &mut notification_first,
-    );
-    let effort_base = notification_first.agents[&AgentId(0)]
-        .session
-        .models_for_control_intent()
-        .current
-        .expect("committed model is the effort base");
-    let next = dispatch(
-        Action::SwitchModel {
-            model_id: effort_base,
-            effort: Some(ReasoningEffort::Low),
-        },
-        &mut notification_first,
-    );
-    assert!(matches!(
-        next.as_slice(),
-        [Effect::SwitchModel { model_id, effort: Some(ReasoningEffort::Low), .. }]
-            if model_id == &new
-    ));
-}
-
-#[test]
 fn reconnect_terminal_superseded_drains_local_sampling_desired() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let target = shell::agent::models::ModelId::new("provider/reconnect-target");
+    let target = grow_runtime::types::ModelId::new("provider/reconnect-target");
     app.agents
         .get_mut(&id)
         .unwrap()
@@ -3461,7 +1741,7 @@ fn reconnect_terminal_superseded_drains_local_sampling_desired() {
         .available
         .insert(
             target.clone(),
-            shell::agent::models::ModelInfo::new(target.clone(), "Reconnect Target"),
+            grow_runtime::types::ModelInfo::new(target.clone(), "Reconnect Target"),
         );
     let effects = dispatch(
         Action::SwitchModel {
@@ -3489,7 +1769,7 @@ fn reconnect_terminal_superseded_drains_local_sampling_desired() {
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token: retry,
             model_id: target.clone(),
             effort: None,
@@ -3507,115 +1787,11 @@ fn reconnect_terminal_superseded_drains_local_sampling_desired() {
 }
 
 #[test]
-fn model_and_agent_domains_dispatch_independently_but_jointly_fence_prompts() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let session_id = acp::SessionId::new("test-session");
-    let model_id = shell::agent::models::ModelId::new("serialized-model");
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .models
-        .available
-        .insert(
-            model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id.clone(), "Serialized Model"),
-        );
-
-    let first = dispatch(
-        Action::SwitchModel {
-            model_id: model_id.clone(),
-            effort: None,
-        },
-        &mut app,
-    );
-    let model_token = match first.as_slice() {
-        [Effect::SwitchModel { control_token, .. }] => *control_token,
-        other => panic!("expected first model control effect, got {other:?}"),
-    };
-    let agent_effects = dispatch(
-        Action::SwitchAgent {
-            agent_name: "reviewer".into(),
-        },
-        &mut app,
-    );
-    let agent_token = match agent_effects.as_slice() {
-        [
-            Effect::SwitchAgent {
-                control_token,
-                agent_name,
-                ..
-            },
-        ] if agent_name == "reviewer" => *control_token,
-        other => panic!("expected independent Agent control, got {other:?}"),
-    };
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .enqueue_prompt("after controls".into());
-
-    let second = dispatch(
-        Action::TaskComplete(TaskResult::SwitchModelComplete {
-            agent_id: id,
-            session_id: session_id.clone(),
-            control_token: model_token,
-            model_id: model_id.clone(),
-            effort: None,
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-    assert!(
-        second.is_empty(),
-        "the prompt stays fenced while the Agent domain is still pending"
-    );
-    assert!(app.agents[&id].session.controls_pending());
-
-    let released = dispatch(
-        Action::TaskComplete(TaskResult::SwitchAgentComplete {
-            agent_id: id,
-            session_id,
-            control_token: agent_token,
-            agent_name: "reviewer".into(),
-            result: control_rpc_accepted(),
-        }),
-        &mut app,
-    );
-    assert!(released.is_empty());
-    assert!(app.pending_effects.is_empty());
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::ModelChanged {
-            model_id: model_id.0.to_string(),
-            reasoning_effort: None,
-        },
-    ));
-    assert!(
-        app.pending_effects.is_empty(),
-        "Agent remains pending, so the queued prompt stays fenced"
-    );
-    assert!(apply_grow_session_update(
-        &mut app,
-        "test-session",
-        shell::extensions::notification::SessionUpdate::AgentChanged {
-            agent_name: "reviewer".into(),
-        },
-    ));
-    assert!(matches!(
-        app.pending_effects.as_slice(),
-        [Effect::SendPrompt { text, .. }] if text == "after controls"
-    ));
-}
-
-#[test]
 fn reconnect_generation_discards_old_control_completion() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let old_model = shell::agent::models::ModelId::new("old-completion-model");
-    let new_model = shell::agent::models::ModelId::new("post-reconnect-model");
+    let old_model = grow_runtime::types::ModelId::new("old-completion-model");
+    let new_model = grow_runtime::types::ModelId::new("post-reconnect-model");
     for model in [&old_model, &new_model] {
         app.agents
             .get_mut(&id)
@@ -3625,7 +1801,7 @@ fn reconnect_generation_discards_old_control_completion() {
             .available
             .insert(
                 model.clone(),
-                shell::agent::models::ModelInfo::new(model.clone(), model.0.to_string()),
+                grow_runtime::types::ModelInfo::new(model.clone(), model.0.to_string()),
             );
     }
     let old_effects = dispatch(
@@ -3661,7 +1837,7 @@ fn reconnect_generation_discards_old_control_completion() {
     let stale_effects = dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token: old_token,
             model_id: old_model.clone(),
             effort: None,
@@ -3696,6 +1872,7 @@ fn no_deferred_switch_means_no_extra_effect() {
             session_id: "new-session".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -3804,7 +1981,7 @@ fn available_commands_refreshed_updates_generation() {
     let gen_before = app.agents[&id].session.available_commands_generation;
 
     let commands = vec![
-        acp::AvailableCommand::new("commit", "Create a commit").meta(
+        event_model::AvailableCommand::new("commit", "Create a commit").meta(
             serde_json::json!({"scope": "local", "path": "/skill/SKILL.md"})
                 .as_object()
                 .cloned(),
@@ -3814,6 +1991,7 @@ fn available_commands_refreshed_updates_generation() {
         Action::TaskComplete(TaskResult::AvailableCommandsRefreshed {
             agent_id: id,
             commands,
+            tools: None,
         }),
         &mut app,
     );
@@ -3836,6 +2014,7 @@ fn available_commands_refreshed_empty_is_noop() {
         Action::TaskComplete(TaskResult::AvailableCommandsRefreshed {
             agent_id: id,
             commands: vec![],
+            tools: None,
         }),
         &mut app,
     );
@@ -3861,7 +2040,7 @@ fn delete_session_complete_clears_local_picker_entries_and_content_hits() {
             make_picker_entry("keep", "/r"),
         ],
     );
-    let hit = shell::extensions::session_search::SearchSessionHit {
+    let hit = grow_runtime::types::SearchSessionHit {
         session_id: "shared".into(),
         summary: "shared".into(),
         cwd: "/r".into(),
@@ -4432,7 +2611,7 @@ fn delete_session_late_failure_preserves_a_replacement_identity() {
     app.agents
         .get_mut(&id)
         .unwrap()
-        .bind_session_id(acp::SessionId::new("replacement"));
+        .bind_session_id(event_model::SessionId::new("replacement"));
     dispatch_task_result(
         TaskResult::DeleteSessionFailed {
             bindings: session_delete_bindings(&app, &("test-session")),
@@ -4479,7 +2658,7 @@ fn delete_session_late_failure_does_not_retire_a_new_binding_of_the_same_history
         if same_agent {
             let agent = app.agents.get_mut(&AgentId(0)).unwrap();
             agent.unbind_session_id();
-            agent.bind_session_id(acp::SessionId::new("test-session"));
+            agent.bind_session_id(event_model::SessionId::new("test-session"));
         } else {
             close_session_and_ack(&mut app, AgentId(0));
             dispatch_load_session(&mut app, "test-session".into(), Some("/tmp".into()));
@@ -4510,7 +2689,7 @@ fn delete_session_late_success_preserves_a_replacement_binding_and_its_registry(
     let old_scope = session_delete_bindings(&app, "test-session");
     let agent = app.agents.get_mut(&id).unwrap();
     agent.unbind_session_id();
-    agent.bind_session_id(acp::SessionId::new("test-session"));
+    agent.bind_session_id(event_model::SessionId::new("test-session"));
     agent.prompt.set_text("new binding draft");
     let effects = dispatch_task_result(
         TaskResult::DeleteSessionComplete {
@@ -4533,13 +2712,13 @@ fn delete_session_late_success_preserves_a_replacement_binding_and_its_registry(
 fn missing_session_model_rejection_only_recovers_its_current_control() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model = shell::agent::models::ModelId::new("model");
+    let model = grow_runtime::types::ModelId::new("model");
     let stale = begin_model_control(&mut app, id, model.clone(), None);
     let current = begin_model_control(&mut app, id, model.clone(), None);
     let reject = |control_token| {
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token,
             model_id: model.clone(),
             effort: None,
@@ -4562,8 +2741,8 @@ fn missing_session_model_rejection_only_recovers_its_current_control() {
 fn missing_session_child_model_rejection_does_not_reload_the_parent() {
     let mut app = test_app_with_agent();
     let root = AgentId(0);
-    let sid = acp::SessionId::new("finished-child");
-    let model_id = shell::agent::models::ModelId::new("model");
+    let sid = event_model::SessionId::new("finished-child");
+    let model_id = grow_runtime::types::ModelId::new("model");
     let mut child = make_test_agent_session(&app, AgentId(99), sid.0.as_ref());
     let (control_token, _) = child
         .enqueue_control(crate::app::session::PendingSessionControl::Model {

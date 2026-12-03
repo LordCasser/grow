@@ -5,7 +5,7 @@
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use shell::tools::{TodoItem, TodoStatus};
+use tools::implementations::grow_build::todo::{TodoItem, TodoStatus};
 
 use super::list_pane::ListItem;
 
@@ -207,6 +207,9 @@ const MAX_TODO_FRACTION: f32 = 0.15;
 pub struct TodoPane {
     /// Raw todo items from ACP Plan updates.
     todos: Vec<TodoItem>,
+    /// Read-only child subagent task boards `(conversation_id, label, items)`
+    /// aggregated beneath root todos in tree order.
+    child_todos: Vec<(String, String, Vec<TodoItem>)>,
     /// Filtered + styled entries for `ListPane` rendering.
     /// Rebuilt from `todos` at the start of each `render()` call.
     entries: Vec<TodoListEntry>,
@@ -251,6 +254,7 @@ impl TodoPane {
         list_state.set_clipboard_provider(Box::new(crate::clipboard::SystemClipboard));
         Self {
             todos: Vec::new(),
+            child_todos: Vec::new(),
             entries: Vec::new(),
             list_state,
             style: TodoPaneStyle::default(),
@@ -279,12 +283,37 @@ impl TodoPane {
     ///
     /// Triggers a badge flash when counts change (including first arrival).
     pub fn update_todos(&mut self, items: Vec<TodoItem>) {
-        let new_counts = Self::compute_counts(&items);
+        self.todos = items;
+        self.recompute_counts_and_flash();
+    }
+
+    /// Update read-only child subagent task board items for tree aggregation on the root pane.
+    pub fn update_child_todos(&mut self, child_id: &str, label: &str, items: Vec<TodoItem>) {
+        if items.is_empty() {
+            self.child_todos.retain(|(id, _, _)| id != child_id);
+        } else if let Some(entry) = self.child_todos.iter_mut().find(|(id, _, _)| id == child_id) {
+            entry.1 = label.to_owned();
+            entry.2 = items;
+        } else {
+            self.child_todos
+                .push((child_id.to_owned(), label.to_owned(), items));
+        }
+        self.recompute_counts_and_flash();
+    }
+
+    fn recompute_counts_and_flash(&mut self) {
+        let mut new_counts = Self::compute_counts(&self.todos);
+        for (_, _, items) in &self.child_todos {
+            let child = Self::compute_counts(items);
+            new_counts.in_progress += child.in_progress;
+            new_counts.pending += child.pending;
+            new_counts.completed += child.completed;
+            new_counts.cancelled += child.cancelled;
+        }
         if new_counts != self.prev_counts {
             self.badge_flash_until = Some(Instant::now() + BADGE_FLASH_DURATION);
         }
         self.prev_counts = new_counts;
-        self.todos = items;
     }
 
     /// Compute status counts from a list of items.
@@ -384,17 +413,20 @@ impl TodoPane {
 
     /// Number of items that pass the `show_done` filter.
     fn visible_count(&self) -> usize {
-        if self.show_done {
-            self.todos.len()
-        } else {
-            self.todos
-                .iter()
-                .filter(|t| !matches!(t.status, TodoStatus::Completed | TodoStatus::Cancelled))
-                .count()
-        }
+        let filter_item = |t: &&TodoItem| {
+            self.show_done || !matches!(t.status, TodoStatus::Completed | TodoStatus::Cancelled)
+        };
+        let root_count = self.todos.iter().filter(filter_item).count();
+        let child_count: usize = self
+            .child_todos
+            .iter()
+            .map(|(_, _, items)| items.iter().filter(filter_item).count())
+            .sum();
+        root_count + child_count
     }
 
-    /// Rebuild `entries` from `todos`, filtered by `show_done`.
+    /// Rebuild `entries` from `todos` plus read-only child subagent task boards,
+    /// filtered by `show_done`.
     ///
     /// Items preserve their original order from the agent (no status-based
     /// reordering). IDs are based on the original index in `todos` so that
@@ -409,6 +441,20 @@ impl TodoPane {
             }
             self.entries
                 .push(TodoListEntry::new(idx as u64, item.clone(), &self.style));
+        }
+        for (child_idx, (_, label, items)) in self.child_todos.iter().enumerate() {
+            for (item_idx, item) in items.iter().enumerate() {
+                if !self.show_done
+                    && matches!(item.status, TodoStatus::Completed | TodoStatus::Cancelled)
+                {
+                    continue;
+                }
+                let mut prefixed = item.clone();
+                prefixed.content = format!("└ [{label}] {}", item.content);
+                let id = 1_000_000u64 + (child_idx as u64) * 10_000 + (item_idx as u64);
+                self.entries
+                    .push(TodoListEntry::new(id, prefixed, &self.style));
+            }
         }
     }
 
@@ -501,7 +547,10 @@ impl TodoPane {
         if self.entries.is_empty() {
             // Empty state: placeholder message in muted style.
             if inner.height > 0 && inner.width > 0 {
-                let msg = empty_placeholder_message(self.todos.is_empty(), self.counts());
+                let msg = empty_placeholder_message(
+                    self.todos.is_empty() && self.child_todos.is_empty(),
+                    self.counts(),
+                );
                 let theme = crate::theme::Theme::current();
                 let span = ratatui::text::Span::styled(
                     msg,

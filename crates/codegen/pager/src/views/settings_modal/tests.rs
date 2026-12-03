@@ -16,7 +16,7 @@ use crate::settings::{
     SettingOwner, SettingValue, SettingsRegistry, StringValidator,
 };
 use crate::theme::Theme;
-use shell::agent::config::UiConfig;
+use client_support::ui_config::UiConfig;
 
 fn make_state() -> SettingsModalState {
     SettingsModalState::new(
@@ -133,7 +133,6 @@ fn enum_choice_gated_off_covers_permission_mode() {
     assert!(enum_choice_gated_off("permission_mode", "auto", &gated_off));
     let enabled = PagerLocalSnapshot {
         auto_mode_gate: true,
-        workflows_available: true,
         ..PagerLocalSnapshot::default()
     };
     assert!(!enum_choice_gated_off("permission_mode", "auto", &enabled));
@@ -297,7 +296,7 @@ fn every_dynamic_enum_setting_has_action_for_string_arm() {
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Test Model".to_string(),
-            shell::agent::models::ModelId::new(Arc::from("test-model")),
+            grow_runtime::types::ModelId::new(Arc::from("test-model")),
         )],
         ..PagerLocalSnapshot::default()
     };
@@ -526,6 +525,9 @@ fn rows_contain_categories_and_settings_through_pr_14() {
             // PAGER-owned respect_manual_folds (Appearance,
             // persisted to pager.toml).
             "respect_manual_folds",
+            // PAGER-owned edit_expanded_by_default (Appearance,
+            // persisted to config.toml).
+            "edit_expanded_by_default",
             // SHELL-owned group_tool_verbs (Appearance; live cache).
             "group_tool_verbs",
             // SHELL-owned display_refresh_auto_cadence (Appearance).
@@ -1486,7 +1488,7 @@ fn editor_render_fixture(buffer: &str, cursor_byte: usize) -> SettingsModalState
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Grow Test".to_string(),
-            shell::agent::models::ModelId::new(Arc::from("grow-test")),
+            grow_runtime::types::ModelId::new(Arc::from("grow-test")),
         )],
         ..PagerLocalSnapshot::default()
     };

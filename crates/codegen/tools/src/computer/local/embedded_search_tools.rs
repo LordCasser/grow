@@ -127,13 +127,13 @@ fn resolved_tools() -> &'static ResolvedTools {
     })
 }
 
-/// Write embedded `bytes` to `~/.grow/vendor/<versioned_name>` (chmod 755) on
+/// Write embedded `bytes` to `~/.grow/bin/vendor/<versioned_name>` (chmod 755) on
 /// first use and return the path; reused on later runs. Versioned so bumping the
 /// bundled version writes a fresh file instead of reusing a stale one.
 #[cfg(any(bundle_bfs, bundle_ugrep))]
 fn extract_bundled(versioned_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = crate::util::grow_home().join("vendor");
+    let dir = crate::util::grow_paths().vendor_dir();
     let dest = dir.join(versioned_name);
     if !dest.exists() {
         std::fs::create_dir_all(&dir)?;
@@ -210,7 +210,7 @@ fn resolve_tool(bin_name: &str, env_override: &str, bundled: Option<PathBuf>) ->
     resolve_tool_from(
         std::env::var_os(env_override).map(PathBuf::from),
         bundled,
-        crate::util::grow_home().join("vendor").join(bin_name),
+        crate::util::grow_paths().vendor_dir().join(bin_name),
         bin_name,
     )
 }

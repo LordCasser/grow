@@ -11,24 +11,17 @@
 //! - `ToolOutput` — one variant per built-in tool + `Dynamic(Value)`.
 //!   `From` derive generates `From<TypedOutput>` for each inner type.
 use crate::implementations::BashToolInput;
-use crate::implementations::context_recall::ContextRecallInput;
-use crate::implementations::grow_build::ask_user_question::AskUserQuestionInput;
 use crate::implementations::grow_build::grep::GrepSearchInput;
 use crate::implementations::grow_build::list_dir::ListDirInput;
 use crate::implementations::grow_build::plan_control::PlanControlInput;
 use crate::implementations::grow_build::read_file::ReadFileInput;
 use crate::implementations::grow_build::search_replace::SearchReplaceInput;
-use crate::implementations::grow_build::todo::TodoWriteInput;
 use crate::implementations::grow_build::web_fetch::WebFetchInput;
 use crate::implementations::grow_build::write::WriteInput;
 use crate::implementations::lsp::LspToolInput;
-use crate::implementations::memory::types::{MemoryGetInput, MemorySearchInput};
-use crate::implementations::search_tool::SearchToolInput;
-use crate::implementations::use_tool::UseToolInput;
 use serde::{Deserialize, Serialize};
 use tool_types::KillTaskToolInput;
 use tool_types::TaskOutputToolInput;
-use tool_types::TaskToolInput;
 /// Raw input for an MCP (Model Context Protocol) tool call.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MCPToolInput {
@@ -52,58 +45,29 @@ pub enum ToolInput {
     Bash(BashToolInput),
     Grep(GrepSearchInput),
     ListDir(ListDirInput),
-    TodoWrite(TodoWriteInput),
-    TodoRead(tool_types::planning::PlanReadInput),
     MCPTool(MCPToolInput),
     TaskOutput(TaskOutputToolInput),
-    SubagentList(tool_types::ListSubagentInput),
-    SubagentStatus(tool_types::GetSubagentStatusInput),
-    SubagentResult(crate::implementations::grow_build::subagent::GetSubagentResultInput),
-    SubagentWait(tool_types::WaitSubagentInput),
     KillTask(KillTaskToolInput),
-    Task(TaskToolInput),
     WebFetch(WebFetchInput),
     Write(WriteInput),
     HashlineEdit(crate::implementations::grow_build_hashline::edit::types::HashlineEditInput),
-    MemorySearch(MemorySearchInput),
-    MemoryGet(MemoryGetInput),
-    ContextRecall(ContextRecallInput),
-    SearchTool(SearchToolInput),
-    UseTool(UseToolInput),
     PlanControl(PlanControlInput),
-    SetSubagentModel(crate::implementations::grow_build::set_subagent_model::SetSubagentModelInput),
-    AskUserQuestion(AskUserQuestionInput),
     Lsp(LspToolInput),
     Monitor(crate::implementations::grow_build::monitor::types::MonitorInput),
     SchedulerCreate(crate::implementations::grow_build::scheduler::create::SchedulerCreateInput),
     SchedulerDelete(crate::implementations::grow_build::scheduler::delete::SchedulerDeleteInput),
     SchedulerList(crate::implementations::grow_build::scheduler::list::SchedulerListInput),
-    ListActiveSessions(crate::implementations::grow_build::coordination::ListActiveSessionsInput),
-    AskSession(crate::implementations::grow_build::coordination::AskSessionInput),
-    AskParent(crate::implementations::grow_build::task::interaction::AskParentInput),
-    AskSubagent(crate::implementations::grow_build::task::interaction::AskSubagentInput),
-    SendSubagentMessage(
-        crate::implementations::grow_build::task::interaction::SendSubagentMessageInput,
-    ),
-    GetInquiry(crate::implementations::grow_build::coordination::GetInquiryInput),
     CreateGoal(crate::implementations::grow_build::update_goal::CreateGoalInput),
     GetGoal(crate::implementations::grow_build::update_goal::GetGoalInput),
     UpdateGoal(crate::implementations::grow_build::update_goal::UpdateGoalInput),
-    Workflow(crate::implementations::grow_build::workflow::WorkflowToolInput),
     /// Dynamic input for runtime-registered tools (MCP, etc.)
     Dynamic(serde_json::Value),
 }
 impl ToolInput {
-    /// The real target tool for *meta-dispatch* tools whose wire `function.name`
-    /// is only the wrapper (`use_tool`), or `None` for
-    /// ordinary tools (already named by `function.name`). Single source of truth
-    /// for hook matching / diagnostics; callers fall back to `function.name` on
-    /// `None`. Add any new dispatcher here.
+    /// Returns the inner target tool name for wrapper/dispatcher tools, or `None`
+    /// for ordinary tools whose wire name is already authoritative.
     pub fn dispatch_target_name(&self) -> Option<String> {
-        match self {
-            ToolInput::UseTool(input) => Some(input.tool_name.clone()),
-            _ => None,
-        }
+        None
     }
 }
 #[cfg(test)]
@@ -119,15 +83,7 @@ mod tests {
         assert_eq!(result.unwrap().target_directory, "/tmp");
     }
     #[test]
-    fn dispatch_target_name_resolves_meta_dispatch_tools() {
-        let use_tool = ToolInput::UseTool(UseToolInput {
-            tool_name: "linear__save_issue".to_string(),
-            tool_input: serde_json::json!({}),
-        });
-        assert_eq!(
-            use_tool.dispatch_target_name().as_deref(),
-            Some("linear__save_issue")
-        );
+    fn dispatch_target_name_is_none_for_ordinary_tools() {
         let ordinary = ToolInput::ListDir(ListDirInput {
             target_directory: "/tmp".to_string(),
         });

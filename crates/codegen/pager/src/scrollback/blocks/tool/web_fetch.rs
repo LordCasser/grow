@@ -287,6 +287,16 @@ impl BlockContent for WebFetchToolCallBlock {
                     );
                 }
 
+                if let Some(ref err) = self.error {
+                    lines.push(BlockLine::separator(Line::from("")));
+                    lines.extend(super::structured::render_structured_error_lines(
+                        err,
+                        max_inline,
+                        ctx.content_width(),
+                        &theme,
+                    ));
+                }
+
                 BlockOutput { lines }
             }
         }
@@ -330,7 +340,7 @@ impl BlockContent for WebFetchToolCallBlock {
     }
 
     fn is_foldable(&self) -> bool {
-        self.error.is_none() && self.output.is_some()
+        self.output.is_some() || self.error.is_some()
     }
 
     fn default_display_mode(&self) -> DisplayMode {

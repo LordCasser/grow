@@ -38,10 +38,10 @@ pub enum SubagentBlockKind {
     Cancelled { elapsed: Duration },
 }
 
-/// Subagent scrollback block.
+/// Child conversation scrollback lifecycle block.
 ///
 /// Always collapsed, not foldable, groupable, selectable.
-/// Enter / Ctrl-F opens the subagent view.
+/// Enter / Ctrl-F opens the child conversation view.
 #[derive(Debug, Clone)]
 pub struct SubagentBlock {
     /// Stable durable lifecycle identity used across live delivery, replay,
@@ -49,26 +49,23 @@ pub struct SubagentBlock {
     pub event_id: Option<String>,
     /// Human-readable description of the task.
     pub description: String,
-    /// Child session ID (for opening the subagent view).
+    /// Child conversation ID (for opening the conversation view).
     pub child_session_id: String,
-    /// Subagent type (e.g. "general-purpose", "explore").
+    /// Child agent profile (e.g. "general-purpose", "explore").
     pub subagent_type: String,
-    /// Effective model ID used by the subagent, if available.
+    /// Effective model ID used by the child conversation, if available.
     pub model: Option<String>,
-    /// Whether the subagent was launched in background mode.
-    pub is_background: bool,
     /// Lifecycle kind.
     pub kind: SubagentBlockKind,
 }
 
 impl SubagentBlock {
-    /// Create a "Subagent started" block (for both sync and async).
+    /// Create a "Conversation started" block.
     pub fn started(
         description: impl Into<String>,
         child_session_id: impl Into<String>,
         subagent_type: impl Into<String>,
         model: Option<String>,
-        is_background: bool,
     ) -> Self {
         Self {
             event_id: None,
@@ -76,12 +73,11 @@ impl SubagentBlock {
             child_session_id: child_session_id.into(),
             subagent_type: subagent_type.into(),
             model,
-            is_background,
             kind: SubagentBlockKind::Started,
         }
     }
 
-    /// Create a "Subagent completed" block (background mode only).
+    /// Create a "Conversation finished" block.
     pub fn completed(
         description: impl Into<String>,
         child_session_id: impl Into<String>,
@@ -93,12 +89,11 @@ impl SubagentBlock {
             child_session_id: child_session_id.into(),
             subagent_type: String::new(),
             model: None,
-            is_background: true,
             kind: SubagentBlockKind::Completed { elapsed },
         }
     }
 
-    /// Create a "Subagent failed" block (background mode only).
+    /// Create a "Conversation failed" block.
     pub fn failed(
         description: impl Into<String>,
         child_session_id: impl Into<String>,
@@ -111,12 +106,11 @@ impl SubagentBlock {
             child_session_id: child_session_id.into(),
             subagent_type: String::new(),
             model: None,
-            is_background: true,
             kind: SubagentBlockKind::Failed { elapsed, error },
         }
     }
 
-    /// Create a "Subagent cancelled" block (background mode only).
+    /// Create a "Conversation cancelled" block.
     pub fn cancelled(
         description: impl Into<String>,
         child_session_id: impl Into<String>,
@@ -128,7 +122,6 @@ impl SubagentBlock {
             child_session_id: child_session_id.into(),
             subagent_type: String::new(),
             model: None,
-            is_background: true,
             kind: SubagentBlockKind::Cancelled { elapsed },
         }
     }
@@ -179,70 +172,73 @@ impl BlockContent for SubagentBlock {
         let muted = theme.muted();
         let w = ctx.width as usize;
 
-        let line = match (&self.kind, self.is_background) {
-            (SubagentBlockKind::Started, _) => {
-                let verb = "started: ";
+        let agent_prefix = |ty: &str| -> String {
+            let trimmed = ty.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("subagent")
+                || trimmed.eq_ignore_ascii_case("conversation")
+            {
+                String::new()
+            } else {
+                format!("{trimmed} ")
+            }
+        };
+        // "Conversation " = 13 chars
+        const LABEL: &str = "Conversation ";
+        let label_w = LABEL.width();
+
+        let line = match &self.kind {
+            SubagentBlockKind::Started => {
+                let verb = format!("{}started: ", agent_prefix(&self.subagent_type));
                 let meta = format_subagent_meta(self.model.as_deref());
-                // "Subagent started: " = 18 chars
-                let overhead = 18 + meta.width();
+                let overhead = label_w + verb.width() + meta.width();
                 let desc = quoted_desc(&self.description, w.saturating_sub(overhead));
                 let mut spans = vec![
-                    Span::styled("Subagent ", bold),
+                    Span::styled(LABEL, bold),
                     Span::styled(verb, muted),
                     Span::styled(desc, muted),
                 ];
                 spans.push(Span::styled(meta, muted));
                 Line::from(spans)
             }
-            (SubagentBlockKind::Completed { elapsed }, _) => {
+            SubagentBlockKind::Completed { elapsed } => {
                 let time_str = format_duration(*elapsed);
-                let identity = if self.subagent_type.is_empty() {
-                    "subagent"
-                } else {
-                    self.subagent_type.as_str()
-                };
-                let prefix = format!("{identity} completed · result delivered · {time_str} · ");
-                let prefix_len = 10 + prefix.width();
-                let desc = quoted_desc(&self.description, w.saturating_sub(prefix_len));
+                let prefix = format!(
+                    "{}finished · {time_str} · ",
+                    agent_prefix(&self.subagent_type)
+                );
+                let overhead = label_w + prefix.width();
+                let desc = quoted_desc(&self.description, w.saturating_sub(overhead));
                 Line::from(vec![
-                    Span::styled("SUBAGENT  ", bold),
+                    Span::styled(LABEL, bold),
                     Span::styled(prefix, muted),
                     Span::styled(desc, muted),
                 ])
             }
-            (SubagentBlockKind::Failed { elapsed, error }, _) => {
+            SubagentBlockKind::Failed { elapsed, error: _ } => {
                 let time_str = format_duration(*elapsed);
-                let identity = if self.subagent_type.is_empty() {
-                    "subagent"
-                } else {
-                    self.subagent_type.as_str()
-                };
-                let delivery = if error.is_some() {
-                    "error delivered"
-                } else {
-                    "no error detail"
-                };
-                let prefix = format!("{identity} failed · {delivery} · {time_str} · ");
-                let prefix_len = 10 + prefix.width();
-                let desc = quoted_desc(&self.description, w.saturating_sub(prefix_len));
+                let prefix = format!(
+                    "{}failed · {time_str} · ",
+                    agent_prefix(&self.subagent_type)
+                );
+                let overhead = label_w + prefix.width();
+                let desc = quoted_desc(&self.description, w.saturating_sub(overhead));
                 Line::from(vec![
-                    Span::styled("SUBAGENT  ", bold),
+                    Span::styled(LABEL, bold),
                     Span::styled(prefix, muted),
                     Span::styled(desc, muted),
                 ])
             }
-            (SubagentBlockKind::Cancelled { elapsed }, _) => {
+            SubagentBlockKind::Cancelled { elapsed } => {
                 let time_str = format_duration(*elapsed);
-                let identity = if self.subagent_type.is_empty() {
-                    "subagent"
-                } else {
-                    self.subagent_type.as_str()
-                };
-                let prefix = format!("{identity} cancelled · no result delivered · {time_str} · ");
-                let prefix_len = 10 + prefix.width();
-                let desc = quoted_desc(&self.description, w.saturating_sub(prefix_len));
+                let prefix = format!(
+                    "{}cancelled · {time_str} · ",
+                    agent_prefix(&self.subagent_type)
+                );
+                let overhead = label_w + prefix.width();
+                let desc = quoted_desc(&self.description, w.saturating_sub(overhead));
                 Line::from(vec![
-                    Span::styled("SUBAGENT  ", bold),
+                    Span::styled(LABEL, bold),
                     Span::styled(prefix, muted),
                     Span::styled(desc, muted),
                 ])
@@ -313,5 +309,75 @@ impl BlockContent for SubagentBlock {
 
     fn is_groupable(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_line(block: &SubagentBlock) -> String {
+        let out = block.output(&BlockContext {
+            width: 120,
+            mode: DisplayMode::Collapsed,
+            is_running: block.is_running(),
+            raw: false,
+            max_lines: None,
+            appearance: Default::default(),
+            is_selected: false,
+            cwd: None,
+        });
+        out.lines[0]
+            .content
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn conversation_lifecycle_rows_use_solaris_terminology_without_v2_delivery_prose() {
+        let started = SubagentBlock::started(
+            "Inspect quota parser",
+            "conv_1",
+            "explore",
+            Some("deepseek-chat".into()),
+        );
+        let started_txt = render_line(&started);
+        assert!(started_txt.starts_with("Conversation explore started:"), "{started_txt}");
+        assert!(started_txt.contains("Inspect quota parser"), "{started_txt}");
+        assert!(started_txt.contains("(deepseek-chat)"), "{started_txt}");
+
+        let completed = SubagentBlock::completed(
+            "Inspect quota parser",
+            "conv_1",
+            Duration::from_secs(12),
+        )
+        .with_identity("explore", None);
+        let completed_txt = render_line(&completed);
+        assert!(completed_txt.starts_with("Conversation explore finished · 12s · "), "{completed_txt}");
+        assert!(!completed_txt.contains("result delivered"), "{completed_txt}");
+        assert!(!completed_txt.contains("Subagent"), "{completed_txt}");
+
+        let failed = SubagentBlock::failed(
+            "Inspect quota parser",
+            "conv_1",
+            Duration::from_secs(4),
+            Some("boom".into()),
+        )
+        .with_identity("explore", None);
+        let failed_txt = render_line(&failed);
+        assert!(failed_txt.starts_with("Conversation explore failed · 4.0s · "), "{failed_txt}");
+        assert!(!failed_txt.contains("error delivered"), "{failed_txt}");
+
+        let cancelled = SubagentBlock::cancelled(
+            "Inspect quota parser",
+            "conv_1",
+            Duration::from_secs(2),
+        )
+        .with_identity("explore", None);
+        let cancelled_txt = render_line(&cancelled);
+        assert!(cancelled_txt.starts_with("Conversation explore cancelled · 2.0s · "), "{cancelled_txt}");
+        assert!(!cancelled_txt.contains("no result delivered"), "{cancelled_txt}");
     }
 }

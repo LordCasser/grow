@@ -175,15 +175,6 @@ impl<T: crate::types::tool_metadata::ToolMetadata + tool_runtime::Tool> From<&T>
 pub struct ToolServerConfig {
     pub tools: Vec<ToolConfig>,
 }
-#[derive(Clone)]
-pub struct SubagentSessionResources {
-    pub backend: crate::implementations::grow_build::task::backend::SubagentBackendResource,
-    /// Same channel as [`Self::backend`], used by task tools and scheduler
-    /// orchestration that address the coordinator directly.
-    pub event_sender: crate::implementations::grow_build::task::types::SubagentEventSender,
-    pub depth: crate::implementations::grow_build::task::types::SubagentDepthCounter,
-    pub session_id: crate::implementations::grow_build::task::types::SessionIdResource,
-}
 /// Everything a session provides at finalization time.
 ///
 /// This is the **public API boundary** — callers pass concrete, strongly-typed
@@ -205,8 +196,6 @@ pub struct SessionContext {
     /// Session ID that owns processes spawned by this session's tools.
     /// Used to scope kill operations on a shared terminal backend.
     pub owner_session_id: Option<String>,
-    /// Complete subagent capability for this session.
-    pub subagent: Option<SubagentSessionResources>,
     /// Parent's scheduler handle. When `Some`, the session reuses the parent's
     /// scheduler actor instead of spawning its own, so scheduled tasks survive
     /// subagent exit.
@@ -217,10 +206,6 @@ pub struct SessionContext {
     /// Session-owned persistence capability. The toolset loads its snapshot on
     /// construction and auto-saves after every tool execution.
     pub resources_persistence: Arc<ResourcesPersistence>,
-    /// Optional memory backend for cross-session knowledge retrieval.
-    /// When `Some`, injected into `Resources` so `memory_search` / `memory_get`
-    /// tools can access it. When `None`, the tools return "not enabled".
-    pub memory_backend: Option<Arc<dyn crate::types::memory_backend::MemoryBackend>>,
     /// Optional web fetch configuration. When `Enabled`, a `WebFetchClient`
     /// is created and injected into `Resources` so the `web_fetch` tool can
     /// fetch URLs. When `Disabled` (default), the tool is not registered.
@@ -229,9 +214,6 @@ pub struct SessionContext {
     /// passed to every session. Same pattern as `fs` and `backend`.
     /// When `Some`, inserted into `Resources` so `LspTool` can use it.
     pub lsp: Option<std::sync::Arc<dyn crate::implementations::lsp::LspBackend>>,
-    /// Optional deploy service configuration.
-    pub app_builder_deployer_config:
-        crate::implementations::grow_build::deploy_app::AppBuilderDeployerConfig,
     /// Tag name for `<system-reminder>` wrappers in tool result text.
     /// Defaults to [`crate::reminders::DEFAULT_REMINDER_TAG`] (hyphen).
     /// Hosts that expect a different tag name may override this.
@@ -745,7 +727,6 @@ impl ToolRegistryBuilder {
         };
         b.register_with_params::<grow_build::BashTool, grow_build::bash::BashParams>();
         b.register::<grow_build::ReadFileTool>();
-        b.register::<grow_build::LoadSkillTool>();
         b.register_with_params::<
                 grow_build::SearchReplaceTool,
                 grow_build::search_replace::SearchReplaceParams,
@@ -753,46 +734,18 @@ impl ToolRegistryBuilder {
         b.register::<grow_build::WriteTool>();
         b.register_with_params::<grow_build::ListDirTool, grow_build::list_dir::ListDirParams>();
         b.register_with_params::<grow_build::GrepTool, grow_build::grep::GrepParams>();
-        b.register::<grow_build::KillTaskTool>();
         b.register::<grow_build::KillTerminalCommandTool>();
-        b.register::<grow_build::TodoWriteTool>();
-        b.register::<grow_build::TodoReadTool>();
-        b.register::<grow_build::set_subagent_model::SetSubagentModelTool>();
         b.register::<grow_build::CreateGoalTool>();
         b.register::<grow_build::GetGoalTool>();
         b.register::<grow_build::UpdateGoalTool>();
-        b.register::<grow_build::WorkflowTool>();
-        b.register::<grow_build::ListSubagentTool>();
-        b.register::<grow_build::GetSubagentStatusTool>();
-        b.register::<grow_build::GetSubagentResultTool>();
         b.register::<grow_build::GetCommandOutputTool>();
-        b.register::<grow_build::WaitSubagentTool>();
-        b.register::<grow_build::TaskTool>();
         b.register_with_params::<grow_build::WebFetchTool, grow_build::web_fetch::WebFetchParams>();
         b.register::<grow_build::LspTool>();
         b.register::<grow_build::PlanControlTool>();
-        b.register_with_params::<
-                grow_build::AskUserQuestionTool,
-                grow_build::ask_user_question::AskUserQuestionParams,
-            >();
         b.register::<grow_build::MonitorTool>();
         b.register::<grow_build::SchedulerCreateTool>();
         b.register::<grow_build::SchedulerDeleteTool>();
         b.register::<grow_build::SchedulerListTool>();
-        b.register::<grow_build::ListActiveSessionsTool>();
-        b.register::<grow_build::AskSessionTool>();
-        b.register::<grow_build::task::interaction::AskParentTool>();
-        b.register::<grow_build::task::interaction::AskSubagentTool>();
-        b.register::<grow_build::task::interaction::SendSubagentMessageTool>();
-        b.register::<grow_build::GetInquiryTool>();
-        b.register::<crate::implementations::memory::search_tool::MemorySearchImpl>();
-        b.register::<crate::implementations::memory::get_tool::MemoryGetImpl>();
-        b.register::<crate::implementations::context_recall::ContextRecallImpl>();
-        b.register::<crate::implementations::search_tool::SearchTool>();
-        b.register_with_params::<
-                crate::implementations::use_tool::UseTool,
-                crate::implementations::use_tool::UseToolParams,
-            >();
         b.register::<grow_build_concise::ReadFileConciseTool>();
         b.register_with_params::<
                 grow_build_concise::SearchReplaceConciseTool,
@@ -1030,12 +983,6 @@ impl ToolRegistryBuilder {
         if let Some(owner_session_id) = ctx.owner_session_id.clone() {
             resources.insert(crate::types::resources::OwnerSessionId(owner_session_id));
         }
-        if let Some(subagent) = ctx.subagent {
-            resources.insert(subagent.backend);
-            resources.insert(subagent.event_sender);
-            resources.insert(subagent.depth);
-            resources.insert(subagent.session_id);
-        }
         let scheduler_notification_handle = ctx.notification_handle.clone();
         resources.insert(crate::types::resources::NotificationHandle(
             ctx.notification_handle,
@@ -1046,9 +993,6 @@ impl ToolRegistryBuilder {
             mgr.seed(Some(cwd.clone()), None, startup_skills, None, None);
             let _ = mgr.take_pending();
             resources.insert(mgr);
-        }
-        if let Some(memory_backend) = ctx.memory_backend {
-            resources.insert(memory_backend);
         }
         if let Some(lsp) = ctx.lsp {
             resources.insert(lsp);
@@ -1573,47 +1517,6 @@ impl FinalizedToolset {
         }
         Err(stream_no_terminal_error())
     }
-
-    /// Dispatch with a host-selected skill identity placed in the call
-    /// context after ordinary dispatch preparation. This shares the standard
-    /// output finalization path and keeps selection metadata out of tool args.
-    pub async fn call_with_skill_selection(
-        self: &Arc<Self>,
-        tool_name: &str,
-        tool_args: serde_json::Value,
-        tool_call_id: &str,
-        selection: crate::implementations::grow_build::load_skill::SkillLoadSelection,
-        cancellation: tokio_util::sync::CancellationToken,
-    ) -> Result<ToolRunResult, tool_runtime::ToolError> {
-        use futures::StreamExt;
-
-        let parts =
-            self.prepare_dispatch(tool_name, tool_args, tool_call_id, None, Some(cancellation))?;
-        let DispatchParts {
-            lr_handle,
-            mut ctx,
-            canonical_params,
-            output_converter,
-            effective_tool_name,
-        } = parts;
-        ctx.extensions.insert(selection);
-        let mut stream = lr_handle.execute(ctx, canonical_params).await;
-        while let Some(item) = stream.next().await {
-            match item {
-                tool_runtime::ToolStreamItem::Progress(_) => continue,
-                tool_runtime::ToolStreamItem::Terminal(result) => {
-                    return match result {
-                        Ok(typed) => {
-                            self.finalize_output(typed, &output_converter, effective_tool_name)
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                }
-            }
-        }
-        Err(stream_no_terminal_error())
-    }
     /// Streaming sibling of [`call`].
     ///
     /// Forwards every inner [`ToolStreamItem::Progress`] unchanged, and when the
@@ -1731,15 +1634,7 @@ impl FinalizedToolset {
         } else {
             remap_json_keys(tool_args, &reverse_params)
         };
-        let effective_tool_name = if tool_name == "use_tool" {
-            serde_json::from_value::<crate::implementations::use_tool::UseToolInput>(
-                canonical_params.clone(),
-            )
-            .ok()
-            .map(|input| input.tool_name)
-        } else {
-            None
-        };
+        let effective_tool_name: Option<String> = None;
         let rt_call_id = tool_protocol::ToolCallId::new(tool_call_id)
             .unwrap_or_else(|_| tool_protocol::ToolCallId::new_v7());
         let mut ctx = tool_runtime::ToolCallContext::new(rt_call_id);
@@ -2276,316 +2171,16 @@ mod tests {
             session_env: Arc::new(HashMap::new()),
             notification_handle: crate::notification::ToolNotificationHandle::noop(),
             owner_session_id: None,
-            subagent: None,
             parent_scheduler_handle: None,
             skills: vec![],
             resources_persistence: Arc::new(
                 ResourcesPersistence::local(tmp.path().join("resources_state.json"))
                     .expect("pin resources state test store"),
             ),
-            memory_backend: None,
             web_fetch_config:
                 crate::implementations::grow_build::web_fetch::WebFetchConfig::default(),
             lsp: None,
-            app_builder_deployer_config:
-                crate::implementations::grow_build::deploy_app::AppBuilderDeployerConfig::default(),
             system_reminder_tag: crate::reminders::DEFAULT_REMINDER_TAG,
-        }
-    }
-    fn todo_read_snapshot(owner: &str) -> tool_types::planning::PlanningReadSnapshot {
-        use tool_types::planning::*;
-        let mut plan = LocalPlan::new(owner, "registry-scope");
-        plan.revision = 9;
-        plan.steps = (0..12)
-            .map(|index| PlanStep {
-                id: format!("step-{index}"),
-                content: format!("Full record {index}: 文\n\"quoted\""),
-                priority: PlanPriority::High,
-                status: PlanStepStatus::InProgress,
-                requirements: Some(vec![format!("Exact requirement {index}")]),
-                removed: index == 11,
-            })
-            .collect();
-        plan.links.push(PlanLink {
-            id: "registry-task".into(),
-            parent_step_id: "step-11".into(),
-            child_session_id: "registry-child".into(),
-            terminal: true,
-            required: true,
-            pending_source_revision: None,
-            review_required_revision: 8,
-            result_id: Some(
-                r#"{"timeline_id":"registry-child","first_seq":81,"last_seq":81}"#.into(),
-            ),
-            dispatch_failure: None,
-        });
-        plan.waits.push(PlanWait {
-            id: "registry-wait".into(),
-            step_ids: vec!["step-11".into()],
-            dependencies: vec![WaitDependency {
-                kind: DependencyKind::Task,
-                id: "registry-task".into(),
-            }],
-            condition: WaitCondition::All,
-        });
-        plan.replans.push(ReplanChange {
-            id: "registry-change".into(),
-            link_id: "registry-task".into(),
-            child_session_id: "registry-child".into(),
-            step_id: "step-11".into(),
-            source_revision: 8,
-            content: "Full changed objective".into(),
-            requirements: Some(vec!["Full changed requirement".into()]),
-            priority: PlanPriority::High,
-            status: PlanStepStatus::Cancelled,
-            removed: true,
-            progress: ReplanProgress::Unapplied {
-                reason: "Child already terminal".into(),
-            },
-        });
-        plan.reviews.push(DeliveryReview {
-            link_id: "registry-task".into(),
-            result_id: plan.links[0].result_id.clone(),
-            reviewed_source_revision: 8,
-            decision: ReviewDecision::Accepted,
-            reason: Some("Exact result checked".into()),
-            verification_refs: vec!["tests/complete:81".into()],
-        });
-        plan.validate().unwrap();
-        PlanningReadSnapshot {
-            timeline_seq: 223,
-            plan,
-            delegation: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn todo_read_public_registry_schema_is_flat_strict_and_renamable() {
-        use crate::implementations::grow_build::todo::TodoReadTool;
-        let tmp = TempDir::new().unwrap();
-        let read = ToolConfig::for_tool::<TodoReadTool>()
-            .with_name("inspect_plan")
-            .with_param_rename("target", "owner")
-            .with_param_rename("step_id", "step")
-            .with_param_rename("cursor", "page")
-            .with_param_rename("limit", "page_size");
-        let toolset = ToolRegistryBuilder::new()
-            .finalize(
-                ToolServerConfig {
-                    tools: vec![
-                        read,
-                        ToolConfig::for_tool::<grow_build::TodoWriteTool>().with_name("write_plan"),
-                    ],
-                },
-                test_session_context(&tmp),
-            )
-            .unwrap();
-        let definition = toolset
-            .tool_definitions()
-            .into_iter()
-            .find(|definition| definition.function.name == "inspect_plan")
-            .unwrap();
-        let schema = definition.function.parameters;
-        assert_eq!(schema["additionalProperties"], false);
-        let properties = schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 4);
-        for name in ["owner", "step", "page", "page_size"] {
-            assert!(properties.contains_key(name));
-        }
-        let parsed = toolset
-            .try_parse(
-                "inspect_plan",
-                &serde_json::json!({
-                    "owner": "parent", "step": "step-11", "page_size": 3,
-                }),
-            )
-            .await
-            .unwrap();
-        let ToolInput::TodoRead(input) = &parsed else {
-            panic!("native typed input required");
-        };
-        assert_eq!(input.target, tool_types::planning::PlanReadTarget::Parent);
-        assert_eq!(input.step_id.as_deref(), Some("step-11"));
-        assert_eq!(input.limit, Some(3));
-        assert!(matches!(
-            toolset
-                .try_parse("inspect_plan", &serde_json::json!({}))
-                .await
-                .unwrap(),
-            ToolInput::TodoRead(_)
-        ));
-        for forged in [
-            "session_id",
-            "subagent_id",
-            "source_session_id",
-            "query",
-            "unknown",
-        ] {
-            assert!(
-                toolset
-                    .try_parse(
-                        "inspect_plan",
-                        &serde_json::json!({(forged): "forged-owner"})
-                    )
-                    .await
-                    .is_err()
-            );
-        }
-        assert!(
-            toolset
-                .try_parse("todo_read", &serde_json::json!({}))
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            toolset.tool_name_for_kind(ToolKind::PlanRead).as_deref(),
-            Some("inspect_plan")
-        );
-        assert_eq!(
-            toolset.tool_name_for_kind(ToolKind::Plan).as_deref(),
-            Some("write_plan")
-        );
-        assert_eq!(
-            toolset.template_param_names()[&ToolKind::PlanRead]["step_id"],
-            "step"
-        );
-        let identity = toolset.tool_identity("inspect_plan").unwrap();
-        assert_eq!(identity.tool_kind, ToolKind::PlanRead);
-        assert_eq!(identity.max_access, tool_protocol::ToolAccess::None);
-        let meta =
-            crate::normalization::merge_tool_meta(&toolset, None, "inspect_plan", Some(&parsed))
-                .unwrap();
-        assert_eq!(meta[crate::tool_taxonomy::TOOL_META_KEY]["version"], 7);
-        assert_eq!(
-            meta[crate::tool_taxonomy::TOOL_META_KEY]["kind"],
-            "plan_read"
-        );
-        assert_eq!(
-            meta[crate::tool_taxonomy::TOOL_META_KEY]["name"],
-            "inspect_plan"
-        );
-        assert_eq!(
-            meta[crate::tool_taxonomy::TOOL_META_KEY]["max_access"],
-            "none"
-        );
-        assert!(
-            meta[crate::tool_taxonomy::TOOL_META_KEY]
-                .get("input")
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn todo_read_public_registry_dispatch_preserves_complete_self_and_parent_output() {
-        use crate::implementations::grow_build::task::{
-            backend::ChannelBackend,
-            types::{SessionIdResource, SubagentEvent},
-        };
-        use crate::implementations::grow_build::todo::{
-            PlanningCommand, PlanningRuntimeHandle, TodoReadTool,
-        };
-        use tool_types::planning::PlanReadTarget;
-        for target in [PlanReadTarget::SelfPlan, PlanReadTarget::Parent] {
-            let tmp = TempDir::new().unwrap();
-            let toolset = Arc::new(
-                ToolRegistryBuilder::new()
-                    .finalize(
-                        ToolServerConfig {
-                            tools: vec![
-                                ToolConfig::for_tool::<TodoReadTool>()
-                                    .with_name("inspect_plan")
-                                    .with_param_rename("target", "owner")
-                                    .with_param_rename("limit", "page_size"),
-                            ],
-                        },
-                        test_session_context(&tmp),
-                    )
-                    .unwrap(),
-            );
-            let (local_tx, mut local_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (parent_tx, mut parent_rx) = tokio::sync::mpsc::unbounded_channel();
-            toolset
-                .update_resource(SessionIdResource("registry-reader".into()))
-                .await;
-            toolset
-                .update_resource(PlanningRuntimeHandle(local_tx))
-                .await;
-            toolset
-                .update_resource(
-                    ChannelBackend::for_session(parent_tx, "registry-reader").into_resource(),
-                )
-                .await;
-            toolset
-                .update_resource(crate::types::resources::SystemRemindersEnabled(false))
-                .await;
-            for forged in ["session_id", "subagent_id", "query"] {
-                assert!(
-                    toolset
-                        .call(
-                            "inspect_plan",
-                            serde_json::json!({(forged): "arbitrary"}),
-                            "forged-plan-read",
-                            None
-                        )
-                        .await
-                        .is_err()
-                );
-                assert!(local_rx.try_recv().is_err());
-                assert!(parent_rx.try_recv().is_err());
-            }
-            let source = todo_read_snapshot(if target == PlanReadTarget::SelfPlan {
-                "registry-reader"
-            } else {
-                "immediate-parent"
-            });
-            let before = serde_json::to_vec(&source).unwrap();
-            let call = toolset.call(
-                "inspect_plan",
-                serde_json::json!({"owner": target, "page_size": 50}),
-                "registry-plan-read",
-                None,
-            );
-            tokio::pin!(call);
-            match target {
-                PlanReadTarget::SelfPlan => {
-                    let command = tokio::select! { command = local_rx.recv() => command.unwrap(), result = &mut call => panic!("read must reach local owner: {result:?}") };
-                    let PlanningCommand::Read { respond_to } = command else {
-                        panic!("read must not write or link");
-                    };
-                    respond_to.send(Ok(Some(source.clone()))).unwrap();
-                }
-                PlanReadTarget::Parent => {
-                    let event = tokio::select! { event = parent_rx.recv() => event.unwrap(), result = &mut call => panic!("read must reach parent owner: {result:?}") };
-                    let SubagentEvent::ReadParentPlanning(request) = event else {
-                        panic!("read must not mutate lifecycle or send messages");
-                    };
-                    assert_eq!(request.source_session_id, "registry-reader");
-                    request.respond_to.send(Ok(Some(source.clone()))).unwrap();
-                }
-            }
-            let result = call.await.unwrap();
-            let ToolOutput::TodoRead(output) = result.output else {
-                panic!("native typed output required");
-            };
-            assert_eq!(output.target, target);
-            let page = output.plan.as_ref().unwrap();
-            assert_eq!(page.session_id, source.plan.session_id);
-            assert_eq!(page.scope_id, source.plan.scope_id);
-            assert_eq!(page.revision, source.plan.revision);
-            assert_eq!(page.timeline_seq, source.timeline_seq);
-            assert_eq!(page.steps, source.plan.steps);
-            assert_eq!(page.links, source.plan.links);
-            assert_eq!(page.waits, source.plan.waits);
-            assert_eq!(page.replans, source.plan.replans);
-            assert_eq!(page.reviews, source.plan.reviews);
-            assert!(page.next_cursor.is_none());
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&result.prompt_text).unwrap(),
-                serde_json::to_value(&output).unwrap()
-            );
-            assert_eq!(serde_json::to_vec(&source).unwrap(), before);
-            assert!(local_rx.try_recv().is_err());
-            assert!(parent_rx.try_recv().is_err());
         }
     }
 
@@ -2746,16 +2341,10 @@ mod tests {
                 "search_replace",
                 "run_terminal_cmd",
                 "get_command_output",
-                "kill_task",
+                "kill_terminal_command",
                 "grep",
                 "list_dir",
-                "ask_user_question",
                 "plan_control",
-                "todo_write",
-                "task",
-                "list_subagent",
-                "get_subagent_status",
-                "wait_subagent",
                 "web_fetch",
                 "lsp",
                 "monitor",
@@ -2765,8 +2354,6 @@ mod tests {
             ]
             .into_iter()
             .map(|id| ToolConfig::from_id(format!("Grow:{id}")))
-            .chain(std::iter::empty::<ToolConfig>())
-            .chain(std::iter::empty::<ToolConfig>())
             .collect(),
         };
         let tmp = TempDir::new().unwrap();
@@ -2871,7 +2458,7 @@ mod tests {
                     tools: vec![
                         ToolConfig::from_id("Grow:run_terminal_cmd".to_string()),
                         ToolConfig::from_id("Grow:get_command_output".to_string()),
-                        ToolConfig::from_id("Grow:kill_task".to_string()),
+                        ToolConfig::from_id("Grow:kill_terminal_command".to_string()),
                     ],
                 },
                 test_session_context(&tmp),
@@ -2894,7 +2481,7 @@ mod tests {
             tools: vec![
                 ToolConfig::from_id("Grow:run_terminal_cmd".to_string()),
                 ToolConfig::from_id("Grow:get_command_output".to_string()),
-                ToolConfig::from_id("Grow:kill_task".to_string()),
+                ToolConfig::from_id("Grow:kill_terminal_command".to_string()),
             ],
         };
         let tmp = TempDir::new().unwrap();
@@ -2936,7 +2523,7 @@ mod tests {
             tools: vec![
                 ToolConfig::from_id("Grow:run_terminal_cmd".to_string()),
                 ToolConfig::from_id("Grow:get_command_output".to_string()),
-                ToolConfig::from_id("Grow:kill_task".to_string()),
+                ToolConfig::from_id("Grow:kill_terminal_command".to_string()),
             ],
         };
         let tmp = TempDir::new().unwrap();
@@ -3212,7 +2799,8 @@ mod tests {
                     kind: None,
                 },
                 ToolConfig::for_tool::<grow_build::GrepTool>(),
-                ToolConfig::for_tool::<grow_build::KillTaskTool>(),
+                ToolConfig::for_tool::<grow_build::KillTerminalCommandTool>()
+                    .with_name("kill_task"),
                 ToolConfig::for_tool::<grow_build::GetCommandOutputTool>(),
                 ToolConfig {
                     id: "Grow:list_dir".to_string(),
@@ -3506,47 +3094,6 @@ mod tests {
         ) -> Result<String, tool_runtime::ToolError> {
             Ok("ok".into())
         }
-    }
-    #[tokio::test]
-    async fn call_sets_effective_tool_name_for_use_tool_dispatch() {
-        let tmp = TempDir::new().unwrap();
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![ToolConfig::for_tool::<
-                crate::implementations::use_tool::UseTool,
-            >()],
-        };
-        let ctx = test_session_context(&tmp);
-        let toolset = Arc::new(builder.finalize(config, ctx).unwrap());
-        toolset
-            .register_tool(
-                "linear__save_issue".to_string(),
-                FakeMcpTool {
-                    description: "Create or update a Linear issue".into(),
-                },
-                Some(serde_json::json!({"type": "object", "properties": {}})),
-            )
-            .unwrap();
-        let result = toolset
-            .call(
-                "use_tool",
-                serde_json::json!({
-                    "tool_name": "linear__save_issue",
-                    "tool_input": {"title": "hello"}
-                }),
-                "call-1",
-                None,
-            )
-            .await
-            .expect("use_tool should dispatch to the dynamic MCP tool");
-        assert_eq!(
-            result.effective_tool_name.as_deref(),
-            Some("linear__save_issue")
-        );
-        assert!(matches!(
-            result.output,
-            crate::types::output::ToolOutput::Text(_)
-        ));
     }
     /// A blocking stub tool (only implements `Tool::run`) used to verify the
     /// non-streaming `call` path stays byte-identical after the streaming
@@ -3858,70 +3405,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn todo_write_contract_exposes_local_plan_fields_and_actions() {
-        let tmp = TempDir::new().unwrap();
-        let toolset = ToolRegistryBuilder::new()
-            .finalize(
-                ToolServerConfig {
-                    tools: vec![ToolConfig::for_tool::<grow_build::TodoWriteTool>()],
-                },
-                test_session_context(&tmp),
-            )
-            .unwrap();
-        let definition = toolset
-            .tool_definitions()
-            .into_iter()
-            .find(|definition| definition.function.name == "todo_write")
-            .expect("todo_write definition");
-        let parameters = &definition.function.parameters;
-        assert_eq!(
-            parameters["properties"]["todos"]["description"],
-            "Array of todo items to write to the current local plan"
-        );
-        let item_fields = parameters["properties"]["todos"]["items"]["properties"]
-            .as_object()
-            .expect("todo item fields");
-        for field in [
-            "id",
-            "content",
-            "status",
-            "priority",
-            "requirements",
-            "removed",
-        ] {
-            assert!(
-                item_fields.contains_key(field),
-                "missing todo field {field}"
-            );
-        }
-        let action_variants = parameters["properties"]["actions"]["items"]["oneOf"]
-            .as_array()
-            .expect("planning action variants");
-        let action_names: std::collections::BTreeSet<_> = action_variants
-            .iter()
-            .flat_map(|variant| {
-                variant["properties"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|properties| properties.keys().cloned())
-            })
-            .collect();
-        assert_eq!(
-            action_names,
-            [
-                "clear_wait",
-                "handle_replans",
-                "review",
-                "select_scope",
-                "wait"
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
-        );
-    }
-
-    #[tokio::test]
     async fn tool_definitions_builtins_only_hides_mcp_tools() {
         let tmp = TempDir::new().unwrap();
         let builder = ToolRegistryBuilder::new();
@@ -3953,107 +3436,6 @@ mod tests {
             );
         }
     }
-    /// `task` requires independent subagent observation and cancellation tools.
-    #[test]
-    fn task_tool_requires_subagent_observation_and_kill_tools() {
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![ToolConfig::from_id("Grow:task".to_string())],
-        };
-        let errors = builder.validate_config(&config);
-        let error = errors
-            .iter()
-            .find(|error| error.tool == "Grow:task")
-            .expect("task should report missing dependencies");
-        for missing in [
-            "Grow:list_subagent",
-            "Grow:get_subagent_status",
-            "Grow:wait_subagent",
-            "Grow:kill_task",
-        ] {
-            assert!(error.message.contains(missing), "{error:?}");
-        }
-    }
-    #[tokio::test]
-    async fn task_tool_registration_requires_parent_step_id_after_param_rename() {
-        for field in ["parent_step_id", "parent_todo"] {
-            let tmp = TempDir::new().unwrap();
-            let builder = ToolRegistryBuilder::new();
-            let config = ToolServerConfig {
-                tools: vec![
-                    ToolConfig::for_tool::<grow_build::TaskTool>()
-                        .with_name("spawn_subagent")
-                        .with_param_rename("parent_step_id", field),
-                    ToolConfig::for_tool::<grow_build::ListSubagentTool>(),
-                    ToolConfig::for_tool::<grow_build::GetSubagentStatusTool>(),
-                    ToolConfig::for_tool::<grow_build::WaitSubagentTool>(),
-                    ToolConfig::for_tool::<grow_build::KillTaskTool>(),
-                ],
-            };
-            let toolset = builder
-                .finalize(config, test_session_context(&tmp))
-                .unwrap();
-            let definitions = toolset.tool_definitions();
-            let task = definitions
-                .iter()
-                .find(|definition| definition.function.name == "spawn_subagent")
-                .unwrap();
-            let schema = &task.function.parameters;
-            assert_eq!(schema["properties"][field]["type"], "string");
-            assert!(
-                schema["required"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|key| key == field)
-            );
-            if field != "parent_step_id" {
-                assert!(schema["properties"].get("parent_step_id").is_none());
-                assert!(
-                    !schema["required"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|key| key == "parent_step_id")
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn task_tool_is_accepted_with_subagent_observation_and_kill_tools() {
-        let tmp = TempDir::new().unwrap();
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: [
-                "Grow:task",
-                "Grow:list_subagent",
-                "Grow:get_subagent_status",
-                "Grow:wait_subagent",
-                "Grow:kill_task",
-            ]
-            .into_iter()
-            .map(|id| ToolConfig::from_id(id.to_string()))
-            .collect(),
-        };
-        let errors = builder.validate_config(&config);
-        assert!(
-            errors.is_empty(),
-            "task dependencies should satisfy requirements: {errors:?}"
-        );
-        let toolset = builder
-            .finalize(config, test_session_context(&tmp))
-            .expect("finalize should succeed with required subagent tools");
-        assert!(
-            toolset
-                .tool_definitions()
-                .iter()
-                .any(|definition| definition.function.name == "task")
-        );
-    }
-    /// Verify that the task tool description renders correctly with the default
-    /// grow-build agent config (all tools present) and that the new examples
-    /// section is included with no unresolved template placeholders.
     #[tokio::test]
     async fn bash_definition_hides_is_background_when_disabled() {
         let builder = ToolRegistryBuilder::new();
@@ -4129,7 +3511,7 @@ mod tests {
                     kind: None,
                 },
                 ToolConfig {
-                    id: "Grow:kill_task".to_string(),
+                    id: "Grow:kill_terminal_command".to_string(),
                     params: None,
                     name_override: None,
                     params_name_overrides: None,
@@ -4190,11 +3572,7 @@ mod tests {
         let config = ToolServerConfig {
             tools: vec![
                 tool("Grow:run_terminal_cmd"),
-                tool("Grow:task"),
-                tool("Grow:list_subagent"),
-                tool("Grow:get_subagent_status"),
-                tool("Grow:wait_subagent"),
-                tool("Grow:kill_task"),
+                tool("Grow:kill_terminal_command"),
                 tool("Grow:get_command_output"),
             ],
         };
@@ -4395,37 +3773,6 @@ mod tests {
         );
     }
     #[test]
-    fn task_requirement_error_lists_missing_subagent_tools() {
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![ToolConfig {
-                id: "Grow:task".to_string(),
-                params: None,
-                name_override: None,
-                params_name_overrides: None,
-                description_override: None,
-                kind: None,
-            }],
-        };
-        let errors = builder.validate_config(&config);
-        assert_eq!(
-            errors.len(),
-            1,
-            "expected one task requirement error: {errors:?}"
-        );
-        let error = &errors[0];
-        assert_eq!(error.tool, "Grow:task");
-        for missing in [
-            "Grow:list_subagent",
-            "Grow:get_subagent_status",
-            "Grow:wait_subagent",
-            "Grow:kill_task",
-        ] {
-            assert!(error.message.contains(missing), "{error:?}");
-        }
-        assert_eq!(error.field_path.as_deref(), Some("tools"));
-    }
-    #[test]
     fn get_command_output_requirement_error_mentions_supported_providers() {
         let builder = ToolRegistryBuilder::new();
         let config = ToolServerConfig {
@@ -4473,122 +3820,6 @@ mod tests {
             .expect("search_replace error should be present");
         assert!(error.message.contains("Read tool"));
         assert_eq!(error.field_path.as_deref(), Some("tools"));
-    }
-    /// AskUserQuestion validates without the plan-mode tools, matching
-    /// the reference agent (its plan-mode prompt note is `${% if %}`-guarded).
-    #[test]
-    fn ask_user_question_validates_standalone() {
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![ToolConfig {
-                id: "Grow:ask_user_question".to_string(),
-                params: None,
-                name_override: None,
-                params_name_overrides: None,
-                description_override: None,
-                kind: None,
-            }],
-        };
-        let errors = builder.validate_config(&config);
-        assert!(
-            errors.is_empty(),
-            "ask_user_question should validate without plan-mode tools: {errors:?}"
-        );
-    }
-    #[tokio::test]
-    async fn task_description_renders_with_default_agent_config() {
-        let builder = ToolRegistryBuilder::new();
-        let config = ToolServerConfig {
-            tools: vec![
-                ToolConfig {
-                    id: "Grow:run_terminal_cmd".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    kind: None,
-                },
-                ToolConfig {
-                    id: "Grow:read_file".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    kind: None,
-                },
-                ToolConfig {
-                    id: "Grow:search_replace".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    kind: None,
-                },
-                ToolConfig {
-                    id: "Grow:list_dir".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    kind: None,
-                },
-                ToolConfig {
-                    id: "Grow:grep".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    kind: None,
-                },
-                ToolConfig {
-                    id: "Grow:task".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    kind: None,
-                },
-                ToolConfig::from_id("Grow:list_subagent".to_string()),
-                ToolConfig::from_id("Grow:get_subagent_status".to_string()),
-                ToolConfig::from_id("Grow:wait_subagent".to_string()),
-                ToolConfig {
-                    id: "Grow:get_command_output".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    kind: None,
-                },
-                ToolConfig {
-                    id: "Grow:kill_task".to_string(),
-                    params: None,
-                    name_override: None,
-                    params_name_overrides: None,
-                    description_override: None,
-                    kind: None,
-                },
-            ],
-        };
-        let tmp = TempDir::new().unwrap();
-        let ctx = test_session_context(&tmp);
-        let toolset = builder
-            .finalize(config, ctx)
-            .expect("finalize should succeed with default grow-build tools");
-        let defs = toolset.tool_definitions();
-        let task_def = defs
-            .iter()
-            .find(|d| d.function.name == "task")
-            .expect("task tool definition not found");
-        let desc = task_def
-            .function
-            .description
-            .as_deref()
-            .expect("description must be present");
-        assert!(
-            !desc.contains("${{"),
-            "rendered description must not contain raw template placeholders, got:\n{desc}"
-        );
-        assert!(!desc.is_empty(), "task tool description must be non-empty");
     }
     fn hashline_tool_config(id: &str) -> ToolConfig {
         ToolConfig {
@@ -4818,9 +4049,9 @@ mod tests {
                 ToolConfig::for_tool::<grow_build::SearchReplaceTool>(),
                 bash_config_with_background(),
                 ToolConfig::for_tool::<grow_build::GetCommandOutputTool>(),
-                ToolConfig::for_tool::<grow_build::KillTaskTool>(),
+                ToolConfig::for_tool::<grow_build::KillTerminalCommandTool>()
+                    .with_name("kill_task"),
                 ToolConfig::for_tool::<grow_build::GrepTool>(),
-                ToolConfig::for_tool::<grow_build::TodoWriteTool>(),
             ],
         };
         crate::bridge::ToolBridge::finalize_builder(builder, config, test_session_context(tmp))
@@ -5095,9 +4326,16 @@ mod tests {
     }
 
     #[test]
-    fn generate_schema_marks_workflow_tagged_union_as_object() {
-        let schema =
-            generate_schema::<crate::implementations::grow_build::workflow::WorkflowToolInput>();
+    fn generate_schema_marks_tagged_union_as_object() {
+        #[allow(dead_code)]
+        #[derive(schemars::JsonSchema)]
+        #[serde(tag = "action", rename_all = "snake_case")]
+        enum TaggedActionInput {
+            Inspect { id: String },
+            Delete { id: String },
+        }
+
+        let schema = generate_schema::<TaggedActionInput>();
 
         assert_eq!(
             schema.get("type").and_then(serde_json::Value::as_str),
@@ -5108,7 +4346,7 @@ mod tests {
             schema["oneOf"]
                 .as_array()
                 .is_some_and(|variants| !variants.is_empty()),
-            "workflow action variants must be retained: {schema}"
+            "tagged union action variants must be retained: {schema}"
         );
     }
 

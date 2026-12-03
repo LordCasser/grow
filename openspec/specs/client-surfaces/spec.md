@@ -3577,27 +3577,27 @@ Replay SHALL 提供显式下一记录操作，以跨过不能自动判断的等�
 
 ### Requirement: Goal usage surfaces show measured cache-hit rates
 
-Pager SHALL show a Goal-specific input cache-hit rate alongside Goal token usage in the compact status, detail overlay, and read-only Goal transcript details. It SHALL divide cached input by cached plus uncached classified input; unclassified input and historical consumption without categories SHALL NOT become zero-hit samples. The ratio SHALL be marked as measured when cache classification or total usage is incomplete. With no valid classified-input denominator, it SHALL display N/A. Goal budget consumption and token-total completeness remain independent of this ratio.
+Pager SHALL show a Goal-specific input cache-hit rate alongside Goal token usage in the compact status bar, detail overlay, and read-only Goal transcript details. It SHALL divide cached input by cached plus uncached classified input; unclassified input and historical consumption without categories SHALL NOT become zero-hit samples. In the compact top-right status bar, Goal metrics SHALL use the same compact v3 grammar as the ordinary session usage slot (`<tokens> tok · <cache>` or `<tokens>/<budget> tok · <cache>`, integer rounded cache percentage, `~<pct>% cache` when cache classification or total usage is incomplete, and `N/A cache` with no valid classified-input denominator). Detail overlays and read-only Goal transcript blocks SHALL retain two-decimal percentage precision and explicit `measured` qualifiers. Goal budget consumption and token-total completeness remain independent of this ratio.
 
 #### Scenario: Fully classified Goal input
 
 - **WHEN** a Goal has 200 cached and 300 uncached input tokens with no unknown usage
-- **THEN** its usage surfaces show a 40.00% cache-hit rate without a partial-measurement qualifier.
+- **THEN** the compact top-right Goal status bar shows `580 tok · 40% cache` without a partial-measurement qualifier, while the Goal detail overlay shows `40.00%`.
 
 #### Scenario: Partially classified or incomplete Goal input
 
 - **WHEN** a Goal has classified input plus unclassified input, historical consumption without categories, or an incomplete usage marker
-- **THEN** its usage surfaces show the rate from classified input with a measured qualifier; the unknown portion does not lower the percentage.
+- **THEN** the compact top-right Goal status bar shows the rate from classified input with the `~` qualifier (`~40% cache`) and the detail overlay shows `measured 40.00%`; the unknown portion does not lower the percentage.
 
 #### Scenario: No classified input
 
 - **WHEN** a Goal has only unclassified input, only unknown consumption, or zero input
-- **THEN** its usage surfaces show N/A rather than 0.00% or an inferred cache miss.
+- **THEN** its compact status bar shows `N/A cache` and its detail overlay shows `N/A` rather than `0%` or an inferred cache miss.
 
 #### Scenario: Other behavior modes without Goal
 
 - **WHEN** Plan or Workflow is active without a Goal
-- **THEN** the existing ordinary session usage status continues to show its session cache-hit rate.
+- **THEN** the existing ordinary session usage status continues to show its session cache-hit rate in `<tokens> tok · <cache>` format.
 
 ### Requirement: Minimal welcome card belongs to a bound session epoch
 
@@ -5717,3 +5717,595 @@ Pager SHALL start one ordinary in-place session load for the bound primary sessi
 #### Scenario: Session info is unavailable
 - **WHEN** Shell returns a session-info status with no display payload
 - **THEN** Pager displays that lookup outcome and the reported reason when present; malformed payloads remain errors.
+
+### Requirement: Extensions modal inline scope chooser and live status refresh
+终端交互界面的 `/mcps`、`/skills` 与 `/hooks` 弹窗在切换条目启用状态时 SHALL 弹出轻量级内联作用域选择提示，展示完整快捷提示（`s this session only`、`g global (save to config)`、存在会话覆盖时追加 `r reset to global`、以及 `Esc cancel`，窄屏时在多行页脚自动折行避免截断），并在列表行明确区分会话级与全局级来源徽标；同时界面 SHALL 响应运行时后台 MCP 进度和热重载推送事件自动刷新顶部状态芯片与已打开弹窗。
+
+#### Scenario: 切换 MCP server 时选择仅当前会话或全局生效
+- **WHEN** 用户在 `/mcps` 弹窗中选中某个 MCP server 并按 `Space`
+- **THEN** 弹窗展示完整作用域选择提示（`s this session only`、`g global (save to config)`、`Esc cancel`，存在会话覆盖时含 `r reset to global`），按下 `s` 仅修改当前会话内存覆盖并显示会话来源徽标，按下 `g` 落盘到配置文件并清除会话覆盖徽标。
+
+#### Scenario: Hooks 分组头在折叠与展开状态下提供一致的分组操作
+- **WHEN** 用户在 `/hooks` 弹窗中选中任意 hook 来源分组头行（无论当前处于折叠或展开状态）
+- **THEN** 按 `Space` 打开该分组全部 hooks 的作用域选择提示，按 `x` 触发该 hook 来源目录的移除确认，按 `Enter`/`e` 切换该分组的展开与折叠状态。
+
+#### Scenario: 后台 MCP 连接与热重载自动更新界面
+- **WHEN** 后台 MCP server 完成连接或外部配置文件热重载完成
+- **THEN** 顶部状态栏实时更新 `MCP (connected/total)` 并在全部定型后自动隐藏，已打开的扩展弹窗与模型目录自动同步最新状态而无需手动关闭重开。
+
+### Requirement: Off-thread paged transcript projection and multi-view session synchronization
+终端交互界面在收到 `SessionLoaded` 控制快照后 SHALL 立即结束加载态并允许用户输入，同时将 `Latest` 历史页与时间线目录的获取、以及 `TranscriptProjection` 构建与 `prepare_source_line_widths` 字素行宽计算全部放在后台工作线程完成，再通过保位前缀合并写入 `ScrollbackState`；滚动接近视窗边界或点击右侧时间线未加载节点时 SHALL 异步按需拉取 `Before`/`After`/`Around` 历史页并保持当前滚动锚点与并发到达的实时尾部消息不丢失；切换多会话视图时界面 SHALL 同步运行时焦点并按精确 `session_id` 派发控制/提示词与消费实时事件。
+
+#### Scenario: 会话加载完成即刻可交互且正文离主线程按需补页
+- **WHEN** 用户打开包含超出单页上限历史消息的会话，并在加载完成后向上滚动至视窗顶部附近或点击右侧时间线中的较早轮次
+- **THEN** 控制栏与输入框在控制快照到达时即刻就绪，最新一页正文在后台线程完成投影与行宽预计算后无缝合入且不丢弃期间到达的实时消息；触顶触发 `Before` 补页并保持当前视觉锚点稳定，点击未加载时间线节点触发 `Around` 跳转并显示完整目录总数与悬停预览。
+
+#### Scenario: 多会话视图间切换保持事件与输入严格隔离
+- **WHEN** 用户同时打开父会话与 `/fork` 子会话并在视图间来回切换
+- **THEN** 每次切换同步运行时焦点，每个视图发出的提示词、取消、模型/行为切换与扩展覆盖均携带精确 `session_id`，且两个会话并发产生的流式输出与状态更新仅更新各自的 `AgentView`。
+
+### Requirement: Active scrollback reflects virtual history paging state
+主会话对话区在虚拟历史分页窗口处于初始加载或存在未加载历史页时 SHALL 明确呈现对应状态，不得在初始历史加载期间误显示空会话 Logo。
+
+#### Scenario: Initial history page is still loading
+- **WHEN** `history_latest_pending` 为 true 且当前 scrollback 尚未填充条目
+- **THEN** 主对话区显示加载提示（而非空会话世界树 Logo），待首屏历史到达后切换为实际历史条目。
+
+#### Scenario: Older history exists above the resident window
+- **WHEN** 虚拟历史窗口 `has_older` 为 true（或正在拉取更早一页）
+- **THEN** 主对话区顶部展示非侵入式的历史边界/加载提示，且用户点击底边居中 `▼`（当 `has_newer` 为 true 或未在底部时）可返回最新对话尾部。
+
+### Requirement: Wrapped diff lines preserve syntax highlighting and display width
+单栏与双栏 Diff 块在行内容超过可用显示宽度折行时 SHALL 保留原有语法高亮样式并按 Unicode 显示宽度折行，不得整体退化为单色纯文本或因 CJK 宽字符溢出列宽；单栏 Diff SHALL 显示显式 `+`/`-` 标记并在折行续行显示续行符。
+
+#### Scenario: Wide syntax-highlighted diff line with CJK wraps
+- **WHEN** 带 syntect/hunk 语法高亮且含中文或宽字符的 Diff 行宽度超过可用内容列宽
+- **THEN** 每个折行分段均保留对应区间的语法高亮前景色，折行边界按 `UnicodeWidth` 计算不超宽，续行槽位展示续行符而非空白误导为新行。
+
+### Requirement: Failed and halted session events carry semantic accent rails
+`TurnFailed`、`RetryFailed`、`ModelUnavailable` 与 `TurnHalted` 等异常/中止会话事件 SHALL 通过错误或警告语义色的左侧彩条与图标与正常耗时事件区分。
+
+#### Scenario: Turn failure renders in scrollback
+- **WHEN** 对话流中插入 `TurnFailed`、`RetryFailed` 或 `ModelUnavailable` 事件
+- **THEN** 该块带 `accent_error` 左侧彩条与错误图标，`TurnHalted` 带 `warning` 左侧彩条，不与普通 `Worked for Xs` 样式混淆。
+
+### Requirement: Focused empty prompt shows placeholder and compact scroll marker stays visible
+空输入缓冲区在聚焦态下 SHALL 保持柔和占位文案可见；紧凑模式下（`prompt_gap == 0`）底边居中 `▼` 回底指示器 SHALL 不被输入框顶边框覆盖擦除。
+
+#### Scenario: Empty prompt receives focus
+- **WHEN** 主输入框或行内评论输入框内容为空且处于聚焦状态
+- **THEN** 占位文案以低饱和度样式显示在光标下方/之后，用户键入首个字符后立即消失。
+
+#### Scenario: Scrolled up in compact viewport
+- **WHEN** 终端处于紧凑模式（`prompt_gap == 0`）且对话区未处于底部
+- **THEN** 居中 `▼` 回底指示器在完整帧绘制后保持可见且鼠标点击命中有效，不被输入框 `╭─╮` 顶框覆盖。
+
+### Requirement: Leader key menu preserves core controls and exposes v3 actions
+`Ctrl+X` 领航条 SHALL 保持无框克制字重层次，第一行完整保留可用核心项（`M Model`、`A Agent`、`E Effort`、`P Permission`、`B Behavior`），第二行提供 `F Fork`、`T Trajectory`、`/` `Find`（支持非 Vim 模式直达对话搜索）及会话管理项，且各热键对应执行动作可达。
+
+#### Scenario: Invoking v3 actions from Ctrl+X leader
+- **WHEN** 用户在非子 Agent 会话中按下 `Ctrl+X` 后按 `f`、`t` 或 `/`
+- **THEN** 分别触发 `/fork`、`/trajectory` 或打开对话区搜索；原有 `m`/`a`/`e`/`p`/`b`/`x`/`c`/`d`/`Esc` 行为保持不变。
+
+### Requirement: Modal backdrop dimming attenuates both foreground and background colors
+统一模态窗体 SHALL 使用圆角边框并对底层内容执行同时压暗前景色与非底色背景色的遮罩，避免高饱和 Diff 或高亮条穿透弹窗干扰视觉焦点；Plan 评论态聚焦输入框时 SHALL 将上方计划预览置为失焦降亮态。
+
+#### Scenario: Modal opens over colored diff scrollback
+- **WHEN** 模态窗覆盖在包含红绿 Diff 背景的对话区之上
+- **THEN** `dim_area` 将底层单元格的前景色与非 `bg_base` 背景色同步向 `bg_base` 混合收敛，模态窗自身使用圆角边框保持清晰前景。
+
+### Requirement: Slash command dropdown aligns triggers left and displays restrained right-side taxonomy
+斜杠指令补全下拉列表 SHALL 将 `/command` 触发词作为第一主列严格左对齐，选中态仅通过行底色与文字字重区分且不插入造成文字位移的前置符号；命令分类 SHALL 收敛为 `session`、`config`、`inspect`、`action` 四类（非内置来源直接展示 `skill`、`plugin` 而不重复打标），并以低对比淡灰文字置于右侧副列，在窄屏下优先隐藏右侧分类以保全 `/command` 完整可读。
+
+#### Scenario: Standard width slash dropdown alignment
+- **WHEN** 用户在输入框键入 `/` 打开补全下拉列表且可用宽度充足（≥ 56 列）
+- **THEN** 所有行的 `/command` 起始列完全对齐，右侧显示淡灰小写分类或外部来源标签（无全大写亮蓝前缀、无 `❯` 选中前缀），`/docs` 描述文案使用 Grow 品牌名称。
+
+#### Scenario: Narrow width slash dropdown degradation
+- **WHEN** 斜杠下拉列表可用宽度收窄至 `< 56` 列或 `< 34` 列
+- **THEN** 优先隐藏右侧分类标签、其次折叠描述列，确保 `/command` 触发词保持完整可见且不溢出边界。
+
+### Requirement: Scrollback notices and transient toasts share a unified semantic presentation grammar
+滚动区 `NoticeBlock` 与瞬态 Toast SHALL 遵循克制单色与语义色彩分离原则，废弃 `CONTROL`/`LIFECYCLE`/`NOTICE`/`COMMAND`/`COORDINATION`/`SUBAGENT` 等全大写技术日志前缀，并与 `SessionEventBlock` 统一严重度视觉语法。
+
+#### Scenario: Routine control or lifecycle milestone renders quietly
+- **WHEN** 对话流中写入普通状态变更、命令回执或回合完成里程碑（`NoticeTone::Info` / `Success`）
+- **THEN** 不显示 `CONTROL`、`LIFECYCLE`、`NOTICE`、`COMMAND` 等全大写前缀，也不在回合完成提示中暴露内部 `prompt_id`，改以克制中性微标（`·` / `✓`）呈现。
+
+#### Scenario: Notice errors and warnings share semantic accent rails with session events
+- **WHEN** 对话流中写入 `NoticeTone::Error` 或 `NoticeTone::Warning` 的 `NoticeBlock`（含配置切换失败、命令拒绝、子代理协同失败或限流中止）
+- **THEN** 错误块显示 `accent_error` 左侧彩条与粗体 `✗ ` 图标，警告块显示 `warning` 左侧彩条与粗体 `! ` 图标，正文使用主色可读样式，带详情时保持可折叠展开。
+
+#### Scenario: Transient toasts use neutral info and accurate semantic tones
+- **WHEN** 界面触发瞬态 Toast（常规提示、复制成功、等待确认警告或保存/渲染失败错误）
+- **THEN** `NoticeTone::Info` 使用中性次级灰白而非高饱和蓝色，失败/警告/成功类 Toast 分别映射到 `Error`/`Warning`/`Success` 语义色与前缀图标。
+
+### Requirement: Trajectory viewer launch binds strictly to the addressed session
+`Effect::LaunchTrajectory` SHALL launch the trajectory viewer for the explicit `session_id` carried by the effect rather than falling back to the globally focused session.
+
+#### Scenario: Launching trajectory from a non-focused or multi-session view
+- **WHEN** a user triggers `/trajectory` or `Ctrl+X T` on a session
+- **THEN** `RuntimeController::start_trajectory_viewer_for(Some(session_id))` is invoked with that exact session identifier.
+
+### Requirement: Converged Grow v3 slash command catalog eliminates v2 leftovers and duplicate entry points
+The Pager builtin slash command catalog SHALL remove retired v2 commands, workflow entry points, and memory entry points (`/release-notes`, `/remember`, `/memory`, `/flush`, `/dream`, `/share`, `/announcements`, `/workflow`, `/workflows`, `/workflow-run`) and converge overlapping entry points into orthogonal namespaces: `/permission`, `/behavior`, `/plan [view|<prompt>]`, `/goal`, `/resume [query|--prompts]`, `/usage [context]`, `/info`, `/extensions [mcps|skills|hooks]`, `/help [shortcuts]`, `/dashboard` (renamed from `/agents`), and `/settings` (absorbing `/compact-mode`, `/timestamps`, `/vim-mode`).
+
+#### Scenario: Converged commands route sub-arguments to their unified targets
+- **WHEN** a user invokes `/usage context`, `/info`, `/plan view`, `/help shortcuts`, `/extensions mcps`, `/extensions skills`, `/extensions hooks`, `/resume --prompts`, or `/resume <query>`
+- **THEN** each command dispatches the corresponding modal tab, preview, search, or workspace action with argument completion, while retired duplicate or removed top-level commands (`/ask`, `/always-approve`, `/auto`, `/normal`, `/clarify`, `/workflow`, `/workflows`, `/workflow-run`, `/history`, `/context`, `/session-info`, `/mcps`, `/skills`, `/hooks`, `/compact-mode`, `/timestamps`, `/vim-mode`, `/shortcuts`, `/view-plan`, `/agents`, `/release-notes`, `/remember`) and the removed `/usage info` sub-argument are no longer registered or accepted.
+
+#### Scenario: Extensions modal stays accessible independently of legacy plugin flags
+- **WHEN** a user invokes `/extensions` (including `mcps` or `skills`)
+- **THEN** the Extensions modal opens without being silently swallowed by legacy `disable_plugins` gating.
+
+### Requirement: Cross-session memory subsystem is removed from Grow v3
+Grow v3 SHALL NOT expose cross-session memory storage, tools, CLI subcommands/flags, prompt remember mode, or memory slash/UI entry points.
+
+#### Scenario: No memory CLI, runtime tool, or TUI entry point exists
+- **WHEN** Grow starts via CLI or TUI
+- **THEN** `grow memory`, `--experimental-memory`, `--no-memory`, `/remember`, `/memory`, `/flush`, `/dream`, `# ` remember prompt mode, and `memory_search` / `memory_get` / `memory_write` tools are absent.
+
+### Requirement: Rewind file baselines reject symlink traversal and restore atomically with permissions
+`/rewind` workspace file baseline capture and restoration SHALL inspect paths without following symlinks, refuse to capture or overwrite symlinks, preserve Unix file permission bits across restore, replace restored files atomically, and delete consumed baseline records only after their file restorations succeed.
+
+#### Scenario: Symlink placed at a tracked path is refused during rewind
+- **WHEN** a tracked workspace path is replaced with a symlink pointing outside the workspace and `/rewind` attempts to restore that safe point
+- **THEN** restoration returns an error and the external symlink target remains byte-for-byte untouched.
+
+#### Scenario: Executable file mode survives rewind restoration
+- **WHEN** a `0755` script is recorded at a safe point, subsequently modified or deleted, and then restored by `/rewind`
+- **THEN** the restored file matches the original bytes and retains `0755` permissions.
+
+### Requirement: User-facing storage locations reflect the tiered Grow home layout
+CLI and TUI diagnostics, draft recovery, clipboard fallback, disk usage reporting (`grow du`), and update downloads SHALL target the tiered `$GROW_HOME/{bin,state,cache,logs}` paths without creating stray files in `$GROW_HOME` root.
+
+#### Scenario: Read-only grow doctor and grow du leave clean GROW_HOME untouched
+- **WHEN** a user runs `grow doctor` or `grow du` against an empty or missing `$GROW_HOME`
+- **THEN** neither command creates `state/`, `cache/`, `logs/`, or `bin/` subdirectories on disk.
+
+### Requirement: Native Solaris `ask_user` schema and queued concurrent interactions
+Pager SHALL parse Solaris's native `ask_user` payload (`question`, `options`, `multiSelect`), queue concurrent runtime `AskUser` interactions (`local_kind.is_none()`) sequentially without discarding, fabricating answers, or pushing a displacement notice, displace any open client-local question modal (`local_kind.is_some()`, such as `/fork`, `/new`, `/doctor` fix, `ProjectSelect`, or `AdvisoryReply`) while preserving its `stashed_prompt` and recording a lifecycle notice explaining why the local modal closed, register subagent metadata before rendering permission provenance, and display queue depth (`[1/N pending]`) when multiple approvals are queued.
+
+#### Scenario: Concurrent ask_user and tool approvals preserve every interaction
+- **WHEN** two runtime interactions arrive concurrently from the root or child conversations while the first runtime `AskUser` is active
+- **THEN** the first runtime `AskUser` remains active, the second `AskUser` preserves all options and queues sequentially in `question_queue` without synthetic cancellation answers or a displacement notice, and `PermissionView` shows the pending queue count and accurate subagent label.
+
+#### Scenario: Incoming runtime ask_user displaces an open local /fork modal
+- **WHEN** a client-local `/fork` modal (`LocalQuestionKind::Fork`) is open and a runtime `InteractionPrompt::AskUser` arrives
+- **THEN** Pager replaces the local modal with the runtime `AskUser` immediately, preserves the local modal's `stashed_prompt`, and appends a lifecycle `RenderBlock::Notice` stating `"/fork cancelled because another question opened."`.
+
+### Requirement: Runtime session hard limits control
+`RuntimeController` 与 Pager SHALL 提供运行期会话硬上限检查与调整入口（`update_session_limits_for`、`session_limits_for` 与 `/limits`），封装 Solaris `Session::update_limits` 支持的 8 项正整数（`>= 1`）上限字段（`max_session_tokens`、`max_turn_steps`、`max_turn_model_calls`、`max_turn_tool_calls`、`turn_duration_ms`、`max_queued_inputs`、`stream_idle_timeout_ms`、`tool_execution_timeout_ms`）。该接口 SHALL 拒绝非正整数或未知键名，持久化生效于会话并在 `/fork` 与 `/rewind` 间保留，且 SHALL 与可重置的软性 Goal 预算保持严格解耦。
+
+#### Scenario: 在会话中查询并调高硬上限
+- **WHEN** 用户在活跃会话中执行 `/limits max_turn_steps=60 max_session_tokens=500000`，随后执行 `/limits`
+- **THEN** 运行时校验各值 `>= 1` 并调用 Solaris `Session::update_limits` 持久生效，并将更新后的上限映射镜像于会话元数据；查询 `/limits` 展示当前生效的硬上限列表。
+
+#### Scenario: 拒绝零值或未知上限字段
+- **WHEN** 用户执行 `/limits max_turn_steps=0` 或 `/limits unknown_limit=10`
+- **THEN** 解析或校验立即拒绝并返回清晰错误说明（提示 `Session::update_limits` 仅接受正整数且不支持清空键），不写入会话日志。
+
+### Requirement: Legacy and IME terminal encodings open the Agent Dashboard via `Ctrl+\`
+Pager SHALL canonicalize terminal encodings of `Ctrl+\` and `Ctrl+]` before action lookup so `Ctrl+\` reliably toggles the Agent Dashboard and `Ctrl+]` cycles sessions across non-Kitty terminals and IME layouts. Specifically, `KeyboardNormalizer` SHALL map raw C0 `\u{001c}` / `\u{001d}`, macOS Chinese IME `Ctrl+、`, crossterm legacy Unix `0x1D` (`Ctrl+5` → `Ctrl+]`), and crossterm legacy Unix `0x1C` (`Ctrl+4` → `Ctrl+\`, except on local macOS VS Code family where `ToggleQueue` owns `Ctrl+4`).
+
+#### Scenario: Legacy Unix terminal sends 0x1C for Ctrl+\
+- **WHEN** a non-VS-Code terminal without Kitty Keyboard Protocol sends `0x1C` (parsed by crossterm as `Ctrl+4`) while viewing an agent or welcome screen
+- **THEN** `KeyboardNormalizer` canonicalizes it to `Ctrl+\` and dispatches `Action::OpenDashboard`.
+
+#### Scenario: Chinese IME under KKP sends Ctrl+、 for physical Ctrl+\
+- **WHEN** a terminal sends `KeyCode::Char('、')` with `KeyModifiers::CONTROL`
+- **THEN** `KeyboardNormalizer` canonicalizes it to `Ctrl+\` and dispatches `Action::OpenDashboard`.
+
+### Requirement: Live session title generation updates the terminal window title
+`RuntimeController` SHALL emit `RuntimeEvent::SessionTitleUpdated` whenever a session's title is established or renamed, and Pager SHALL update `generated_session_title` (and `display_name` on manual rename) so `TitleManager` reflects the active session topic in the terminal title instead of remaining on `"Untitled session"`. Empty sessions without a real title SHALL omit the placeholder `"Untitled session"` from `generated_session_title`. On the first non-empty user prompt of an untitled session, `RuntimeController` SHALL immediately publish a sanitized fallback title derived from the prompt and asynchronously run a tool-free Solaris sideband request (`purpose = "session_title"`, structured JSON schema) to refine the title unless the user manually renames the session first.
+
+#### Scenario: First prompt replaces empty title and refines via sideband
+- **WHEN** a user sends the first prompt in a new session
+- **THEN** `RuntimeController` immediately emits `RuntimeEvent::SessionTitleUpdated` with a prompt-derived fallback title and asynchronously updates and emits a concise LLM-generated title (unless a manual rename occurred), updating the terminal title via `TitleManager`.
+
+#### Scenario: Manual session rename overrides auto-generated title
+- **WHEN** a user renames an open session via `rename_session`
+- **THEN** `RuntimeController` sets `manual_title = true`, emits `RuntimeEvent::SessionTitleUpdated { is_manual: true }`, and subsequent background title generation SHALL NOT overwrite the manual title.
+
+### Requirement: Authoritative session recap gating prevents duplicate and stale recaps
+`RuntimeController` and Pager SHALL enforce authoritative recap gating and correlation so automatic return-from-away recaps never duplicate on the same session state, never land after newer user input, and render as concise plain-text one-line summaries generated via tool-free Solaris sideband (`purpose = "recap"`). Automatic recaps SHALL require at least 3 completed main turns, strictly more completed main turns than the last committed recap (manual or auto), and at least 3 minutes elapsed since the last completed main turn; concurrent recaps SHALL be rejected via single-flight serialization; recaps whose `recap_epoch` advanced during generation or whose `away_period_id` is stale or whose target agent is no longer idle SHALL be dropped without display.
+
+#### Scenario: Repeated away periods without new turns do not duplicate auto recap
+- **WHEN** an automatic recap has already been committed for the current completed main turn count and the user later leaves and returns without completing a new main turn
+- **THEN** the runtime auto-recap gate suppresses generation and no second `◆ Recap` block is appended.
+
+#### Scenario: Stale or late auto recap is dropped
+- **WHEN** an automatic recap completes after a newer away period began, after a new prompt bumped `recap_epoch`, or after the session ceased to be idle
+- **THEN** the recap is discarded and not appended to scrollback.
+
+### Requirement: Goal detail overlay supports click-to-copy for the current objective and completion report
+Pager 的顶栏 Goal 详情窗口 SHALL 提供可点击的复制入口与对应键盘快捷键，允许用户在所有 Goal 状态（含 Active、Paused、Blocked、BudgetLimited 及 Complete）一键复制当前 Goal 的原始目标文本，并在 Complete 且存在归档完成报告时支持一键复制完成报告原文。复制触发后 SHALL 通过共享剪贴板通路写入，并在详情窗口内可见展示复制反馈 toast，不被弹窗背景遮挡。
+
+#### Scenario: Click copy on a completed Goal detail overlay
+- **WHEN** 用户在 `Complete` 状态下展开顶栏 Goal 详情窗口并点击 `[Copy goal]` 或 `[Copy report]`
+- **THEN** 分别将未引入折行噪声的当前 Goal 目标原文或归档完成报告原文写入共享剪贴板，并在详情窗口内展示复制结果 toast。
+
+#### Scenario: Click copy on an active or stopped Goal detail overlay
+- **WHEN** 用户在 `Active`、`Paused`、`Blocked` 或 `BudgetLimited` 状态下展开顶栏 Goal 详情窗口并点击 `[Copy goal]`（窄屏下为 `[Copy]`）或按 `c` / `y`
+- **THEN** 将当前 Goal 的原始目标文本写入共享剪贴板并展示复制反馈，窗口保持打开且既有滚动与关闭交互不受影响。
+
+#### Scenario: Keyboard copy shortcut for completed report
+- **WHEN** 用户在包含归档完成报告的 `Complete` Goal 详情窗口按下 `r`
+- **THEN** 将归档完成报告原文写入共享剪贴板并展示复制反馈；在未完成或无归档报告时按 `r` 不覆盖剪贴板。
+
+### Requirement: In-process runtime tool artifacts, prompt status, and structured tool outputs
+The runtime SHALL create the per-session files directory before initializing `ResourcesPersistence` so terminal logs write inside the session directory rather than `/dev`. `Effect::QueryPromptStatus` SHALL query live in-process runtime turn state and return a stable `"in-process"` control epoch so long-running turns do not trigger false identity-mismatch warnings. Watch-projected tool events SHALL carry cached tool arguments and structured `ToolOutput` payloads for UI rendering without polluting LLM tool outputs or logging spurious diff deserialization warnings on plain-text strings.
+
+#### Scenario: New session initializes terminal resource persistence in its own directory
+- **WHEN** `build_session_toolset` runs for a fresh session whose `session_files_dir` does not yet exist
+- **THEN** `session_files_dir` is created before `ResourcesPersistence::local` initializes and resource/terminal paths stay inside `session_files_dir`
+
+#### Scenario: Watchdog queries prompt status during an active in-process turn
+- **WHEN** Pager issues `Effect::QueryPromptStatus` against a resident in-process session
+- **THEN** the response carries `observation_source = "runtime"`, a stable `response_control_epoch`, and the live `Running`/`Queued`/`Terminal`/`Absent` status from Solaris
+
+#### Scenario: Edit tool completes and renders structured diff hunks cleanly
+- **WHEN** an edit tool (`search_replace` or `write`) completes via `grow-runtime`
+- **THEN** `RuntimeEvent::ToolCallState` supplies `raw_input` and structured `raw_output` so Pager extracts edit hunks without warning, and non-object `raw_output` values are ignored cleanly by `extract_edit_hunks`
+
+### Requirement: Pager exit drains cleanup and lag recovery reconciles snapshot and history
+Exiting Pager from runtime-drained effects MUST run post-loop draft checkpointing and notification shutdown, lag recovery MUST reconcile both runtime snapshots and latest transcript history, and Hashline/`write` tools MUST map to their semantic `ToolKind` and edit approval layout.
+
+#### Scenario: Runtime slow-observer reconnect emits a fresh snapshot
+- **WHEN** the Solaris `WatchStream` disconnects with `slow-observer` and reconnects
+- **THEN** the runtime emits a fresh `RuntimeEvent::Snapshot` for the session so observers reconcile missed lifecycle updates
+
+#### Scenario: Hashline and write tools classify accurately for rendering and approval
+- **WHEN** Pager inspects tool names `write`, `GrowHashline:hashline_read`, `GrowHashline:hashline_edit`, and `GrowHashline:hashline_grep`
+- **THEN** they map to `Edit`, `Read`, `Edit`, and `Search` respectively, and `write`/`hashline_edit` render edit approval affordances
+
+### Requirement: Pasted image submission does not display a recurring draft-recovery toast
+Submitting a prompt or interjection containing pasted images MUST retain RAM-only draft tracking and structured diagnostics without displaying a recurring `"Image drafts cannot be restored..."` toast notification.
+
+#### Scenario: User submits a prompt with pasted images
+- **WHEN** the user submits a prompt or mid-turn interjection containing one or more pasted images
+- **THEN** Pager marks the prompt input as RAM-only and logs the memory-only checkpoint event, without emitting a toast warning about image draft restoration
+
+### Requirement: Subagent metadata updates titles live and on snapshot hydration
+`grow-runtime` MUST enrich `SubagentEntry` with the child conversation's resolved `profile_id`, concise `description`, `initial_prompt`, and `model`, and MUST emit `RuntimeEvent::SubagentUpdated` upon child conversation observation and lifecycle transitions; Pager MUST upgrade existing placeholder subagent metadata and parent `SubagentBlock` entries in place.
+
+#### Scenario: Live child conversation starts streaming
+- **WHEN** a child conversation spawns and emits watch events (`conversation_state`, `turn_started`, or streaming deltas)
+- **THEN** `grow-runtime` emits `RuntimeEvent::SubagentUpdated` with the child's `profile_id`, derived single-line `description`, `initial_prompt`, and `model`, and Pager updates the Subagents pane row, child view header, and parent scrollback `SubagentBlock` away from the raw `conv_<id>` placeholder
+
+#### Scenario: Placeholder subagent receives authoritative metadata later
+- **WHEN** a subagent view was initially created from a live event before metadata arrived and subsequently receives `RuntimeEvent::SubagentUpdated` or `RuntimeEvent::Snapshot`
+- **THEN** Pager upgrades `subagent_type`, `description`, `model`, and `prompt` in place and marks the parent `SubagentBlock` dirty for redraw
+
+### Requirement: Live turn activity refreshes watchdog heartbeats and resolves child prompt status
+Pager MUST refresh `last_prompt_event_at` and clear stale unconfirmed waiting status whenever live runtime turn events arrive for either root or child conversations, and `RuntimeController::query_prompt_status_for` MUST resolve open child `conversation_id`s to their owning session and child turn state.
+
+#### Scenario: Active subagent streams tokens and tools past the watchdog window
+- **WHEN** a subagent emits `TurnStarted`, `ReasoningDelta`, `TextDelta`, `ToolCallState`, or `ToolProgress` events
+- **THEN** the child view updates `last_prompt_event_at` and clears any stale `ObservationUnknown` status instead of reporting `"Status unconfirmed..."`
+
+#### Scenario: Prompt status watchdog queries a running or completed child conversation
+- **WHEN** `RuntimeController::query_prompt_status_for` is invoked with an open child `conversation_id`
+- **THEN** the controller locates the owning session, inspects that child conversation's turns and active lifecycle, and returns authoritative `Running` or `Terminal` status rather than `None` (`Unavailable`)
+
+### Requirement: Parent-to-subagent initial prompt renders as a distinct delegated prompt block
+Child conversations MUST render the initial prompt delegated by their parent conversation as a distinct delegated user-prompt block (accent stripe, `Delegated from <parent>` header, elevated prompt band, foldable and copyable) across both live execution and history replay without duplication. Multi-line delegated prompts SHALL default to a compact two-line collapsed layout: a header carrying a `▸` disclosure indicator and the exact hidden visual line count (`· +N lines`), followed by a single-line body preview; expanded foldable delegated prompts SHALL display `▾` in the header and all body lines, while single-line non-foldable delegated prompts SHALL display `↳` without a fold count.
+
+#### Scenario: Opening a live running subagent shows its delegated task prompt
+- **WHEN** `RuntimeEvent::SubagentUpdated` or `RuntimeEvent::Snapshot` delivers a child conversation's `initial_prompt`
+- **THEN** the child scrollback displays a delegated `UserPromptBlock` at the top of the transcript before assistant output, and subsequent refreshes with the same child identity do not duplicate the block
+
+#### Scenario: Replaying a Solaris v3 child conversation preserves the delegated prompt styling
+- **WHEN** Pager projects a child conversation from a Solaris v3 `journal.jsonl` (`changes` batch format) via seed-history or offline transcript replay
+- **THEN** the child's opening user message is parsed and rendered as a delegated `UserPromptBlock` carrying the same stable identity so prepending seed history never duplicates the live block
+
+#### Scenario: Long delegated prompt collapses to header disclosure plus one preview line
+- **WHEN** a child conversation receives a multi-line delegated prompt
+- **THEN** its default collapsed layout occupies 2 content lines (header `▸ Delegated from <parent> [→ <agent>] · +N lines` and 1 body preview line), and toggling expansion switches the header to `▾` and reveals the full prompt text.
+
+### Requirement: Dispatched subagents annotate their agent when distinct from the main agent
+When a child conversation runs under a specialized or custom agent profile distinct from the parent's active agent, `grow-runtime` MUST preserve the canonical agent name and Pager MUST display it across the Subagents pane, child view header, child session `agent_name`, parent `SubagentBlock::started`, and the child's delegated prompt header.
+
+#### Scenario: Main agent delegates to a different subagent profile
+- **WHEN** the main conversation (`grow` or `orchestrator`) spawns a child conversation using a distinct agent such as `explore` or `software-engineering/software-architect`
+- **THEN** `SubagentBlock::started` includes the agent identity, the child view binds `session.agent_name` to that agent, the Subagents pane and child header display the agent label, and the child's delegated prompt header annotates `→ <agent>`
+
+### Requirement: Admitted mid-turn steer interjections and drained queued prompts render in scrollback
+When `grow-runtime` durably accepts a mid-turn steer interjection (including while orchestrator is waiting on subagents) or drains a queued draft at an idle boundary, it MUST emit `RuntimeEvent::UserPromptAccepted`, and Pager MUST render the corresponding user prompt block in scrollback without cancelling in-flight tool calls.
+
+#### Scenario: User interjects while orchestrator waits on subagents
+- **WHEN** a foreground turn has an active tool call (such as `conversation_observe`) and the user sends a mid-turn interjection (`SendInterject` or queue `Send now`)
+- **THEN** `grow-runtime` emits `RuntimeEvent::UserPromptAccepted` with `is_interjection: true` upon steer acceptance, and Pager appends a `UserPromptBlock::interjection` to scrollback while keeping the in-flight tool call tracked until its completion update arrives
+
+#### Scenario: Queued draft auto-drains after a turn completes
+- **WHEN** a queued draft in `DraftQueue` is submitted by `drain_next_ready_draft_if_idle`
+- **THEN** `grow-runtime` emits `RuntimeEvent::UserPromptAccepted` with a stable `message_id` and Pager appends the prompt once to scrollback
+
+### Requirement: Session usage status omits misleading pending prefix
+The top-right session usage status indicator SHALL display compact token and cache metrics (`<tokens> tok · <cache>`) without prepending a `"pending · "` state label during active turns or running child conversations.
+
+#### Scenario: Active turn renders clean usage metrics without pending label
+- **WHEN** a primary session is actively running a turn or has running child conversations
+- **THEN** the top-right status slot displays token and cache usage (preserving `≥` and `~` telemetry qualifiers only when usage or cache data is incomplete) without a `"pending · "` prefix
+
+### Requirement: Runtime projects Solaris built-in tool inputs and outputs
+`grow-runtime` SHALL populate `RuntimeEvent::ToolCallState.raw_input` and `raw_output` from Solaris `session.tool_value(&call_ref)` (`prepared` / `rawArguments`, `receiptContent` / `output` / `result`) whenever `LiveToolGateState` does not hold cached host-tool I/O, and transcript replay SHALL parse structured JSON tool results when available.
+
+#### Scenario: Solaris native control tool emits structured input and output
+- **WHEN** Solaris executes a native reserved tool such as `conversation_observe`, `conversation_ask`, `conversation_send`, `conversation_cancel`, `load_skill`, or `search_skills`
+- **THEN** `grow-runtime` projects its structured arguments into `raw_input` and its structured receipt into `raw_output` on `RuntimeEvent::ToolCallState`
+
+### Requirement: Solaris SDK system control primitives render as system actions distinct from ordinary tools
+Pager SHALL classify Solaris SDK control primitives and host coordination controls distinctly from ordinary domain tools:
+- `task_board` and `conversation_spawn` SHALL be suppressed from scrollback tool rows because TodoPane and Conversation lifecycle rows own their presentation.
+- `conversation_observe` SHALL be suppressed from scrollback tool rows and, when `wait: true`, SHALL surface as a parkable `WaitingReason::ConversationObserve` status naming resolved target conversations (`Waiting on <subject>…` or `Waiting on conversations…`); when `wait` is false or omitted, it SHALL NOT surface a blocking wait.
+- Explicit cross-conversation and SDK control actions (`conversation_ask`, `conversation_send`, `conversation_cancel`, `conversation_consulted`, `worktree_land`, `search_skills`, `recall_context`, `read_artifact`) SHALL render as visually distinct system actions (`accent_system` styling, human-readable verbs, resolved target conversation labels) excluded from ordinary `"Running N tools"` verb-group collapsing.
+- `load_skill`, `search_tools`/`search_tool`, `use_tool`, and `ask_user` SHALL map directly by canonical tool name without requiring legacy v2 `raw_input.variant` tags, and live tool updates SHALL NOT re-emit duplicate `ToolCall` starts for already-tracked or suppressed calls.
+
+#### Scenario: Blocking conversation_observe displays resolved conversation wait instead of Run tool
+- **WHEN** the parent conversation invokes `conversation_observe` with `{"conversationIds": ["conv_1"], "wait": true}` while `conv_1` is running as `explore` with description `Check quota parser`
+- **THEN** no raw `conversation_observe` tool row is added to scrollback, and the turn status spinner displays a parkable wait naming the target conversation (`Waiting on Explore · Check quota parser…`)
+
+#### Scenario: Cross-conversation ask and send render as distinct system actions
+- **WHEN** a conversation invokes `conversation_ask` or `conversation_send` targeting a child conversation
+- **THEN** Pager renders a system-styled action row (`Ask conversation → <target>` or `Send to conversation → <target>`) with structured `CommunicationBody` content and does not fold it into an ordinary `"Running N tools"` group
+
+### Requirement: TUI eliminates v2 foreground-subagent blocking ghosts and adopts Solaris Conversation terminology
+Pager SHALL NOT infer blocking foreground waits from child `is_background` flags or legacy `_meta.subagentBackground` markers, and SHALL present child lifecycle, task groups, activity summaries, and idle watcher cues using Solaris Conversation terminology (`Conversations`, `Conversation <agent> started / finished / failed / cancelled` without v2 `result delivered` copy, `N conversation(s) still running`, `Started/Running N conversations`).
+
+#### Scenario: Running child conversation does not trigger spurious foreground wait
+- **WHEN** a child conversation is spawned via `conversation_spawn` and the parent turn pauses between model events without an active blocking `conversation_observe`
+- **THEN** the parent's resolved waiting reason is `WaitingReason::Model` (`Waiting for response…`), not a legacy subagent foreground block
+
+#### Scenario: Conversation lifecycle and tasks surfaces use Conversation terminology
+- **WHEN** a child conversation starts, finishes, fails, or is cancelled
+- **THEN** the parent scrollback shows `Conversation <agent> started / finished / failed / cancelled` without v2 `result delivered` / `no result delivered` wording, the tasks pane groups children under `Conversations`, and the idle watcher cue reads `N conversation(s) still running`
+
+### Requirement: Unquoted Markdown prose references require unambiguous multi-segment path boundaries
+Markdown prose reference compaction SHALL NOT turn inline-code-adjacent tokens, tokens containing CJK sentence punctuation, or single-segment `/...` strings into compacted `file://` hyperlinks.
+
+#### Scenario: Slash immediately following inline code in Chinese prose stays plain text
+- **WHEN** Markdown renders `` `arraylength`/数组读取）开始，它是其中最小且依赖已满足的一项。你希望我先补上述 OpenSpec ``
+- **THEN** the `/` and following Chinese clause render as ordinary unlinked text without losing `/` or applying link styling.
+
+#### Scenario: Multi-segment absolute paths still compact cleanly
+- **WHEN** Markdown renders a standalone long path such as `/Users/example/workspace/project/crates/codegen/markdown/src/parse.rs`
+- **THEN** it compacts to its basename hyperlink as before.
+
+### Requirement: Paginated history loads cleanly across folded main transcripts and child conversations
+`AgentView` history page requests SHALL address the view's own `conversation_id` (`"main"` or child conversation ID), trigger boundary paging even when the current loaded page fits within the viewport height, and auto-fill partial `Latest` pages when verb-group folding leaves the viewport underfilled while older history remains.
+
+#### Scenario: Child conversation scrollback pages its own conversation history
+- **WHEN** a fullscreen child conversation view requests an older history page at the top boundary
+- **THEN** `Effect::ReadHistoryPage` carries that child's `conversation_id` instead of `"main"`.
+
+#### Scenario: Folded partial history page chains older pages to allow upward scrolling
+- **WHEN** a resumed session loads a partial `Latest` page (`has_older == true`) whose folded content height does not exceed the viewport
+- **THEN** the pager automatically fetches older pages until the viewport overflows or history is exhausted, and scrollbar top clicks continue paging older history.
+
+### Requirement: File edit default expansion is configurable and pending edits do not stay stuck expanded
+Pager SHALL expose a live-updating `edit_expanded_by_default` setting persisted to `[pager.scrollback.blocks.edit].expanded_by_default` in `$GROW_HOME/config.toml` (default `false`), and pending `Edit` tool placeholders missing `raw_input` SHALL NOT lock completed edits into `DisplayMode::Expanded`.
+
+#### Scenario: Settled Edit respects edit_expanded_by_default = false
+- **WHEN** an `Edit` tool call transitions from a pending placeholder without `raw_input` to a completed single-file edit with `edit_expanded_by_default == false`
+- **THEN** the settled `Edit` entry displays collapsed to one line (and stays hidden inside a folded verb group) unless manually pinned expanded.
+
+#### Scenario: Toggling edit_expanded_by_default updates existing unpinned edits live
+- **WHEN** the user toggles `edit_expanded_by_default` in Settings
+- **THEN** the setting persists to `$GROW_HOME/config.toml` and immediately expands or collapses existing unpinned `Edit` blocks across open scrollbacks.
+
+### Requirement: ReadArtifact preserves Solaris byte-range payload, provenance, and Read-family folding
+Runtime SHALL preserve Solaris `read_artifact` structured output (`artifactRef`, `text`, `nextOffset`, `totalBytes`, `done`) and resolve artifact source attribution via Solaris's zero-disk-I/O `artifact_source(...)` index across both live `WatchStream` turns and cold-reopened `read_messages_page` history without maintaining a separate process-local `artifact_sources` map. Pager SHALL render `read_artifact` with source and byte-range progress, expandable text content, and Read-family verb-group folding instead of bare cyan system rows.
+
+#### Scenario: Consecutive read_artifact calls fold cleanly and show byte range when expanded
+- **WHEN** a session executes `read_file`, multiple `read_artifact` slices, and commands in sequence
+- **THEN** the `read_artifact` entries fold into the surrounding activity group (`Read N artifacts`) without breaking it, and display their zero-disk-I/O `artifact_source` provenance/ref, byte range (`start–end / total`), completion state, and readable slice text when opened.
+
+#### Scenario: Cold-reopened read_artifact calls retain zero-disk-I/O provenance
+- **WHEN** a session is reopened from disk and pages historical messages containing `read_artifact` tool calls
+- **THEN** `grow-runtime` resolves provenance from Solaris `artifact_source(...)` and injects `artifactSource` so historical `read_artifact` rows show the same source label as live turns.
+
+### Requirement: Child conversations display concise semantic titles via dispatch convention or sideband summary
+Runtime SHALL accept an optional `Title: <concise title>` first-line prefix in child `conversation_spawn` prompts and otherwise run a single non-blocking tool-free sideband title summarization per child conversation, caching the concise title in session metadata and emitting `RuntimeEvent::SubagentUpdated`.
+
+#### Scenario: Explicit Title prefix is adopted immediately without sideband call
+- **WHEN** a coordinator spawns a child conversation whose prompt begins with `Title: Verify L02 static fields`
+- **THEN** the child conversation's displayed description immediately uses `Verify L02 static fields`.
+
+#### Scenario: Raw prompt without Title prefix is summarized asynchronously via sideband
+- **WHEN** a coordinator spawns a child conversation with a multi-line or command-heavy prompt lacking a `Title:` prefix
+- **THEN** the child initially displays a cleaned fallback preview and updates via `RuntimeEvent::SubagentUpdated` once the tool-free sideband summary completes.
+
+### Requirement: Tool watch projection consumes Solaris v0.12.0 inline arguments, callId, and Async ReAct schedule state
+`grow-runtime` SHALL project `WatchEvent(type: "tool")` using Solaris v0.12.0's `callId`, inline `rawArguments` (`<= 4 KiB`), `errorCode`, `effectUncertain`, `interactionId`, and `schedule` (`batchRef`, `ack`, `delivered`), hydrating non-oversized large arguments on demand via `tool_facts_by_refs(..., include_arguments: true)` and reading `tool_value` only when a call is terminal or backgrounded. Runtime SHALL map Solaris's 5-state `call.status` contract (`running`, `succeeded`, `failed`, `not-executed`, `backgrounded`) together with `interactionId`, `dispatchStarted`, and `schedule.ack` into `ToolCallLifecycle` (`Queued`, `AwaitingApproval`, `Running`, `Backgrounded`, `Completed`, `Failed`, `Cancelled`), and Pager SHALL reflect queued, awaiting-approval, backgrounded, and cancelled states truthfully across tool rows and turn activity indicators.
+
+#### Scenario: Queued or built-in tool carries inline rawArguments before execution completes
+- **WHEN** Solaris emits `WatchEvent(type: "tool")` with `status = "running"`, `dispatchStarted = false`, `schedule = {"batchRef": "req_1", "ack": "queued"}`, `callId = "call_1"`, and inline `rawArguments`
+- **THEN** `grow-runtime` projects `ToolCallLifecycle::Queued`, `call_id = "call_1"`, `schedule = Some(...)`, and parsed `raw_input` immediately without invoking `tool_value`, and Pager displays the queued tool's subject and queued state.
+
+#### Scenario: Backgrounded and not-executed calls render truthfully instead of generic failure
+- **WHEN** Solaris emits `status = "backgrounded"` followed by `tool_progress` (`summary`/`progress`), or emits `status = "not-executed"` for an unrun call
+- **THEN** `grow-runtime` emits `ToolCallLifecycle::Backgrounded` (retaining live progress updates on the same `callRef` row) and `ToolCallLifecycle::Cancelled` respectively, and Pager displays `"Backgrounded"` / `"Cancelled"` rather than generic `"Failed"` or `"Command failed"`.
+
+### Requirement: Cross-conversation actions identify targets by conversation title and refresh live and on replay
+All cross-conversation UI surfaces (`Send to conversation`, `Ask conversation`, `Consulted by`, `Cancel conversation`, `Worktree …`, `Waiting on …` for `conversation_observe`, and nested `Delegated from …` headers) SHALL display the target conversation's semantic title as the primary target label (falling back to `<short-role> (<short-id>)` when no title is available yet), rather than prefixing a long `namespace/role` string that truncates the title away. When a child conversation's title updates asynchronously via `SubagentUpdated` (e.g., sideband summarization) or when a historical transcript page is hydrated, Pager SHALL refresh matching cross-conversation tool rows in place with the resolved title.
+
+#### Scenario: Sibling conversations of the same agent role display distinct titles on Send and Ask rows
+- **WHEN** the parent invokes `conversation_send` or `conversation_ask` targeting two sibling `software-engineering/software-architect` conversations titled `核对 OpenSpec 规格和实现状态` and `核对 OpenSpec 优先级和实施边界`
+- **THEN** the two scrollback rows display `Send to conversation → 核对 OpenSpec 规格和实现状态` and `Send to conversation → 核对 OpenSpec 优先级和实施边界` without losing the title to role-prefix truncation.
+
+#### Scenario: Late-arriving sideband title updates already-rendered cross-conversation rows in place
+- **WHEN** `Send to conversation` or `Ask conversation` renders before a child's sideband title completes and `SubagentUpdated` subsequently delivers the child's semantic title
+- **THEN** Pager updates the existing scrollback row header in place to display the child's semantic title.
+
+### Requirement: Turn failure notices avoid redundant code duplication and surface readable context
+`grow-runtime` and Pager SHALL format `RuntimeEvent::TurnFailed` without repeating `code` when `message` is empty or matches `code` (never rendering `[transport] transport`), mapping well-known Solaris error codes (including `invalid-stream` and `model-error`) to concise readable descriptions and extracting Solaris `v0.13.0`–`v0.16.0` structured error details — including nested `details.transport` (`source`, `status`, `bytes`, `elapsedMs`), `rate-limit` (`status`, `retryAfterMs`), `stream-idle-timeout` (`limit`, `elapsedMs`), `incomplete-stream` (`bytes`, `elapsedMs`), `invalid-stream` (`status`, `code`, or disjoint `v0.16.0` closed-enum `reason`), `model-error` (`upstream.type`, including unified `refusal`), and `context-overflow` token counts — from top-level `details` or `error.details`.
+
+#### Scenario: Solaris transport failure renders readable explanation without duplicating code
+- **WHEN** Solaris emits `turn_failed` with `code = "transport"`, `message = "transport"`, and `details = { "transport": { "source": "stream-read-exception", "elapsedMs": 6120, "bytes": 4820 } }`
+- **THEN** `grow-runtime` and Pager render `[transport] stream-read-exception, 4820 B, 6.1s` (and fall back to `[transport] Upstream connection interrupted` when no structured details exist), never repeating `transport` verbatim as `[transport] transport`
+
+#### Scenario: Rate-limit and idle-timeout structured details surface cleanly
+- **WHEN** Solaris emits `turn_failed` with `code = "rate-limit"` and `details = { "status": 429, "retryAfterMs": 2000 }`, or `code = "stream-idle-timeout"` with `details = { "limit": 60000, "elapsedMs": 60012 }`
+- **THEN** the formatted failure message surfaces the structured fields (`HTTP 429, retry after 2s` and `limit 60s, 60.0s`) alongside the error code
+
+#### Scenario: Solaris v0.16.0 invalid-stream reason and model-error refusal surface cleanly
+- **WHEN** Solaris `v0.16.0` emits `turn_failed` with `code = "invalid-stream"` and `details = { "reason": "conflicting-tool-identity" }` (or `empty-tool-stop`), or `code = "model-error"` with `details = { "upstream": { "type": "refusal" } }`
+- **THEN** `grow-runtime` and Pager render `[invalid-stream] conflicting-tool-identity` (falling back to `[invalid-stream] Upstream returned an invalid model stream` when bare) and `[model-error] refusal`
+
+### Requirement: Header context meter projects Solaris context_budget estimatedInputTokens
+
+`grow-runtime` SHALL parse `session.context_budget(Some("main"))` using Solaris's canonical `estimatedInputTokens`, `contextTokens`, and optional `softTriggerTokens` fields when building `ContextInfo` for session snapshots and `RuntimeEvent::ContextUpdated` events, and SHALL emit `RuntimeEvent::ContextUpdated` when model, agent, or behavior bindings change.
+
+#### Scenario: Non-empty conversation reports live estimated context usage instead of zero
+
+- **WHEN** Solaris `context_budget` returns `estimatedInputTokens = 18420`, `contextTokens = 475000`, and `softTriggerTokens = 344000`
+- **THEN** `grow-runtime` populates `ContextInfo { used: 18420, total: 475000, auto_compact_threshold_percent: 72, .. }` so the top-right context meter displays live context usage rather than `0 / 475K`.
+
+#### Scenario: Model or agent switch publishes updated context budget immediately
+
+- **WHEN** a session changes its active model, agent, or behavior binding
+- **THEN** `grow-runtime` recomputes `ContextInfo` from Solaris `context_budget` and emits `RuntimeEvent::ContextUpdated` immediately without waiting for the next turn.
+
+### Requirement: Prompt folding honors sticky-header height budgets with disclosure indicators and accurate visual line counts
+`UserPromptBlock` SHALL honor `BlockContext.max_lines` so sticky headers never hard-clip body text, disclosure indicators, or bottom padding, and `EntryRenderer::estimate_content_lines` SHALL size unmeasured collapsed `UserPromptBlock` entries to match their rendered collapsed height. Hidden-line counts SHALL reflect exact wrapped visual lines at the current width. Ordinary foldable user prompts SHALL render a dedicated muted disclosure footer (`▸ +N lines` when collapsed, `▾ Collapse` when expanded, excluded from text selection) instead of appending inline `(+N lines)` suffixes onto the end of content lines.
+
+#### Scenario: Sticky-pinned delegated or long user prompt never clips mid-sentence without its disclosure indicator
+- **WHEN** a long delegated or ordinary user prompt is scrolled above the viewport and pinned as a sticky header (measured or lazily estimated, or shrunk via `ctx.max_lines`)
+- **THEN** `UserPromptBlock::output` fits within `ctx.max_lines`, retains bottom padding when `render_height >= 3`, and keeps its `▸` disclosure indicator and exact `+N lines` count visible.
+
+#### Scenario: Ordinary long user prompt uses dedicated disclosure footer without inline count collision
+- **WHEN** an ordinary user prompt wraps beyond 3 visual lines
+- **THEN** collapsed mode shows 2 clean body preview lines followed by a non-selectable `▸ +N lines` footer row reporting the exact hidden visual line count, and expanded mode shows all body lines followed by a non-selectable `▾ Collapse` footer row.
+
+### Requirement: Bootstrap model catalog matches runtime ModelInfo schema
+Pager SHALL construct its pre-session bootstrap `ModelState` from `RuntimeConfig` using `grow_runtime::types::ModelInfo::from_resolved` so typed `provider_id`, `protocol`, `context_window`, `accepts_images`, and `reasoning_efforts` match session-hydrated catalogs before `SessionCreated`, without synthesizing redundant `"{provider_id} · {protocol}"` text into `ModelInfo.description` (which would repeat the `<provider>/` prefix and leak wire-protocol names in `Pick model` / `/model` lists).
+
+#### Scenario: Pre-session Pick model shows provider descriptions and full metadata
+- **WHEN** Pager builds bootstrap `ModelState` from `RuntimeConfig` before any session is created
+- **THEN** each `ModelInfo` matches `ModelInfo::from_resolved` with `description: None` (so `Pick model` renders clean `<provider>/<model>` rows without redundant provider/protocol suffixes) while carrying typed `provider_id`, `protocol`, `context_window`, `accepts_images`, and `reasoning_efforts`
+
+### Requirement: Pre-session and mid-turn model switches provide immediate visible feedback
+When an `AgentView` has no bound `session_id` yet (`session_id.is_none()`), selecting a model or effort via `Pick model`, `/model`, or `/effort` SHALL record `deferred_model_switch`, display immediate toast feedback (noting project-directory selection when the project picker is open), project the selected model/effort into the pre-session prompt footer, context-window fallback, and `Pick model` / `Pick reasoning effort` current markers, and propagate the selected model into project-picker session creation. When a bound session (`session_id.is_some()`) receives a changed model/effort switch while a turn is running, Pager SHALL preserve committed-model projection until `RuntimeEvent::ModelChanged` while showing a toast indicating that the switch is queued for the next turn.
+
+#### Scenario: Model selected before session creation updates pre-session display and shows toast
+- **WHEN** `Action::SwitchModel` is dispatched for an agent whose `session_id` is `None`
+- **THEN** `deferred_model_switch` stores the selection, the pre-session display projection (`models_for_display`) and command pickers reflect the selected model and effort immediately, and a visible toast confirms the queued selection
+
+#### Scenario: Model selected while project picker is open carries into CreateSession
+- **WHEN** the user selects a model while `pending_project_create` is active and then confirms a project directory
+- **THEN** `Effect::CreateSession` receives the selected `model_id` (and retains any explicit effort in `deferred_model_switch` for post-create application)
+
+#### Scenario: Model switch during an active turn shows queued toast without mutating committed model
+- **WHEN** `Action::SwitchModel` requests a different model or effort while a bound session has a turn running
+- **THEN** `session.models.current` remains at the committed model until `RuntimeEvent::ModelChanged`, and a toast notifies the user that the switch is queued for the next turn
+
+### Requirement: Child conversation turn completion renders one deduplicated parent-delivery footer
+A child conversation phase that completes normally SHALL append at most one `SessionEvent::TurnCompleted` footer per `turn_id`, driven authoritatively by `RuntimeEvent::TurnCompleted` (and replay fallback only when no completion marker is present). Lifecycle transitions (`SubagentUpdated`, spawn-time or post-turn `ConversationPhaseChanged("idle"|"closed")`) SHALL NOT append duplicate markers or fabricate `0.0s` durations, and cancelled/killed children SHALL NOT render `TurnCompleted`. The child completion footer SHALL render with `accent_assistant` visual framing (matching `↳ Delegated from …`) and an explicit parent-delivery provenance label (`↗ Reported to <parent> · Worked for <elapsed>`, or `↗ Reported to <parent>` when duration is unknown), where `<parent>` is `"main"` for direct children and the parent's resolved semantic title for nested children, refreshing in place when a nested parent's title updates asynchronously. Root conversation `Worked for <elapsed>` footers SHALL remain unchanged.
+
+#### Scenario: Child phase completes alongside SubagentUpdated and ConversationPhaseChanged idle
+- **WHEN** a child conversation finishes a turn and receives `SubagentUpdated`, `RuntimeEvent::TurnCompleted`, and `RuntimeEvent::ConversationPhaseChanged("idle")` in any order
+- **THEN** the child scrollback contains exactly one `SessionEvent::TurnCompleted` footer for that `turn_id` with non-zero honest elapsed time (or omitted elapsed if genuinely unknown), displaying `↗ Reported to main` with an `accent_assistant` rail, and returns child turn state to `Idle` so a subsequent phase starts with a fresh elapsed anchor and its own single footer
+
+#### Scenario: Nested child reports to another child conversation whose title updates later
+- **WHEN** a grandchild conversation spawned by a parent child conversation completes a phase and the parent conversation subsequently receives a sideband semantic title via `SubagentUpdated`
+- **THEN** the grandchild's completion footer initially names its parent and refreshes in place to `↗ Reported to <parent semantic title>`
+
+### Requirement: Slash `/goal` exposes `set` whenever no unfinished Goal exists
+`/goal` argument completion SHALL offer `set` whenever no unfinished Goal exists (`current_goal_objective` is absent), including when the session is already in `BehaviorId::Goal`.
+
+#### Scenario: User switches to Goal behavior and opens `/goal` completion before setting an objective
+- **WHEN** `behavior_mode == BehaviorId::Goal` and `current_goal_objective` is `None`
+- **THEN** `/goal` completions include `set` alongside `status`
+
+### Requirement: Solaris automatic attempt retries display status and discard uncommitted failed drafts
+`grow-runtime` SHALL propagate Solaris `delta` `(requestRef, attempt)` identity on `RuntimeEvent::TextDelta` / `RuntimeEvent::ReasoningDelta` and project Solaris `WatchStream` `attempt_retry` events as `RuntimeEvent::AttemptRetry`. When `attempt_retry` occurs for `purpose == "turn"` on a root or child conversation, Pager SHALL discard any uncommitted streaming thinking or assistant-text preview blocks belonging to `(requestRef, failedAttempt)` without altering prior committed steps or tool rows, set `TurnActivity::Retrying` with attempt progress (`nextAttempt/maxAttempts`) and concise reason in the turn status indicator (and child `activity_label`), and clear the retrying indicator automatically once the next attempt resumes streaming or the turn settles. Headless JSON output SHALL likewise truncate partial text/thought accumulated during a failed attempt when `hadDelta` is true. Non-turn `attempt_retry` events (e.g. `sideband`, `compaction`, `probe`) SHALL NOT discard foreground turn scrollback or overwrite foreground turn activity.
+
+#### Scenario: Mid-stream transport failure retries cleanly without duplicating partial output
+- **WHEN** attempt 1 of a turn streams partial thinking and assistant text under `(requestRef = "req_1", attempt = 1)`, Solaris emits `attempt_retry` with `failedAttempt = 1`, `nextAttempt = 2`, `maxAttempts = 4`, `hadDelta = true`, `code = "transport"`, and `details.transport.source = "stream-read-exception"`, and attempt 2 subsequently streams fresh output
+- **THEN** Pager removes attempt 1's provisional thinking and assistant-text blocks from scrollback while keeping earlier committed blocks and tool rows intact, displays `Retrying (2/4 · stream-read-exception)…` during backoff, and clears the retry indicator when attempt 2 streams its fresh output without concatenated fragments
+
+#### Scenario: Pre-delta retry updates status without disturbing committed scrollback
+- **WHEN** attempt 1 fails before emitting any delta (`hadDelta = false`) and Solaris emits `attempt_retry` with `nextAttempt = 2`, `maxAttempts = 4`, `code = "rate-limit"`
+- **THEN** Pager preserves all existing scrollback entries and updates the active status indicator to `Retrying (2/4 · …)…`
+
+#### Scenario: Non-turn sideband retry does not disrupt foreground turn state
+- **WHEN** Solaris emits `attempt_retry` with `purpose = "sideband"` while a root turn is streaming
+- **THEN** Pager neither removes foreground streaming blocks nor overrides the foreground turn activity indicator
+
+### Requirement: Direct MCP tool calls render through structured MCP presentation
+Pager SHALL 将 Grow v3 直连注册的 `mcp__<server>__<tool>` 工具调用（包含实时事件与历史回放）统一投影为 `ToolCallBlock::UseTool`，归入 `VerbGroupKind::McpCall`，并在折叠行、展开面板、详情弹窗、状态栏、子会话活动与 Dashboard peek 中以可读的 `<Server> · <tool>` 形式展示，而非裸工具名或未截断原始 JSON。
+
+#### Scenario: Direct MCP call collapsed and verb-grouped
+- **WHEN** 实时工具事件或历史回放包含 `mcp__atlas__project` 及 JSON 对象参数
+- **THEN** Pager 将其投影为 `ToolCallBlock::UseTool`，默认以折叠态展示 `Atlas · project` 与关键参数摘要，并归入 `VerbGroupKind::McpCall`（`Called N MCP tool(s)`）。
+
+#### Scenario: Shallow JSON MCP output expands cleanly and opens full modal
+- **WHEN** 用户展开包含浅层 JSON 对象输出（含 `null` 字段）的 `UseToolCallBlock` 或按 `Enter` 打开详情视图
+- **THEN** 内联展开面板以 `key: value` 结构化行展示输入参数与非空输出字段（路径按会话目录或 `~` 缩短，长/嵌套输出按行数上限截断并提示 `press Enter to view`）；按 `Enter` 打开的 `BlockViewerPane` 展示完整未截断参数与完整输出/错误。
+
+#### Scenario: Running MCP status avoids bash syntax highlighting
+- **WHEN** 主会话或子会话正在执行 `mcp__atlas__project`
+- **THEN** `TurnStatus` 与子会话活动标签展示 `Calling Atlas · project`（以及排队/审批/后台态的 `Atlas · project`），不带 `Run ` 前缀或 shell 语法高亮；Dashboard peek 展示 `MCP · Atlas`。
+
+### Requirement: Built-in tool calls follow layered presentation with inspectable parameters
+Pager SHALL 按核心工作区工具、子会话通信与系统控制原语、MCP 集成工具分层展示工具调用；实时与历史回放使用一致的工具类别判定，避免 `list_dir`、`lsp`、`write`、`hashline_*` 错配，并为内置系统控制工具与技能加载保留结构化输入参数及 `Enter` 完整详情视图。
+
+#### Scenario: Built-in workspace tools route accurately on live and replay
+- **WHEN** 会话实时执行或回放 `list_dir`、`lsp`、`write`/`write_file`、`hashline_read`/`hashline_edit`/`hashline_grep`
+- **THEN** `list_dir` 路由到 `ToolCallBlock::ListDir`，`lsp` 展示操作类型、目标文件/符号与结构化参数，`write`/`write_file` 标记为创建文件，`hashline_*` 在回放与实时路径保持相同 `ToolKind`。
+
+#### Scenario: System control primitives and skills expose parameters and detail viewer
+- **WHEN** 会话调用 `conversation_send`/`conversation_ask`/`conversation_consulted`、`conversation_cancel`、`worktree_land`、`plan_control`、`create_goal`/`get_goal`、`monitor`、`search_skills`、`recall_context`、`read_artifact`、`list_active_sessions` 或 `load_skill`
+- **THEN** 子会话通信保留独立 `CommunicationBody` 卡片与原始/协议数据切换，系统控制原语以 `accent_system` 独立行展示且不混入普通工具折叠组，展开或按 `Enter` 打开 `BlockViewerPane` 时可查看结构化输入参数与完整输出/错误（包括 `ToolCallBlock::Skill`）；`plan_control` 仍保持 Plan 视图点击识别。
+
+### Requirement: Background task detail viewer renders live command and output without scrollback entries
+TUI `Tasks` 面板与滚动历史打开后台任务详情（双击、点击查看按钮、`Enter` 或 `Ctrl-F`）SHALL 直接以会话任务状态（`bg_tasks`）为事实源打开并持续显示 `BlockViewerPane`，不得因 v3 后台任务不存在独立 `RenderBlock::BgTask` 滚动条条目而在首帧关闭弹窗。详情弹窗 SHALL 展示任务描述、完整语法高亮 `$ command`、实时运行/完成/失败状态（含耗时与 `exit_code`/`signal`）以及受 `BG_TASK_MAX_STDOUT` 尾截断约束的执行输出，并支持 `Y` 复制完整命令。
+
+#### Scenario: Double-clicking a running task without a scrollback entry
+- **WHEN** 用户在 `Tasks` 面板双击、点击查看按钮或按 `Enter`/`Ctrl-F` 打开一个 `scrollback_entry_id` 为 `None` 的后台任务
+- **THEN** 详情弹窗保持打开并渲染任务描述、完整 `$ command`、运行状态及从 `output_file` 读取的最新输出；若尚无输出则显示清晰的空状态提示，而非空白或首帧自动关闭。
+
+#### Scenario: Live output streaming and terminal failure status
+- **WHEN** 后台任务在详情弹窗打开期间持续向 `output_file` 追加日志，随后以非零退出码或信号结束
+- **THEN** 弹窗在运行期间按文件变更增量刷新输出（超过 `BG_TASK_MAX_STDOUT` 时保留尾部），任务结束时同步最终输出并将状态切换为失败/已终止并展示对应的 `exit_code` 或 `signal`。
+
+#### Scenario: Copying command from a scrollback-less task viewer
+- **WHEN** 用户在由 `Tasks` 面板打开且无滚动条条目的后台任务详情弹窗中按下 `Y`
+- **THEN** 完整任务命令通过 `RenderBlock::BgTask` 元数据复制到剪贴板。
+
+### Requirement: Failed tool calls are expandable to inspect the error reason
+Every failed or cancelled tool call block rendered in the scrollback (`Read`, `Edit`, `ListDir`, `Search`, `WebFetch`, `IntegrationSearch`, `Execute`, `UseTool`, `Other`, `Skill`) SHALL report `is_foldable() == true` when an error is recorded so the row displays a foldable indicator and double-clicking expands inline to display the wrapped error reason in error styling. Opening the detail viewer (`Enter`) on an error-only tool call block SHALL also render the error message rather than silently failing to open or displaying blank content. `grow-runtime` and `pager` SHALL preserve concrete tool failure reasons (extracting `/error/details/message` and unwrapping Solaris JSON error receipts `{"error":{"code":...,"message":...}}`) instead of discarding them for generic fallback labels.
+
+#### Scenario: Double-clicking a failed Read or Search or ListDir or WebFetch tool call expands to show the failure reason
+- **WHEN** a tool call (`read_file`, `list_dir`, `grep_search`, `web_fetch`, `search_tools`, `search_replace`, or `bash` with empty output) fails with a concrete error message (including a Solaris JSON error receipt)
+- **THEN** the scrollback block carries the unwrapped failure reason, reports `is_foldable() == true`, renders wrapped error text when expanded via double-click or fold toggle, and displays the error in `BlockViewerPane` when opened
+
+### Requirement: Workflow subsystem is removed from Grow v3
+Grow v3 SHALL NOT expose Rhai Workflow definitions, execution engines, tools, `BehaviorId::Workflow`, `/workflow` slash commands, workflow overlays, or workflow scrollback/task projections.
+
+#### Scenario: No workflow behavior, runtime tool, slash command, or UI surface exists
+- **WHEN** Grow starts via CLI or TUI
+- **THEN** `BehaviorId::Workflow`, the `workflow` runtime tool, `/workflow`, `/workflows`, `/workflow-run`, bundled `deep-research.rhai`, and workflow overlays/blocks are absent, and the supported Behaviors are `Normal`, `Orchestrator`, `Plan`, and `Goal`.
+
+### Requirement: Pager synchronizes Solaris v3 tools, behaviors, and skill slash commands from RuntimeController
+Pager SHALL synchronize active session tool capabilities, supported Behaviors (`Normal`, `Orchestrator`, `Plan`, `Goal`), and enabled user-invocable Skills directly from `RuntimeController` into session state and slash completion catalogs whenever a session opens, loads, resyncs, or reloads skills.
+
+#### Scenario: Scheduler-gated and behavior-gated commands unlock on Solaris v3 session open
+- **WHEN** a Grow v3 session opens or loads with `scheduler_create` active and Solaris v3 behaviors enabled
+- **THEN** `session.available_tools` contains the active tool set so `/loop` is visible and executable, and `behavior_availability` advertises `Normal`, `Orchestrator`, `Plan`, and `Goal` so `/behavior goal` and `/goal` succeed.
+
+#### Scenario: User-invocable skills appear in slash completion
+- **WHEN** `Effect::RefreshAvailableCommands` runs or `RuntimeEvent::SkillsUpdated` arrives for a session with enabled user-invocable skills
+- **THEN** those skills are projected into `session.available_commands` with `skill` provenance metadata so users can complete and invoke `/<skill>` from the prompt.
+
+### Requirement: Host goal slash commands dispatch directly to RuntimeController without silent fallthrough
+`Effect::ExecuteSlashCommand` SHALL strip leading `/` prefixes, route `/goal` runtime management commands to `RuntimeController`, emit a command receipt on success, and return an explicit method-not-found error for unrecognized host commands rather than silently succeeding.
+
+#### Scenario: Goal host commands execute against the addressed session
+- **WHEN** a user invokes `/goal set <objective>` or `/goal pause`
+- **THEN** `Effect::ExecuteSlashCommand` routes the command to the targeted `session_id` on `RuntimeController` and projects the resulting state change or explicit rejection notice.
+
+#### Scenario: Unrecognized host slash command fails explicitly
+- **WHEN** `Effect::ExecuteSlashCommand` receives an unsupported command name
+- **THEN** it returns an explicit `MethodNotFound` error rather than silently returning success.

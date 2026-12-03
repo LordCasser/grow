@@ -71,7 +71,7 @@ pub struct TurnStatusConfig {
 
 impl Default for TurnStatusConfig {
     fn default() -> Self {
-        Self { gap: true }
+        Self { gap: false }
     }
 }
 
@@ -881,7 +881,7 @@ impl Default for RawScrollbackDisplayConfig {
             highlight_overlays_border: Some(false),
             expandable_indicator: Some(true),
             expandable_indicator_running: Some(true),
-            expandable_indicator_char: Some("›".to_string()),
+            expandable_indicator_char: Some(crate::glyphs::chevron().to_string()),
             selection_buttons: Some(false),
             sticky_headers: Some(true),
             tab_width: Some(4),
@@ -1777,10 +1777,10 @@ impl RawAppearanceConfig {
         let toml_str = toml_edit::ser::to_string_pretty(&config).expect("serialize default");
         let mut doc: DocumentMut = toml_str.parse().expect("parse toml");
 
-        let pager_path = crate::util::display_user_grow_path("pager.toml");
+        let config_path = crate::util::display_user_grow_path("config.toml");
         let header = format!(
             "\
-# Grow Pager Appearance Configuration ({pager_path})
+# Grow Pager Appearance Configuration ([pager] in {config_path})
 # Every value below is a commented-out built-in default: uncomment a line and
 # save to override it. Values left commented track future default changes.
 # Delete the file to regenerate this template.
@@ -1897,95 +1897,139 @@ impl RawAppearanceConfig {
     }
 }
 
-/// Comment out every key-value line, keeping section headers and comments.
-/// The generated template documents defaults without pinning them, so a
-/// future built-in default change reaches installs holding an old file
-/// (active values would freeze the defaults of the day forever).
+/// Comment out every key-value line and scope section headers under `[pager.*]`
+/// so the generated template drops directly into `$GROW_HOME/config.toml` without
+/// pinning built-in defaults.
 fn comment_out_values(toml: &str) -> String {
     let mut out = String::with_capacity(toml.len() + 256);
     for line in toml.lines() {
         let trimmed = line.trim_start();
-        if !(trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[')) {
-            out.push_str("# ");
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some(array_rest) = rest.strip_prefix('[') {
+                out.push_str("[[pager.");
+                out.push_str(array_rest);
+            } else {
+                out.push_str("[pager.");
+                out.push_str(rest);
+            }
+        } else {
+            if !(trimmed.is_empty() || trimmed.starts_with('#')) {
+                out.push_str("# ");
+            }
+            out.push_str(line);
         }
-        out.push_str(line);
         out.push('\n');
     }
     out
 }
 
-/// Serializes the pager.toml read-modify-write so two rapid settings
-/// toggles can't interleave and clobber each other (mirrors the shell's
-/// `save_config` `SAVE_LOCK`).
-static PAGER_TOML_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// Persist `[pager.scrollback.scroll].respect_manual_folds` in `$GROW_HOME/config.toml`
+/// behind the cross-process config file lock with atomic fsynced replacement.
 pub fn persist_respect_manual_folds(enabled: bool) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
-    if config::user_grow_home().is_none() {
+    let Some(paths) = config::GrowPaths::resolve() else {
         return Err(Error::new(
             ErrorKind::NotFound,
-            "no user grow home resolved; refusing to write a cwd-relative pager.toml \
+            "no user grow home resolved; refusing to write a cwd-relative config.toml \
              that startup would never read",
         ));
-    }
-    let _guard = PAGER_TOML_SAVE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    let path = crate::util::pager_toml_path();
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
     };
-    let updated = upsert_respect_manual_folds(&content, enabled)
-        .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-
-    #[cfg(unix)]
-    let prior_mode: Option<u32> = std::fs::metadata(&path).ok().map(|m| {
-        use std::os::unix::fs::PermissionsExt;
-        m.permissions().mode()
-    });
-
-    let suffix = {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("toml.tmp.{}.{}", std::process::id(), nanos)
-    };
-    let tmp = path.with_extension(suffix);
-    std::fs::write(&tmp, updated)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(mode) = prior_mode {
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
-        }
-    }
-    std::fs::rename(&tmp, &path)
+    let path = paths.config_file();
+    config::fs_atomic::mutate_toml_file_atomically(&path, |doc| {
+        upsert_respect_manual_folds_doc(doc, enabled)?;
+        Ok((true, ()))
+    })
+    .map_err(|err| match err.io_error() {
+        Some(io_err) => Error::new(io_err.kind(), err.to_string()),
+        None => Error::new(ErrorKind::InvalidData, err.to_string()),
+    })
 }
 
+#[cfg(test)]
 fn upsert_respect_manual_folds(content: &str, enabled: bool) -> Result<String, String> {
     let mut doc: DocumentMut = content
         .parse()
         .map_err(|e: toml_edit::TomlError| e.to_string())?;
-    let scrollback = doc
+    upsert_respect_manual_folds_doc(&mut doc, enabled)?;
+    Ok(doc.to_string())
+}
+
+fn upsert_respect_manual_folds_doc(doc: &mut DocumentMut, enabled: bool) -> Result<(), String> {
+    let pager = doc
+        .entry("pager")
+        .or_insert_with(implicit_table)
+        .as_table_mut()
+        .ok_or_else(|| "config.toml `pager` is not a table".to_string())?;
+    let scrollback = pager
         .entry("scrollback")
         .or_insert_with(implicit_table)
         .as_table_mut()
-        .ok_or_else(|| "pager.toml `scrollback` is not a table".to_string())?;
+        .ok_or_else(|| "config.toml `pager.scrollback` is not a table".to_string())?;
     let scroll = scrollback
         .entry("scroll")
         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
         .as_table_mut()
-        .ok_or_else(|| "pager.toml `scrollback.scroll` is not a table".to_string())?;
+        .ok_or_else(|| "config.toml `pager.scrollback.scroll` is not a table".to_string())?;
     scroll.insert("respect_manual_folds", toml_edit::value(enabled));
+    Ok(())
+}
+
+/// Persist `[pager.scrollback.blocks.edit].expanded_by_default` in `$GROW_HOME/config.toml`
+/// behind the cross-process config file lock with atomic fsynced replacement.
+pub fn persist_edit_expanded_by_default(enabled: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let Some(paths) = config::GrowPaths::resolve() else {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            "no user grow home resolved; refusing to write a cwd-relative config.toml \
+             that startup would never read",
+        ));
+    };
+    let path = paths.config_file();
+    config::fs_atomic::mutate_toml_file_atomically(&path, |doc| {
+        upsert_edit_expanded_by_default_doc(doc, enabled)?;
+        Ok((true, ()))
+    })
+    .map_err(|err| match err.io_error() {
+        Some(io_err) => Error::new(io_err.kind(), err.to_string()),
+        None => Error::new(ErrorKind::InvalidData, err.to_string()),
+    })
+}
+
+#[cfg(test)]
+fn upsert_edit_expanded_by_default(content: &str, enabled: bool) -> Result<String, String> {
+    let mut doc: DocumentMut = content
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    upsert_edit_expanded_by_default_doc(&mut doc, enabled)?;
     Ok(doc.to_string())
+}
+
+fn upsert_edit_expanded_by_default_doc(doc: &mut DocumentMut, enabled: bool) -> Result<(), String> {
+    let pager = doc
+        .entry("pager")
+        .or_insert_with(implicit_table)
+        .as_table_mut()
+        .ok_or_else(|| "config.toml `pager` is not a table".to_string())?;
+    let scrollback = pager
+        .entry("scrollback")
+        .or_insert_with(implicit_table)
+        .as_table_mut()
+        .ok_or_else(|| "config.toml `pager.scrollback` is not a table".to_string())?;
+    let blocks = scrollback
+        .entry("blocks")
+        .or_insert_with(implicit_table)
+        .as_table_mut()
+        .ok_or_else(|| "config.toml `pager.scrollback.blocks` is not a table".to_string())?;
+    let edit = blocks
+        .entry("edit")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| "config.toml `pager.scrollback.blocks.edit` is not a table".to_string())?;
+    edit.insert("expanded_by_default", toml_edit::value(enabled));
+    Ok(())
 }
 
 fn implicit_table() -> Item {
@@ -2139,19 +2183,22 @@ gutter_bg = true
     fn test_upsert_respect_manual_folds_writes_key_and_preserves_siblings() {
         let updated = upsert_respect_manual_folds("", true).unwrap();
         assert!(
-            updated.contains("[scrollback.scroll]"),
+            updated.contains("[pager.scrollback.scroll]"),
             "missing section must render in section form, not as inline tables:\n{updated}"
         );
-        let raw: RawAppearanceConfig = toml::from_str(&updated).unwrap();
+        let root: toml::Value = toml::from_str(&updated).unwrap();
+        let raw: RawAppearanceConfig = root["pager"].clone().try_into().unwrap();
         let cfg: AppearanceConfig = raw.into();
         assert!(
             cfg.scrollback.scroll.respect_manual_folds,
-            "empty pager.toml: upserted key must parse back as true:\n{updated}"
+            "empty config.toml: upserted key must parse back as true:\n{updated}"
         );
 
-        let existing = "[scrollback.scroll]\nanchor_on_fold = false\nrespect_manual_folds = true\n";
+        let existing = "[ui]\ncompact_mode = true\n\n[pager.scrollback.scroll]\nanchor_on_fold = false\nrespect_manual_folds = true\n";
         let updated = upsert_respect_manual_folds(existing, false).unwrap();
-        let raw: RawAppearanceConfig = toml::from_str(&updated).unwrap();
+        let root: toml::Value = toml::from_str(&updated).unwrap();
+        assert_eq!(root["ui"]["compact_mode"].as_bool(), Some(true));
+        let raw: RawAppearanceConfig = root["pager"].clone().try_into().unwrap();
         let cfg: AppearanceConfig = raw.into();
         assert!(
             !cfg.scrollback.scroll.respect_manual_folds,
@@ -2163,12 +2210,60 @@ gutter_bg = true
         );
 
         assert!(
-            upsert_respect_manual_folds("scrollback = 5", true).is_err(),
-            "non-table `scrollback` must be a hard error, not a panic"
+            upsert_respect_manual_folds("pager = 5", true).is_err(),
+            "non-table `pager` must be a hard error, not a panic"
         );
         assert!(
-            upsert_respect_manual_folds("[scrollback]\nscroll = 5", true).is_err(),
+            upsert_respect_manual_folds("[pager]\nscrollback = 5", true).is_err(),
+            "non-table `pager.scrollback` must be a hard error, not a panic"
+        );
+        assert!(
+            upsert_respect_manual_folds("[pager.scrollback]\nscroll = 5", true).is_err(),
             "non-table `scrollback.scroll` must be a hard error, not a panic"
+        );
+    }
+
+    #[test]
+    fn test_upsert_edit_expanded_by_default_writes_key_and_preserves_siblings() {
+        let updated = upsert_edit_expanded_by_default("", true).unwrap();
+        assert!(
+            updated.contains("[pager.scrollback.blocks.edit]"),
+            "missing section must render in section form, not as inline tables:\n{updated}"
+        );
+        let root: toml::Value = toml::from_str(&updated).unwrap();
+        let raw: RawAppearanceConfig = root["pager"].clone().try_into().unwrap();
+        let cfg: AppearanceConfig = raw.into();
+        assert!(
+            cfg.scrollback.blocks.edit.expanded_by_default,
+            "empty config.toml: upserted key must parse back as true:\n{updated}"
+        );
+
+        let existing = "[ui]\ncompact_mode = true\n\n[pager.scrollback.blocks.edit]\ndual_line_numbers = true\nexpanded_by_default = true\n";
+        let updated = upsert_edit_expanded_by_default(existing, false).unwrap();
+        let root: toml::Value = toml::from_str(&updated).unwrap();
+        assert_eq!(root["ui"]["compact_mode"].as_bool(), Some(true));
+        let raw: RawAppearanceConfig = root["pager"].clone().try_into().unwrap();
+        let cfg: AppearanceConfig = raw.into();
+        assert!(
+            !cfg.scrollback.blocks.edit.expanded_by_default,
+            "key updated in place"
+        );
+        assert!(
+            cfg.scrollback.blocks.edit.dual_line_numbers,
+            "sibling keys must be preserved:\n{updated}"
+        );
+
+        assert!(
+            upsert_edit_expanded_by_default("pager = 5", true).is_err(),
+            "non-table `pager` must be a hard error, not a panic"
+        );
+        assert!(
+            upsert_edit_expanded_by_default("[pager.scrollback]\nblocks = 5", true).is_err(),
+            "non-table `pager.scrollback.blocks` must be a hard error, not a panic"
+        );
+        assert!(
+            upsert_edit_expanded_by_default("[pager.scrollback.blocks]\nedit = 5", true).is_err(),
+            "non-table `pager.scrollback.blocks.edit` must be a hard error, not a panic"
         );
     }
 
@@ -2226,8 +2321,8 @@ gutter_bg = true
         );
         // Check animation section
         assert!(
-            toml.contains("[animation]"),
-            "Missing [animation] section in:\n{toml}"
+            toml.contains("[pager.animation]"),
+            "Missing [pager.animation] section in:\n{toml}"
         );
         assert!(toml.contains("fps = "), "Missing animation fps in:\n{toml}");
         assert!(
@@ -2248,8 +2343,8 @@ gutter_bg = true
         );
         // Check prompt view section
         assert!(
-            toml.contains("[prompt]"),
-            "Missing [prompt] section in:\n{toml}"
+            toml.contains("[pager.prompt]"),
+            "Missing [pager.prompt] section in:\n{toml}"
         );
         assert!(
             toml.contains("collapse_unfocused = "),
@@ -2261,12 +2356,12 @@ gutter_bg = true
         );
         // Check blocks are under scrollback
         assert!(
-            toml.contains("[scrollback.blocks.edit]"),
-            "Missing [scrollback.blocks.edit] section in:\n{toml}"
+            toml.contains("[pager.scrollback.blocks.edit]"),
+            "Missing [pager.scrollback.blocks.edit] section in:\n{toml}"
         );
         assert!(
-            toml.contains("[scrollback.blocks.execute]"),
-            "Missing [scrollback.blocks.execute] section in:\n{toml}"
+            toml.contains("[pager.scrollback.blocks.execute]"),
+            "Missing [pager.scrollback.blocks.execute] section in:\n{toml}"
         );
         // Check execute block has running_accent
         assert!(
@@ -2301,7 +2396,8 @@ gutter_bg = true
         let defaults = serialize(&RawAppearanceConfig::default());
 
         let template = RawAppearanceConfig::to_toml_with_comments();
-        let parsed: RawAppearanceConfig = toml::from_str(&template).expect("template must parse");
+        let root: toml::Value = toml::from_str(&template).expect("template must parse");
+        let parsed: RawAppearanceConfig = root["pager"].clone().try_into().expect("pager table");
         assert_eq!(
             serialize(&parsed),
             defaults,
@@ -2357,8 +2453,8 @@ gutter_bg = true
     fn upsert_into_inert_template_inserts_active_key() {
         let template = RawAppearanceConfig::to_toml_with_comments();
         let updated = upsert_respect_manual_folds(&template, true).expect("upsert");
-        let parsed: RawAppearanceConfig =
-            toml::from_str(&updated).expect("updated template must parse");
+        let root: toml::Value = toml::from_str(&updated).expect("updated template must parse");
+        let parsed: RawAppearanceConfig = root["pager"].clone().try_into().expect("pager table");
         assert!(
             parsed.scrollback.scroll.respect_manual_folds,
             "inserted key must be active:\n{updated}"

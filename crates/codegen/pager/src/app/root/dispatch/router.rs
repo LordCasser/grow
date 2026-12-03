@@ -21,10 +21,7 @@ use super::modes::{
     dispatch_set_behavior_mode, dispatch_set_behavior_then_prompt, dispatch_show_plan,
     set_default_permission_mode, set_permission_mode,
 };
-use super::notes::{
-    dispatch_enter_remember_mode, dispatch_save_remember_note_from_modal, dispatch_send_btw,
-    dispatch_send_recap, dispatch_send_remember_note,
-};
+use super::notes::{dispatch_send_btw, dispatch_send_recap};
 use super::permissions::{
     dispatch_permission_cancel, dispatch_permission_followup, dispatch_permission_select,
 };
@@ -70,7 +67,8 @@ use super::settings::setters::{
     set_contextual_hint_plan_mode, set_contextual_hint_send_now, set_contextual_hint_small_screen,
     set_contextual_hint_ssh_wrap, set_contextual_hint_undo, set_contextual_hint_word_select,
     set_default_model, set_default_selected_permission, set_display_refresh_auto_cadence,
-    set_fork_secondary_model, set_group_tool_verbs, set_hunk_tracker_mode, set_invert_scroll,
+    set_edit_expanded_by_default, set_fork_secondary_model, set_group_tool_verbs,
+    set_hunk_tracker_mode, set_invert_scroll,
     set_keep_text_selection, set_max_thoughts_width, set_multiline_mode, set_page_flip_on_send,
     set_prompt_suggestions, set_remember_tool_approvals, set_render_mermaid,
     set_respect_manual_folds, set_screen_mode, set_scroll_lines, set_scroll_mode, set_scroll_speed,
@@ -98,7 +96,7 @@ use super::transcript::{
 use super::turn::{
     dispatch_cancel_scheduled_task, dispatch_cancel_turn, dispatch_cancel_turn_choice,
     dispatch_demote_to_background, dispatch_goal_interrupt_choice, dispatch_kill_bg_task,
-    dispatch_kill_subagent,
+    dispatch_kill_subagent, dispatch_steer_subagent,
 };
 use crate::app::actions::{Action, Effect};
 use crate::app::agent_view::ActivePane;
@@ -598,9 +596,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             vec![]
         }
         Action::OpenExtensionsModal { tab, trigger } => {
-            if app.appearance.disable_plugins {
-                return vec![];
-            }
             dispatch_open_extensions_modal(app, tab, trigger)
         }
         Action::OpenConfigAgentsModal(tab) => dispatch_open_config_agents_modal(app, tab),
@@ -633,22 +628,15 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             };
             if let Some(ref mut modal) = agent.extensions_modal {
                 modal.skills_data = crate::views::extensions_modal::TabDataState::Loading;
-                modal.workflows_data = crate::views::extensions_modal::TabDataState::Loading;
             }
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
-            vec![
-                Effect::FetchSkillsList {
-                    agent_id: id,
-                    session_id: session_id.clone(),
-                    binding_epoch: agent.session_binding_epoch,
-                },
-                Effect::FetchWorkflowsList {
-                    agent_id: id,
-                    session_id,
-                },
-            ]
+            vec![Effect::FetchSkillsList {
+                agent_id: id,
+                session_id,
+                binding_epoch: agent.session_binding_epoch,
+            }]
         }
         Action::RefreshMcpList => {
             let ActiveView::Agent(id) = app.active_view else {
@@ -684,7 +672,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 action,
             }]
         }
-        Action::ExecutePluginsAction(action) => {
+        Action::ExecuteHooksActionScoped { action, scope } => {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
@@ -694,13 +682,14 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
-            vec![Effect::PluginsAction {
+            vec![Effect::HooksActionScoped {
                 agent_id: id,
                 session_id,
                 action,
+                scope,
             }]
         }
-        Action::ExecuteMarketplaceAction(action) => {
+        Action::ResetHookOverride { hook_name } => {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
             };
@@ -710,10 +699,10 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
-            vec![Effect::MarketplaceAction {
+            vec![Effect::ResetHookOverride {
                 agent_id: id,
                 session_id,
-                action,
+                hook_name,
             }]
         }
         Action::UpsertMcpServer { name, config } => {
@@ -752,6 +741,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ToggleSkill {
             skill_name,
             enabled,
+            scope,
         } => {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
@@ -768,11 +758,30 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 binding_epoch: agent.session_binding_epoch,
                 skill_name,
                 enabled,
+                scope,
+            }]
+        }
+        Action::ResetSkillOverride { skill_name } => {
+            let ActiveView::Agent(id) = app.active_view else {
+                return vec![];
+            };
+            let Some(agent) = app.agents.get(&id) else {
+                return vec![];
+            };
+            let Some(session_id) = agent.session.session_id.clone() else {
+                return vec![];
+            };
+            vec![Effect::ResetSkillOverride {
+                agent_id: id,
+                session_id,
+                binding_epoch: agent.session_binding_epoch,
+                skill_name,
             }]
         }
         Action::ToggleMcpServer {
             server_name,
             enabled,
+            scope,
         } => {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
@@ -788,12 +797,30 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 session_id,
                 server_name,
                 enabled,
+                scope,
+            }]
+        }
+        Action::ResetMcpServerOverride { server_name } => {
+            let ActiveView::Agent(id) = app.active_view else {
+                return vec![];
+            };
+            let Some(agent) = app.agents.get(&id) else {
+                return vec![];
+            };
+            let Some(session_id) = agent.session.session_id.clone() else {
+                return vec![];
+            };
+            vec![Effect::ResetMcpServerOverride {
+                agent_id: id,
+                session_id,
+                server_name,
             }]
         }
         Action::ToggleMcpTool {
             server_name,
             tool_name,
             enabled,
+            scope,
         } => {
             let ActiveView::Agent(id) = app.active_view else {
                 return vec![];
@@ -810,6 +837,27 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 server_name,
                 tool_name,
                 enabled,
+                scope,
+            }]
+        }
+        Action::ResetMcpToolOverride {
+            server_name,
+            tool_name,
+        } => {
+            let ActiveView::Agent(id) = app.active_view else {
+                return vec![];
+            };
+            let Some(agent) = app.agents.get(&id) else {
+                return vec![];
+            };
+            let Some(session_id) = agent.session.session_id.clone() else {
+                return vec![];
+            };
+            vec![Effect::ResetMcpToolOverride {
+                agent_id: id,
+                session_id,
+                server_name,
+                tool_name,
             }]
         }
         Action::NextModel => vec![],
@@ -821,10 +869,27 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(agent) = get_active_agent_mut(app) else {
                 return vec![];
             };
+            let label = match effort {
+                Some(effort) => format!("{} ({effort})", model_id.0),
+                None => model_id.0.to_string(),
+            };
             let Some(session_id) = agent.session.session_id.clone() else {
                 agent.session.deferred_model_switch = Some((model_id, effort));
+                if agent.pending_project_create.is_some() {
+                    agent.show_toast(&format!(
+                        "Model selected: {label} — choose project directory to start"
+                    ));
+                } else {
+                    agent.show_toast(&format!("Model selected: {label}"));
+                }
                 return vec![];
             };
+            if agent.session.state.is_turn_running()
+                && (agent.session.models.current.as_ref() != Some(&model_id)
+                    || agent.session.models.reasoning_effort != effort)
+            {
+                agent.show_toast(&format!("Model queued for next turn: {label}"));
+            }
             queue::enqueue_model_control(
                 id,
                 session_id,
@@ -842,10 +907,24 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(agent) = get_active_agent_mut(app) else {
                 return vec![];
             };
+            let label = format!("{} ({effort})", model_id.0);
             let Some(session_id) = agent.session.session_id.clone() else {
                 agent.session.deferred_model_switch = Some((model_id, Some(effort)));
+                if agent.pending_project_create.is_some() {
+                    agent.show_toast(&format!(
+                        "Model selected: {label} — choose project directory to start"
+                    ));
+                } else {
+                    agent.show_toast(&format!("Model selected: {label}"));
+                }
                 return vec![];
             };
+            if agent.session.state.is_turn_running()
+                && (agent.session.models.current.as_ref() != Some(&model_id)
+                    || agent.session.models.reasoning_effort != Some(effort))
+            {
+                agent.show_toast(&format!("Model queued for next turn: {label}"));
+            }
             queue::enqueue_effort_control(
                 id,
                 session_id,
@@ -863,6 +942,14 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(agent) = get_active_agent_mut(app) else {
                 return vec![];
             };
+            if agent.session.effective_behavior().locks_primary_agent() {
+                agent
+                    .scrollback
+                    .push_block(crate::scrollback::block::RenderBlock::notice(
+                        "Foreground /agent switching is disabled while Orchestrator behavior is active. Switch behavior (e.g. /behavior normal) to change the primary agent.",
+                    ));
+                return vec![];
+            }
             // Main-session switch: do not gate on `[subagents.toggle]` (that
             // toggle only controls whether a type can be spawned as a child
             // subagent). Soft-allow names not in the local catalog so shell
@@ -894,14 +981,22 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(agent) = get_active_agent_mut(app) else {
                 return vec![];
             };
-            if command == "agent" && agent.session.workflow_agent_names.is_none() {
+            if command == "agent" && agent.session.effective_behavior().locks_primary_agent() {
+                agent
+                    .scrollback
+                    .push_block(crate::scrollback::block::RenderBlock::notice(
+                        "Foreground /agent switching is disabled while Orchestrator behavior is active. Switch behavior (e.g. /behavior normal) to change the primary agent.",
+                    ));
+                return vec![];
+            }
+            if command == "agent" {
                 agent
                     .prompt
                     .slash_controller
                     .set_agent_catalog(crate::views::agents_modal::builtin_switch_agent_catalog());
             }
             agent.open_command_picker(&command, &args_query);
-            if command != "agent" || agent.session.workflow_agent_names.is_some() {
+            if command != "agent" {
                 return vec![];
             }
             static NEXT_CATALOG_REQUEST: std::sync::atomic::AtomicU64 =
@@ -916,49 +1011,31 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 session_id: agent.session.session_id.clone(),
             }]
         }
-        Action::AnnouncementsHide => {
-            let shown_key = crate::views::announcements::first_session_announcement(
-                &app.active_announcements,
-                &app.hidden_announcement_ids,
-            )
-            .filter(|a| crate::views::announcements::is_dismissible(a))
-            .map(announcements::announcement_hide_key);
-            if let Some(key) = shown_key
-                && app.hidden_announcement_ids.insert(key)
-            {
-                app.request_announcement_persistence().into_iter().collect()
-            } else {
-                vec![]
-            }
-        }
-        Action::AnnouncementsShow => {
-            let mut changed = false;
-            for key in crate::views::announcements::session_announcement_hide_keys(
-                &app.active_announcements,
-            ) {
-                changed |= app.hidden_announcement_ids.remove(&key);
-            }
-            if changed {
-                app.request_announcement_persistence().into_iter().collect()
-            } else {
-                vec![]
-            }
-        }
-        Action::AnnouncementsOpenCta => {
-            if let Some((_announcement, url)) = crate::views::announcements::promo_cta_target(
-                &app.active_announcements,
-                &app.hidden_announcement_ids,
-            ) {
-                let url = url.to_owned();
-                open_url_or_show(app, &url);
-            }
-            vec![]
-        }
         Action::CancelTurn => dispatch_cancel_turn(app),
         Action::CancelTurnChoice(choice) => dispatch_cancel_turn_choice(app, choice),
         Action::GoalInterruptChoice(choice) => dispatch_goal_interrupt_choice(app, choice),
         Action::KillBgTask(task_id) => dispatch_kill_bg_task(app, task_id),
         Action::KillSubagent(subagent_id) => dispatch_kill_subagent(app, subagent_id),
+        Action::SteerSubagent {
+            subagent_id,
+            message,
+        } => dispatch_steer_subagent(app, subagent_id, message),
+        Action::SessionLimits(patch) => {
+            let ActiveView::Agent(agent_id) = app.active_view else {
+                return vec![];
+            };
+            let Some(agent) = app.agents.get(&agent_id) else {
+                return vec![];
+            };
+            let Some(session_id) = agent.session.session_id.clone() else {
+                return vec![];
+            };
+            vec![Effect::SessionLimits {
+                agent_id,
+                session_id,
+                patch,
+            }]
+        }
         Action::CancelScheduledTask(task_id) => dispatch_cancel_scheduled_task(app, task_id),
         Action::DemoteToBackground => dispatch_demote_to_background(app),
         Action::RequestBundleStatus => vec![Effect::FetchBundleStatus],
@@ -998,9 +1075,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             dispatch_set_behavior_then_prompt(app, mode, prompt)
         }
         Action::SetBehaviorMode(mode) => dispatch_set_behavior_mode(app, mode),
-        Action::EnterRememberMode => dispatch_enter_remember_mode(app),
-        Action::SendRememberNote(text) => dispatch_send_remember_note(app, text),
-        Action::SaveRememberNoteFromModal => dispatch_save_remember_note_from_modal(app),
         Action::SendBtw(question) => dispatch_send_btw(app, question),
         Action::SendRecap { auto } => dispatch_send_recap(app, auto),
         Action::ToggleMultiline => dispatch_toggle_multiline(app),
@@ -1023,6 +1097,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::SetGroupToolVerbs(v) => set_group_tool_verbs(app, v),
         Action::SetPromptSuggestions(v) => set_prompt_suggestions(app, v),
         Action::SetRespectManualFolds(v) => set_respect_manual_folds(app, v),
+        Action::SetEditExpandedByDefault(v) => set_edit_expanded_by_default(app, v),
         Action::SetDefaultSelectedPermission(s) => set_default_selected_permission(app, s),
         Action::SetHunkTrackerMode(s) => set_hunk_tracker_mode(app, s),
         Action::SetScreenMode(s) => set_screen_mode(app, s),
@@ -1215,24 +1290,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             );
             vec![]
         }
-        Action::PersistMemoryFullscreen(fs) => {
-            vec![Effect::PersistMemoryFullscreen { fullscreen: fs }]
-        }
-        Action::OpenMemoryModal => {
-            if let ActiveView::Agent(id) = app.active_view
-                && let Some(agent) = app.agents.get(&id)
-                && let Some(session_id) = agent.session.session_id.clone()
-            {
-                return vec![Effect::SendPrompt {
-                    agent_id: id,
-                    session_id,
-                    text: "/memory".to_string(),
-                    prompt_id: uuid::Uuid::new_v4().to_string(),
-                    skill_token_ranges: Vec::new(),
-                }];
-            }
-            vec![]
-        }
         Action::SuspendForEditor {
             path,
             refresh_agents_modal,
@@ -1347,21 +1404,6 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             });
             vec![]
         }
-        Action::ToggleWorkflows => {
-            let opening = matches!(app.active_view, ActiveView::Agent(id) if app.agents.get(&id).is_some_and(|agent| !agent.show_workflows));
-            if opening {
-                app.scroll_state.cancel_stream();
-                app.last_scroll_pos = None;
-            }
-            with_active_agent(app, |agent| {
-                agent.show_workflows = !agent.show_workflows;
-                if agent.show_workflows {
-                    agent.workflows_view.reset();
-                    agent.set_goal_detail_visible(false);
-                }
-            });
-            vec![]
-        }
         Action::Rewind => dispatch_rewind(app),
         Action::RewindShowPicker => dispatch_rewind_show_picker(app),
         Action::RewindPickerSelect(prompt_index) => {
@@ -1385,14 +1427,8 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
     effects
 }
 
-/// Ask the shell for the canonical admission state of one advisory card's
-/// stable reply identity before the editor may open.
-///
-/// The card flips to `Checking` with a one-shot open intent; the query goes
-/// to the owning primary's current session entry (root session of the agent
-/// whose view graph contains the source session), never to whichever tab
-/// happens to be active. The admission callback (TaskB's
-/// `InputAdmissionStatusResolved` consumer) resolves the projection.
+/// Check the admission state of one advisory card's stable reply identity
+/// before opening the inline editor.
 fn dispatch_query_advisory_reply_admission(
     app: &mut AppView,
     source_session_id: String,
@@ -1401,30 +1437,29 @@ fn dispatch_query_advisory_reply_admission(
     let Some((owner, resolved_source)) =
         app.start_advisory_reply_check(&source_session_id, &tool_call_id)
     else {
-        // Missing card, a query already in flight, or a terminal
-        // (answered/rejected) projection: nothing to ask.
         return vec![];
     };
-    let Some(agent) = app.agents.get(&owner) else {
-        return vec![];
-    };
-    let Some(session_id) = agent.session.session_id.clone() else {
-        // No live primary session to query: surface the unknown state
-        // instead of silently defaulting to Available.
+    let has_session = app
+        .agents
+        .get(&owner)
+        .is_some_and(|agent| agent.session.session_id.is_some());
+    if !has_session {
         let _ = app.set_advisory_reply_status(
             &resolved_source,
             &tool_call_id,
             crate::scrollback::blocks::tool::AdvisoryReplyStatus::Unconfirmed,
         );
         return vec![];
-    };
-    let binding_epoch = agent.session_binding_epoch;
-    vec![Effect::QueryInputAdmissionStatus {
-        agent_id: owner,
-        session_id,
-        binding_epoch,
-        prompt_id: format!("question-reply:{resolved_source}:{tool_call_id}"),
-    }]
+    }
+    let _ = app.set_advisory_reply_status(
+        &resolved_source,
+        &tool_call_id,
+        crate::scrollback::blocks::tool::AdvisoryReplyStatus::Available,
+    );
+    if app.take_advisory_reply_open_intent(&resolved_source, &tool_call_id) {
+        let _ = app.open_advisory_reply_editor(&resolved_source, &tool_call_id);
+    }
+    vec![]
 }
 
 fn begin_exit_suspension(app: &mut AppView, restart_for_update: bool, retry: bool) -> Vec<Effect> {
@@ -1462,9 +1497,9 @@ fn begin_exit_suspension(app: &mut AppView, restart_for_update: bool, retry: boo
 pub(super) fn dispatch_action_result(
     app: &mut AppView,
     agent_id: crate::app::session::AgentId,
-    result: Result<extension_types::ActionOutcome, String>,
+    result: Result<grow_runtime::types::ActionOutcome, String>,
 ) -> Vec<Effect> {
-    use extension_types::OutcomeStatus;
+    use grow_runtime::types::OutcomeStatus;
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
@@ -1482,10 +1517,7 @@ pub(super) fn dispatch_action_result(
                 let mut effects = Vec::new();
                 if let Some(ref mut modal) = agent.extensions_modal {
                     if !outcome.message.trim().is_empty() && modal.result_notice.is_none() {
-                        let entry_index = match modal.last_plugins_action {
-                            Some(extension_types::PluginsAction::Uninstall { .. }) => None,
-                            _ => modal.pending_entry_index,
-                        };
+                        let entry_index = modal.pending_entry_index;
                         modal.result_notice =
                             Some(crate::views::extensions_modal::ActionResultNotice {
                                 message: outcome.message.clone(),
@@ -1497,70 +1529,22 @@ pub(super) fn dispatch_action_result(
                     modal.pending_action = None;
                     modal.pending_entry_index = None;
                 }
-                if let Some(session_id) = agent.session.session_id.clone() {
-                    if outcome.requires_reload {
-                        effects.push(Effect::PluginsAction {
-                            agent_id,
-                            session_id,
-                            action: extension_types::PluginsAction::Reload,
-                        });
-                    } else if let Some(modal) = agent.extensions_modal.as_mut() {
-                        effects.push(Effect::FetchHooksList {
-                            agent_id,
-                            session_id: session_id.clone(),
-                        });
-                        effects.push(Effect::FetchPluginsList {
-                            agent_id,
-                            session_id: session_id.clone(),
-                        });
-                        crate::app::root::dispatch::transcript::push_marketplace_fetch(
-                            modal,
-                            &mut effects,
-                            agent_id,
-                            session_id.clone(),
-                        );
-                        effects.push(Effect::FetchMcpsList {
-                            agent_id,
-                            session_id,
-                        });
-                    }
+                if let Some(session_id) = agent.session.session_id.clone()
+                    && agent.extensions_modal.is_some()
+                {
+                    effects.push(Effect::FetchHooksList {
+                        agent_id,
+                        session_id: session_id.clone(),
+                    });
+                    effects.push(Effect::FetchMcpsList {
+                        agent_id,
+                        session_id,
+                    });
                 }
                 effects
             }
-            OutcomeStatus::ConfirmationRequired => {
-                if let Some(ref mut modal) = agent.extensions_modal {
-                    let confirmed_action = modal.last_plugins_action.as_ref().map(|a| {
-                        let mut action = a.clone();
-                        if let extension_types::PluginsAction::Uninstall {
-                            ref mut confirmed, ..
-                        } = action
-                        {
-                            *confirmed = true;
-                        }
-                        action
-                    });
-                    if let Some(action) = confirmed_action {
-                        let pending_entry_index = modal
-                            .pending_entry_index
-                            .or(Some(modal.picker_state.selected));
-                        modal.modal_message =
-                            Some(crate::views::extensions_modal::ModalMessage::Confirmation {
-                                message: outcome.message,
-                                action: crate::views::extensions_modal::ConfirmationAction::Plugins(
-                                    action,
-                                ),
-                                pending_entry_index,
-                            });
-                        modal.picker_state.link_band = None;
-                    } else {
-                        modal.modal_message = Some(
-                            crate::views::extensions_modal::ModalMessage::Error(outcome.message),
-                        );
-                    }
-                }
-                vec![]
-            }
-            OutcomeStatus::ValidationError
+            OutcomeStatus::ConfirmationRequired
+            | OutcomeStatus::ValidationError
             | OutcomeStatus::NotFound
             | OutcomeStatus::InternalError
             | OutcomeStatus::Unsupported => {

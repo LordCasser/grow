@@ -398,15 +398,10 @@ fn paint(app: &mut AppView, terminal: &mut PagerTerminal, frame: FrameStamp) {
 mod tests {
     use super::*;
     use crate::app::ScreenMode;
-    use crate::app::actions::{Action, Effect, TaskResult};
-    use crate::app::root::dispatch;
+    use crate::app::actions::Action;
     use crate::app::session::AgentId;
-    use acp_transport::protocol as acp;
+    use crate::event_model;
     use crossterm::event::{KeyEvent, KeyModifiers};
-    use shell::session::storage::{
-        HistoryEntity, HistoryPageQuery, HistoryPageResponse, HistoryRow, HistorySourceKey,
-        SessionUpdate,
-    };
 
     const WIDTH: u16 = 40;
     const VIEWPORT: u16 = 4;
@@ -415,89 +410,31 @@ mod tests {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    fn text_row(session: &acp::SessionId, record: u64, text: &str) -> HistoryRow {
-        HistoryRow {
-            source: HistorySourceKey { record, part: 0 },
-            entity: Some(HistoryEntity::Message {
-                event_seq: record,
-                item_ordinal: 0,
-            }),
-            fragment: None,
-            update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-                session.clone(),
-                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                    acp::ContentBlock::Text(acp::TextContent::new(text.to_string())),
-                )),
-            ))),
-        }
-    }
-
-    fn page_response(
-        session: &acp::SessionId,
-        rows: Vec<HistoryRow>,
-        older_cursor: Option<&str>,
-        newer_cursor: Option<&str>,
-    ) -> HistoryPageResponse {
-        HistoryPageResponse {
-            session_id: session.clone(),
-            cut: "cut".to_string(),
-            rows,
-            range: None,
-            older_cursor: older_cursor.map(str::to_string),
-            newer_cursor: newer_cursor.map(str::to_string),
-            target_source: None,
-            descendant_ownership: None,
-        }
-    }
-
-    fn minimal_app(session_text: &str) -> (AppView, AgentId, acp::SessionId) {
+    fn minimal_app(session_text: &str) -> (AppView, AgentId, event_model::SessionId) {
         let mut app = AppView::test_app_with_agent();
         let id = AgentId(0);
-        let session_id = acp::SessionId::new(session_text);
+        let session_id = event_model::SessionId::new(session_text);
         app.screen_mode = ScreenMode::Minimal;
         {
             let agent = app.agents.get_mut(&id).unwrap();
             agent.session.session_id = Some(session_id.clone());
-            agent.history_cut = Some("cut".into());
-            agent.history_page_request = Some(1);
-            agent.history_page_request_seq = 1;
+            for line in ["reply one", "reply two", "reply three"] {
+                agent
+                    .scrollback
+                    .push_block(crate::scrollback::block::RenderBlock::notice(line));
+            }
             agent
                 .scrollback
                 .push_block(crate::scrollback::block::RenderBlock::notice("RECENT-LIVE"));
             agent.scrollback.prepare_layout(WIDTH, VIEWPORT);
-            agent.scrollback.mark_committed(0);
+            for idx in 0..agent.scrollback.len() {
+                agent.scrollback.mark_committed(idx);
+            }
         }
-        let effects = dispatch::dispatch(
-            Action::TaskComplete(TaskResult::HistoryPageLoaded {
-                agent_id: id,
-                session_id: session_id.clone(),
-                binding_epoch: 0,
-                request_id: 1,
-                generation: 0,
-                query: HistoryPageQuery::Latest,
-                result: Ok(page_response(
-                    &session_id,
-                    vec![
-                        text_row(&session_id, 32, "reply three"),
-                        text_row(&session_id, 31, "reply two"),
-                        text_row(&session_id, 30, "reply one"),
-                    ],
-                    Some("older-a"),
-                    None,
-                )),
-            }),
-            &mut app,
-        );
-        assert!(effects.is_empty(), "latest adoption must not emit effects");
-        app.agents
-            .get_mut(&id)
-            .unwrap()
-            .scrollback
-            .prepare_layout(WIDTH, VIEWPORT);
         let recent = recent_id(&app, id);
         assert!(
             app.agents[&id].scrollback.is_committed(recent),
-            "adopting the latest page must keep the already printed tail"
+            "initial minimal tail must remain committed"
         );
         (app, id, session_id)
     }
@@ -526,95 +463,17 @@ mod tests {
             .collect()
     }
 
-    fn history_request(effects: &[Effect]) -> Option<&Effect> {
-        effects
-            .iter()
-            .find(|effect| matches!(effect, Effect::ReadHistoryPage { .. }))
-    }
-
     #[test]
-    fn page_up_enters_browser_and_adopts_before_without_resetting_native_frontier() {
-        let (mut app, id, session_id) = minimal_app("minimal-before");
+    fn page_up_enters_browser_without_resetting_native_frontier() {
+        let (mut app, id, _session_id) = minimal_app("minimal-before");
         let printed = minimal_api::minimal_printed_owner(&app).cloned();
         let recent = recent_id(&app, id);
         let committed_before = committed_ids(&app, id);
 
         app.handle_input(&page_key(KeyCode::PageUp));
-        let request = history_request(&app.pending_effects)
-            .expect("PageUp at the loaded window must emit the original page request");
-        let Effect::ReadHistoryPage {
-            request_id,
-            generation,
-            binding_epoch,
-            query: HistoryPageQuery::Before { cursor },
-            ..
-        } = request
-        else {
-            panic!("PageUp must request Before, got {request:?}");
-        };
-        assert_eq!(cursor, "older-a");
-        let (request_id, generation, binding_epoch) = (*request_id, *generation, *binding_epoch);
-        app.pending_effects.clear();
-
-        let effects = dispatch::dispatch(
-            Action::TaskComplete(TaskResult::HistoryPageLoaded {
-                agent_id: id,
-                session_id: session_id.clone(),
-                binding_epoch,
-                request_id,
-                generation,
-                query: HistoryPageQuery::Before {
-                    cursor: "older-a".into(),
-                },
-                result: Ok(page_response(
-                    &session_id,
-                    vec![text_row(&session_id, 20, "OLDER-PAGE")],
-                    Some("older-b"),
-                    None,
-                )),
-            }),
-            &mut app,
-        );
-        assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::ReadHistoryPage {
-                    query: HistoryPageQuery::Before { cursor },
-                    request_id: next_id,
-                    ..
-                }] if cursor == "older-b"
-                    && Some(*next_id) == app.agents[&id].history_page_request
-            ),
-            "the visible older boundary prefetches one page: {effects:?}"
-        );
         let agent = &app.agents[&id];
-        let text = agent
-            .scrollback
-            .iter_entries()
-            .filter_map(|(_, entry)| entry.block.searchable_text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(
-            text.matches("OLDER-PAGE").count(),
-            1,
-            "older content is resident exactly once"
-        );
         assert!(agent.scrollback.is_committed(recent));
-        let committed_after = committed_ids(&app, id);
-        assert!(
-            committed_after.len() >= committed_before.len(),
-            "extending an existing response need not create another render block"
-        );
-        assert!(
-            agent.scrollback.iter_entries().any(|(id, entry)| {
-                entry
-                    .block
-                    .searchable_text()
-                    .is_some_and(|text| text.contains("OLDER-PAGE"))
-                    && agent.scrollback.is_committed(id)
-            }),
-            "the adopted older content is already committed, so it cannot print natively"
-        );
+        assert_eq!(committed_ids(&app, id), committed_before);
         assert_eq!(minimal_api::minimal_printed_owner(&app).cloned(), printed);
         assert!(app.minimal_state.history_browser.is_some());
         assert!(
@@ -628,54 +487,7 @@ mod tests {
             "browsing must not begin a new native epoch"
         );
 
-        let (request_id, generation, binding_epoch) = {
-            let agent = app.agents.get_mut(&id).unwrap();
-            let request_id = agent.history_page_request_seq + 1;
-            agent.history_page_request = Some(request_id);
-            agent.history_page_request_seq = request_id;
-            agent.scrollback.prepare_layout(WIDTH, VIEWPORT);
-            (
-                request_id,
-                agent.history_generation,
-                agent.session_binding_epoch,
-            )
-        };
-        let effects = dispatch::dispatch(
-            Action::TaskComplete(TaskResult::HistoryPageLoaded {
-                agent_id: id,
-                session_id: session_id.clone(),
-                binding_epoch,
-                request_id,
-                generation,
-                query: HistoryPageQuery::Around {
-                    target: "opaque".into(),
-                },
-                result: Ok(page_response(
-                    &session_id,
-                    vec![text_row(&session_id, 40, "AROUND-PAGE")],
-                    Some("older-j"),
-                    Some("newer-j"),
-                )),
-            }),
-            &mut app,
-        );
-        assert!(effects.is_empty());
-        app.agents
-            .get_mut(&id)
-            .unwrap()
-            .scrollback
-            .prepare_layout(WIDTH, VIEWPORT);
         app.handle_input(&page_key(KeyCode::PageDown));
-        let after = history_request(&app.pending_effects)
-            .expect("PageDown at the newer end must emit After");
-        assert!(
-            matches!(
-                after,
-                Effect::ReadHistoryPage { query: HistoryPageQuery::After { cursor }, .. }
-                    if cursor == "newer-j"
-            ),
-            "got {after:?}"
-        );
         assert!(app.agents[&id].scrollback.is_committed(recent));
     }
 
@@ -707,7 +519,7 @@ mod tests {
 
         app.handle_input(&page_key(KeyCode::PageUp));
         app.agents.get_mut(&id).unwrap().session.session_id =
-            Some(acp::SessionId::new("other-session"));
+            Some(event_model::SessionId::new("other-session"));
         app.handle_input(&page_key(KeyCode::PageDown));
         assert!(
             app.minimal_state.history_browser.is_none(),
@@ -715,7 +527,7 @@ mod tests {
         );
 
         app.agents.get_mut(&id).unwrap().session.session_id =
-            Some(acp::SessionId::new("minimal-retire"));
+            Some(event_model::SessionId::new("minimal-retire"));
         minimal_api::set_plan_approval_for_test(
             app.agents.get_mut(&id).unwrap(),
             minimal_api::test_plan_approval(

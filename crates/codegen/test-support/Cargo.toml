@@ -7,7 +7,6 @@ description = "Shared test-support for grow-build crates: mock inference server,
 publish = false
 
 [dependencies]
-agent-client-protocol = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -20,7 +19,6 @@ tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["compat"] }
 tracing = { workspace = true }
 url = { workspace = true }
-acp-transport = { workspace = true }
 tty-utils = { workspace = true }
 
 [dev-dependencies]

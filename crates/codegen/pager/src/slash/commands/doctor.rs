@@ -118,7 +118,7 @@ impl SlashCommand for DoctorCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
 
     fn run(args: &str) -> CommandResult {
@@ -193,8 +193,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("/tmp"),
-            has_session_announcements: false,
-            workflows_available: false,
             screen_mode: crate::app::ScreenMode::Inline,
         };
         let command = DoctorCommand;

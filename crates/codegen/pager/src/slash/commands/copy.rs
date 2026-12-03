@@ -116,7 +116,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::actions::Action;
 
     static DEFAULT_BUNDLE_STATE: crate::app::bundle::BundleState =

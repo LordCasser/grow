@@ -4,7 +4,7 @@ use super::fork::{
 };
 use super::load::dispatch_load_session;
 use super::modal::remove_agent_and_cleanup;
-use crate::acp::model_state::{EffortTokenError, ModelState};
+use crate::stream::model_state::{EffortTokenError, ModelState};
 use crate::app::actions::{Action, Effect};
 use crate::app::agent_view::{ActivePane, AgentView};
 use crate::app::root::dispatch::ctx::{
@@ -25,8 +25,9 @@ use crate::app::session::{AgentCommand, AgentId, AgentSession};
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{NoticeCategory, NoticeTone, SessionEvent};
 use crate::scrollback::state::ScrollbackState;
-use acp_transport::protocol as acp;
-use shell::sampling::types::ReasoningEffort;
+use crate::event_model;
+use grow_runtime::ReasoningEffort;
+use grow_runtime::types::{ModelId, SessionModelState};
 use std::time::Instant;
 /// A deferred model switch to apply once the session exists, plus any effort
 /// error to surface. `switch` is still populated when a `-m` model was stashed
@@ -34,14 +35,14 @@ use std::time::Instant;
 /// model override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeferredSwitchOutcome {
-    pub switch: Option<(shell::agent::models::ModelId, Option<ReasoningEffort>)>,
+    pub switch: Option<(ModelId, Option<ReasoningEffort>)>,
     pub effort_error: Option<EffortTokenError>,
 }
 /// Resolve the stashed `-m` switch and/or `cli_effort_token` against the session
 /// catalog via [`ModelState::resolve_effort_for_model`] (same gate-first policy
 /// as `/effort` and headless).
 pub(crate) fn take_deferred_model_switch(
-    stashed: Option<(shell::agent::models::ModelId, Option<ReasoningEffort>)>,
+    stashed: Option<(ModelId, Option<ReasoningEffort>)>,
     models: &ModelState,
     cli_effort_token: Option<&str>,
 ) -> DeferredSwitchOutcome {
@@ -95,7 +96,7 @@ pub(crate) fn take_deferred_model_switch(
 pub(crate) fn apply_deferred_model_switch(
     agent: &mut AgentView,
     cli_effort_token: Option<&str>,
-) -> Option<(shell::agent::models::ModelId, Option<ReasoningEffort>)> {
+) -> Option<(ModelId, Option<ReasoningEffort>)> {
     let stashed = agent.session.deferred_model_switch.take();
     let outcome = take_deferred_model_switch(stashed, &agent.session.models, cli_effort_token);
     apply_deferred_switch_outcome(agent, outcome)
@@ -104,7 +105,7 @@ pub(crate) fn apply_deferred_model_switch(
 pub(crate) fn apply_deferred_switch_outcome(
     agent: &mut AgentView,
     outcome: DeferredSwitchOutcome,
-) -> Option<(shell::agent::models::ModelId, Option<ReasoningEffort>)> {
+) -> Option<(ModelId, Option<ReasoningEffort>)> {
     if let Some(err) = outcome.effort_error {
         let msg = format!("--reasoning-effort: {}", err.message());
         tracing::warn!("{msg}");
@@ -215,7 +216,7 @@ pub(in crate::app::root::dispatch) fn open_new_session_question(app: &mut AppVie
 /// "No" path can call it directly without re-opening the modal.
 pub(in crate::app::root::dispatch) fn dispatch_new_session_inner(
     app: &mut AppView,
-    model_id: Option<shell::agent::models::ModelId>,
+    model_id: Option<ModelId>,
 ) -> Vec<Effect> {
     // A picker already owns the placeholder and the next create completion.
     // Re-entering `/new` (including a duplicated welcome key) must not create
@@ -250,7 +251,7 @@ pub(in crate::app::root::dispatch) fn dispatch_new_session_inner(
 /// rely on the (correct-but-brittle) `app.agents.last()` lookup.
 pub(in crate::app::root::dispatch) fn dispatch_new_session_inner_with_id(
     app: &mut AppView,
-    model_id: Option<shell::agent::models::ModelId>,
+    model_id: Option<ModelId>,
 ) -> (AgentId, Vec<Effect>) {
     let mut effects =
         unregister_session_effect(get_active_agent(app).and_then(|a| a.session.session_id.clone()));
@@ -266,14 +267,13 @@ pub(in crate::app::root::dispatch) fn dispatch_new_session_inner_with_id(
         {
             let mut session = AgentSession::new(
                 agent_id,
-                app.acp_tx.clone(),
                 None,
                 app.models.clone(),
                 effective_cwd.clone(),
                 inherit_permission_mode(app),
             );
             session.set_worktree(inherit_worktree);
-            session.available_commands = app.bootstrap_acp_commands.clone();
+            session.available_commands = app.bootstrap_host_commands.clone();
             session.available_commands_generation = 1;
             session.deferred_model_switch = app.deferred_model_switch_from_cli();
             session.mark_created_via_new();
@@ -290,15 +290,8 @@ pub(in crate::app::root::dispatch) fn dispatch_new_session_inner_with_id(
         agent
             .prompt
             .set_contextual_hints(app.contextual_hints.undo, app.contextual_hints.plan_mode);
-        agent.set_session_recap_available(app.session_recap_available);
 
-        agent.apply_app_scoped_gates(app.screen_mode, &app.active_announcements);
-
-        agent
-            .prompt
-            .slash_controller
-            .registry_mut()
-            .set_plugins_visible(!app.appearance.disable_plugins);
+        agent.apply_app_scoped_gates(app.screen_mode);
         agent.active_pane = ActivePane::Prompt;
     }
     switch_to_agent(app, agent_id, SwitchCause::New);
@@ -352,8 +345,8 @@ pub(in crate::app::root::dispatch) fn dispatch_trust_folder(app: &mut AppView) -
     };
     let workspace = workspace.clone();
     let expected_identity = expected_identity.clone();
-    if !workspace::folder_trust::persist_trust(
-        &mut workspace::trust::TrustStore::load(),
+    if !grow_runtime::trust::persist_trust(
+        &mut grow_runtime::trust::TrustStore::load(),
         &app.cwd,
         &workspace,
         &expected_identity,
@@ -486,7 +479,7 @@ pub(in crate::app::root::dispatch) fn dispatch_new_worktree_session(
     load_session_id: Option<String>,
     label: Option<String>,
     prompt: Option<String>,
-    model_id: Option<shell::agent::models::ModelId>,
+    model_id: Option<ModelId>,
     git_ref: Option<String>,
     preferred_session_id: Option<String>,
 ) -> Vec<Effect> {
@@ -540,13 +533,12 @@ pub(in crate::app::root::dispatch) fn dispatch_new_worktree_session(
         {
             let mut session = AgentSession::new(
                 agent_id,
-                app.acp_tx.clone(),
                 None,
                 app.models.clone(),
                 app.cwd.clone(),
                 inherit_permission_mode(app),
             );
-            session.available_commands = app.bootstrap_acp_commands.clone();
+            session.available_commands = app.bootstrap_host_commands.clone();
             session.available_commands_generation = 1;
             session.deferred_model_switch = app.deferred_model_switch_from_cli();
             session
@@ -569,15 +561,8 @@ pub(in crate::app::root::dispatch) fn dispatch_new_worktree_session(
         agent
             .prompt
             .set_contextual_hints(app.contextual_hints.undo, app.contextual_hints.plan_mode);
-        agent.set_session_recap_available(app.session_recap_available);
 
-        agent.apply_app_scoped_gates(app.screen_mode, &app.active_announcements);
-
-        agent
-            .prompt
-            .slash_controller
-            .registry_mut()
-            .set_plugins_visible(!app.appearance.disable_plugins);
+        agent.apply_app_scoped_gates(app.screen_mode);
     }
     if let Some(prompt) = prompt
         && let Some(agent) = app.agents.get_mut(&agent_id)
@@ -636,9 +621,19 @@ pub(in crate::app::root::dispatch) fn skip_picker_and_create_session(
     {
         return vec![];
     }
-    let model_id = pending
+    let mut model_id = pending
         .as_ref()
         .and_then(|pending| pending.model_id.clone());
+    if model_id.is_none()
+        && let Some(agent) = app.agents.get_mut(&agent_id)
+        && let Some((deferred_model, deferred_effort)) =
+            agent.session.deferred_model_switch.clone()
+    {
+        model_id = Some(deferred_model);
+        if deferred_effort.is_none() && app.cli_effort_token.is_none() {
+            agent.session.deferred_model_switch = None;
+        }
+    }
     app.mark_project_picker_done();
     if let Some(agent) = app.agents.get_mut(&agent_id) {
         agent.session.update_mcp_init_progress(0, 0);
@@ -662,9 +657,10 @@ pub(in crate::app::root::dispatch) fn skip_picker_and_create_session(
 pub(in crate::app::root::dispatch) fn handle_session_created(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
-    new_models: Option<shell::agent::models::SessionModelState>,
-    behavior: Option<shell::extensions::notification::BehaviorProjection>,
+    session_id: event_model::SessionId,
+    new_models: Option<SessionModelState>,
+    behavior: Option<grow_runtime::BehaviorId>,
+    snapshot: Option<Box<grow_runtime::SessionRuntimeSnapshot>>,
 ) -> Vec<Effect> {
     let agent_count = app.agents.len();
     let dispatch_controls = !app.reconnect_pending;
@@ -687,16 +683,23 @@ pub(in crate::app::root::dispatch) fn handle_session_created(
             )));
         }
         agent.bind_session_id(session_id);
+        agent.session.clear_mcp_init_progress();
+        let (mcp_connected, mcp_total, _) = app.runtime.mcp_init_progress();
+        if mcp_total > 0 && mcp_connected < mcp_total {
+            agent
+                .session
+                .update_mcp_init_progress(mcp_total as u32, mcp_connected as u32);
+        }
+        if let Some(snap) = snapshot.as_deref() {
+            crate::app::runtime_handler::apply_snapshot_to_agent(agent, snap, false);
+        }
         if let Some(behavior) = behavior {
-            crate::app::acp_handler::hydrate_behavior_projection(agent, behavior);
+            crate::app::runtime_handler::hydrate_behavior_projection(agent, behavior);
         }
         if let Some(m) = new_models {
             agent.session.models = Some(m).into();
         }
         let deferred = apply_deferred_model_switch(agent, app.cli_effort_token.as_deref());
-        // Keep the staged mode as the admission token until either an
-        // authoritative applied update consumes it or the user explicitly
-        // chooses the current Behavior as the fallback for the parked prompt.
         let deferred_mode = agent.session.deferred_session_mode;
         let cwd = agent.session.cwd.clone();
         let deferred_effects = deferred
@@ -711,11 +714,6 @@ pub(in crate::app::root::dispatch) fn handle_session_created(
                 )
             })
             .unwrap_or_default();
-        // A staged Behavior owns the first-turn admission boundary. Keep the
-        // queued prompt parked until the Shell's authoritative
-        // CurrentModeUpdate reports that the transition applied; that update
-        // re-enters `maybe_drain_queue`. Sending the prompt and mode as sibling
-        // effects races the prompt into Normal Behavior.
         let mut drain = if app.reconnect_pending || deferred_mode.is_some() {
             QueueDrain {
                 effects: vec![],
@@ -741,16 +739,6 @@ pub(in crate::app::root::dispatch) fn handle_session_created(
             agent_id,
             session_id: session_id_clone.clone(),
         });
-        effects.push(Effect::CheckMarketplaceUpdates {
-            agent_id,
-            session_id: session_id_clone.clone(),
-        });
-        if app.plugin_cta_enabled {
-            effects.push(Effect::FetchPluginCtaCatalog {
-                agent_id,
-                session_id: session_id_clone.clone(),
-            });
-        }
         effects.extend(deferred_effects);
         if let Some(mode) = deferred_mode {
             effects.extend(enqueue_behavior_control(
@@ -781,14 +769,16 @@ pub(in crate::app::root::dispatch) fn handle_session_created(
     }
     vec![]
 }
+#[allow(clippy::too_many_arguments)]
 pub(in crate::app::root::dispatch) fn handle_worktree_session_created(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     worktree_path: std::path::PathBuf,
     session_cwd: std::path::PathBuf,
-    new_models: Option<shell::agent::models::SessionModelState>,
-    behavior: Option<shell::extensions::notification::BehaviorProjection>,
+    new_models: Option<SessionModelState>,
+    behavior: Option<grow_runtime::BehaviorId>,
+    snapshot: Option<Box<grow_runtime::SessionRuntimeSnapshot>>,
 ) -> Vec<Effect> {
     let dispatch_controls = !app.reconnect_pending;
     if let Some(agent) = app.agents.get_mut(&agent_id) {
@@ -796,10 +786,20 @@ pub(in crate::app::root::dispatch) fn handle_worktree_session_created(
         agent.mark_turn_finished();
         let session_id_clone = session_id.clone();
         agent.bind_session_id(session_id);
+        agent.session.clear_mcp_init_progress();
+        let (mcp_connected, mcp_total, _) = app.runtime.mcp_init_progress();
+        if mcp_total > 0 && mcp_connected < mcp_total {
+            agent
+                .session
+                .update_mcp_init_progress(mcp_total as u32, mcp_connected as u32);
+        }
+        if let Some(snap) = snapshot.as_deref() {
+            crate::app::runtime_handler::apply_snapshot_to_agent(agent, snap, false);
+        }
         agent.session.cwd = session_cwd.clone();
         agent.session.is_worktree = true;
         if let Some(behavior) = behavior {
-            crate::app::acp_handler::hydrate_behavior_projection(agent, behavior);
+            crate::app::runtime_handler::hydrate_behavior_projection(agent, behavior);
         }
         if let Some(m) = new_models {
             agent.session.models = Some(m).into();
@@ -824,8 +824,6 @@ pub(in crate::app::root::dispatch) fn handle_worktree_session_created(
                 )
             })
             .unwrap_or_default();
-        // Mirror the ordinary SessionCreated barrier above. Worktree creation
-        // must not make its first prompt race the deferred Behavior RPC.
         let mut drain = if app.reconnect_pending || deferred_mode.is_some() {
             QueueDrain {
                 effects: vec![],
@@ -851,16 +849,6 @@ pub(in crate::app::root::dispatch) fn handle_worktree_session_created(
             agent_id,
             session_id: session_id_clone.clone(),
         });
-        effects.push(Effect::CheckMarketplaceUpdates {
-            agent_id,
-            session_id: session_id_clone.clone(),
-        });
-        if app.plugin_cta_enabled {
-            effects.push(Effect::FetchPluginCtaCatalog {
-                agent_id,
-                session_id: session_id_clone.clone(),
-            });
-        }
         effects.extend(deferred_effects);
         if let Some(mode) = deferred_mode {
             effects.extend(enqueue_behavior_control(
@@ -1024,9 +1012,9 @@ pub(in crate::app::root::dispatch) fn handle_worktree_session_failed(
 pub(in crate::app::root::dispatch) fn handle_switch_model_complete(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     control_token: crate::app::session::SessionControlToken,
-    model_id: shell::agent::models::ModelId,
+    model_id: ModelId,
     _effort: Option<ReasoningEffort>,
     result: Result<
         crate::app::actions::ControlRpcOutcome,
@@ -1050,9 +1038,6 @@ pub(in crate::app::root::dispatch) fn handle_switch_model_complete(
             return vec![];
         }
         let mut effects = match result {
-            // ModelChanged + the durable ControlStateUpdate are the only
-            // authoritative committed-state and UI projections. The RPC is
-            // request correlation, not a second source of user-visible truth.
             Ok(crate::app::actions::ControlRpcOutcome::Superseded) => vec![],
             Ok(crate::app::actions::ControlRpcOutcome::AuthoritativeUpdatePending) => {
                 unreachable!("handled above")
@@ -1075,21 +1060,18 @@ pub(in crate::app::root::dispatch) fn handle_switch_model_complete(
             }
             Err(_) => vec![],
         };
-        crate::app::acp_handler::apply_deferred_authoritative_controls(
-            agent,
-            session_id.0.as_ref(),
-        );
+        crate::app::runtime_handler::apply_deferred_authoritative_controls(agent);
         if reload_root {
-            return crate::app::acp_handler::session_resync_effect(app, agent_id, None)
+            return crate::app::runtime_handler::session_resync_effect(app, agent_id, None)
                 .into_iter()
                 .collect();
         }
         let drain = maybe_drain_queue(agent);
         effects.extend(drain.effects);
         let page_flip_entry = drain.page_flip_entry;
-        crate::app::acp_handler::sync_child_control_projection_by_session_id(
+        crate::app::runtime_handler::sync_child_control_projection_by_session_id(
             app,
-            session_id.0.as_ref(),
+            &session_id,
         );
         note_peek_page_flip(app, agent_id, page_flip_entry);
         effects

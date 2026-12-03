@@ -11,11 +11,9 @@
 | [behavior-goal](specs/behavior-goal/spec.md) | 协作协议切换与跨 turn Goal 生命周期。 |
 | [task-planning](specs/task-planning/spec.md) | 局部 TODO、直属委派绑定、依赖等待与交付验收。 |
 | [context-compaction](specs/context-compaction/spec.md) | 模型上下文压缩与异步结果提交。 |
-| [workflow-execution](specs/workflow-execution/spec.md) | Rhai Workflow Definition、Run 与 journal 恢复。 |
 | [tool-authorization](specs/tool-authorization/spec.md) | 工具调用的权限判定与子 Agent 能力上限。 |
 | [configuration-rules](specs/configuration-rules/spec.md) | 个人配置、项目配置与 Agent 规则发现。 |
 | [model-sampling](specs/model-sampling/spec.md) | Provider 无关采样、流转换与请求管理。 |
-| [memory-search](specs/memory-search/spec.md) | 跨会话 Markdown 记忆及可降级检索。 |
 | [extension-runtime](specs/extension-runtime/spec.md) | MCP 与 Hooks 的运行时边界。 |
 | [local-coordination](specs/local-coordination/spec.md) | 本机 peer 会话间的询问协议。 |
 | [client-surfaces](specs/client-surfaces/spec.md) | CLI、终端交互、headless 和本地存储入口。 |

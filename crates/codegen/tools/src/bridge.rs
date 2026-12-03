@@ -234,8 +234,19 @@ impl ToolBridge {
         client_params: serde_json::Value,
         tool_call_id: &str,
     ) -> Result<ToolRunResult, tool_runtime::ToolError> {
+        self.call_in_cwd(client_function_name, client_params, tool_call_id, None)
+            .await
+    }
+
+    pub async fn call_in_cwd(
+        &self,
+        client_function_name: &str,
+        client_params: serde_json::Value,
+        tool_call_id: &str,
+        cwd_override: Option<std::path::PathBuf>,
+    ) -> Result<ToolRunResult, tool_runtime::ToolError> {
         self.registry
-            .call(client_function_name, client_params, tool_call_id, None)
+            .call(client_function_name, client_params, tool_call_id, cwd_override)
             .await
     }
 
@@ -251,21 +262,6 @@ impl ToolBridge {
             .require::<crate::types::skill_discovery_tracker::SkillManager>()?
             .resolve_skill(name, user_invocation)
             .map_err(tool_runtime::ToolError::invalid_arguments)
-    }
-
-    /// Dispatch `load_skill` with a host-selected identity frozen into the
-    /// call context. The selection never enters model-controlled arguments.
-    pub async fn call_skill_with_selection(
-        &self,
-        tool_name: &str,
-        args: serde_json::Value,
-        call_id: &str,
-        selection: crate::implementations::grow_build::load_skill::SkillLoadSelection,
-        cancellation: tokio_util::sync::CancellationToken,
-    ) -> Result<ToolRunResult, tool_runtime::ToolError> {
-        self.registry
-            .call_with_skill_selection(tool_name, args, call_id, selection, cancellation)
-            .await
     }
 
     pub async fn try_parse(

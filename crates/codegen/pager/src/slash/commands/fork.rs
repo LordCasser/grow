@@ -44,7 +44,7 @@ pub struct ForkArgs {
 /// - `--worktree` and `--no-worktree` cannot both appear.
 /// - `--at <turn>` returns a friendly "not supported in this version"
 ///   message: the shell already supports the underlying parameter (see
-///   `shell::session::fork::ForkSessionRequest::target_prompt_index`)
+///   CoW session fork volume target point)
 ///   and a turn-picker UI is planned; this version deliberately rejects
 ///   the flag so users discover the deferral cleanly.
 pub fn parse_fork_args(args: &str) -> Result<ForkArgs, String> {
@@ -138,7 +138,7 @@ impl SlashCommand for ForkCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
 
     // -- parse_fork_args ---------------------------------------------------
 
@@ -266,7 +266,7 @@ mod tests {
             screen_mode: crate::app::ScreenMode::Inline,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: false,
-                permission_mode: shell::util::config::PermissionMode::Ask,
+                permission_mode: grow_runtime::PermissionMode::Ask,
                 ..crate::settings::PagerLocalSnapshot::default()
             },
         }

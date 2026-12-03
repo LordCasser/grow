@@ -818,7 +818,7 @@ pub struct PromptSubmitted {
     pub client_identifier: Option<String>,
     /// Pager screen mode from the prompt request `_meta.screenMode`
     /// (`fullscreen` | `inline` | `minimal` | `headless`). `None` for
-    /// non-pager clients and internal prompts (workflow wakes, drains,
+    /// non-pager clients and internal prompts (scheduled wakes, drains,
     /// compaction).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen_mode: Option<String>,
@@ -1368,31 +1368,6 @@ diagnostics_event!(
 diagnostics_event!(
     crate::session_metrics::DoomLoopRecovery,
     "doom_loop_recovery"
-);
-// Memory subsystem
-diagnostics_event!(
-    crate::memory_events::MemorySessionInit,
-    "memory_session_init"
-);
-diagnostics_event!(crate::memory_events::MemorySearch, "memory_search");
-diagnostics_event!(
-    crate::memory_events::MemorySearchEmpty,
-    "memory_search_empty"
-);
-diagnostics_event!(crate::memory_events::MemoryFlushStart, "memory_flush_start");
-diagnostics_event!(
-    crate::memory_events::MemoryFlushComplete,
-    "memory_flush_complete"
-);
-diagnostics_event!(crate::memory_events::MemoryInjection, "memory_injection");
-diagnostics_event!(crate::memory_events::MemoryReindex, "memory_reindex");
-diagnostics_event!(
-    crate::memory_events::MemoryWatcherSync,
-    "memory_watcher_sync"
-);
-diagnostics_event!(
-    crate::memory_events::MemorySessionSummary,
-    "memory_session_summary"
 );
 
 #[cfg(test)]

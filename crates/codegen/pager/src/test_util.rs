@@ -1,26 +1,13 @@
 //! Shared test utilities for the pager crate.
 //!
 //! Compiled only in `#[cfg(test)]` builds. Import via `crate::test_util`.
+
 /// Minimal `AgentView` for unit tests outside the dispatch/handler modules
 /// (which keep their own richer factories).
 pub fn make_agent_view(session_id: Option<&str>, cwd: &str) -> crate::app::agent_view::AgentView {
-    use crate::app::session::{AgentId, AgentSession};
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let session = {
-        AgentSession::new(
-            AgentId(0),
-            tx,
-            session_id.map(agent_client_protocol::schema::v1::SessionId::new),
-            crate::acp::model_state::ModelState::default(),
-            std::path::PathBuf::from(cwd),
-            shell::util::config::PermissionMode::Ask,
-        )
-    };
-    crate::app::agent_view::AgentView::new(
-        session,
-        crate::scrollback::state::ScrollbackState::new(),
-    )
+    crate::app::agent_view::test_agent_view(session_id, std::path::PathBuf::from(cwd))
 }
+
 /// RAII guard for temporarily overriding an environment variable.
 ///
 /// Captures the original value on construction and restores it on drop.
@@ -30,6 +17,7 @@ pub struct EnvVarGuard {
     key: &'static str,
     original: Option<std::ffi::OsString>,
 }
+
 impl EnvVarGuard {
     /// Override `key` to `value` (paths, URLs, flags — anything OsStr-able),
     /// returning a guard that restores the original on drop.
@@ -41,6 +29,7 @@ impl EnvVarGuard {
         Self { key, original }
     }
 }
+
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
         unsafe {
@@ -52,6 +41,7 @@ impl Drop for EnvVarGuard {
         }
     }
 }
+
 /// Shared GROW_HOME boundary fixture for the resume-by-title startup and
 /// pre-sandbox tests.
 ///
@@ -63,6 +53,7 @@ pub struct GrowHomeFixture {
     cwd: tempfile::TempDir,
     cleanup: Vec<std::path::PathBuf>,
 }
+
 impl Drop for GrowHomeFixture {
     fn drop(&mut self) {
         for dir in &self.cleanup {
@@ -70,11 +61,13 @@ impl Drop for GrowHomeFixture {
         }
     }
 }
+
 impl Default for GrowHomeFixture {
     fn default() -> Self {
         Self::new()
     }
 }
+
 impl GrowHomeFixture {
     pub fn new() -> Self {
         let home = std::env::var_os("GROW_HOME")
@@ -87,7 +80,8 @@ impl GrowHomeFixture {
             cleanup: Vec::new(),
         }
     }
-    /// Canonicalized so the summary cwd encoding matches what production
+
+    /// Canonicalized so the session metadata cwd matches what production
     /// path resolution sees (macOS tempdirs are symlinked). Tests pass this
     /// through the explicit `*_for_cwd` seams; the process cwd is never
     /// mutated.
@@ -97,37 +91,55 @@ impl GrowHomeFixture {
             .to_string_lossy()
             .to_string()
     }
-    /// Write a minimal valid summary.json (every non-defaulted `Summary`
-    /// field) for `id` under `cwd`, merging `extra` fields on top.
+
+    /// Seed a minimal persisted Solaris session for `id` under `$GROW_HOME/state/sessions/<id>/`,
+    /// merging `extra` fields on top into `session:meta.metadata` (no legacy `meta.json`).
     pub fn write_summary(&mut self, cwd: &str, id: &str, extra: serde_json::Value) {
-        let sessions_cwd_dir = self.sessions_cwd_dir(cwd);
-        if !self.cleanup.contains(&sessions_cwd_dir) {
-            self.cleanup.push(sessions_cwd_dir.clone());
+        let volume_dir = self.session_volume_dir(id);
+        let files_dir = self.session_files_dir(id);
+        for dir in [&volume_dir, &files_dir] {
+            if !self.cleanup.contains(dir) {
+                self.cleanup.push(dir.clone());
+            }
         }
-        let dir = sessions_cwd_dir.join(id);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut v = serde_json::json!({
-            "info": { "id": id, "cwd": cwd },
-            "created_at": "2026-07-01T00:00:00Z",
-            "updated_at": "2026-07-01T00:00:00Z",
-            "num_messages": 1,
-            "session_format_version": shell::session::persistence::SESSION_FORMAT_VERSION,
-            "current_model_id": "grow-build",
-        });
+        let mut meta = grow_runtime::storage::GrowSessionMeta::new(id, std::path::Path::new(cwd));
+        meta.created_at_ms = 1_751_328_000_000;
+        meta.updated_at_ms = 1_751_328_000_000;
+        meta.model = Some("grow-build".into());
+        let mut v = serde_json::to_value(&meta).unwrap();
         if let Some(map) = extra.as_object() {
             for (k, val) in map {
                 v[k.as_str()] = val.clone();
             }
+            if !map.contains_key("created_at_ms")
+                && let Some(iso) = map.get("created_at").and_then(|s| s.as_str())
+                && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso)
+            {
+                v["created_at_ms"] = serde_json::json!(dt.timestamp_millis());
+            }
+            if !map.contains_key("updated_at_ms")
+                && let Some(iso) = map.get("updated_at").and_then(|s| s.as_str())
+                && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso)
+            {
+                v["updated_at_ms"] = serde_json::json!(dt.timestamp_millis());
+            }
         }
-        std::fs::write(dir.join("summary.json"), serde_json::to_vec(&v).unwrap()).unwrap();
+        let merged: grow_runtime::storage::GrowSessionMeta = serde_json::from_value(v).unwrap();
+        grow_runtime::storage::create_metadata_only_session_in(&self.home, &merged).unwrap();
     }
+
     /// Delete a previously written session dir (concurrent-delete simulation).
-    pub fn remove_session(&self, cwd: &str, id: &str) {
-        let _ = std::fs::remove_dir_all(self.sessions_cwd_dir(cwd).join(id));
+    pub fn remove_session(&self, _cwd: &str, id: &str) {
+        let _ = std::fs::remove_dir_all(self.session_volume_dir(id));
+        let _ = std::fs::remove_dir_all(self.session_files_dir(id));
     }
-    fn sessions_cwd_dir(&self, cwd: &str) -> std::path::PathBuf {
-        let encoded = shell::util::grow_home::encode_cwd_dirname(cwd);
-        self.home.join("sessions").join(&encoded)
+
+    fn session_volume_dir(&self, id: &str) -> std::path::PathBuf {
+        config::GrowPaths::from_root(&self.home).session_volume_dir(id)
+    }
+
+    fn session_files_dir(&self, id: &str) -> std::path::PathBuf {
+        config::GrowPaths::from_root(&self.home).session_files_dir(id)
     }
 }
 

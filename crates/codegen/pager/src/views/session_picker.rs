@@ -105,7 +105,7 @@ pub(crate) fn pending_delete_from_selection(
     selected: usize,
     entry_map: &[Option<PickerItem>],
     entries: Option<&[SessionPickerEntry]>,
-    content_results: Option<&[shell::extensions::session_search::SearchSessionHit]>,
+    content_results: Option<&[grow_runtime::types::SearchSessionHit]>,
 ) -> Option<PendingDelete> {
     match entry_map.get(selected).and_then(|e| e.as_ref())? {
         PickerItem::Fuzzy { original_index } => {
@@ -200,7 +200,7 @@ enum PickerSelectionKey {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_picker_selection(
     entries: Option<&[SessionPickerEntry]>,
-    content_results: Option<&[shell::extensions::session_search::SearchSessionHit]>,
+    content_results: Option<&[grow_runtime::types::SearchSessionHit]>,
     state: &PickerState,
     query: &str,
     grouped: bool,
@@ -243,7 +243,7 @@ pub(crate) fn capture_picker_selection(
 pub(crate) fn restore_picker_selection(
     anchor: PickerSelectionAnchor,
     entries: Option<&[SessionPickerEntry]>,
-    content_results: Option<&[shell::extensions::session_search::SearchSessionHit]>,
+    content_results: Option<&[grow_runtime::types::SearchSessionHit]>,
     state: &mut PickerState,
     query: &str,
     grouped: bool,
@@ -361,7 +361,7 @@ pub(crate) fn filter_session_entries(
 /// deduplicating content hits that already appear in the fuzzy list.
 pub(crate) fn build_virtual_list(
     entries: Option<&[SessionPickerEntry]>,
-    content_results: Option<&[shell::extensions::session_search::SearchSessionHit]>,
+    content_results: Option<&[grow_runtime::types::SearchSessionHit]>,
     query: &str,
 ) -> Vec<PickerItem> {
     let fuzzy_indices = filter_session_entries(entries, query);
@@ -408,7 +408,7 @@ pub(crate) fn expand_all_mapped_session_items(
 /// Build the position-indexed session map, including non-selectable headers.
 pub(crate) fn build_entry_map(
     entries: Option<&[SessionPickerEntry]>,
-    content_results: Option<&[shell::extensions::session_search::SearchSessionHit]>,
+    content_results: Option<&[grow_runtime::types::SearchSessionHit]>,
     query: &str,
     grouped: bool,
     content_loading: bool,
@@ -502,7 +502,7 @@ pub(crate) fn session_picker_worktree_selection(
     entry_map: &[Option<PickerItem>],
     non_selectable: &[bool],
     entries: Option<&[SessionPickerEntry]>,
-    content_results: Option<&[shell::extensions::session_search::SearchSessionHit]>,
+    content_results: Option<&[grow_runtime::types::SearchSessionHit]>,
 ) -> Option<SessionPickerWorktreeSelection> {
     if key.kind != crossterm::event::KeyEventKind::Press || !crate::key!('w', CONTROL).matches(key)
     {
@@ -539,7 +539,7 @@ pub(crate) fn session_picker_worktree_selection(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_session_picker_query_expansion(
     entries: Option<&[SessionPickerEntry]>,
-    content_results: Option<&[shell::extensions::session_search::SearchSessionHit]>,
+    content_results: Option<&[grow_runtime::types::SearchSessionHit]>,
     entries_query: Option<&str>,
     state: &mut PickerState,
     grouped: bool,
@@ -720,7 +720,7 @@ pub(crate) fn build_grouped_picker_entries<'a>(
 
 /// Build owned content-search rows using the draw's wall-clock sample.
 pub(crate) fn build_content_entry_data_at(
-    hits: &[shell::extensions::session_search::SearchSessionHit],
+    hits: &[grow_runtime::types::SearchSessionHit],
     entries_data: &[SessionPickerEntry],
     filtered_indices: &[usize],
     state: &PickerState,
@@ -944,8 +944,8 @@ mod tests {
         }
     }
 
-    fn make_content_hit(session_id: &str) -> shell::extensions::session_search::SearchSessionHit {
-        shell::extensions::session_search::SearchSessionHit {
+    fn make_content_hit(session_id: &str) -> grow_runtime::types::SearchSessionHit {
+        grow_runtime::types::SearchSessionHit {
             session_id: session_id.into(),
             summary: session_id.into(),
             cwd: "/r".into(),

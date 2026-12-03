@@ -34,7 +34,7 @@ pub fn render_menu(
     theme: &Theme,
     items: &[(&str, &str)],
     selected: Option<usize>,
-    mouse_pos: Option<(u16, u16)>,
+    _mouse_pos: Option<(u16, u16)>,
     min_width_hint: u16,
 ) -> Vec<Rect> {
     let label_style = Style::default()
@@ -46,8 +46,9 @@ pub fn render_menu(
         .add_modifier(Modifier::BOLD);
     let key_style = Style::default().fg(theme.gray_bright);
     let key_selected_style = Style::default()
-        .fg(theme.gray_bright)
-        .bg(theme.bg_highlight);
+        .fg(theme.accent_user)
+        .bg(theme.bg_highlight)
+        .add_modifier(Modifier::BOLD);
 
     // Width: label + gap + key. Keep a 4-col gap between label and key for
     // readability.
@@ -131,36 +132,6 @@ pub fn render_menu(
                 .width
                 .saturating_sub(key_width + KEY_RIGHT_PAD);
         buf.set_span(key_x_start, y, &Span::styled(*key, kstyle), key_width);
-
-        // [x] dismiss affordance restyling (for the import row)
-        if let Some(x_offset) = key.rfind("[x]") {
-            let dismiss_start = key_x_start + x_offset as u16;
-            let dismiss_end = dismiss_start + 3;
-            let mouse_on_dismiss = mouse_pos
-                .is_some_and(|(mx, my)| my == y && mx >= dismiss_start && mx < dismiss_end);
-            let dismiss_color = if mouse_on_dismiss {
-                theme.text_primary
-            } else {
-                theme.gray_bright
-            };
-            let dismiss_style = if is_selected {
-                Style::default()
-                    .fg(dismiss_color)
-                    .bg(theme.bg_highlight)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(dismiss_color)
-                    .add_modifier(Modifier::BOLD)
-            };
-            for (offset, ch) in "[x]".chars().enumerate() {
-                let col = dismiss_start + offset as u16;
-                if let Some(cell) = buf.cell_mut((col, y)) {
-                    cell.set_char(ch);
-                    cell.set_style(dismiss_style);
-                }
-            }
-        }
 
         y += 1;
     }

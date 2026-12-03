@@ -181,7 +181,7 @@ pub(in crate::app::root::dispatch) fn set_hunk_tracker_mode(
 
 pub(in crate::app::root::dispatch) fn set_subagent_permission_mode(
     app: &mut AppView,
-    mode: workspace::permission::types::RequestPermissionMode,
+    mode: grow_runtime::permission::RequestPermissionMode,
 ) -> Vec<Effect> {
     let previous = app.subagent_permission_mode;
     if previous == mode {
@@ -675,6 +675,41 @@ pub(in crate::app::root::dispatch) fn set_respect_manual_folds(
     }]
 }
 
+pub(super) fn set_edit_expanded_by_default_inner(app: &mut AppView, new: bool) {
+    let mut config = app.appearance.clone();
+    config.scrollback.blocks.edit.expanded_by_default = new;
+    app.set_appearance(config);
+}
+
+/// Set `edit_expanded_by_default` (registry-driven path).
+///
+/// PAGER-OWNED: live-applied to every agent (and child scrollback) via
+/// `AppView::set_appearance` and persisted to `[pager.scrollback.blocks.edit]`
+/// in `$GROW_HOME/config.toml` via `Effect::PersistSetting`.
+pub(in crate::app::root::dispatch) fn set_edit_expanded_by_default(
+    app: &mut AppView,
+    new: bool,
+) -> Vec<Effect> {
+    let prev = app.appearance.scrollback.blocks.edit.expanded_by_default;
+    if prev == new {
+        return vec![];
+    }
+    set_edit_expanded_by_default_inner(app, new);
+    refresh_open_settings_modals(app);
+    tracing::info!(
+        target: "settings",
+        key = "edit_expanded_by_default",
+        value = new,
+        "setting changed",
+    );
+    app.show_toast(&save_success_toast("Expand file edits by default", new));
+    vec![Effect::PersistSetting {
+        key: "edit_expanded_by_default",
+        value: crate::settings::SettingValue::Bool(new),
+        rollback_value: crate::settings::SettingValue::Bool(prev),
+    }]
+}
+
 /// Set the cursor preselection canonical (registry-driven path).
 ///
 /// SHELL-OWNED: persisted to `[ui].default_selected_permission` via
@@ -971,15 +1006,43 @@ pub(in crate::app::root::dispatch) fn set_simple_mode(app: &mut AppView, new: bo
 // coerces to `fn` so the tips share one inner.
 // ---------------------------------------------------------------------------
 
+fn resolve_contextual_hints_from_ui(
+    hints: &client_support::ui_config::ContextualHints,
+) -> grow_runtime::ui_settings::ResolvedContextualHints {
+    let master_disabled = std::env::var("GROW_DISABLE_CONTEXTUAL_HINTS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if master_disabled {
+        return grow_runtime::ui_settings::ResolvedContextualHints {
+            undo: false,
+            plan_mode: false,
+            image_input: false,
+            send_now: false,
+            small_screen: false,
+            word_select: false,
+            ssh_wrap: false,
+        };
+    }
+    grow_runtime::ui_settings::ResolvedContextualHints {
+        undo: hints.undo.unwrap_or(true),
+        plan_mode: hints.plan_mode.unwrap_or(true),
+        image_input: hints.image_input.unwrap_or(true),
+        send_now: hints.send_now.unwrap_or(true),
+        small_screen: hints.small_screen.unwrap_or(true),
+        word_select: hints.word_select.unwrap_or(true),
+        ssh_wrap: hints.ssh_wrap.unwrap_or(true),
+    }
+}
+
 /// State-only mutation: write one tip's user-config Option, then re-resolve and
 /// fan the resolved gates out to `app` + every agent prompt.
 pub(super) fn set_contextual_hint_inner(
     app: &mut AppView,
-    write: fn(&mut shell::agent::config::ContextualHints, Option<bool>),
+    write: fn(&mut client_support::ui_config::ContextualHints, Option<bool>),
     new: bool,
 ) {
     write(&mut app.current_ui.contextual_hints, Some(new));
-    let resolved = shell::util::config::resolve_contextual_hints(&app.current_ui.contextual_hints);
+    let resolved = resolve_contextual_hints_from_ui(&app.current_ui.contextual_hints);
     app.apply_contextual_hints(resolved);
 }
 
@@ -990,7 +1053,7 @@ fn set_contextual_hint(
     key: crate::settings::SettingKey,
     label: &str,
     prev: Option<bool>,
-    write: fn(&mut shell::agent::config::ContextualHints, Option<bool>),
+    write: fn(&mut client_support::ui_config::ContextualHints, Option<bool>),
     new: bool,
 ) -> Vec<Effect> {
     // Skip when the stored user-explicit value already matches (no-op toggle).
@@ -1517,7 +1580,7 @@ pub(in crate::app::root::dispatch) fn preview_auto_light_theme(
 /// if the catalog contains `id`; `false` otherwise.
 pub(in crate::app::root::dispatch) fn set_default_model_inner(
     app: &mut AppView,
-    id: &shell::agent::models::ModelId,
+    id: &grow_runtime::types::ModelId,
 ) -> bool {
     if !app.models.available.contains_key(id) {
         return false;
@@ -1537,7 +1600,7 @@ fn save_default_model_toast(value: &str) -> String {
 /// session.
 pub(in crate::app::root::dispatch) fn set_default_model(
     app: &mut AppView,
-    new_id: shell::agent::models::ModelId,
+    new_id: grow_runtime::types::ModelId,
 ) -> Vec<Effect> {
     let prev_id = app.models.current.clone();
     let available_has_new = app.models.available.contains_key(&new_id);
@@ -1666,7 +1729,7 @@ fn save_fork_secondary_model_toast(value: &str) -> String {
 /// Mirror + persist + toast. Idempotent: same-id → no-op.
 pub(in crate::app::root::dispatch) fn set_fork_secondary_model(
     app: &mut AppView,
-    new_id: shell::agent::models::ModelId,
+    new_id: grow_runtime::types::ModelId,
 ) -> Vec<Effect> {
     let ActiveView::Agent(aid) = app.active_view else {
         tracing::error!(

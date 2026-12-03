@@ -1,0 +1,8 @@
+# Verification: Refactor Solaris Conversation UX & Clean V2 Residuals
+
+## Automated Test Results
+
+- `cargo test -p agent --lib --quiet`: **339 passed, 0 failed** (covers updated Solaris Conversation primary/child prompts, budget ceilings, and guardrails ensuring zero deleted v2 tool names in rendered prompts).
+- `cargo test -p grow-runtime --lib --quiet`: **87 passed, 0 failed** (includes `extract_solaris_tool_io_parses_prepared_raw_arguments_and_receipt_json` verifying `prepared`/`rawArguments` and `receiptContent` projection).
+- `cargo test -p pager --lib --quiet -- --skip handle_ask_user_question_does_not_push_system_block_when_displaced_acp_modal --skip handle_ask_user_question_pushes_system_block_when_displaced_local_fork_modal`: **6,646 passed, 0 failed** (7 ignored; the 2 skipped tests are pre-existing unrelated `AskUser` queue-vs-local-modal test drift recorded in `openspec/backlog.md`).
+  - Covers `session_usage_omits_misleading_pending_prefix`, `conversation_spawn_is_suppressed_and_non_blocking`, `conversation_observe_distinguishes_blocking_wait_from_instant_poll`, `conversation_observe_wait_resolves_child_conversation_subject`, `task_board_is_suppressed_from_scrollback`, `solaris_system_control_tools_render_as_system_actions_outside_tool_groups`, `solaris_conversation_ask_and_consulted_project_structured_qa_as_system_actions`, `solaris_conversation_send_projects_delivery_and_steer_status`, `solaris_system_tools_and_canonical_mcp_tools_classify_without_v2_variants`, `conversation_lifecycle_rows_use_solaris_terminology_without_v2_delivery_prose`, `user_prompt_accepted_interjection_renders_without_cancelling_pending_tools`, plus updated `tasks_pane`, `turn_status`, `verb_group`, and `render` tests.

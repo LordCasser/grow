@@ -1,9 +1,10 @@
 //! UseToolCallBlock — MCP integration tool dispatch.
 
+use std::path::Path;
+
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span, Text};
-use workspace::permission::mcp_titleize_segment;
-use workspace_types::MCP_TOOL_NAME_DELIMITER;
+use unicode_width::UnicodeWidthStr;
 
 use crate::appearance::AppearanceConfig;
 use crate::render::line_utils::truncate_str;
@@ -13,15 +14,22 @@ use crate::scrollback::types::{
 };
 use crate::theme::Theme;
 
+use super::structured::{
+    format_inline_arg_summary, format_structured_copy_text, render_structured_error_lines,
+    render_structured_input_lines, render_structured_output_lines, split_mcp_display_name,
+};
+
 const MAX_INLINE_LINES: usize = 10;
 const TRUNCATED_INLINE_LINES: usize = 3;
+const MAX_INLINE_ARGS_EXPANDED: usize = 6;
+const MAX_INLINE_ARGS_TRUNCATED: usize = 2;
 
 /// Use tool call — dispatching to an MCP integration tool.
 #[derive(Debug, Clone)]
 pub struct UseToolCallBlock {
-    /// The qualified tool name (e.g. "linear__save_issue").
+    /// The qualified tool name (e.g. `"mcp__atlas__project"` or legacy `"linear__save_issue"`).
     pub tool_name: String,
-    /// Input arguments as key-value pairs (extracted from tool_input JSON).
+    /// Input arguments as key-value pairs (extracted from `raw_input` / `tool_input` JSON).
     pub input_args: Vec<(String, String)>,
     /// Output text from the dispatched tool.
     pub output: Option<String>,
@@ -80,29 +88,43 @@ impl UseToolCallBlock {
     }
 
     pub fn copy_text(&self) -> String {
-        let mut out = format!("tool: {}\n", self.tool_name);
-        for (k, v) in &self.input_args {
-            out.push_str(&format!("{k}: {v}\n"));
-        }
-        out.push('\n');
-        out.push_str(self.output.as_deref().unwrap_or("(no output)"));
-        out
+        let header = format!("tool: {}", self.tool_name);
+        format_structured_copy_text(
+            &header,
+            &self.input_args,
+            self.error.as_deref(),
+            self.output.as_deref(),
+        )
     }
 
-    /// Split `tool_name` on the (validated-unambiguous)
-    /// `MCP_TOOL_NAME_DELIMITER` and title-case each segment. Returns
-    /// `(server_title, action_title)` for qualified names, or
-    /// `("", titleized_tool_name)` for unqualified ones (which fall
-    /// through to a single-span render in `header_line`).
-    fn split_name(&self) -> (String, String) {
-        match self.tool_name.split_once(MCP_TOOL_NAME_DELIMITER) {
-            Some((server, action)) => (mcp_titleize_segment(server), mcp_titleize_segment(action)),
-            None => (String::new(), mcp_titleize_segment(&self.tool_name)),
+    /// Compact server badge for Dashboard peek cards (e.g. `"MCP · Atlas"`).
+    pub fn peek_label(&self) -> String {
+        match self.split_name() {
+            (server, _) if !server.is_empty() => format!("MCP · {server}"),
+            _ => "MCP".to_owned(),
         }
     }
 
-    /// Render the header line: **Server** `Action`
-    fn header_line(&self, theme: &Theme, muted: bool, max_width: Option<usize>) -> Line<'static> {
+    /// Split `tool_name` into `(ServerLabel, tool_identifier)` for qualified
+    /// MCP names (`mcp__<server>__<tool>` or legacy `<server>__<tool>`), or
+    /// `("", tool_name)` when unqualified.
+    pub(crate) fn split_name(&self) -> (String, String) {
+        match split_mcp_display_name(&self.tool_name) {
+            Some((server, action)) => (server, action),
+            None => (String::new(), self.tool_name.clone()),
+        }
+    }
+
+    /// Render the header line: `Server · tool` (plus optional inline arg summary
+    /// when `include_summary` is true in collapsed view).
+    fn header_line(
+        &self,
+        theme: &Theme,
+        muted: bool,
+        max_width: Option<usize>,
+        cwd: Option<&Path>,
+        include_summary: bool,
+    ) -> Line<'static> {
         let text_style = if muted {
             theme.muted()
         } else {
@@ -114,33 +136,55 @@ impl UseToolCallBlock {
         } else {
             theme.fg(theme.command)
         };
+        let sep_style = theme.muted();
 
         let (server, action) = self.split_name();
 
-        if server.is_empty() {
+        let mut spans: Vec<Span<'static>> = if server.is_empty() {
             let display = match max_width {
                 Some(w) => truncate_str(&action, w),
                 None => action,
             };
-            return Line::from(vec![Span::styled(display, bold_style)]);
-        }
+            vec![Span::styled(display, bold_style)]
+        } else {
+            let sep = " · ";
+            let prefix_w = server.width() + sep.width();
+            let display_action = match max_width {
+                Some(w) => truncate_str(&action, w.saturating_sub(prefix_w).max(4)),
+                None => action,
+            };
+            vec![
+                Span::styled(server, bold_style),
+                Span::styled(sep, sep_style),
+                Span::styled(display_action, action_style),
+            ]
+        };
 
-        let prefix = format!("{server} ");
-
-        match max_width {
-            Some(w) => {
-                let budget = w.saturating_sub(prefix.len());
-                let display_action = truncate_str(&action, budget);
-                Line::from(vec![
-                    Span::styled(prefix, bold_style),
-                    Span::styled(display_action, action_style),
-                ])
+        if include_summary && !self.input_args.is_empty() {
+            let used_w: usize = spans.iter().map(|s| s.content.width()).sum();
+            let remaining = max_width.map_or(60, |w| w.saturating_sub(used_w + 2));
+            if remaining >= 6 {
+                let summary = format_inline_arg_summary(&self.input_args, cwd, remaining);
+                if !summary.is_empty() {
+                    spans.push(Span::styled(format!("  {summary}"), theme.muted()));
+                }
             }
-            None => Line::from(vec![
-                Span::styled(prefix, bold_style),
-                Span::styled(action, action_style),
-            ]),
         }
+
+        if include_summary
+            && let Some(ref err) = self.error
+            && let Some(first_err) = err.lines().find(|l| !l.trim().is_empty())
+        {
+            let used_w: usize = spans.iter().map(|s| s.content.width()).sum();
+            let remaining = max_width.map_or(40, |w| w.saturating_sub(used_w + 3));
+            if remaining >= 8 {
+                let compact_err = truncate_str(first_err.trim(), remaining);
+                spans.push(Span::styled(" · ", theme.muted()));
+                spans.push(Span::styled(compact_err, theme.fg(theme.accent_error)));
+            }
+        }
+
+        Line::from(spans)
     }
 }
 
@@ -149,16 +193,18 @@ impl BlockContent for UseToolCallBlock {
         let theme = Theme::current();
         let muted_collapsed =
             ctx.mute_when_collapsed(ctx.appearance.scrollback.blocks.tool.muted_collapsed);
+        let cwd = ctx.cwd.as_deref();
+        let content_width = ctx.content_width();
 
         match ctx.mode {
             DisplayMode::Collapsed => BlockOutput {
                 lines: vec![
-                    self.header_line(&theme, muted_collapsed, Some(ctx.content_width()))
+                    self.header_line(&theme, muted_collapsed, Some(content_width), cwd, true)
                         .into(),
                 ],
             },
             DisplayMode::Truncated | DisplayMode::Expanded => {
-                let header = self.header_line(&theme, false, None);
+                let header = self.header_line(&theme, false, None, cwd, false);
                 let wrapped = crate::render::wrapping::wrap_header_flush(
                     header,
                     ctx.width as usize,
@@ -166,16 +212,18 @@ impl BlockContent for UseToolCallBlock {
                 );
                 let mut lines: Vec<BlockLine> = wrapped.into_iter().map(BlockLine::from).collect();
 
-                // Input arguments
-                if !self.input_args.is_empty() {
-                    lines.push(Line::from("").into());
-                    for (key, val) in &self.input_args {
-                        lines.push(BlockLine::styled(Line::from(vec![
-                            Span::styled(format!("  {key}: "), theme.muted()),
-                            Span::styled(val.clone(), theme.primary()),
-                        ])));
-                    }
-                }
+                let max_args = if ctx.mode == DisplayMode::Truncated {
+                    MAX_INLINE_ARGS_TRUNCATED
+                } else {
+                    MAX_INLINE_ARGS_EXPANDED
+                };
+                lines.extend(render_structured_input_lines(
+                    &self.input_args,
+                    cwd,
+                    max_args,
+                    content_width,
+                    &theme,
+                ));
 
                 let max_inline = if ctx.mode == DisplayMode::Truncated {
                     TRUNCATED_INLINE_LINES
@@ -183,49 +231,22 @@ impl BlockContent for UseToolCallBlock {
                     MAX_INLINE_LINES
                 };
                 if let Some(ref output) = self.output {
-                    lines.push(Line::from("").into());
-                    lines
-                        .push(BlockLine::from(Line::from("")).with_panel_background(theme.bg_dark));
-
-                    let indent = "  ";
-                    let content_lines: Vec<&str> = output.lines().collect();
-
-                    for (i, line) in content_lines.iter().enumerate() {
-                        if i >= max_inline {
-                            let remaining = content_lines.len() - max_inline;
-                            lines.push(
-                                BlockLine::from(Line::from(Span::styled(
-                                    format!(
-                                        "{indent}... ({remaining} more lines, press Enter to view)",
-                                    ),
-                                    theme.dim(),
-                                )))
-                                .with_panel_background(theme.bg_dark),
-                            );
-                            break;
-                        }
-                        lines.push(
-                            BlockLine::from(Line::from(Span::styled(
-                                format!("{indent}{line}"),
-                                theme.primary(),
-                            )))
-                            .with_panel_background(theme.bg_dark),
-                        );
-                    }
-
-                    lines
-                        .push(BlockLine::from(Line::from("")).with_panel_background(theme.bg_dark));
+                    lines.extend(render_structured_output_lines(
+                        output,
+                        cwd,
+                        max_inline,
+                        content_width,
+                        &theme,
+                    ));
                 }
 
                 if let Some(ref err) = self.error {
-                    lines.push(Line::from("").into());
-                    lines.push(
-                        Line::from(Span::styled(
-                            format!("  {err}"),
-                            theme.fg(theme.accent_error),
-                        ))
-                        .into(),
-                    );
+                    lines.extend(render_structured_error_lines(
+                        err,
+                        max_inline,
+                        content_width,
+                        &theme,
+                    ));
                 }
 
                 BlockOutput { lines }
@@ -285,9 +306,14 @@ impl BlockContent for UseToolCallBlock {
         }
     }
 
-    fn preamble(&self, _ctx: &BlockContext) -> Option<Text<'static>> {
+    fn preamble(&self, ctx: &BlockContext) -> Option<Text<'static>> {
         let theme = Theme::current();
-        Some(Text::from(vec![self.header_line(&theme, false, None)]))
+        let mut line = self.header_line(&theme, false, None, ctx.cwd.as_deref(), false);
+        if !self.tool_name.is_empty() {
+            line.spans
+                .push(Span::styled(format!("  ({})", self.tool_name), theme.muted()));
+        }
+        Some(Text::from(vec![line]))
     }
 }
 
@@ -295,6 +321,7 @@ impl BlockContent for UseToolCallBlock {
 mod tests {
     use super::*;
     use crate::scrollback::types::BlockContext;
+    use std::path::PathBuf;
 
     fn ctx(mode: DisplayMode) -> BlockContext {
         BlockContext {
@@ -310,8 +337,18 @@ mod tests {
     }
 
     fn rendered_text(block: &UseToolCallBlock, mode: DisplayMode) -> String {
+        rendered_text_with_cwd(block, mode, None)
+    }
+
+    fn rendered_text_with_cwd(
+        block: &UseToolCallBlock,
+        mode: DisplayMode,
+        cwd: Option<PathBuf>,
+    ) -> String {
+        let mut c = ctx(mode);
+        c.cwd = cwd;
         block
-            .output(&ctx(mode))
+            .output(&c)
             .lines
             .iter()
             .map(|l| {
@@ -343,5 +380,43 @@ mod tests {
         assert!(expanded.contains("l10"), "expanded:\n{expanded}");
         assert!(!expanded.contains("l11"), "expanded:\n{expanded}");
         assert!(expanded.contains("(2 more lines"), "expanded:\n{expanded}");
+    }
+
+    #[test]
+    fn direct_v3_mcp_atlas_renders_clean_collapsed_and_shallow_json_expanded() {
+        let mut block = UseToolCallBlock::new("mcp__atlas__project");
+        block.input_args = vec![
+            ("action".into(), "open".into()),
+            ("path".into(), "/work/linux".into()),
+        ];
+        block.output = Some(
+            r#"{
+  "ok": true,
+  "active_project": "/work/linux",
+  "db_path": "/work/linux/.atlas/atlas.db",
+  "error": null,
+  "note": "Opened persistent project/.atlas/atlas.db"
+}"#
+            .into(),
+        );
+
+        let collapsed = rendered_text_with_cwd(
+            &block,
+            DisplayMode::Collapsed,
+            Some(PathBuf::from("/work/linux")),
+        );
+        assert_eq!(collapsed, "Atlas · project  action=open, path=.");
+        assert_eq!(block.peek_label(), "MCP · Atlas");
+
+        let expanded = rendered_text_with_cwd(
+            &block,
+            DisplayMode::Expanded,
+            Some(PathBuf::from("/work/linux")),
+        );
+        assert!(expanded.starts_with("Atlas · project\n  action: open\n  path: ."), "{expanded}");
+        assert!(expanded.contains("  ok: true"), "{expanded}");
+        assert!(expanded.contains("  db_path: .atlas/atlas.db"), "{expanded}");
+        assert!(!expanded.contains("error:"), "{expanded}");
+        assert!(!expanded.contains('{'), "{expanded}");
     }
 }

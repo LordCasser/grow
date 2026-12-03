@@ -1,6 +1,9 @@
 //! AgentMessageBlock - displays agent responses with markdown.
 
-use shell::sampling::conversation::IMAGE_PROJECTION_PLACEHOLDERS;
+pub(crate) const IMAGE_PROJECTION_PLACEHOLDERS: [&str; 2] = [
+    "[image attached in tool result]",
+    "[images attached in tool result]",
+];
 
 use crate::scrollback::block::BlockContent;
 use crate::scrollback::types::{AccentStyle, BlockContext, BlockOutput};
@@ -275,10 +278,26 @@ impl BlockContent for AgentMessageBlock {
         }
         // Common path: no diagrams (or raw mode) → plain markdown, no affordance
         // machinery and no extra output rebuild.
-        if ctx.raw || self.mermaid.is_empty() {
-            return self.content.output(ctx.width as usize);
+        let mut out = if ctx.raw || self.mermaid.is_empty() {
+            self.content.output(ctx.width as usize)
+        } else {
+            self.rendered_output(ctx).0
+        };
+        if ctx.is_running
+            && !ctx.raw
+            && let Some(last) = out.lines.last_mut()
+        {
+            let theme = crate::theme::Theme::current();
+            last.content.spans.push(ratatui::text::Span::styled(
+                crate::glyphs::accent_bar(),
+                ratatui::style::Style::default().fg(theme.accent_assistant),
+            ));
+            if matches!(last.selectable, crate::scrollback::types::Selectable::All) {
+                let end = last.content.spans.len().saturating_sub(1);
+                last.selectable = crate::scrollback::types::Selectable::Spans(0..end);
+            }
         }
-        self.rendered_output(ctx).0
+        out
     }
 
     fn diagram_affordances(&self, ctx: &BlockContext) -> Vec<mermaid_content::DiagramAffordance> {
@@ -295,18 +314,38 @@ impl BlockContent for AgentMessageBlock {
     }
 
     fn estimate_extra_rows(&self) -> u16 {
-        // Each detected diagram inserts one treatment row (affordance row or
-        // fallback caption) into output() that the source-text estimate can't
-        // see. Count one per diagram (a safe over-estimate if a range is empty)
-        // so the off-screen estimate never under-reserves; raw mode and the
-        // `off` setting add no such row.
-        if self.mermaid.is_empty()
-            || self.content.is_raw()
-            || self.mermaid_display_mode() == mermaid_content::MermaidDisplay::SourceOnly
-        {
+        if self.content.is_raw() {
             return 0;
         }
-        self.mermaid.len() as u16
+        // Visible fenced-code language labels keep the opening fence row instead
+        // of collapsing it into the code block's top padding (+1 row per tagged fence).
+        let mut extra: u16 = 0;
+        let mut in_fence = false;
+        for line in self.text().lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed
+                .strip_prefix("```")
+                .or_else(|| trimmed.strip_prefix("~~~"))
+            {
+                if in_fence {
+                    in_fence = false;
+                } else {
+                    in_fence = true;
+                    if !rest.trim().is_empty() {
+                        extra = extra.saturating_add(1);
+                    }
+                }
+            }
+        }
+        // Each detected diagram inserts one treatment row (affordance row or
+        // fallback caption) into output() that the source-text estimate can't
+        // see.
+        if !self.mermaid.is_empty()
+            && self.mermaid_display_mode() != mermaid_content::MermaidDisplay::SourceOnly
+        {
+            extra = extra.saturating_add(self.mermaid.len() as u16);
+        }
+        extra
     }
 
     fn accent(&self, _ctx: &BlockContext) -> Option<AccentStyle> {
@@ -698,5 +737,29 @@ mod tests {
             assert!(shown_text(&out).contains("AAA-->BBB"));
             assert!(shown_text(&out).contains("CCC-->DDD"));
         }
+    }
+
+    #[test]
+    fn streaming_agent_message_appends_non_selectable_cursor() {
+        let block = AgentMessageBlock::new("Working through the diff");
+        let mut running_ctx = ctx(60, false);
+        running_ctx.is_running = true;
+        let running_out = block.output(&running_ctx);
+        let last_running = running_out.lines.last().expect("at least one line");
+        let last_span = last_running.content.spans.last().expect("cursor span");
+        assert_eq!(last_span.content.as_ref(), crate::glyphs::accent_bar());
+        assert!(
+            matches!(last_running.selectable, Selectable::Spans(ref r) if r.end < last_running.content.spans.len()),
+            "streaming cursor must be excluded from selection: {:?}",
+            last_running.selectable
+        );
+
+        let settled_out = block.output(&ctx(60, false));
+        let last_settled = settled_out.lines.last().expect("at least one line");
+        assert_ne!(
+            last_settled.content.spans.last().map(|s| s.content.as_ref()),
+            Some(crate::glyphs::accent_bar()),
+            "settled message must not render streaming cursor"
+        );
     }
 }

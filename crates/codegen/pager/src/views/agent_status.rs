@@ -175,17 +175,33 @@ pub(crate) fn format_tokens_compact(tokens: i64) -> String {
     format!("{sign}{}", format_tokens_compact_u64(tokens.unsigned_abs()))
 }
 
-/// Build the ordinary session usage projection shown in the Goal slot.
-/// `pending_work` marks that the turn or a subagent is still active, so the
-/// recorded lifetime numbers may still grow; it is an observation hint, not a
-/// billing-completeness flag.
+/// Format compact top-bar cache hit rate (`90% cache`, `~90% cache`, or `N/A cache`).
+fn format_compact_cache_rate(
+    cached: u64,
+    measured_input: u64,
+    upper_bound_input: Option<u64>,
+    partial: bool,
+) -> String {
+    let valid_bounds = measured_input > 0
+        && cached <= measured_input
+        && upper_bound_input.is_none_or(|upper| measured_input <= upper);
+    if !valid_bounds {
+        return "N/A cache".to_owned();
+    }
+    let pct = (cached as f64 / measured_input as f64 * 100.0).round() as u64;
+    if partial {
+        format!("~{pct}% cache")
+    } else {
+        format!("{pct}% cache")
+    }
+}
+
+/// Build the ordinary session usage projection shown in the top-right status slot.
 pub fn session_usage_status_line(
-    usage: Option<&shell::extensions::notification::PromptUsage>,
+    usage: Option<&grow_runtime::types::PromptUsage>,
     theme: &Theme,
     hovered: bool,
-    pending_work: bool,
 ) -> Line<'static> {
-    let pending = if pending_work { "pending · " } else { "" };
     let text = match usage {
         Some(usage) => {
             let totals = &usage.totals;
@@ -193,31 +209,21 @@ pub fn session_usage_status_line(
             let lower_bound = if usage.usage_is_incomplete { "≥" } else { "" };
             let measured_input = totals.cache_read_known_input_tokens;
             let cached_input = totals.cached_read_tokens;
-            let cache_rate = if measured_input > 0
-                && measured_input <= totals.input_tokens
-                && cached_input <= measured_input
-            {
-                Some(crate::app::status_blocks::cache_hit_rate(
-                    measured_input,
-                    cached_input,
-                ))
-            } else {
-                None
-            };
-            let measured = usage.usage_is_incomplete
+            let partial = usage.usage_is_incomplete
                 || totals.cache_read_unknown_calls > 0
                 || measured_input < totals.input_tokens;
-            let cache = match cache_rate {
-                Some(rate) if measured => format!("measured cache {rate}"),
-                Some(rate) => format!("{rate} cache"),
-                None => "N/A cache".to_string(),
-            };
+            let cache = format_compact_cache_rate(
+                cached_input,
+                measured_input,
+                Some(totals.input_tokens),
+                partial,
+            );
             format!(
-                "{lower_bound}{} recorded tokens · {pending}{cache}",
+                "{lower_bound}{} tok · {cache}",
                 format_tokens_compact_u64(total_tokens),
             )
         }
-        None => format!("— recorded tokens · {pending}— cache"),
+        None => "— tok · — cache".to_string(),
     };
     let mut style = Style::default().fg(theme.gray_dim).bg(theme.bg_base);
     if hovered {
@@ -265,17 +271,17 @@ fn goal_phase_label(goal: &GoalDisplayState) -> String {
 
 /// Build a compact goal status `Line` for the agent status bar.
 ///
-/// Format: `[Goal: {label}]  {tokens} · {cache rate}  {elapsed}`
+/// Format: `[Goal: {label}]  {tokens} tok · {cache}  {elapsed}`
 ///
-/// When `hovered` is true the label is bolded/underlined to signal
-/// clickability. When the goal is `Active`, the shared frame drives its spinner.
+/// Matches [`session_usage_status_line`] for token units (`tok`), integer cache
+/// percentage, and `~` partial-measurement qualifier. When `hovered` is true the
+/// label is bolded/underlined to signal clickability. When the goal is `Active`,
+/// the shared frame drives its spinner.
 pub fn goal_status_line(
     goal: &GoalDisplayState,
     theme: &Theme,
     hovered: bool,
     frame_stamp: crate::motion::FrameStamp,
-    _context_used: Option<u64>,
-    _active_subagent_tokens: u64,
 ) -> Line<'static> {
     let label = goal_phase_label(goal);
 
@@ -284,28 +290,33 @@ pub fn goal_status_line(
     let tokens_display = match goal.token_budget {
         Some(budget) if budget > 0 => {
             format!(
-                "{lower_bound}{}/{} tokens",
+                "{lower_bound}{}/{} tok",
                 tokens_str,
                 format_tokens_compact(budget)
             )
         }
-        _ => format!("{lower_bound}{} tokens", tokens_str),
+        _ => format!("{lower_bound}{} tok", tokens_str),
     };
 
     let historical = goal
         .tokens_used
         .saturating_sub(goal.usage_breakdown.total())
         > 0;
-    let (cache_rate, measured) = crate::app::status_blocks::goal_cache_hit_rate(
-        goal.usage_breakdown,
-        goal.usage_incomplete || historical,
-    );
-    let cache_display = if cache_rate == "N/A" {
-        "N/A cache".to_owned()
-    } else if measured {
-        format!("measured cache {cache_rate}")
-    } else {
-        format!("{cache_rate} cache")
+    let partial = goal.usage_incomplete
+        || historical
+        || goal.usage_breakdown.unclassified_input_tokens > 0;
+    let cache_display = match goal
+        .usage_breakdown
+        .cached_input_tokens
+        .checked_add(goal.usage_breakdown.uncached_input_tokens)
+    {
+        Some(measured_input) => format_compact_cache_rate(
+            goal.usage_breakdown.cached_input_tokens,
+            measured_input,
+            None,
+            partial,
+        ),
+        None => "N/A cache".to_owned(),
     };
 
     let elapsed_str = format_elapsed_compact(goal.live_elapsed_ms_at(frame_stamp.now()));
@@ -391,9 +402,9 @@ mod tests {
         output: u64,
         cached: u64,
         incomplete: bool,
-    ) -> shell::extensions::notification::PromptUsage {
-        shell::extensions::notification::PromptUsage {
-            totals: shell::extensions::notification::PromptUsageModel {
+    ) -> grow_runtime::types::PromptUsage {
+        grow_runtime::types::PromptUsage {
+            totals: grow_runtime::types::PromptUsageModel {
                 input_tokens: input,
                 output_tokens: output,
                 cached_read_tokens: cached,
@@ -424,80 +435,61 @@ mod tests {
     fn session_usage_formats_measured_cache_independently_from_total_completeness() {
         let theme = Theme::current();
         assert_eq!(
-            line_text(session_usage_status_line(None, &theme, false, false)),
-            "— recorded tokens · — cache"
+            line_text(session_usage_status_line(None, &theme, false)),
+            "— tok · — cache"
         );
         assert_eq!(
             line_text(session_usage_status_line(
                 Some(&usage(1_350_000, 150_000, 1_215_000, false)),
                 &theme,
                 false,
-                false,
             )),
-            "1.5M recorded tokens · 90.00% cache"
+            "1.5M tok · 90% cache"
         );
         assert_eq!(
             line_text(session_usage_status_line(
                 Some(&usage(100, 20, 90, true)),
                 &theme,
                 false,
-                false,
             )),
-            "≥120 recorded tokens · measured cache 90.00%"
+            "≥120 tok · ~90% cache"
         );
         assert_eq!(
             line_text(session_usage_status_line(
                 Some(&usage(0, 5, 1, false)),
                 &theme,
                 false,
-                false,
             )),
-            "5 recorded tokens · N/A cache"
+            "5 tok · N/A cache"
         );
         assert_eq!(
             line_text(session_usage_status_line(
                 Some(&usage(10, 5, 11, false)),
                 &theme,
                 false,
-                false,
             )),
-            "15 recorded tokens · N/A cache"
+            "15 tok · N/A cache"
         );
         let mut partial = usage(1_000, 0, 80, false);
         partial.totals.cache_read_known_input_tokens = 100;
         partial.totals.cache_read_unknown_calls = 1;
         assert_eq!(
-            line_text(session_usage_status_line(
-                Some(&partial),
-                &theme,
-                false,
-                false
-            )),
-            "1k recorded tokens · measured cache 80.00%"
+            line_text(session_usage_status_line(Some(&partial), &theme, false)),
+            "1k tok · ~80% cache"
         );
 
         let mut late_sample = usage(1_000, 0, 0, true);
         late_sample.totals.cache_read_known_input_tokens = 0;
         assert_eq!(
-            line_text(session_usage_status_line(
-                Some(&late_sample),
-                &theme,
-                false,
-                false
-            )),
-            "≥1k recorded tokens · N/A cache"
+            line_text(session_usage_status_line(Some(&late_sample), &theme, false)),
+            "≥1k tok · N/A cache"
         );
 
         let mut zero_reads = usage(1_000, 0, 0, false);
         zero_reads.totals.cache_write_unknown_calls = 1;
         assert_eq!(
-            line_text(session_usage_status_line(
-                Some(&zero_reads),
-                &theme,
-                false,
-                false
-            )),
-            "1k recorded tokens · 0.00% cache"
+            line_text(session_usage_status_line(Some(&zero_reads), &theme, false)),
+            "1k tok · 0% cache"
         );
 
         let mut no_read_coverage = usage(1_000, 0, 0, false);
@@ -507,9 +499,8 @@ mod tests {
                 Some(&no_read_coverage),
                 &theme,
                 false,
-                false
             )),
-            "1k recorded tokens · N/A cache"
+            "1k tok · N/A cache"
         );
 
         let mut cached_exceeds_measured = usage(100, 0, 0, false);
@@ -520,9 +511,8 @@ mod tests {
                 Some(&cached_exceeds_measured),
                 &theme,
                 false,
-                false,
             )),
-            "100 recorded tokens · N/A cache"
+            "100 tok · N/A cache"
         );
 
         let mut measured_exceeds_recorded = usage(100, 0, 0, false);
@@ -534,46 +524,21 @@ mod tests {
                 Some(&measured_exceeds_recorded),
                 &theme,
                 false,
-                false,
             )),
-            "100 recorded tokens · N/A cache"
+            "100 tok · N/A cache"
         );
     }
 
     #[test]
-    fn session_usage_pending_hint_tracks_runtime_without_touching_incomplete() {
+    fn session_usage_omits_misleading_pending_prefix() {
         let theme = Theme::current();
-        // Recorded lifetime 120 while a child is still live: the interim
-        // child snapshot must not be folded in, only flagged as pending.
         let recorded = usage(100, 20, 90, false);
-        assert!(!recorded.usage_is_incomplete);
-        assert_eq!(
-            line_text(session_usage_status_line(
-                Some(&recorded),
-                &theme,
-                false,
-                true,
-            )),
-            "120 recorded tokens · pending · 90.00% cache"
-        );
-        // After the child's final bill folds in (via the existing SessionUsage
-        // reducer), pending clears and only the settled snapshot shows.
-        let settled = usage(190, 20, 171, false);
-        assert_eq!(
-            line_text(session_usage_status_line(
-                Some(&settled),
-                &theme,
-                false,
-                false,
-            )),
-            "210 recorded tokens · 90.00% cache"
-        );
-        // No ledger yet: still unknown, never zero, pending stays visible.
-        assert_eq!(
-            line_text(session_usage_status_line(None, &theme, false, true)),
-            "— recorded tokens · pending · — cache"
-        );
-        assert!(!recorded.usage_is_incomplete);
+        let text = line_text(session_usage_status_line(Some(&recorded), &theme, false));
+        assert_eq!(text, "120 tok · 90% cache");
+        assert!(!text.contains("pending"));
+        let empty = line_text(session_usage_status_line(None, &theme, false));
+        assert_eq!(empty, "— tok · — cache");
+        assert!(!empty.contains("pending"));
     }
 
     #[test]
@@ -583,51 +548,53 @@ mod tests {
         let frame = crate::motion::FrameStamp::at(now, now);
         let mut goal = GoalDisplayState::test_stub();
         goal.tokens_used = 580;
-        goal.usage_breakdown = shell::session::goal_tracker::GoalTokenUsage::new(500, 200, 80);
-        let exact = line_text(goal_status_line(&goal, &theme, false, frame, None, 0));
-        assert!(exact.contains("580 tokens · 40.00% cache"), "{exact}");
+        goal.usage_breakdown.cached_input_tokens = 200;
+        goal.usage_breakdown.uncached_input_tokens = 300;
+        goal.usage_breakdown.unclassified_input_tokens = 0;
+        goal.usage_breakdown.output_tokens = 80;
+        let exact = line_text(goal_status_line(&goal, &theme, false, frame));
+        assert!(exact.contains("580 tok · 40% cache"), "{exact}");
+
+        goal.token_budget = Some(5_000);
+        let budgeted = line_text(goal_status_line(&goal, &theme, false, frame));
+        assert!(budgeted.contains("580/5k tok · 40% cache"), "{budgeted}");
+        goal.token_budget = None;
 
         goal.tokens_used = 1_080;
         goal.usage_breakdown.unclassified_input_tokens = 500;
-        let partial = line_text(goal_status_line(&goal, &theme, false, frame, None, 0));
-        assert!(
-            partial.contains("1.1k tokens · measured cache 40.00%"),
-            "{partial}"
-        );
+        let partial = line_text(goal_status_line(&goal, &theme, false, frame));
+        assert!(partial.contains("1.1k tok · ~40% cache"), "{partial}");
 
         goal.tokens_used = 580;
-        goal.usage_breakdown =
-            shell::session::goal_tracker::GoalTokenUsage::with_cache_read(500, None, 80);
-        let unknown = line_text(goal_status_line(&goal, &theme, false, frame, None, 0));
-        assert!(unknown.contains("580 tokens · N/A cache"), "{unknown}");
+        goal.usage_breakdown.unclassified_input_tokens = 0;
+        goal.usage_incomplete = true;
+        let incomplete = line_text(goal_status_line(&goal, &theme, false, frame));
+        assert!(
+            incomplete.contains("≥580 tok · ~40% cache"),
+            "{incomplete}"
+        );
+        goal.usage_incomplete = false;
+
+        goal.usage_breakdown.cached_input_tokens = 0;
+        goal.usage_breakdown.uncached_input_tokens = 0;
+        goal.usage_breakdown.unclassified_input_tokens = 500;
+        goal.usage_breakdown.output_tokens = 80;
+        let unknown = line_text(goal_status_line(&goal, &theme, false, frame));
+        assert!(unknown.contains("580 tok · N/A cache"), "{unknown}");
     }
 
     #[test]
     fn known_samples_remain_visible_across_unknown_and_late_settlement() {
         let theme = Theme::current();
         let snapshots = [
-            (usage(0, 0, 0, true), "≥0 recorded tokens · N/A cache"),
-            (
-                usage(100, 0, 80, false),
-                "100 recorded tokens · 80.00% cache",
-            ),
-            (
-                usage(100, 0, 80, true),
-                "≥100 recorded tokens · measured cache 80.00%",
-            ),
-            (
-                usage(1_000, 0, 890, true),
-                "≥1k recorded tokens · measured cache 89.00%",
-            ),
+            (usage(0, 0, 0, true), "≥0 tok · N/A cache"),
+            (usage(100, 0, 80, false), "100 tok · 80% cache"),
+            (usage(100, 0, 80, true), "≥100 tok · ~80% cache"),
+            (usage(1_000, 0, 890, true), "≥1k tok · ~89% cache"),
         ];
         for (snapshot, expected) in &snapshots {
             assert_eq!(
-                line_text(session_usage_status_line(
-                    Some(snapshot),
-                    &theme,
-                    false,
-                    false
-                )),
+                line_text(session_usage_status_line(Some(snapshot), &theme, false)),
                 *expected
             );
         }
@@ -642,7 +609,7 @@ mod tests {
     #[test]
     fn narrow_status_bar_keeps_rightmost_entries_and_bounds_hit_areas() {
         let theme = Theme::current();
-        let usage_line = Line::from("≥1.5M tokens · measured cache 90.00%");
+        let usage_line = Line::from("≥1.5M tok · ~90% cache");
         for width in 1..=usage_line.width() as u16 {
             let area = Rect::new(7, 3, width, 1);
             let mut buf = Buffer::empty(Rect::new(0, 0, 48, 6));
@@ -658,7 +625,7 @@ mod tests {
                 .map(|x| buf[(x, area.y)].symbol())
                 .collect::<String>();
             assert!(
-                !visible.contains('%') || visible.contains("measured cache"),
+                !visible.contains('%') || visible.contains('~'),
                 "visible percentage must keep its qualifier at width {width}: {visible:?}"
             );
         }

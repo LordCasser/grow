@@ -20,10 +20,7 @@
 
 use std::collections::HashMap;
 
-use crate::implementations::{
-    context_recall, grow_build, grow_build_concise, grow_build_hashline, memory, search_tool,
-    use_tool,
-};
+use crate::implementations::{grow_build, grow_build_concise, grow_build_hashline};
 use crate::registry::types::{ToolConfig, ToolRegistryBuilder};
 use crate::types::tool::ToolKind;
 use crate::types::tool_metadata::ToolMetadata;
@@ -76,24 +73,11 @@ fn expected_builtin_tool_kinds() -> HashMap<String, ToolKind> {
         entry::<grow_build::GrepTool>(ToolKind::Search, ToolAccess::Read),
         // ── Grow shell / background-task lifecycle ─────────────────────────
         entry::<grow_build::BashTool>(ToolKind::Execute, ToolAccess::All),
-        entry::<grow_build::KillTaskTool>(ToolKind::KillTaskAction, ToolAccess::None),
         entry::<grow_build::KillTerminalCommandTool>(ToolKind::KillTaskAction, ToolAccess::None),
         entry::<grow_build::GetCommandOutputTool>(ToolKind::BackgroundTaskAction, ToolAccess::Read),
-        entry::<grow_build::ListSubagentTool>(ToolKind::SubagentList, ToolAccess::Read),
-        entry::<grow_build::GetSubagentStatusTool>(ToolKind::SubagentStatus, ToolAccess::Read),
-        entry::<grow_build::GetSubagentResultTool>(ToolKind::Other, ToolAccess::Read),
-        entry::<grow_build::WaitSubagentTool>(ToolKind::SubagentWait, ToolAccess::Read),
         entry::<grow_build::MonitorTool>(ToolKind::Monitor, ToolAccess::All),
         // ── Grow planning / meta ───────────────────────────────────────────
-        entry::<grow_build::TodoWriteTool>(ToolKind::Plan, ToolAccess::None),
-        entry::<grow_build::TodoReadTool>(ToolKind::PlanRead, ToolAccess::None),
-        entry::<grow_build::set_subagent_model::SetSubagentModelTool>(
-            ToolKind::Other,
-            ToolAccess::None,
-        ),
-        entry::<grow_build::LoadSkillTool>(ToolKind::Skill, ToolAccess::Read),
         entry::<grow_build::PlanControlTool>(ToolKind::PlanControl, ToolAccess::None),
-        entry::<grow_build::AskUserQuestionTool>(ToolKind::AskUser, ToolAccess::None),
         // ── Grow goal control plane ────────────────────────────────────────
         entry::<grow_build::CreateGoalTool>(
             ToolKind::GoalLifecycleUpdate,
@@ -104,32 +88,12 @@ fn expected_builtin_tool_kinds() -> HashMap<String, ToolKind> {
             ToolKind::GoalLifecycleUpdate,
             ToolAccess::WriteExecute,
         ),
-        // ── Grow orchestration ─────────────────────────────────────────────
-        entry::<grow_build::TaskTool>(ToolKind::Task, ToolAccess::All),
-        entry::<grow_build::WorkflowTool>(ToolKind::Workflow, ToolAccess::All),
         entry::<grow_build::WebFetchTool>(ToolKind::WebFetch, ToolAccess::ReadWrite),
         entry::<grow_build::LspTool>(ToolKind::Lsp, ToolAccess::Read),
         // ── Grow scheduler (loop control) — fail-closed by design ──────────
         entry::<grow_build::SchedulerCreateTool>(ToolKind::Other, ToolAccess::WriteExecute),
         entry::<grow_build::SchedulerDeleteTool>(ToolKind::Other, ToolAccess::WriteExecute),
         entry::<grow_build::SchedulerListTool>(ToolKind::Other, ToolAccess::Read),
-        // ── Grow local session coordination ────────────────────────────────
-        entry::<grow_build::ListActiveSessionsTool>(ToolKind::Other, ToolAccess::Read),
-        entry::<grow_build::GetInquiryTool>(ToolKind::Other, ToolAccess::Read),
-        entry::<grow_build::AskSessionTool>(ToolKind::Other, ToolAccess::Read),
-        entry::<grow_build::task::interaction::AskParentTool>(ToolKind::Other, ToolAccess::Read),
-        entry::<grow_build::task::interaction::AskSubagentTool>(ToolKind::Other, ToolAccess::Read),
-        entry::<grow_build::task::interaction::SendSubagentMessageTool>(
-            ToolKind::Other,
-            ToolAccess::Write,
-        ),
-        // ── Grow integration dispatch ──────────────────────────────────────
-        entry::<use_tool::UseTool>(ToolKind::UseTool, ToolAccess::All),
-        entry::<search_tool::SearchTool>(ToolKind::SearchTool, ToolAccess::None),
-        // ── Grow memory ────────────────────────────────────────────────────
-        entry::<memory::MemorySearchImpl>(ToolKind::MemorySearch, ToolAccess::Read),
-        entry::<memory::MemoryGetImpl>(ToolKind::MemoryGet, ToolAccess::Read),
-        entry::<context_recall::ContextRecallImpl>(ToolKind::ContextRecall, ToolAccess::Read),
         // ── GrowConcise variants ───────────────────────────────────────────
         entry::<grow_build_concise::ReadFileConciseTool>(ToolKind::Read, ToolAccess::Read),
         entry::<grow_build_concise::SearchReplaceConciseTool>(

@@ -1,10 +1,15 @@
-//! Extensions modal popup (Hooks, Plugins, Marketplace, Skills, MCP Servers).
+//! Extensions modal popup (Hooks, Skills, MCP Servers).
 //!
 //! A centered overlay using the shared [`ModalWindow`](super::modal_window)
-//! chrome, opened by the `/hooks` and `/plugins` slash commands.
+//! chrome, opened by the `/hooks`, `/skills`, and `/mcps` slash commands.
 //! Blocks all input until closed with `Esc`.
 
 use crossterm::event::{KeyCode, KeyEvent};
+pub use grow_runtime::types::{
+    ActionOutcome, EffectiveProvenance, HookEvent, HookHandlerType, HookInfo, HooksAction,
+    HooksListResponse, McpServerInfo as RuntimeMcpServerInfo, McpServersListResponse,
+    McpSessionStatus, McpToolInfo, OutcomeStatus, OverrideScopeKind, TriStateOverride,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -42,7 +47,7 @@ fn fuzzy_matches(name: &str, query: &str) -> bool {
 }
 
 /// Check if a hook fuzzy-matches the search query across all its fields.
-pub fn fuzzy_matches_hook(hook: &extension_types::HookInfo, query: &str) -> bool {
+pub fn fuzzy_matches_hook(hook: &HookInfo, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
@@ -96,245 +101,9 @@ fn word_wrap(text: &str, max_w: usize) -> Vec<&str> {
     result
 }
 
-/// Source-level search gate shared by the marketplace count, resolve, and
-/// navigation helpers: empty query, or any plugin name fuzzy-matches.
-pub(crate) fn source_has_matching_plugin(
-    source: &extension_types::MarketplaceScanResult,
-    query: &str,
-) -> bool {
-    query.is_empty() || source.plugins.iter().any(|p| fuzzy_matches(&p.name, query))
-}
-
-/// Count marketplace plugins that match the search query.
-pub fn filtered_marketplace_count(
-    sources: &[extension_types::MarketplaceScanResult],
-    query: &str,
-) -> usize {
-    // Match the renderer's indexing: non-matching sources take plugins.len().max(1)
-    // slots (no header), matching sources take 1 (header) + plugins.len().
-    sources
-        .iter()
-        .map(|s| {
-            if !source_has_matching_plugin(s, query) {
-                s.plugins.len().max(1)
-            } else {
-                1 + s.plugins.len()
-            }
-        })
-        .sum()
-}
-
-/// Test fixture: a minimal `PluginInfo` shared by the pager's plugin tests.
-#[cfg(test)]
-pub(crate) fn test_plugin_info(
-    name: &str,
-    origin: extension_types::PluginOrigin,
-) -> extension_types::PluginInfo {
-    extension_types::PluginInfo {
-        name: name.to_string(),
-        id: format!("user/abcd1234/{name}"),
-        root: format!("/tmp/{name}"),
-        scope: extension_types::PluginScope::User,
-        enabled: true,
-        version: None,
-        description: None,
-        skill_count: 0,
-        skill_names: vec![],
-        agent_count: 0,
-        agent_names: vec![],
-        hook_status: extension_types::HookStatus::None,
-        hook_count: 0,
-        mcp_server_count: 0,
-        mcp_status: extension_types::McpStatus::None,
-        origin,
-        conflict: None,
-    }
-}
-
-/// A plugin's source group on the Plugins tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginGroup {
-    /// Ordering bucket (lower renders first; groups with the same rank sort by label).
-    pub rank: u8,
-    /// Stable collapse key (stored in `entry_group_keys` and `plugins_collapsed_groups`).
-    pub key: String,
-    /// Header label shown for the group.
-    pub label: String,
-}
-
-impl PluginGroup {
-    fn new(rank: u8, key: &str, label: &str) -> Self {
-        Self {
-            rank,
-            key: key.to_string(),
-            label: label.to_string(),
-        }
-    }
-}
-
-/// Plugins bucketed by `(rank, label, key)` group sort key for the Plugins tab.
-type GroupedPlugins<'a> =
-    std::collections::BTreeMap<(u8, String, String), Vec<(usize, &'a extension_types::PluginInfo)>>;
-
-/// Header count suffix: `1 plugin`, `2 plugins`.
-fn plugin_count_label(n: usize) -> String {
-    if n == 1 {
-        "1 plugin".to_string()
-    } else {
-        format!("{n} plugins")
-    }
-}
-
-/// Resolve the source group a plugin belongs to on the Plugins tab.
-///
-/// Uses the plugin's required discovery `origin`.
-pub fn plugin_group(plugin: &extension_types::PluginInfo) -> PluginGroup {
-    use extension_types::PluginOrigin;
-
-    match &plugin.origin {
-        PluginOrigin::ProjectGrow => PluginGroup::new(0, "origin:project", "Project"),
-        PluginOrigin::UserGrow => PluginGroup::new(1, "origin:user", "User"),
-        PluginOrigin::MarketplaceInstall {
-            source_name: Some(source),
-            ..
-        } => PluginGroup {
-            rank: 2,
-            key: format!("marketplace:{source}"),
-            label: source.clone(),
-        },
-        PluginOrigin::MarketplaceInstall {
-            source_name: None, ..
-        } => PluginGroup::new(3, "origin:direct", "Direct installs"),
-        PluginOrigin::CliOverride => PluginGroup::new(4, "origin:cli", "CLI override"),
-        PluginOrigin::ConfigPath => PluginGroup::new(5, "origin:config", "Custom paths"),
-    }
-}
-
-/// Resolve a flat marketplace index to (source_index, plugin) or just source_index.
-///
-/// This is the single source of truth for flat-index → item mapping. All code
-/// that needs to identify which source header or plugin a flat index refers to
-/// (ToggleExpand, Install, Uninstall) must go through this function so the
-/// index arithmetic stays consistent with the rendering and navigation helpers.
-pub fn resolve_marketplace_index<'a>(
-    sources: &'a [extension_types::MarketplaceScanResult],
-    target: usize,
-    query: &str,
-    collapsed_sources: &std::collections::HashSet<usize>,
-) -> Option<MarketplaceHit<'a>> {
-    let mut idx = 0usize;
-    for (si, source) in sources.iter().enumerate() {
-        if !source_has_matching_plugin(source, query) {
-            idx += source.plugins.len().max(1);
-            continue;
-        }
-        // Source header.
-        if idx == target {
-            return Some(MarketplaceHit::SourceHeader { source_index: si });
-        }
-        idx += 1;
-
-        let source_is_collapsed = collapsed_sources.contains(&si) && query.is_empty();
-        if source.plugins.is_empty() || source.error.is_some() || source_is_collapsed {
-            idx += source.plugins.len().max(1);
-            continue;
-        }
-        for plugin in &source.plugins {
-            if idx == target && fuzzy_matches(&plugin.name, query) {
-                return Some(MarketplaceHit::Plugin {
-                    source_index: si,
-                    source,
-                    plugin,
-                });
-            }
-            idx += 1;
-        }
-    }
-    None
-}
-
-/// What a flat marketplace index resolved to.
-#[derive(Debug)]
-pub enum MarketplaceHit<'a> {
-    /// The index points at a source header row.
-    SourceHeader { source_index: usize },
-    /// The index points at a specific plugin inside a source.
-    Plugin {
-        source_index: usize,
-        source: &'a extension_types::MarketplaceScanResult,
-        plugin: &'a extension_types::MarketplacePluginEntry,
-    },
-}
-/// Find the next selectable marketplace index at or after `start`.
-pub fn next_matching_marketplace(
-    sources: &[extension_types::MarketplaceScanResult],
-    start: usize,
-    query: &str,
-    collapsed_sources: &std::collections::HashSet<usize>,
-) -> Option<usize> {
-    let mut idx = 0;
-    for (si, source) in sources.iter().enumerate() {
-        if !source_has_matching_plugin(source, query) {
-            idx += source.plugins.len().max(1);
-            continue;
-        }
-        // Source header.
-        if idx >= start {
-            return Some(idx);
-        }
-        idx += 1;
-        let source_is_collapsed = collapsed_sources.contains(&si) && query.is_empty();
-        if source.plugins.is_empty() || source.error.is_some() || source_is_collapsed {
-            idx += source.plugins.len().max(1);
-            continue;
-        }
-        for plugin in &source.plugins {
-            if fuzzy_matches(&plugin.name, query) && idx >= start {
-                return Some(idx);
-            }
-            idx += 1;
-        }
-    }
-    None
-}
-
-/// Find the previous selectable marketplace index at or before `start`.
-pub fn prev_matching_marketplace(
-    sources: &[extension_types::MarketplaceScanResult],
-    start: usize,
-    query: &str,
-    collapsed_sources: &std::collections::HashSet<usize>,
-) -> Option<usize> {
-    let mut result = None;
-    let mut idx = 0;
-    for (si, source) in sources.iter().enumerate() {
-        if !source_has_matching_plugin(source, query) {
-            idx += source.plugins.len().max(1);
-            continue;
-        }
-        // Source header.
-        if idx <= start {
-            result = Some(idx);
-        }
-        idx += 1;
-        let source_is_collapsed = collapsed_sources.contains(&si) && query.is_empty();
-        if source.plugins.is_empty() || source.error.is_some() || source_is_collapsed {
-            idx += source.plugins.len().max(1);
-            continue;
-        }
-        for plugin in &source.plugins {
-            if fuzzy_matches(&plugin.name, query) && idx <= start {
-                result = Some(idx);
-            }
-            idx += 1;
-        }
-    }
-    result
-}
-
 /// Build merged hook groups (same grouping as the renderer uses).
 fn build_hook_groups<'a>(
-    hooks: &'a [extension_types::HookInfo],
+    hooks: &'a [HookInfo],
     filter: StatusFilter,
     query: &str,
 ) -> Vec<(&'a str, Vec<usize>)> {
@@ -357,7 +126,7 @@ fn build_hook_groups<'a>(
 
 /// Find the next visible hook index after `current`, skipping collapsed groups.
 pub fn next_visible_hook(
-    hooks: &[extension_types::HookInfo],
+    hooks: &[HookInfo],
     current: usize,
     collapsed: &std::collections::HashSet<String>,
     filter: StatusFilter,
@@ -400,7 +169,7 @@ pub fn next_visible_hook(
 
 /// Find the previous visible hook index before `current`, skipping collapsed groups.
 pub fn prev_visible_hook(
-    hooks: &[extension_types::HookInfo],
+    hooks: &[HookInfo],
     current: usize,
     collapsed: &std::collections::HashSet<String>,
     filter: StatusFilter,
@@ -452,32 +221,22 @@ pub fn prev_visible_hook(
 // Tab enum
 // ---------------------------------------------------------------------------
 
-/// Which tab is active in the hooks/plugins modal.
+/// Which tab is active in the extensions modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtensionsTab {
     Hooks,
-    Plugins,
-    Marketplace,
     Skills,
     McpServers,
 }
 
 impl ExtensionsTab {
     /// All tabs in display order.
-    pub const ALL: &[Self] = &[
-        Self::Hooks,
-        Self::Plugins,
-        Self::Marketplace,
-        Self::Skills,
-        Self::McpServers,
-    ];
+    pub const ALL: &[Self] = &[Self::Hooks, Self::Skills, Self::McpServers];
 
     /// Display label for the tab bar.
     pub fn label(self) -> &'static str {
         match self {
             Self::Hooks => "Hooks",
-            Self::Plugins => "Plugins",
-            Self::Marketplace => "Marketplace",
             Self::Skills => "Skills",
             Self::McpServers => "MCP Servers",
         }
@@ -486,9 +245,7 @@ impl ExtensionsTab {
     /// Next tab (wraps around).
     pub fn next(self) -> Self {
         match self {
-            Self::Hooks => Self::Plugins,
-            Self::Plugins => Self::Marketplace,
-            Self::Marketplace => Self::Skills,
+            Self::Hooks => Self::Skills,
             Self::Skills => Self::McpServers,
             Self::McpServers => Self::Hooks,
         }
@@ -497,9 +254,7 @@ impl ExtensionsTab {
     pub fn prev(self) -> Self {
         match self {
             Self::Hooks => Self::McpServers,
-            Self::Plugins => Self::Hooks,
-            Self::Marketplace => Self::Plugins,
-            Self::Skills => Self::Marketplace,
+            Self::Skills => Self::Hooks,
             Self::McpServers => Self::Skills,
         }
     }
@@ -508,8 +263,6 @@ impl ExtensionsTab {
         use diagnostics::events::ExtensionsModalTab;
         match self {
             Self::Hooks => ExtensionsModalTab::Hooks,
-            Self::Plugins => ExtensionsModalTab::Plugins,
-            Self::Marketplace => ExtensionsModalTab::Marketplace,
             Self::Skills => ExtensionsModalTab::Skills,
             Self::McpServers => ExtensionsModalTab::McpServers,
         }
@@ -562,16 +315,12 @@ impl StatusFilter {
 /// What a button does when activated (clicked or keyboard shortcut).
 #[derive(Debug, Clone)]
 pub enum ButtonAction {
-    /// Execute a hooks action via ACP (no args needed).
-    HooksAction(extension_types::HooksAction),
-    /// Execute a plugins action via ACP (no args needed).
-    PluginsAction(extension_types::PluginsAction),
+    /// Execute a hooks action (no args needed).
+    HooksAction(HooksAction),
     /// Remove the hook under the cursor (uses source_dir from selected hook).
     RemoveSelectedHook,
     /// Toggle enable/disable on the hook under the cursor.
     ToggleSelectedHook,
-    /// Toggle enable/disable on the plugin under the cursor.
-    ToggleSelectedPlugin,
     /// Toggle enable/disable on the skill under the cursor.
     ToggleSelectedSkill,
     /// Toggle enable/disable on the MCP server under the cursor.
@@ -581,29 +330,14 @@ pub enum ButtonAction {
     /// Add an MCP server (parsed from inline input).
     AddMcpServer {
         name: String,
-        config: Box<shell::util::config::McpServerConfig>,
+        config: Box<config_types::McpServerConfig>,
     },
     /// Remove the selected MCP server from config.toml.
     RemoveSelectedMcpServer,
-    /// Reload the skills list (re-fetch from shell).
+    /// Reload the skills list.
     ReloadSkills,
-    /// Refresh MCP server list (re-fetch from shell).
+    /// Refresh MCP server list.
     RefreshMcpList,
-    /// Update (fetch latest from source) the selected plugin.
-    UpdateSelectedPlugin,
-    /// Uninstall the selected plugin.
-    UninstallSelectedPlugin,
-    /// Install the selected marketplace plugin.
-    InstallSelectedMarketplacePlugin,
-    /// Update the selected marketplace plugin.
-    UpdateSelectedMarketplacePlugin,
-    /// Uninstall the selected marketplace plugin.
-    UninstallSelectedMarketplacePlugin,
-    /// Execute a marketplace action via ACP.
-    MarketplaceAction(extension_types::MarketplaceAction),
-
-    /// Remove the marketplace source under the cursor (unconfigure + uninstall all its plugins).
-    RemoveSelectedMarketplaceSource,
     ToggleExpand,
     /// Cycle the status filter (All → Enabled → Disabled → All).
     CycleFilter,
@@ -984,14 +718,35 @@ pub enum McpSetupOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmationAction {
     /// Replay a hooks action (e.g. remove a hook source directory).
-    Hooks(extension_types::HooksAction),
-    /// Replay a plugins action (e.g. uninstall; may still be `confirmed: false`
-    /// so multi-plugin repos can return a second server-owned prompt).
-    Plugins(extension_types::PluginsAction),
-    /// Replay a marketplace action (uninstall plugin or remove source).
-    Marketplace(extension_types::MarketplaceAction),
+    Hooks(HooksAction),
     /// Delete a removable (local) MCP server by name.
     DeleteMcpServer { server_name: String },
+}
+
+/// Concrete target toggled after the user chooses scope (`[s] this session` vs `[g] global`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToggleScopeAction {
+    McpServer {
+        server_name: String,
+        enabled: bool,
+    },
+    McpTool {
+        server_name: String,
+        tool_name: String,
+        enabled: bool,
+    },
+    Skill {
+        skill_name: String,
+        enabled: bool,
+    },
+    Hook {
+        hook_name: String,
+        enabled: bool,
+    },
+    HooksSource {
+        hook_names: Vec<String>,
+        disable: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1001,6 +756,15 @@ pub enum ModalMessage {
         message: String,
         action: ConfirmationAction,
         pending_entry_index: Option<usize>,
+    },
+    /// Lightweight inline 2-option scope chooser shown when toggling MCP servers/tools, Skills,
+    /// or Hooks: `[s]` this session only (memory overlay), `[g]` global (persist to config),
+    /// and optionally `[r]` reset to global when currently overridden.
+    ToggleScope {
+        message: String,
+        action: ToggleScopeAction,
+        pending_entry_index: Option<usize>,
+        has_session_override: bool,
     },
 }
 
@@ -1073,21 +837,6 @@ pub fn extensions_action_keys(tab: ExtensionsTab) -> Vec<(char, &'static str)> {
             ('a', "add"),
             (' ', "toggle"),
             ('x', "remove"),
-        ],
-        ExtensionsTab::Plugins => vec![
-            ('r', "reload"),
-            ('u', "update"),
-            ('a', "install"),
-            (' ', "toggle"),
-            ('x', "uninstall"),
-        ],
-        ExtensionsTab::Marketplace => vec![
-            ('i', "install"),
-            ('r', "refresh"),
-            ('u', "update"),
-            ('a', "add source"),
-            ('d', "uninstall"),
-            ('x', "remove source"),
         ],
         ExtensionsTab::Skills => vec![(' ', "toggle"), ('f', "filter"), ('r', "reload")],
         ExtensionsTab::McpServers => MCP_SERVERS_ACTION_KEYS.to_vec(),
@@ -1175,32 +924,34 @@ fn selected_item_enabled_at(
     selected: usize,
 ) -> Option<bool> {
     match state.active_tab {
-        ExtensionsTab::Plugins => {
-            let idx = data_index_at(entry_data_indices, selected)?;
-            match &state.plugins_data {
-                TabDataState::Loaded(data) => data.plugins.get(idx).map(|p| p.enabled),
-                _ => None,
-            }
-        }
-        ExtensionsTab::Hooks => {
-            let idx = data_index_at(entry_data_indices, selected)?;
-            match &state.hooks_data {
-                TabDataState::Loaded(data) => {
-                    let hook = data.hooks.get(idx)?;
-                    if state.hooks_collapsed_groups.contains(&hook.source_dir) {
-                        Some(
-                            data.hooks
-                                .iter()
-                                .filter(|h| h.source_dir == hook.source_dir)
-                                .any(|h| !h.disabled),
-                        )
-                    } else {
-                        Some(!hook.disabled)
-                    }
+        ExtensionsTab::Hooks => match &state.hooks_data {
+            TabDataState::Loaded(data) => {
+                if let Some(source_dir) = entry_group_keys
+                    .get(selected)
+                    .and_then(|k| k.as_deref())
+                {
+                    return Some(
+                        data.hooks
+                            .iter()
+                            .filter(|h| h.source_dir == source_dir)
+                            .any(|h| !h.disabled),
+                    );
                 }
-                _ => None,
+                let idx = data_index_at(entry_data_indices, selected)?;
+                let hook = data.hooks.get(idx)?;
+                if state.hooks_collapsed_groups.contains(&hook.source_dir) {
+                    Some(
+                        data.hooks
+                            .iter()
+                            .filter(|h| h.source_dir == hook.source_dir)
+                            .any(|h| !h.disabled),
+                    )
+                } else {
+                    Some(!hook.disabled)
+                }
             }
-        }
+            _ => None,
+        },
         ExtensionsTab::Skills => {
             let idx = data_index_at(entry_data_indices, selected)?;
             match &state.skills_data {
@@ -1223,7 +974,6 @@ fn selected_item_enabled_at(
             }
             _ => None,
         },
-        ExtensionsTab::Marketplace => None,
     }
 }
 
@@ -1262,25 +1012,7 @@ pub fn action_diagnostics_label(tab: ExtensionsTab, ch: char) -> Option<String> 
 
 /// Resolve a key press to a button action based on the active tab.
 pub fn resolve_key(tab: ExtensionsTab, ch: char) -> Option<ButtonAction> {
-    use extension_types::{HooksAction, MarketplaceAction, PluginsAction};
-
     match (tab, ch) {
-        // Plugins tab
-        (ExtensionsTab::Plugins, 'r') => Some(ButtonAction::PluginsAction(PluginsAction::Reload)),
-        // Update (fetch latest from source) the selected installed plugin.
-        (ExtensionsTab::Plugins, 'u') => Some(ButtonAction::UpdateSelectedPlugin),
-        (ExtensionsTab::Marketplace, 'u') => Some(ButtonAction::UpdateSelectedMarketplacePlugin),
-        (ExtensionsTab::Plugins, 'a') => Some(ButtonAction::StartInput {
-            command_prefix: "plugins_install".into(),
-            fields: vec![FieldSpec {
-                label: "Source".into(),
-                required: true,
-                placeholder: Some("owner/repo, URL, or local path".into()),
-            }],
-        }),
-        // Toggle enable/disable on the selected plugin.
-        (ExtensionsTab::Plugins, ' ') => Some(ButtonAction::ToggleSelectedPlugin),
-        (ExtensionsTab::Plugins, 'x') => Some(ButtonAction::UninstallSelectedPlugin),
         // Hooks tab
         (ExtensionsTab::Hooks, 'r') => Some(ButtonAction::HooksAction(HooksAction::Reload)),
         (ExtensionsTab::Hooks, 'a') => Some(ButtonAction::StartInput {
@@ -1295,23 +1027,6 @@ pub fn resolve_key(tab: ExtensionsTab, ch: char) -> Option<ButtonAction> {
         (ExtensionsTab::Hooks, 'x') => Some(ButtonAction::RemoveSelectedHook),
         // Toggle enable/disable on the selected hook.
         (ExtensionsTab::Hooks, ' ') => Some(ButtonAction::ToggleSelectedHook),
-        // Marketplace tab
-        (ExtensionsTab::Marketplace, 'i') => Some(ButtonAction::InstallSelectedMarketplacePlugin),
-        (ExtensionsTab::Marketplace, 'r') => Some(ButtonAction::MarketplaceAction(
-            MarketplaceAction::Refresh {
-                source_url_or_path: None,
-            },
-        )),
-        (ExtensionsTab::Marketplace, 'd') => Some(ButtonAction::UninstallSelectedMarketplacePlugin),
-        (ExtensionsTab::Marketplace, 'a') => Some(ButtonAction::StartInput {
-            command_prefix: "marketplace_add_source".into(),
-            fields: vec![FieldSpec {
-                label: "Source".into(),
-                required: true,
-                placeholder: Some("owner/repo, git URL, or local path".into()),
-            }],
-        }),
-        (ExtensionsTab::Marketplace, 'x') => Some(ButtonAction::RemoveSelectedMarketplaceSource),
         (ExtensionsTab::Skills, ' ') => Some(ButtonAction::ToggleSelectedSkill),
         (ExtensionsTab::Skills, 'r') => Some(ButtonAction::ReloadSkills),
         (ExtensionsTab::Skills, 'f') => Some(ButtonAction::CycleFilter),
@@ -1338,7 +1053,6 @@ pub fn resolve_key(tab: ExtensionsTab, ch: char) -> Option<ButtonAction> {
         (ExtensionsTab::McpServers, ' ') => Some(ButtonAction::ToggleSelectedMcpServer),
         (ExtensionsTab::McpServers, 's') => Some(ButtonAction::SetupSelectedMcpServer),
         (ExtensionsTab::Hooks, 'f') => Some(ButtonAction::CycleFilter),
-        (ExtensionsTab::Plugins, 'f') => Some(ButtonAction::CycleFilter),
         (ExtensionsTab::McpServers, 'f') => Some(ButtonAction::CycleFilter),
         _ => None,
     }
@@ -1484,29 +1198,15 @@ pub fn build_action_from_input(
     command_prefix: &str,
     field_texts: &[String],
 ) -> Option<ButtonAction> {
-    use extension_types::{HooksAction, PluginsAction};
-
     let first = field_texts.first().map(|s| s.trim()).unwrap_or("");
 
     match command_prefix {
-        "plugins_install" => Some(ButtonAction::PluginsAction(PluginsAction::Install {
-            source: first.to_string(),
-        })),
-        "plugins_uninstall" => Some(ButtonAction::PluginsAction(PluginsAction::Uninstall {
-            plugin_id: first.to_string(),
-            confirmed: false,
-        })),
         "hooks_add" => Some(ButtonAction::HooksAction(HooksAction::Add {
             path: first.to_string(),
         })),
         "hooks_remove" => Some(ButtonAction::HooksAction(HooksAction::Remove {
             path: first.to_string(),
         })),
-        "marketplace_add_source" => Some(ButtonAction::MarketplaceAction(
-            extension_types::MarketplaceAction::AddSource {
-                url: first.to_string(),
-            },
-        )),
         "mcp_add" => {
             // Field order: [URL / Command, Name]. URL is required.
             let url_or_cmd = first.to_string();
@@ -1547,7 +1247,7 @@ fn derive_name_from_url(url: &str) -> String {
 /// The `url_or_cmd` field is split on whitespace to extract the command
 /// and any trailing args for stdio transport.
 fn parse_mcp_add_fields(name: &str, url_or_cmd: &str) -> Option<ButtonAction> {
-    use shell::util::config::{McpServerConfig, McpServerTransportConfig};
+    use config_types::{McpServerConfig, McpServerTransportConfig};
 
     let mut parts = url_or_cmd.split_whitespace();
     let command_or_url = parts.next()?;
@@ -1611,30 +1311,7 @@ pub enum TabDataState<T> {
     Error(String),
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct WorkflowInfo {
-    pub name: String,
-    pub description: String,
-    pub when_to_use: Option<String>,
-    pub source: String,
-    pub path: Option<String>,
-}
-
-impl WorkflowInfo {
-    fn has_usable_command_name(&self) -> bool {
-        let name = self.name.as_str();
-        !name.is_empty()
-            && name.len() <= 64
-            && !name.starts_with('-')
-            && !name.ends_with('-')
-            && !name.contains("--")
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    }
-}
-
-/// State for the hooks/plugins modal popup.
+/// State for the extensions modal popup.
 pub struct ExtensionsModalState {
     /// Shared modal window chrome state (close button, tabs, footer
     /// shortcuts, popup area). Replaces the former `last_popup_area`,
@@ -1647,10 +1324,8 @@ pub struct ExtensionsModalState {
     /// should be mutated by input handlers; the window's copy is a
     /// rendering hint synced each frame.
     pub active_tab: ExtensionsTab,
-    /// Hooks list data (fetched from shell).
-    pub hooks_data: TabDataState<extension_types::HooksListResponse>,
-    /// Plugins list data (fetched from shell).
-    pub plugins_data: TabDataState<extension_types::PluginsListResponse>,
+    /// Hooks list data.
+    pub hooks_data: TabDataState<HooksListResponse>,
     /// Cached button hit areas from last render (for mouse click).
     pub button_areas: Vec<ButtonArea>,
     /// Active inline input (when the user is typing an argument for a command).
@@ -1669,33 +1344,15 @@ pub struct ExtensionsModalState {
     /// Transient result feedback shown after an action succeeds: a right-aligned
     /// badge on `entry_index`'s row, or a tab-wide footer line when `None`.
     pub result_notice: Option<ActionResultNotice>,
-    /// Last dispatched plugins action (for confirmation replay).
-    pub last_plugins_action: Option<extension_types::PluginsAction>,
-    /// Selected item index per tab (for j/k navigation).
     /// Maps visible row offset (relative to content top) to hook index.
     /// Rebuilt every render; used for mouse click → hook selection.
     pub hooks_visible_map: Vec<Option<usize>>,
     pub hooks_selected: usize,
-    pub plugins_selected: usize,
-    /// Scroll offset per tab.
     pub hooks_scroll: usize,
-    pub plugins_scroll: usize,
-    /// Marketplace tab state.
-    pub marketplace_data: TabDataState<extension_types::MarketplaceListResponse>,
-    /// A marketplace list fetch is in flight. Overlapping list calls
-    /// serialize on the shell's per-source cache lock and each re-scans
-    /// every git source, so duplicates multiply the slowest source's latency.
-    pub marketplace_fetch_inflight: bool,
-    /// A refetch arrived while one was in flight; it runs when the current
-    /// fetch lands so post-action results stay fresh.
-    pub marketplace_refetch_queued: bool,
-    pub marketplace_selected: usize,
-    pub marketplace_scroll: usize,
     /// Skills tab state.
     pub skills_data: TabDataState<Vec<SkillInfo>>,
     pub skills_selected: usize,
     pub skills_scroll: usize,
-    pub workflows_data: TabDataState<Vec<WorkflowInfo>>,
     /// MCP servers tab state.
     pub mcps_data: TabDataState<Vec<crate::views::mcps_modal::McpServerInfo>>,
     /// Last selection that triggered auto-scroll. Prevents mouse scroll
@@ -1711,18 +1368,11 @@ pub struct ExtensionsModalState {
     /// Maps visible row offset to skill index (for mouse click).
     pub skills_visible_map: Vec<Option<usize>>,
     pub hooks_collapsed_groups: std::collections::HashSet<String>,
-    /// Collapsed plugin source groups (by [`PluginGroup`] key).
-    pub plugins_collapsed_groups: std::collections::HashSet<String>,
-    /// See [`Self::seed_plugin_groups_once`].
-    pub plugins_groups_seeded: bool,
-    /// Collapsed marketplace entries (by flat plugin index). Default collapsed.
-    pub marketplace_collapsed: std::collections::HashSet<usize>,
-    /// Collapsed marketplace sources (by source index). Default collapsed.
-    pub marketplace_collapsed_sources: std::collections::HashSet<usize>,
+    /// Ephemeral session-scoped overrides for skills (`dedup_key -> TriStateOverride`)
+    /// so the Skills tab can render `[disabled · session]` / `[enabled · session]` badges.
+    pub skills_session_overrides: std::collections::BTreeMap<String, TriStateOverride>,
     /// Expanded skill entries (by skill index). Skills start collapsed.
     pub skills_expanded: std::collections::HashSet<usize>,
-    /// Status filter for the plugins tab.
-    pub plugins_filter: StatusFilter,
     /// Status filter for the MCP servers tab.
     pub mcps_filter: StatusFilter,
     /// Status filter for the hooks tab.
@@ -1738,8 +1388,7 @@ pub struct ExtensionsModalState {
     /// Cached entry labels from last render (for group header identification in input handler).
     pub entry_labels_cache: Vec<String>,
     /// Maps picker entry index → group key for collapse/expand.
-    /// For hooks: the source_dir string. For plugins: the [`PluginGroup`]
-    /// key. For marketplace: source index as string.
+    /// For hooks: the source_dir string. For MCP servers: section or tools key.
     /// `None` for non-group entries.
     pub entry_group_keys: Vec<Option<String>>,
     /// Per-entry keyboard/mouse selectability (rebuilt each render).
@@ -1759,10 +1408,6 @@ impl ExtensionsModalState {
     pub fn has_live_motion(&self) -> bool {
         let loading = match self.active_tab {
             ExtensionsTab::Hooks => matches!(self.hooks_data, TabDataState::Loading),
-            ExtensionsTab::Plugins => matches!(self.plugins_data, TabDataState::Loading),
-            ExtensionsTab::Marketplace => {
-                matches!(self.marketplace_data, TabDataState::Loading)
-            }
             ExtensionsTab::Skills => matches!(self.skills_data, TabDataState::Loading),
             ExtensionsTab::McpServers => matches!(self.mcps_data, TabDataState::Loading),
         };
@@ -1775,7 +1420,6 @@ impl ExtensionsModalState {
             window: ModalWindowState::with_tabs(ExtensionsTab::ALL.len()),
             active_tab: tab,
             hooks_data: TabDataState::Loading,
-            plugins_data: TabDataState::Loading,
             button_areas: Vec::new(),
             input: None,
             mcp_setup: None,
@@ -1783,39 +1427,22 @@ impl ExtensionsModalState {
             pending_action: None,
             pending_entry_index: None,
             result_notice: None,
-            last_plugins_action: None,
             hooks_visible_map: Vec::new(),
             hooks_selected: 0,
-            plugins_selected: 0,
             hooks_scroll: 0,
-            plugins_scroll: 0,
-            marketplace_data: TabDataState::Loading,
-            marketplace_fetch_inflight: false,
-            marketplace_refetch_queued: false,
-            marketplace_selected: 0,
-            marketplace_scroll: 0,
             skills_data: TabDataState::Loading,
             skills_selected: 0,
             skills_scroll: 0,
-            workflows_data: TabDataState::Loading,
             mcps_data: TabDataState::Loading,
             mcps_scroll_pinned_selection: None,
             mcps_scroll: 0,
             mcps_tools_expanded: std::collections::HashSet::new(),
-            // Plugin sections are seeded collapsed on first MCP load (Local
-            // stays expanded by default for a less noisy initial view).
-            // Section headers are keyboard-selectable so j/k lands on them
-            // and Enter / l / Right re-expands a collapsed section.
             mcps_collapsed_sections: std::collections::HashSet::new(),
             mcps_section_collapse_initialized: false,
             skills_visible_map: Vec::new(),
+            skills_session_overrides: std::collections::BTreeMap::new(),
             skills_expanded: std::collections::HashSet::new(),
             hooks_collapsed_groups: std::collections::HashSet::new(),
-            plugins_collapsed_groups: std::collections::HashSet::new(),
-            plugins_groups_seeded: false,
-            marketplace_collapsed: std::collections::HashSet::new(),
-            marketplace_collapsed_sources: std::collections::HashSet::new(),
-            plugins_filter: StatusFilter::default(),
             mcps_filter: StatusFilter::default(),
             hooks_filter: StatusFilter::default(),
             skills_filter: StatusFilter::default(),
@@ -1846,13 +1473,6 @@ impl ExtensionsModalState {
     }
 
     /// Switch to a different tab and reset the per-tab transient UI state.
-    ///
-    /// Anything tied to the previous tab's data indices or modal flow
-    /// (the Add form, an error/confirmation overlay, an in-flight
-    /// `[processing]` badge, the picker selection / scroll / expansion
-    /// state) is cleared so the new tab opens in a clean browse view.
-    /// The user's search query (`picker_state.query()`) is intentionally
-    /// preserved across tabs — current behavior elsewhere in the modal.
     pub fn switch_tab(&mut self, tab: ExtensionsTab) {
         self.active_tab = tab;
         // Clear modal flow state from the previous tab.
@@ -1862,10 +1482,6 @@ impl ExtensionsModalState {
         self.pending_action = None;
         self.pending_entry_index = None;
         self.result_notice = None;
-        // Reset picker selection/scroll/expansion for the new tab.
-        // (Note: tabs_focused is *not* cleared here — it is orthogonal focus
-        // state for the tab bar itself. L/R-driven tab switches want to keep
-        // the bar focused so the user can continue cycling with arrows.)
         self.picker_state.selected = 0;
         self.picker_state.scroll_offset = None;
         self.picker_state.expanded.clear();
@@ -1875,24 +1491,6 @@ impl ExtensionsModalState {
 
     /// Whether a group header at picker index `sel` with the given
     /// `group_key` is currently expanded (children visible).
-    ///
-    /// The answer depends on the active tab: Hooks use
-    /// Seed the all-collapsed default for plugin source groups exactly once.
-    ///
-    /// Called from both plugin-data delivery channels (list fetch and the
-    /// `PluginsChanged` push); the first to deliver seeds, later deliveries
-    /// preserve the user's expand state.
-    pub fn seed_plugin_groups_once(&mut self, plugins: &[extension_types::PluginInfo]) {
-        if self.plugins_groups_seeded {
-            return;
-        }
-        self.plugins_collapsed_groups = plugins.iter().map(|p| plugin_group(p).key).collect();
-        self.plugins_groups_seeded = true;
-    }
-
-    /// `hooks_collapsed_groups`, Marketplace uses
-    /// `marketplace_collapsed_sources` (or `picker_state.expanded` for
-    /// error-source headers), and other tabs use `picker_state.expanded`.
     pub fn is_group_expanded(&self, sel: usize, group_key: &str) -> bool {
         let searching = !self.picker_state.query().is_empty();
 
@@ -1900,34 +1498,6 @@ impl ExtensionsModalState {
             // During active search we force all hook groups open so matches
             // inside previously-collapsed groups are visible.
             ExtensionsTab::Hooks => searching || !self.hooks_collapsed_groups.contains(group_key),
-            ExtensionsTab::Plugins => {
-                searching || !self.plugins_collapsed_groups.contains(group_key)
-            }
-            ExtensionsTab::Marketplace => {
-                let source_has_error = group_key
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|si| {
-                        if let TabDataState::Loaded(ref data) = self.marketplace_data {
-                            data.sources.get(si).and_then(|s| s.error.as_ref())
-                        } else {
-                            None
-                        }
-                    })
-                    .is_some();
-                if source_has_error {
-                    // Error sources use the shared picker_state.expanded
-                    // (already handled by the general search-expand logic).
-                    self.picker_state.expanded.contains(&sel)
-                } else {
-                    // Normal marketplace sources: force open while searching.
-                    searching
-                        || group_key
-                            .parse::<usize>()
-                            .ok()
-                            .is_none_or(|si| !self.marketplace_collapsed_sources.contains(&si))
-                }
-            }
             ExtensionsTab::McpServers => {
                 if group_key.starts_with("mcp-section:") {
                     searching || !self.mcps_collapsed_sections.contains(group_key)
@@ -1937,7 +1507,7 @@ impl ExtensionsModalState {
                     false
                 }
             }
-            _ => self.picker_state.expanded.contains(&sel),
+            ExtensionsTab::Skills => self.picker_state.expanded.contains(&sel),
         }
     }
 
@@ -1963,6 +1533,12 @@ impl ExtensionsModalState {
         data_index_at(&self.entry_data_indices, self.picker_state.selected)
     }
 
+    pub fn selected_group_key(&self) -> Option<&str> {
+        self.entry_group_keys
+            .get(self.picker_state.selected)
+            .and_then(|k| k.as_deref())
+    }
+
     pub fn selected_item_enabled(&self) -> Option<bool> {
         selected_item_enabled_at(
             self,
@@ -1982,39 +1558,6 @@ impl ExtensionsModalState {
             &self.entry_group_keys,
             self.picker_state.selected,
         )
-    }
-
-    /// For the Marketplace tab, resolve the currently selected picker entry to
-    /// the source and (optionally) the plugin within that source.
-    /// Returns `(source_index, Option<plugin_index_within_source>)`.
-    pub fn resolve_marketplace_selection(
-        &self,
-        sources: &[extension_types::MarketplaceScanResult],
-    ) -> Option<(usize, Option<usize>)> {
-        let sel = self.picker_state.selected;
-        // Source index from entry_data_indices (None for source headers).
-        let source_idx =
-            if let Some(group_key) = self.entry_group_keys.get(sel).and_then(|k| k.as_ref()) {
-                // Source header — group_key is the source index.
-                group_key.parse::<usize>().ok()?
-            } else {
-                // Plugin entry — data index is the source index.
-                self.entry_data_indices.get(sel)?.as_ref().copied()?
-            };
-        let source = sources.get(source_idx)?;
-        // Check if this is a source header (has group key) or a plugin entry.
-        if self
-            .entry_group_keys
-            .get(sel)
-            .and_then(|k| k.as_ref())
-            .is_some()
-        {
-            return Some((source_idx, None));
-        }
-        // Match plugin by name (entry_labels_cache stores plugin.name for plugin entries).
-        let label = self.entry_labels_cache.get(sel)?;
-        let plugin_idx = source.plugins.iter().position(|p| p.name == *label)?;
-        Some((source_idx, Some(plugin_idx)))
     }
 }
 
@@ -2154,36 +1697,6 @@ pub(crate) fn mcp_section_children_hidden(
 pub fn derive_source_label(source_dir: &str) -> (String, bool) {
     let grow = config::grow_home();
     let source_path = std::path::Path::new(source_dir);
-    // Plugin / installed-plugin dirs, under the user grow home (GROW_HOME-aware)
-    // or a project-scoped `{cwd}/.grow/<subdir>/`. Returns the first path
-    // component after the subdir (the plugin's install directory name).
-    let plugin_name = |subdir: &str| -> Option<String> {
-        let first_comp = |p: &std::path::Path| {
-            p.components()
-                .next()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-        };
-        // User grow home (GROW_HOME-aware).
-        if let Ok(rest) = source_path.strip_prefix(grow.join(subdir))
-            && let Some(name) = first_comp(rest)
-        {
-            return Some(name);
-        }
-        // Project-scoped `.grow/<subdir>/<name>` anywhere in the path.
-        // Component-based so it works regardless of path separator.
-        let comps: Vec<_> = source_path
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        comps
-            .windows(3)
-            .find(|w| w[0] == ".grow" && w[1] == subdir && !w[2].is_empty())
-            .map(|w| w[2].clone())
-    };
-    if let Some(name) = plugin_name("plugins").or_else(|| plugin_name("installed-plugins")) {
-        return (format!("Plugin: {name}"), false);
-    }
     // Global hooks under $GROW_HOME/hooks
     let global_hooks = grow.join("hooks");
     let global_str = global_hooks.display().to_string();
@@ -2278,9 +1791,6 @@ fn skill_source_str(skill: &SkillInfo) -> String {
                     "project".into()
                 }
             }
-            tools::types::config_source::ConfigSource::Plugin { plugin_name, .. } => {
-                format!("plugin: {}", plugin_name)
-            }
             _ => format!("{:?}", skill.scope).to_lowercase(),
         }
     } else {
@@ -2288,97 +1798,11 @@ fn skill_source_str(skill: &SkillInfo) -> String {
     }
 }
 
-/// Build picker fields for an expanded plugin.
-fn build_plugin_fields(plugin: &extension_types::PluginInfo) -> Vec<String> {
-    use extension_types::McpStatus;
-    let mut components = Vec::new();
-    if !plugin.skill_names.is_empty() {
-        components.push(format!("skills: {}", plugin.skill_names.join(", ")));
-    } else if plugin.skill_count > 0 {
-        components.push(format!("{} skills", plugin.skill_count));
-    }
-    if !plugin.agent_names.is_empty() {
-        components.push(format!("agents: {}", plugin.agent_names.join(", ")));
-    } else if plugin.agent_count > 0 {
-        components.push(format!("{} agents", plugin.agent_count));
-    }
-    if plugin.hook_count > 0 {
-        components.push(format!("{} hooks", plugin.hook_count));
-    }
-    match plugin.mcp_status {
-        McpStatus::Active | McpStatus::ActiveInline => {
-            components.push(format!("{} MCP servers", plugin.mcp_server_count));
-        }
-        McpStatus::Blocked => {
-            components.push(format!("{} MCP: blocked", plugin.mcp_server_count));
-        }
-        McpStatus::None => {}
-    }
-    components
-}
-
-/// Names shown per component category before "+N more".
-const COMPONENT_ITEMS_CAP: usize = 8;
-
-/// Copy for a catalog entry verified to provide nothing detectable.
-const NO_DETECTABLE_COMPONENTS: &str = "no detectable components";
-
-fn component_categories(
-    components: &extension_types::PluginComponents,
-) -> [(&'static str, &[extension_types::ComponentItem]); 6] {
-    use extension_types::ComponentCategory;
-    components.categories().map(|(category, items)| {
-        let label = match category {
-            ComponentCategory::Skills => "skills",
-            ComponentCategory::Commands => "commands",
-            ComponentCategory::Agents => "agents",
-            ComponentCategory::McpServers => "mcp servers",
-            ComponentCategory::Hooks => "hooks",
-            ComponentCategory::LspServers => "lsp servers",
-        };
-        (label, items)
-    })
-}
-
-/// Per-category names-only fields for an expanded marketplace entry:
-/// comma-joined component names, capped per category with "+N more".
-pub(crate) fn render_components_fields(
-    components: &extension_types::PluginComponents,
-) -> Vec<(String, String)> {
-    let mut fields = Vec::new();
-    for (label, items) in component_categories(components) {
-        if items.is_empty() {
-            continue;
-        }
-        let names: Vec<&str> = items
-            .iter()
-            .take(COMPONENT_ITEMS_CAP)
-            .map(|item| item.name.as_str())
-            .collect();
-        let mut value = names.join(", ");
-        if items.len() > COMPONENT_ITEMS_CAP {
-            value.push_str(&format!(" +{} more", items.len() - COMPONENT_ITEMS_CAP));
-        }
-        fields.push((label.to_string(), value));
-    }
-    fields
-}
-
-/// Collapsed-row summary from catalog components; `None` without catalog data.
-pub(crate) fn marketplace_components_summary(
-    plugin: &extension_types::MarketplacePluginEntry,
-) -> Option<String> {
-    plugin
-        .components
-        .as_ref()
-        .and_then(|components| components.summary_line())
-}
-
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
-/// Render the hooks/plugins modal popup as a centered overlay.
+/// Render the extensions modal popup as a centered overlay.
 ///
 /// Uses the shared [`ModalWindow`](super::modal_window) for chrome
 /// (border, title, close button, tab bar, footer shortcuts) and
@@ -2422,24 +1846,17 @@ pub fn render_extensions_modal(
     // Determine filter for current tab.
     let has_filter = matches!(
         state.active_tab,
-        ExtensionsTab::Hooks
-            | ExtensionsTab::Plugins
-            | ExtensionsTab::McpServers
-            | ExtensionsTab::Skills
+        ExtensionsTab::Hooks | ExtensionsTab::McpServers | ExtensionsTab::Skills
     );
     let filter = match state.active_tab {
         ExtensionsTab::Hooks => state.hooks_filter,
-        ExtensionsTab::Plugins => state.plugins_filter,
         ExtensionsTab::McpServers => state.mcps_filter,
         ExtensionsTab::Skills => state.skills_filter,
-        _ => StatusFilter::All,
     };
 
     // Determine if this tab is loading.
     let loading = match state.active_tab {
         ExtensionsTab::Hooks => matches!(state.hooks_data, TabDataState::Loading),
-        ExtensionsTab::Plugins => matches!(state.plugins_data, TabDataState::Loading),
-        ExtensionsTab::Marketplace => matches!(state.marketplace_data, TabDataState::Loading),
         ExtensionsTab::Skills => matches!(state.skills_data, TabDataState::Loading),
         ExtensionsTab::McpServers => matches!(state.mcps_data, TabDataState::Loading),
     };
@@ -2511,9 +1928,22 @@ pub fn render_extensions_modal(
                         entry_indent.push(0);
                         entry_data_indices.push(Some(si));
                         entry_group_keys.push(None);
+                        let skill_overridden = state
+                            .skills_session_overrides
+                            .get(&skill.dedup_key())
+                            .or_else(|| state.skills_session_overrides.get(&skill.name))
+                            .is_some_and(|st| *st != TriStateOverride::Inherit);
                         if !skill.enabled {
-                            entry_badge_text.push("[disabled]".into());
-                            entry_badge_color.push(Some(theme.accent_error));
+                            if skill_overridden {
+                                entry_badge_text.push("[disabled · session]".into());
+                                entry_badge_color.push(Some(theme.warning));
+                            } else {
+                                entry_badge_text.push("[disabled]".into());
+                                entry_badge_color.push(Some(theme.accent_error));
+                            }
+                        } else if skill_overridden {
+                            entry_badge_text.push("[enabled · session]".into());
+                            entry_badge_color.push(Some(theme.accent_tool));
                         } else {
                             entry_badge_text.push(String::new());
                             entry_badge_color.push(None);
@@ -2533,181 +1963,12 @@ pub fn render_extensions_modal(
                     entry_badge_text.push(String::new());
                     entry_badge_color.push(None);
                 }
-                match state.workflows_data {
-                    TabDataState::Loaded(ref workflows) => {
-                        let query_lower = state.picker_state.query().to_lowercase();
-                        let visible: Vec<&WorkflowInfo> = workflows
-                            .iter()
-                            .filter(|workflow| workflow.has_usable_command_name())
-                            .filter(|w| {
-                                query_lower.is_empty()
-                                    || w.name.to_lowercase().contains(&query_lower)
-                                    || w.description.to_lowercase().contains(&query_lower)
-                            })
-                            .collect();
-                        if !visible.is_empty() {
-                            entry_labels.push("Workflows".to_string());
-                            entry_right_labels.push(String::new());
-                            entry_desc_lines.push(vec![]);
-                            entry_summary_lines.push(vec![]);
-                            entry_fields.push(vec![]);
-                            entry_is_header.push(true);
-                            entry_dimmed.push(false);
-                            entry_indent.push(0);
-                            entry_data_indices.push(None);
-                            entry_group_keys.push(None);
-                            entry_badge_text.push(String::new());
-                            entry_badge_color.push(None);
-                            for wf in visible {
-                                entry_labels.push(wf.name.clone());
-                                entry_right_labels.push(format!("({})", wf.source));
-                                if wf.description.is_empty() {
-                                    entry_desc_lines.push(vec![]);
-                                } else {
-                                    entry_desc_lines.push(vec![wf.description.clone()]);
-                                }
-                                entry_summary_lines.push(vec![]);
-                                let mut fields = Vec::new();
-                                if let Some(ref p) = wf.path {
-                                    fields.push(("path".to_string(), p.clone()));
-                                }
-                                if let Some(ref w) = wf.when_to_use {
-                                    fields.push(("when to use".to_string(), w.clone()));
-                                }
-                                entry_fields.push(fields);
-                                entry_is_header.push(false);
-                                entry_dimmed.push(false);
-                                entry_indent.push(0);
-                                entry_data_indices.push(None);
-                                entry_group_keys.push(None);
-                                entry_badge_text.push(String::new());
-                                entry_badge_color.push(None);
-                            }
-                        }
-                    }
-                    TabDataState::Error(ref msg) => {
-                        entry_labels.push(format!("workflows: {}", msg));
-                        entry_right_labels.push(String::new());
-                        entry_desc_lines.push(vec![]);
-                        entry_summary_lines.push(vec![]);
-                        entry_fields.push(vec![]);
-                        entry_is_header.push(false);
-                        entry_dimmed.push(true);
-                        entry_indent.push(0);
-                        entry_data_indices.push(None);
-                        entry_group_keys.push(None);
-                        entry_badge_text.push(String::new());
-                        entry_badge_color.push(None);
-                    }
-                    TabDataState::Loading => {}
-                }
-            }
-            ExtensionsTab::Plugins => {
-                if let TabDataState::Loaded(ref response) = state.plugins_data {
-                    // Group plugins by source.
-                    let mut groups = GroupedPlugins::new();
-                    for (pi, plugin) in response.plugins.iter().enumerate() {
-                        if !fuzzy_matches(&plugin.name, state.picker_state.query()) {
-                            continue;
-                        }
-                        if !filter.matches(plugin.enabled) {
-                            continue;
-                        }
-                        let group = plugin_group(plugin);
-                        groups
-                            .entry((group.rank, group.label, group.key))
-                            .or_default()
-                            .push((pi, plugin));
-                    }
-                    for ((_, label, group_key), plugins) in &groups {
-                        // While searching we ignore previous collapse state so
-                        // every plugin inside the group can be seen and matched.
-                        let searching = !state.picker_state.query().is_empty();
-                        let collapsed =
-                            !searching && state.plugins_collapsed_groups.contains(group_key);
-                        entry_labels.push(format!(
-                            "{} ({})",
-                            label,
-                            plugin_count_label(plugins.len())
-                        ));
-                        entry_right_labels.push(String::new());
-                        entry_desc_lines.push(vec![]);
-                        entry_summary_lines.push(vec![]);
-                        entry_fields.push(vec![]);
-                        entry_is_header.push(false); // group header, but selectable
-                        entry_dimmed.push(false);
-                        entry_indent.push(0);
-                        entry_data_indices.push(None);
-                        entry_group_keys.push(Some(group_key.clone()));
-                        entry_badge_text.push(String::new());
-                        entry_badge_color.push(None);
-                        if collapsed {
-                            continue;
-                        }
-                        for &(pi, plugin) in plugins {
-                            let version_str = plugin
-                                .version
-                                .as_ref()
-                                .map(|v| format!(" v{v}"))
-                                .unwrap_or_default();
-                            entry_labels.push(format!("{}{}", plugin.name, version_str));
-                            entry_right_labels.push(String::new());
-                            // Build description lines from components.
-                            let components = build_plugin_fields(plugin);
-                            if components.is_empty() {
-                                entry_desc_lines.push(vec![]);
-                            } else {
-                                entry_desc_lines.push(vec![components.join("  ")]);
-                            }
-                            entry_summary_lines.push(vec![]);
-                            // Fields for expanded view.
-                            let mut fields = Vec::new();
-                            if let Some(ref desc) = plugin.description
-                                && !desc.is_empty()
-                            {
-                                fields.push(("description".to_string(), desc.clone()));
-                            }
-                            fields.push(("path".to_string(), plugin.root.clone()));
-                            entry_fields.push(fields);
-                            entry_is_header.push(false);
-                            entry_dimmed.push(!plugin.enabled);
-                            entry_indent.push(1);
-                            entry_data_indices.push(Some(pi));
-                            entry_group_keys.push(None);
-                            entry_badge_text.push(if !plugin.enabled {
-                                "[disabled]".into()
-                            } else {
-                                String::new()
-                            });
-                            entry_badge_color.push(if !plugin.enabled {
-                                Some(theme.accent_error)
-                            } else {
-                                None
-                            });
-                        }
-                    }
-                } else if let TabDataState::Error(ref msg) = state.plugins_data {
-                    entry_labels.push(format!("Error: {}", msg));
-                    entry_right_labels.push(String::new());
-                    entry_desc_lines.push(vec![]);
-                    entry_summary_lines.push(vec![]);
-                    entry_fields.push(vec![]);
-                    entry_is_header.push(false);
-                    entry_dimmed.push(false);
-                    entry_indent.push(0);
-                    entry_data_indices.push(None);
-                    entry_group_keys.push(None);
-                    entry_badge_text.push(String::new());
-                    entry_badge_color.push(None);
-                }
             }
             ExtensionsTab::Hooks => {
                 if let TabDataState::Loaded(ref data) = state.hooks_data {
                     // Group hooks by source_dir.
-                    let mut groups: std::collections::BTreeMap<
-                        String,
-                        Vec<(usize, &extension_types::HookInfo)>,
-                    > = std::collections::BTreeMap::new();
+                    let mut groups: std::collections::BTreeMap<String, Vec<(usize, &HookInfo)>> =
+                        std::collections::BTreeMap::new();
                     for (i, hook) in data.hooks.iter().enumerate() {
                         if !fuzzy_matches_hook(hook, state.picker_state.query()) {
                             continue;
@@ -2763,151 +2024,24 @@ pub fn render_extensions_modal(
                             entry_indent.push(1);
                             entry_data_indices.push(Some(hi));
                             entry_group_keys.push(None);
-                            entry_badge_text.push(if hook.disabled {
-                                "[disabled]".into()
+                            let hook_session_ov =
+                                hook.provenance == EffectiveProvenance::SessionOverride;
+                            let (hook_badge, hook_color) = if hook.disabled {
+                                if hook_session_ov {
+                                    ("[disabled · session]".into(), Some(theme.warning))
+                                } else {
+                                    ("[disabled]".into(), Some(theme.accent_error))
+                                }
+                            } else if hook_session_ov {
+                                ("[enabled · session]".into(), Some(theme.accent_tool))
                             } else {
-                                String::new()
-                            });
-                            entry_badge_color.push(if hook.disabled {
-                                Some(theme.accent_error)
-                            } else {
-                                None
-                            });
+                                (String::new(), None)
+                            };
+                            entry_badge_text.push(hook_badge);
+                            entry_badge_color.push(hook_color);
                         }
                     }
                 } else if let TabDataState::Error(ref msg) = state.hooks_data {
-                    entry_labels.push(format!("Error: {}", msg));
-                    entry_right_labels.push(String::new());
-                    entry_desc_lines.push(vec![]);
-                    entry_summary_lines.push(vec![]);
-                    entry_fields.push(vec![]);
-                    entry_is_header.push(false);
-                    entry_dimmed.push(false);
-                    entry_indent.push(0);
-                    entry_data_indices.push(None);
-                    entry_group_keys.push(None);
-                    entry_badge_text.push(String::new());
-                    entry_badge_color.push(None);
-                }
-            }
-            ExtensionsTab::Marketplace => {
-                if let TabDataState::Loaded(ref data) = state.marketplace_data {
-                    for (si, source) in data.sources.iter().enumerate() {
-                        // Force all marketplace sources open while searching so their
-                        // plugins are considered for matching and displayed.
-                        let searching = !state.picker_state.query().is_empty();
-                        let collapsed =
-                            !searching && state.marketplace_collapsed_sources.contains(&si);
-                        entry_labels.push(format!(
-                            "{} ({})",
-                            source.source_name,
-                            plugin_count_label(source.plugins.len())
-                        ));
-                        entry_right_labels.push(String::new());
-                        entry_desc_lines.push(vec![]);
-                        entry_summary_lines.push(vec![]);
-                        if let Some(ref err) = source.error {
-                            entry_fields.push(vec![("error".to_string(), err.clone())]);
-                        } else {
-                            entry_fields.push(vec![]);
-                        }
-                        entry_is_header.push(false); // source header, but selectable
-                        entry_dimmed.push(source.error.is_some());
-                        entry_indent.push(0);
-                        entry_data_indices.push(None);
-                        entry_group_keys.push(Some(si.to_string()));
-                        if source.error.is_some() {
-                            entry_badge_text.push("[error]".into());
-                            entry_badge_color.push(Some(theme.accent_error));
-                        } else {
-                            entry_badge_text.push(String::new());
-                            entry_badge_color.push(None);
-                        }
-                        if collapsed {
-                            continue;
-                        }
-                        for plugin in &source.plugins {
-                            if !fuzzy_matches(&plugin.name, state.picker_state.query()) {
-                                continue;
-                            }
-                            let status_label = match plugin.install_status.as_str() {
-                                "installed" => "[installed]",
-                                "update_available" => "[update available]",
-                                _ => "",
-                            };
-                            entry_labels.push(plugin.name.clone());
-                            let right = match (plugin.version.as_deref(), plugin.author.as_deref())
-                            {
-                                (Some(v), Some(a)) => format!("v{v} by {a}"),
-                                (Some(v), None) => format!("v{v}"),
-                                (None, Some(a)) => format!("by {a}"),
-                                (None, None) => String::new(),
-                            };
-                            entry_right_labels.push(right);
-                            let desc = plugin.description.as_deref().unwrap_or("");
-                            if desc.is_empty() {
-                                entry_desc_lines.push(vec![]);
-                            } else {
-                                entry_desc_lines.push(vec![desc.to_string()]);
-                            }
-                            match marketplace_components_summary(plugin) {
-                                Some(summary) => entry_summary_lines.push(vec![summary]),
-                                None => entry_summary_lines.push(vec![]),
-                            }
-                            // Fields for expanded view.
-                            let mut fields = Vec::new();
-                            if let Some(ref version) = plugin.version {
-                                fields.push(("version".to_string(), version.clone()));
-                            }
-                            if let Some(ref author) = plugin.author {
-                                fields.push(("author".to_string(), author.clone()));
-                            }
-                            if let Some(ref category) = plugin.category {
-                                fields.push(("category".to_string(), category.clone()));
-                            }
-                            if !plugin.tags.is_empty() {
-                                fields.push(("tags".to_string(), plugin.tags.join(", ")));
-                            }
-                            match &plugin.components {
-                                Some(components) if !components.is_empty() => {
-                                    fields.extend(render_components_fields(components));
-                                }
-                                Some(_) => {
-                                    fields.push((
-                                        "provides".to_string(),
-                                        NO_DETECTABLE_COMPONENTS.to_string(),
-                                    ));
-                                }
-                                None => {
-                                    if plugin.remote_url.is_some() {
-                                        fields.push((
-                                            "provides".to_string(),
-                                            "contents shown after install".to_string(),
-                                        ));
-                                    }
-                                }
-                            }
-                            if plugin.install_status != "not_installed" {
-                                fields.push(("status".to_string(), plugin.install_status.clone()));
-                                if let Some(ref iv) = plugin.installed_version {
-                                    fields.push(("installed".to_string(), iv.clone()));
-                                }
-                            }
-                            entry_fields.push(fields);
-                            entry_is_header.push(false);
-                            entry_dimmed.push(false); // marketplace items aren't disabled
-                            entry_indent.push(1);
-                            entry_data_indices.push(Some(si));
-                            entry_group_keys.push(None);
-                            entry_badge_text.push(status_label.to_string());
-                            entry_badge_color.push(match plugin.install_status.as_str() {
-                                "installed" => Some(theme.accent_success),
-                                "update_available" => Some(theme.warning),
-                                _ => None,
-                            });
-                        }
-                    }
-                } else if let TabDataState::Error(ref msg) = state.marketplace_data {
                     entry_labels.push(format!("Error: {}", msg));
                     entry_right_labels.push(String::new());
                     entry_desc_lines.push(vec![]);
@@ -3011,8 +2145,19 @@ pub fn render_extensions_modal(
                             entry_indent.push(1);
                             entry_data_indices.push(Some(si));
                             entry_group_keys.push(Some(tools_group_key));
+                            let server_session_ov =
+                                server.provenance == EffectiveProvenance::SessionOverride;
                             let (badge_text, badge_col) = if !server.enabled {
-                                ("[disabled]".to_string(), Some(theme.accent_error))
+                                if server_session_ov {
+                                    ("[disabled · session]".to_string(), Some(theme.warning))
+                                } else {
+                                    ("[disabled]".to_string(), Some(theme.accent_error))
+                                }
+                            } else if server_session_ov {
+                                (
+                                    format!("[{} · session]", server.status.label()),
+                                    Some(theme.accent_tool),
+                                )
                             } else {
                                 (
                                     format!("[{}]", server.status.label()),
@@ -3040,8 +2185,16 @@ pub fn render_extensions_modal(
                                     entry_indent.push(2);
                                     entry_data_indices.push(Some(si));
                                     entry_group_keys.push(None);
+                                    let tool_session_ov =
+                                        t.provenance == EffectiveProvenance::SessionOverride;
                                     let tool_badge = if !t.enabled {
-                                        ("[disabled]".to_string(), Some(theme.accent_error))
+                                        if tool_session_ov {
+                                            ("[disabled · session]".to_string(), Some(theme.warning))
+                                        } else {
+                                            ("[disabled]".to_string(), Some(theme.accent_error))
+                                        }
+                                    } else if tool_session_ov {
+                                        ("[enabled · session]".to_string(), Some(theme.accent_tool))
                                     } else {
                                         (String::new(), None)
                                     };
@@ -3177,6 +2330,12 @@ pub fn render_extensions_modal(
     let modal_msg_kind = state.modal_message.as_ref().map(|m| match m {
         ModalMessage::Error(_) => ModalMsgKind::Error,
         ModalMessage::Confirmation { .. } => ModalMsgKind::Confirm,
+        ModalMessage::ToggleScope {
+            has_session_override,
+            ..
+        } => ModalMsgKind::ToggleScope {
+            has_reset: *has_session_override,
+        },
     });
     let mut shortcuts: Vec<Shortcut<'_>> = Vec::new();
     if modal_msg_kind.is_some() {
@@ -3293,7 +2452,11 @@ pub fn render_extensions_modal(
             v_margin: 3,
             h_pad: 2,
             v_pad: 2,
-            footer_lines: 2,
+            footer_lines: if matches!(modal_msg_kind, Some(ModalMsgKind::ToggleScope { .. })) {
+                3
+            } else {
+                2
+            },
         }
         .with_compact(compact),
         fold_info: None,
@@ -3539,7 +2702,8 @@ pub fn render_extensions_modal(
     if let Some(ref msg) = state.modal_message {
         let (text, fg) = match msg {
             ModalMessage::Error(e) => (e.as_str(), theme.accent_error),
-            ModalMessage::Confirmation { message, .. } => (message.as_str(), theme.accent_tool),
+            ModalMessage::Confirmation { message, .. }
+            | ModalMessage::ToggleScope { message, .. } => (message.as_str(), theme.accent_tool),
         };
         if let Some(popup_rect) = state.window.popup_area {
             let msg_content_y = popup_rect.y + 2;
@@ -3591,6 +2755,17 @@ pub fn render_extensions_modal(
         let segments: &[(&str, &str)] = match kind {
             ModalMsgKind::Error => &[("any key", " back")],
             ModalMsgKind::Confirm => &[("y", " confirm"), ("any other key", " cancel")],
+            ModalMsgKind::ToggleScope { has_reset: false } => &[
+                ("s", " this session only"),
+                ("g", " global (save to config)"),
+                ("Esc", " cancel"),
+            ],
+            ModalMsgKind::ToggleScope { has_reset: true } => &[
+                ("s", " this session only"),
+                ("g", " global (save to config)"),
+                ("r", " reset to global"),
+                ("Esc", " cancel"),
+            ],
         };
         render_footer_hint_segments(buf, footer_area, segments, &theme);
     } else if let Some(ref n) = state.result_notice
@@ -3696,6 +2871,7 @@ fn render_mcp_setup_form(buf: &mut Buffer, area: Rect, setup: &McpSetupFormState
 enum ModalMsgKind {
     Error,
     Confirm,
+    ToggleScope { has_reset: bool },
 }
 
 /// Render a centered list of (key, label) hint segments into the bottom
@@ -3711,20 +2887,28 @@ fn render_footer_hint_segments(
     if footer_area.width == 0 || footer_area.height == 0 || segments.is_empty() {
         return;
     }
-    let separator = "  |  ";
-    let sep_w = separator.width() as u16;
-
-    let mut total_w: u16 = 0;
-    for (i, (key, label)) in segments.iter().enumerate() {
-        if i > 0 {
-            total_w = total_w.saturating_add(sep_w);
+    let measure = |sep: &str| -> u16 {
+        let sep_w = sep.width() as u16;
+        let mut w: u16 = 0;
+        for (i, (key, label)) in segments.iter().enumerate() {
+            if i > 0 {
+                w = w.saturating_add(sep_w);
+            }
+            w = w.saturating_add(key.width() as u16);
+            w = w.saturating_add(label.width() as u16);
         }
-        total_w = total_w.saturating_add(key.width() as u16);
-        total_w = total_w.saturating_add(label.width() as u16);
-    }
-    if total_w == 0 || total_w > footer_area.width {
-        return;
-    }
+        w
+    };
+
+    let (separator, total_w) = {
+        let wide = measure("  |  ");
+        if wide <= footer_area.width {
+            ("  |  ", wide)
+        } else {
+            (" | ", measure(" | "))
+        }
+    };
+    let sep_w = separator.width() as u16;
 
     let key_style = Style::default()
         .fg(theme.text_secondary)
@@ -3733,19 +2917,84 @@ fn render_footer_hint_segments(
     let label_style = Style::default().fg(theme.gray).bg(theme.bg_base);
     let sep_style = Style::default().fg(theme.gray_dim).bg(theme.bg_base);
 
-    let mut x = footer_area.x + footer_area.width.saturating_sub(total_w) / 2;
     let y = footer_area.y + footer_area.height.saturating_sub(1);
-    for (i, (key, label)) in segments.iter().enumerate() {
-        if i > 0 {
-            buf.set_string(x, y, separator, sep_style);
-            x += sep_w;
+    if total_w == 0 {
+        return;
+    }
+    if total_w <= footer_area.width {
+        let mut x = footer_area.x + footer_area.width.saturating_sub(total_w) / 2;
+        for (i, (key, label)) in segments.iter().enumerate() {
+            if i > 0 {
+                buf.set_string(x, y, separator, sep_style);
+                x += sep_w;
+            }
+            let kw = key.width() as u16;
+            buf.set_string(x, y, *key, key_style);
+            x += kw;
+            if !label.is_empty() {
+                buf.set_string(x, y, *label, label_style);
+                x += label.width() as u16;
+            }
         }
-        let kw = key.width() as u16;
-        buf.set_string(x, y, *key, key_style);
-        x += kw;
-        if !label.is_empty() {
-            buf.set_string(x, y, *label, label_style);
-            x += label.width() as u16;
+        return;
+    }
+
+    // Fallback for very narrow viewports: pack segments across available footer rows
+    // instead of dropping the hint silently.
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut row_w: u16 = 0;
+    for (idx, (key, label)) in segments.iter().enumerate() {
+        let seg_w = (key.width() + label.width()) as u16;
+        let needed = if rows.last().is_some_and(|r| r.is_empty()) {
+            seg_w
+        } else {
+            sep_w.saturating_add(seg_w)
+        };
+        if !rows.last().is_some_and(|r| r.is_empty())
+            && row_w.saturating_add(needed) > footer_area.width
+            && rows.len() < footer_area.height as usize
+        {
+            rows.push(vec![idx]);
+            row_w = seg_w;
+        } else {
+            if let Some(last) = rows.last_mut() {
+                last.push(idx);
+            }
+            row_w = row_w.saturating_add(needed);
+        }
+    }
+    let start_y = footer_area.y + footer_area.height.saturating_sub(rows.len() as u16);
+    for (row_idx, indices) in rows.iter().enumerate() {
+        let mut rw: u16 = 0;
+        for (pos, &seg_idx) in indices.iter().enumerate() {
+            if pos > 0 {
+                rw = rw.saturating_add(sep_w);
+            }
+            let (k, l) = segments[seg_idx];
+            rw = rw.saturating_add((k.width() + l.width()) as u16);
+        }
+        let mut x = footer_area.x + footer_area.width.saturating_sub(rw) / 2;
+        let ry = start_y + row_idx as u16;
+        let max_x = footer_area.x + footer_area.width;
+        for (pos, &seg_idx) in indices.iter().enumerate() {
+            if pos > 0 && x.saturating_add(sep_w) <= max_x {
+                buf.set_string(x, ry, separator, sep_style);
+                x += sep_w;
+            }
+            let (k, l) = segments[seg_idx];
+            let avail = max_x.saturating_sub(x) as usize;
+            if avail == 0 {
+                break;
+            }
+            let k_clip = take_by_width(k, avail);
+            buf.set_string(x, ry, &k_clip, key_style);
+            x += k_clip.width() as u16;
+            let avail = max_x.saturating_sub(x) as usize;
+            if avail > 0 && !l.is_empty() {
+                let l_clip = take_by_width(l, avail);
+                buf.set_string(x, ry, &l_clip, label_style);
+                x += l_clip.width() as u16;
+            }
         }
     }
 }
@@ -3903,18 +3152,14 @@ mod tests {
     use crossterm::event::KeyModifiers;
 
     #[test]
-    fn derive_source_label_detects_project_scoped_plugins() {
-        // Regression: project-scoped `{cwd}/.grow/plugins/<name>/` must label as
-        // a (non-removable) plugin, not a removable "Custom" source. The user
-        // grow-home branch is GROW_HOME-aware; this covers the project fallback.
-        let (label, is_custom) = derive_source_label("/repo/work/.grow/plugins/my-plugin/hooks");
-        assert_eq!(label, "Plugin: my-plugin");
+    fn derive_source_label_classifies_project_and_custom_dirs() {
+        let (label, is_custom) = derive_source_label("/repo/work/.grow/hooks");
+        assert_eq!(label, "Project hooks");
         assert!(!is_custom);
 
-        let (label, is_custom) =
-            derive_source_label("/repo/work/.grow/installed-plugins/vendor-abc123/skills");
-        assert_eq!(label, "Plugin: vendor-abc123");
-        assert!(!is_custom);
+        let (label, is_custom) = derive_source_label("/opt/custom-hooks");
+        assert_eq!(label, "Custom: /opt/custom-hooks");
+        assert!(is_custom);
     }
 
     #[test]
@@ -3972,27 +3217,6 @@ mod tests {
                     ('a', "add"),
                     (' ', "toggle"),
                     ('x', "remove"),
-                ],
-            ),
-            (
-                ExtensionsTab::Plugins,
-                &[
-                    ('r', "reload"),
-                    ('u', "update"),
-                    ('a', "install"),
-                    (' ', "toggle"),
-                    ('x', "uninstall"),
-                ],
-            ),
-            (
-                ExtensionsTab::Marketplace,
-                &[
-                    ('i', "install"),
-                    ('r', "refresh"),
-                    ('u', "update"),
-                    ('a', "add_source"),
-                    ('d', "uninstall"),
-                    ('x', "remove_source"),
                 ],
             ),
             (
@@ -4090,6 +3314,8 @@ mod tests {
             setup_values: std::collections::HashMap::new(),
             tools: vec![],
             enabled: true,
+            disk_enabled: true,
+            provenance: EffectiveProvenance::Disk,
             source: "plugin: acme".into(),
             plugin_name: Some("acme".into()),
         };
@@ -4177,6 +3403,8 @@ mod tests {
                 display_name: None,
                 description: None,
                 enabled,
+                disk_enabled: enabled,
+                provenance: EffectiveProvenance::Disk,
             })
             .collect();
         let tc = tool_details.len();
@@ -4190,6 +3418,8 @@ mod tests {
             setup_values: std::collections::HashMap::new(),
             tools: tool_details,
             enabled: true,
+            disk_enabled: true,
+            provenance: EffectiveProvenance::Disk,
             source: "local".into(),
             plugin_name: None,
         }
@@ -4239,6 +3469,8 @@ mod tests {
                 setup_values: std::collections::HashMap::new(),
                 tools: vec![],
                 enabled: true,
+                disk_enabled: true,
+                provenance: EffectiveProvenance::Disk,
                 source: "plugin: alpha".into(),
                 plugin_name: Some("alpha".into()),
             },
@@ -4252,6 +3484,8 @@ mod tests {
                 setup_values: std::collections::HashMap::new(),
                 tools: vec![],
                 enabled: true,
+                disk_enabled: true,
+                provenance: EffectiveProvenance::Disk,
                 source: "plugin: beta".into(),
                 plugin_name: Some("beta".into()),
             },
@@ -4335,32 +3569,20 @@ mod tests {
     // ── Skills search: substring-only, title-first ordering ─────────
 
     fn make_skill(name: &str, desc: &str) -> tools::implementations::skills::types::SkillInfo {
-        tools::implementations::skills::types::SkillInfo {
-            name: name.to_string(),
-            display_name: None,
-            description: desc.to_string(),
-            when_to_use: None,
-            short_description: None,
-            author: None,
-            argument_hint: None,
-            license: None,
-            compatibility: None,
-            metadata: None,
-            path: "test".to_string(),
-            scope: tools::implementations::skills::types::SkillScope::User,
-            config_source: None,
-            plugin_name: None,
-            plugin_version: None,
-            plugin_root: None,
-            plugin_data: None,
-            allowed_tools: None,
-            user_invocable: false,
-            disable_model_invocation: false,
-            has_user_specified_description: false,
-            paths: None,
-            enabled: true,
-            body: None,
-        }
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "description": desc,
+            "path": "test",
+            "scope": "user",
+            "user_invocable": false,
+            "userInvocable": false,
+            "disable_model_invocation": false,
+            "disableModelInvocation": false,
+            "has_user_specified_description": false,
+            "hasUserSpecifiedDescription": false,
+            "enabled": true,
+        }))
+        .expect("valid SkillInfo fixture")
     }
 
     /// Skills search uses substring (not fuzzy), so "pdf" should NOT match
@@ -4450,85 +3672,6 @@ mod tests {
         assert!(!is_collapsed_with_query);
     }
 
-    // ── Skills: plugin skills appear in filter results ─────────────
-
-    fn make_plugin_skill(
-        name: &str,
-        desc: &str,
-        plugin: &str,
-    ) -> tools::implementations::skills::types::SkillInfo {
-        let mut skill = make_skill(name, desc);
-        skill.plugin_name = Some(plugin.to_string());
-        skill.scope = tools::implementations::skills::types::SkillScope::Plugin;
-        skill.config_source = Some(tools::types::config_source::ConfigSource::Plugin {
-            plugin_name: plugin.to_string(),
-            path: std::path::PathBuf::from(format!("/plugins/{plugin}/skills/{name}/SKILL.md")),
-        });
-        skill
-    }
-
-    #[test]
-    fn plugin_skills_appear_in_filter_results() {
-        let skills = vec![
-            make_skill("rust-check", "Run Rust checks"),
-            make_plugin_skill("hello", "A greeting skill", "example-plugin"),
-            make_plugin_skill("lint", "Run lint checks", "linter"),
-        ];
-        let result = filter_and_sort_skills(&skills, "", StatusFilter::All);
-        // All three skills (native + plugin) should appear.
-        assert_eq!(result.matches.len(), 3);
-    }
-
-    #[test]
-    fn plugin_skills_appear_with_enabled_filter() {
-        let mut plugin_skill = make_plugin_skill("hello", "A greeting", "example-plugin");
-        plugin_skill.enabled = true;
-        let mut disabled_skill = make_plugin_skill("lint", "Lint checks", "linter");
-        disabled_skill.enabled = false;
-        let skills = vec![
-            make_skill("native", "A native skill"),
-            plugin_skill,
-            disabled_skill,
-        ];
-        let result = filter_and_sort_skills(&skills, "", StatusFilter::Enabled);
-        // Only enabled skills: native + hello (lint is disabled).
-        assert_eq!(result.matches.len(), 2);
-        // Verify the correct skills are returned: native (index 0) and hello (index 1).
-        let indices: Vec<usize> = result.matches.iter().map(|m| m.0).collect();
-        assert!(indices.contains(&0), "native skill should be present");
-        assert!(
-            indices.contains(&1),
-            "plugin skill 'hello' should be present"
-        );
-        assert!(
-            !indices.contains(&2),
-            "disabled plugin skill 'lint' should be excluded"
-        );
-    }
-
-    #[test]
-    fn plugin_skills_searchable_by_name() {
-        let skills = vec![
-            make_skill("rust-check", "Run Rust checks"),
-            make_plugin_skill("hello", "A greeting skill", "example-plugin"),
-        ];
-        let result = filter_and_sort_skills(&skills, "hello", StatusFilter::All);
-        assert_eq!(result.matches.len(), 1);
-        assert_eq!(result.matches[0].0, 1); // index of hello
-    }
-
-    #[test]
-    fn plugin_skill_searchable_by_label_and_slash_identity() {
-        let mut skill = make_plugin_skill("deploy-prod", "Ship it", "example-plugin");
-        skill.display_name = Some("friendly".to_string());
-        let skills = vec![skill];
-        // "friendly" hits only the label; "prod" hits only the slash name.
-        let by_label = filter_and_sort_skills(&skills, "friendly", StatusFilter::All);
-        let by_name = filter_and_sort_skills(&skills, "prod", StatusFilter::All);
-        assert_eq!(by_label.matches.len(), 1);
-        assert_eq!(by_name.matches.len(), 1);
-    }
-
     // ── Skills: selection clamping after filter ──────────────────────
 
     #[test]
@@ -4554,95 +3697,6 @@ mod tests {
         assert_eq!(selected, 0);
     }
 
-    #[test]
-    fn skills_tab_renders_workflows_group() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Skills);
-        state.skills_data = TabDataState::Loaded(vec![]);
-        state.workflows_data = TabDataState::Loaded(vec![WorkflowInfo {
-            name: "fix-ci".to_string(),
-            description: "Fix failing CI on the current PR".to_string(),
-            when_to_use: Some("when CI is red".to_string()),
-            source: "project".to_string(),
-            path: None,
-        }]);
-        let area = Rect::new(0, 0, 100, 40);
-        let mut buf = Buffer::empty(area);
-        render_extensions_modal(
-            &mut buf,
-            area,
-            &mut state,
-            None,
-            false,
-            crate::motion::FrameStamp::default(),
-        );
-
-        assert!(
-            buffer_count(&buf, "Workflows") >= 1,
-            "the Workflows group header must render on the Skills tab"
-        );
-        assert_eq!(
-            buffer_count(&buf, "fix-ci"),
-            1,
-            "the workflow name must render as a row"
-        );
-        assert_eq!(
-            buffer_count(&buf, "(project)"),
-            1,
-            "the workflow source must render as the right label"
-        );
-        assert!(
-            state.entry_data_indices.iter().all(|d| d.is_none()),
-            "workflow rows (and the header) must not map to skill data indices"
-        );
-    }
-
-    #[test]
-    fn skills_tab_hides_unusable_workflow_names() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Skills);
-        state.skills_data = TabDataState::Loaded(vec![]);
-        state.workflows_data = TabDataState::Loaded(vec![
-            WorkflowInfo {
-                name: "valid-workflow".into(),
-                description: "Valid".into(),
-                when_to_use: None,
-                source: "project".into(),
-                path: None,
-            },
-            WorkflowInfo {
-                name: "Not Launchable".into(),
-                description: "Invalid".into(),
-                when_to_use: None,
-                source: "project".into(),
-                path: None,
-            },
-        ]);
-        let area = Rect::new(0, 0, 100, 40);
-        let mut buf = Buffer::empty(area);
-        render_extensions_modal(
-            &mut buf,
-            area,
-            &mut state,
-            None,
-            false,
-            crate::motion::FrameStamp::default(),
-        );
-        assert_eq!(buffer_count(&buf, "valid-workflow"), 1);
-        assert_eq!(buffer_count(&buf, "Not Launchable"), 0);
-    }
-
-    // ── Plugin fixtures ─────────────────────────────────────────────
-
-    fn make_plugin(name: &str) -> extension_types::PluginInfo {
-        test_plugin_info(name, extension_types::PluginOrigin::UserGrow)
-    }
-
-    fn make_plugin_with_origin(
-        name: &str,
-        origin: extension_types::PluginOrigin,
-    ) -> extension_types::PluginInfo {
-        test_plugin_info(name, origin)
-    }
-
     // ── StatusFilter unit tests ─────────────────────────────────────
 
     #[test]
@@ -4662,15 +3716,9 @@ mod tests {
         assert!(StatusFilter::Disabled.matches(false));
     }
 
-    fn make_plugin_with_enabled(name: &str, enabled: bool) -> extension_types::PluginInfo {
-        let mut p = make_plugin(name);
-        p.enabled = enabled;
-        p
-    }
-
     #[test]
     fn space_footer_desc_is_contextual_enable_or_disable() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Plugins);
+        let mut state = ExtensionsModalState::new(ExtensionsTab::Hooks);
         assert_eq!(
             action_key_footer_desc(' ', "toggle", &state),
             "enable/disable"
@@ -4679,11 +3727,13 @@ mod tests {
 
         state.entry_data_indices = vec![Some(0), Some(1)];
         state.picker_state.selected = 0;
-        state.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse {
-            plugins: vec![
-                make_plugin_with_enabled("on", true),
-                make_plugin_with_enabled("off", false),
+        state.hooks_data = TabDataState::Loaded(HooksListResponse {
+            hooks: vec![
+                make_hook("on", "/src", false),
+                make_hook("off", "/src", true),
             ],
+            project_trusted: true,
+            load_errors: vec![],
         });
 
         assert_eq!(state.selected_item_enabled(), Some(true));
@@ -4693,9 +3743,9 @@ mod tests {
         assert_eq!(state.selected_item_enabled(), Some(false));
         assert_eq!(action_key_footer_desc(' ', "toggle", &state), "enable");
 
-        assert_eq!(action_key_footer_desc('a', "install", &state), "install");
+        assert_eq!(action_key_footer_desc('a', "add", &state), "add");
         assert_eq!(action_key_footer_desc('r', "reload", &state), "reload");
-        assert_eq!(action_key_cheatsheet_desc('a', "install"), "install");
+        assert_eq!(action_key_cheatsheet_desc('a', "add"), "add");
     }
 
     /// Regression: footer Space verb must follow the *current*
@@ -4704,15 +3754,17 @@ mod tests {
     /// `action_key_footer_desc_for_mapping` (state publish is post-paint only).
     #[test]
     fn space_footer_follows_refreshed_entry_data_indices_after_filter_shape_change() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        state.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse {
-            plugins: vec![
-                make_plugin_with_enabled("on", true),
-                make_plugin_with_enabled("off", false),
+        let mut state = ExtensionsModalState::new(ExtensionsTab::Hooks);
+        state.hooks_data = TabDataState::Loaded(HooksListResponse {
+            hooks: vec![
+                make_hook("on", "/src", false),
+                make_hook("off", "/src", true),
             ],
+            project_trusted: true,
+            load_errors: vec![],
         });
 
-        // Unfiltered shape: both rows; selection on the enabled plugin.
+        // Unfiltered shape: both rows; selection on the enabled hook.
         let unfiltered = vec![Some(0), Some(1)];
         state.picker_state.selected = 0;
         assert_eq!(
@@ -4720,7 +3772,7 @@ mod tests {
             "disable"
         );
 
-        // Filtered to the disabled plugin only — same selected *row* index 0,
+        // Filtered to the disabled hook only — same selected *row* index 0,
         // but it now maps to data index 1. Stale [Some(0), Some(1)] would still
         // report "disable"; the refreshed mapping must report "enable".
         let filtered = vec![Some(1)];
@@ -4742,12 +3794,7 @@ mod tests {
 
     #[test]
     fn tab_all_hints_derives_from_action_keys_with_space_enable_disable() {
-        for tab in [
-            ExtensionsTab::Hooks,
-            ExtensionsTab::Plugins,
-            ExtensionsTab::Skills,
-            ExtensionsTab::McpServers,
-        ] {
+        for &tab in ExtensionsTab::ALL {
             let keys = extensions_action_keys(tab);
             let hints = tab_all_hints(tab);
             for (ch, label) in keys {
@@ -4762,36 +3809,13 @@ mod tests {
                 "tab_all_hints({tab:?}) must not show raw toggle"
             );
         }
-        let plugins = tab_all_hints(ExtensionsTab::Plugins);
-        assert!(plugins.iter().any(|h| h.label == "install"));
-        assert!(!plugins.iter().any(|h| h.label == "add"));
-    }
-
-    #[test]
-    fn plugins_install_key_still_resolves_to_install_input() {
-        match resolve_key(ExtensionsTab::Plugins, 'a') {
-            Some(ButtonAction::StartInput { command_prefix, .. }) => {
-                assert_eq!(command_prefix, "plugins_install");
-            }
-            other => panic!("expected plugins install StartInput, got {other:?}"),
-        }
-        assert_eq!(
-            action_diagnostics_label(ExtensionsTab::Plugins, 'a').as_deref(),
-            Some("install")
-        );
-        assert_eq!(
-            action_diagnostics_label(ExtensionsTab::Plugins, ' ').as_deref(),
-            Some("toggle")
-        );
     }
 
     // ── Tab navigation ──────────────────────────────────────────────
 
     #[test]
     fn tab_next_wraps_around() {
-        assert_eq!(ExtensionsTab::Hooks.next(), ExtensionsTab::Plugins);
-        assert_eq!(ExtensionsTab::Plugins.next(), ExtensionsTab::Marketplace);
-        assert_eq!(ExtensionsTab::Marketplace.next(), ExtensionsTab::Skills);
+        assert_eq!(ExtensionsTab::Hooks.next(), ExtensionsTab::Skills);
         assert_eq!(ExtensionsTab::Skills.next(), ExtensionsTab::McpServers);
         assert_eq!(ExtensionsTab::McpServers.next(), ExtensionsTab::Hooks);
     }
@@ -4800,14 +3824,12 @@ mod tests {
     fn tab_prev_wraps_around() {
         assert_eq!(ExtensionsTab::Hooks.prev(), ExtensionsTab::McpServers);
         assert_eq!(ExtensionsTab::McpServers.prev(), ExtensionsTab::Skills);
-        assert_eq!(ExtensionsTab::Skills.prev(), ExtensionsTab::Marketplace);
-        assert_eq!(ExtensionsTab::Marketplace.prev(), ExtensionsTab::Plugins);
-        assert_eq!(ExtensionsTab::Plugins.prev(), ExtensionsTab::Hooks);
+        assert_eq!(ExtensionsTab::Skills.prev(), ExtensionsTab::Hooks);
     }
 
     #[test]
-    fn tab_all_contains_five_tabs() {
-        assert_eq!(ExtensionsTab::ALL.len(), 5);
+    fn tab_all_contains_three_tabs() {
+        assert_eq!(ExtensionsTab::ALL.len(), 3);
     }
 
     // ── Modal state init ────────────────────────────────────────────
@@ -4908,7 +3930,7 @@ mod tests {
 
     #[test]
     fn apply_paste_routes_to_search_when_no_input() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Plugins);
+        let mut state = ExtensionsModalState::new(ExtensionsTab::Hooks);
         state.picker_state.search_active = true;
         assert!(state.apply_paste("query"));
         assert_eq!(state.picker_state.query(), "query");
@@ -4916,7 +3938,7 @@ mod tests {
 
     #[test]
     fn apply_paste_ignored_when_idle() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Plugins);
+        let mut state = ExtensionsModalState::new(ExtensionsTab::Hooks);
         assert!(!state.apply_paste("hello"));
         assert_eq!(state.picker_state.query(), "");
         assert!(state.input.is_none());
@@ -4980,7 +4002,7 @@ mod tests {
                 assert_eq!(name, "linear");
                 assert!(matches!(
                     config.transport,
-                    shell::util::config::McpServerTransportConfig::StreamableHttp { .. }
+                    config_types::McpServerTransportConfig::StreamableHttp { .. }
                 ));
             }
             other => panic!("expected AddMcpServer, got {other:?}"),
@@ -5007,9 +4029,7 @@ mod tests {
             Some(ButtonAction::AddMcpServer { name, config }) => {
                 assert_eq!(name, "srv");
                 match config.transport {
-                    shell::util::config::McpServerTransportConfig::Stdio {
-                        command, args, ..
-                    } => {
+                    config_types::McpServerTransportConfig::Stdio { command, args, .. } => {
                         assert_eq!(command, "npx");
                         assert_eq!(args, vec!["-y", "@some/mcp"]);
                     }
@@ -5027,14 +4047,12 @@ mod tests {
     }
 
     #[test]
-    fn build_action_single_field_plugins() {
-        let texts = vec!["/path/to/plugin".into()];
-        let action = build_action_from_input("plugins_install", &texts);
+    fn build_action_single_field_hooks() {
+        let texts = vec!["/path/to/hooks".into()];
+        let action = build_action_from_input("hooks_add", &texts);
         assert!(matches!(
             action,
-            Some(ButtonAction::PluginsAction(
-                extension_types::PluginsAction::Install { .. }
-            ))
+            Some(ButtonAction::HooksAction(HooksAction::Add { .. }))
         ));
     }
 
@@ -5370,17 +4388,19 @@ mod tests {
 
     // ── Hook helpers with StatusFilter ───────────────────────────────
 
-    fn make_hook(name: &str, source_dir: &str, disabled: bool) -> extension_types::HookInfo {
-        extension_types::HookInfo {
+    fn make_hook(name: &str, source_dir: &str, disabled: bool) -> HookInfo {
+        HookInfo {
             name: name.to_string(),
-            event: extension_types::HookEvent::PreToolUse,
-            handler_type: extension_types::HookHandlerType::Command,
+            event: HookEvent::PreToolUse,
+            handler_type: HookHandlerType::Command,
             matcher: None,
             command: Some("/bin/true".to_string()),
             url: None,
             timeout_ms: 10_000,
             source_dir: source_dir.to_string(),
             disabled,
+            disk_disabled: disabled,
+            provenance: EffectiveProvenance::Disk,
         }
     }
 
@@ -5495,530 +4515,13 @@ mod tests {
     fn modal_state_filters_default_to_all() {
         let state = ExtensionsModalState::new(ExtensionsTab::Hooks);
         assert_eq!(state.hooks_filter, StatusFilter::All);
-        assert_eq!(state.plugins_filter, StatusFilter::All);
+        assert_eq!(state.skills_filter, StatusFilter::All);
         assert_eq!(state.mcps_filter, StatusFilter::All);
-    }
-
-    // ── Marketplace tests (obra/superpowers as sample) ──────────────
-
-    /// Build a realistic marketplace source modelled on obra/superpowers.
-    fn superpowers_source() -> extension_types::MarketplaceScanResult {
-        extension_types::MarketplaceScanResult {
-            source_name: "superpowers".into(),
-            featured: false,
-            source_kind: "git".into(),
-            source_url_or_path: "https://github.com/obra/superpowers".into(),
-            plugins: vec![
-                TestPlugin {
-                    name: "superpowers",
-                    description: Some(
-                        "An agentic skills framework & software development methodology",
-                    ),
-                    ..Default::default()
-                }
-                .build(),
-                TestPlugin {
-                    name: "brainstorming",
-                    description: Some("Socratic design refinement before writing code"),
-                    install_status: "installed",
-                    ..Default::default()
-                }
-                .build(),
-                TestPlugin {
-                    name: "test-driven-development",
-                    description: Some(
-                        "RED-GREEN-REFACTOR cycle with testing anti-patterns reference",
-                    ),
-                    ..Default::default()
-                }
-                .build(),
-                TestPlugin {
-                    name: "systematic-debugging",
-                    description: Some("4-phase root cause analysis process"),
-                    install_status: "update_available",
-                    ..Default::default()
-                }
-                .build(),
-                TestPlugin {
-                    name: "subagent-driven-development",
-                    description: Some("Fast iteration with two-stage review"),
-                    ..Default::default()
-                }
-                .build(),
-            ],
-            error: None,
-        }
-    }
-
-    /// Second marketplace source for multi-source tests.
-    fn local_plugins_source() -> extension_types::MarketplaceScanResult {
-        extension_types::MarketplaceScanResult {
-            source_name: "local-plugins".into(),
-            featured: false,
-            source_kind: "local".into(),
-            source_url_or_path: "/home/user/.grow/marketplace/local".into(),
-            plugins: vec![
-                TestPlugin {
-                    name: "my-linter",
-                    version: Some("0.1.0"),
-                    description: Some("Custom linting rules"),
-                    author: None,
-                    install_status: "installed",
-                    ..Default::default()
-                }
-                .build(),
-            ],
-            error: None,
-        }
-    }
-
-    /// Test helper: marketplace plugin descriptor with sensible defaults.
-    struct TestPlugin {
-        name: &'static str,
-        version: Option<&'static str>,
-        description: Option<&'static str>,
-        author: Option<&'static str>,
-        install_status: &'static str,
-        components: Option<extension_types::PluginComponents>,
-    }
-
-    impl Default for TestPlugin {
-        fn default() -> Self {
-            Self {
-                name: "",
-                version: Some("5.1.0"),
-                description: None,
-                author: Some("obra"),
-                install_status: "not_installed",
-                components: None,
-            }
-        }
-    }
-
-    impl TestPlugin {
-        fn build(self) -> extension_types::MarketplacePluginEntry {
-            let installed_version = if self.install_status == "installed"
-                || self.install_status == "update_available"
-            {
-                self.version.map(String::from)
-            } else {
-                None
-            };
-            extension_types::MarketplacePluginEntry {
-                name: self.name.to_string(),
-                version: self.version.map(String::from),
-                description: self.description.map(String::from),
-                category: None,
-                author: self.author.map(String::from),
-                tags: vec![],
-                keywords: vec![],
-                domains: vec![],
-                homepage: None,
-                relative_path: format!("plugins/{}", self.name),
-                install_status: self.install_status.to_string(),
-                installed_version,
-                components: self.components,
-                remote_url: Some("https://github.com/obra/superpowers".into()),
-                remote_ref: Some("main".into()),
-                remote_sha: None,
-                remote_subdir: None,
-            }
-        }
-    }
-
-    // ── Marketplace: filtered_marketplace_count ─────────────────────
-
-    #[test]
-    fn marketplace_count_no_query_returns_total_slots() {
-        let sources = vec![superpowers_source()];
-        // With no query: 1 header + 5 plugins = 6
-        assert_eq!(filtered_marketplace_count(&sources, ""), 6);
-    }
-
-    #[test]
-    fn marketplace_count_query_matches_subset() {
-        let sources = vec![superpowers_source()];
-        // "debug" matches "systematic-debugging" — source has matching plugins,
-        // so it contributes 1 header + 5 plugin slots = 6.
-        assert_eq!(filtered_marketplace_count(&sources, "debug"), 6);
-    }
-
-    #[test]
-    fn marketplace_count_query_no_matches_uses_plugin_len() {
-        let sources = vec![superpowers_source()];
-        // "zzzzz" matches nothing. Source has no matching plugins,
-        // so it contributes plugins.len().max(1) = 5.
-        assert_eq!(filtered_marketplace_count(&sources, "zzzzz"), 5);
-    }
-
-    #[test]
-    fn marketplace_count_multi_source() {
-        let sources = vec![superpowers_source(), local_plugins_source()];
-        // No query: source0 = 1 + 5 = 6, source1 = 1 + 1 = 2 → 8
-        assert_eq!(filtered_marketplace_count(&sources, ""), 8);
-    }
-
-    // ── Marketplace: next_matching_marketplace ──────────────────────
-
-    #[test]
-    fn marketplace_next_from_start_finds_header() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        // First selectable item is the source header at index 0.
-        assert_eq!(
-            next_matching_marketplace(&sources, 0, "", &collapsed),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn marketplace_next_skips_to_plugin() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        // From index 1, next match is the first plugin "superpowers" at index 1.
-        assert_eq!(
-            next_matching_marketplace(&sources, 1, "", &collapsed),
-            Some(1)
-        );
-        // Index 2 = "brainstorming"
-        assert_eq!(
-            next_matching_marketplace(&sources, 2, "", &collapsed),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn marketplace_next_with_query_skips_non_matching_plugins() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        // "debug" matches only "systematic-debugging" (index 4 in flat layout:
-        // header=0, superpowers=1, brainstorming=2, tdd=3, debugging=4).
-        // Starting from 0, first hit is the header (source has matches).
-        let first = next_matching_marketplace(&sources, 0, "debug", &collapsed);
-        assert_eq!(first, Some(0));
-        // Starting from 1, find the matching plugin at index 4 ("systematic-debugging").
-        let plugin = next_matching_marketplace(&sources, 1, "debug", &collapsed);
-        assert_eq!(plugin, Some(4));
-    }
-
-    #[test]
-    fn marketplace_next_past_end_returns_none() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        assert_eq!(
-            next_matching_marketplace(&sources, 100, "", &collapsed),
-            None
-        );
-    }
-
-    // ── Marketplace: prev_matching_marketplace ──────────────────────
-
-    #[test]
-    fn marketplace_prev_from_last_finds_last_plugin() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        // Last plugin "subagent-driven-development" is at index 5.
-        let last = prev_matching_marketplace(&sources, 5, "", &collapsed);
-        assert_eq!(last, Some(5));
-    }
-
-    #[test]
-    fn marketplace_prev_from_plugin_finds_header() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        // From index 0 (header), prev should be the header itself.
-        assert_eq!(
-            prev_matching_marketplace(&sources, 0, "", &collapsed),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn marketplace_prev_with_query_skips_non_matching() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        // "brainstorming" matches only plugin at index 2.
-        let prev = prev_matching_marketplace(&sources, 5, "brainstorming", &collapsed);
-        // "brainstorming" is at index 2 (header=0, superpowers=1, brainstorming=2).
-        assert_eq!(prev, Some(2));
-    }
-
-    // ── Marketplace: resolve_marketplace_index ──────────────────────
-
-    #[test]
-    fn resolve_index_zero_is_source_header() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        let hit = resolve_marketplace_index(&sources, 0, "", &collapsed);
-        assert!(matches!(
-            hit,
-            Some(MarketplaceHit::SourceHeader { source_index: 0 })
-        ));
-    }
-
-    #[test]
-    fn resolve_index_one_is_first_plugin() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        let hit = resolve_marketplace_index(&sources, 1, "", &collapsed);
-        match hit {
-            Some(MarketplaceHit::Plugin {
-                source_index,
-                plugin,
-                ..
-            }) => {
-                assert_eq!(source_index, 0);
-                assert_eq!(plugin.name, "superpowers");
-            }
-            other => panic!("expected Plugin hit for 'superpowers', got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn resolve_index_last_plugin() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        // Index 5 = last plugin "subagent-driven-development".
-        let hit = resolve_marketplace_index(&sources, 5, "", &collapsed);
-        match hit {
-            Some(MarketplaceHit::Plugin {
-                source_index,
-                plugin,
-                ..
-            }) => {
-                assert_eq!(source_index, 0);
-                assert_eq!(plugin.name, "subagent-driven-development");
-            }
-            other => panic!("expected Plugin hit for 'subagent-driven-development', got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn resolve_index_out_of_range_returns_none() {
-        let sources = vec![superpowers_source()];
-        let collapsed = std::collections::HashSet::new();
-        assert!(resolve_marketplace_index(&sources, 99, "", &collapsed).is_none());
-    }
-
-    #[test]
-    fn resolve_index_multi_source_second_header() {
-        let sources = vec![superpowers_source(), local_plugins_source()];
-        let collapsed = std::collections::HashSet::new();
-        // Source 0: header(0) + 5 plugins(1..5) = indices 0..5
-        // Source 1: header(6) + 1 plugin(7) = indices 6..7
-        let hit = resolve_marketplace_index(&sources, 6, "", &collapsed);
-        assert!(matches!(
-            hit,
-            Some(MarketplaceHit::SourceHeader { source_index: 1 })
-        ));
-        let hit = resolve_marketplace_index(&sources, 7, "", &collapsed);
-        match hit {
-            Some(MarketplaceHit::Plugin {
-                source_index,
-                plugin,
-                ..
-            }) => {
-                assert_eq!(source_index, 1);
-                assert_eq!(plugin.name, "my-linter");
-            }
-            other => panic!("expected Plugin hit for 'my-linter', got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn resolve_index_with_query_skips_non_matching_source() {
-        let sources = vec![superpowers_source(), local_plugins_source()];
-        let collapsed = std::collections::HashSet::new();
-        // "linter" matches only the local-plugins source. The superpowers source
-        // has no matching plugins, so it contributes plugins.len().max(1)=5 slots
-        // that are all None. The local-plugins header starts at index 5.
-        let hit = resolve_marketplace_index(&sources, 5, "linter", &collapsed);
-        assert!(matches!(
-            hit,
-            Some(MarketplaceHit::SourceHeader { source_index: 1 })
-        ));
-    }
-
-    #[test]
-    fn resolve_index_collapsed_source_skips_plugins() {
-        let sources = vec![superpowers_source()];
-        let mut collapsed = std::collections::HashSet::new();
-        collapsed.insert(0usize); // collapse the superpowers source
-        // Header is still at index 0.
-        let hit = resolve_marketplace_index(&sources, 0, "", &collapsed);
-        assert!(matches!(
-            hit,
-            Some(MarketplaceHit::SourceHeader { source_index: 0 })
-        ));
-        // Index 1 is no longer a plugin — plugins are skipped when collapsed.
-        let hit = resolve_marketplace_index(&sources, 1, "", &collapsed);
-        assert!(hit.is_none());
-    }
-
-    // ── Marketplace: resolve_marketplace_selection ───────────────────
-
-    #[test]
-    fn resolve_selection_on_source_header() {
-        let sources = vec![superpowers_source()];
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        state.entry_data_indices = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0)];
-        state.entry_group_keys = vec![Some("0".into()), None, None, None, None, None];
-        state.entry_labels_cache = vec![
-            "superpowers (5 plugins)".into(),
-            "superpowers".into(),
-            "brainstorming".into(),
-            "test-driven-development".into(),
-            "systematic-debugging".into(),
-            "subagent-driven-development".into(),
-        ];
-        state.picker_state.selected = 0; // source header
-        let result = state.resolve_marketplace_selection(&sources);
-        assert_eq!(result, Some((0, None)));
-    }
-
-    #[test]
-    fn resolve_selection_on_plugin_entry() {
-        let sources = vec![superpowers_source()];
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        state.entry_data_indices = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0)];
-        state.entry_group_keys = vec![Some("0".into()), None, None, None, None, None];
-        state.entry_labels_cache = vec![
-            "superpowers (5 plugins)".into(),
-            "superpowers".into(),
-            "brainstorming".into(),
-            "test-driven-development".into(),
-            "systematic-debugging".into(),
-            "subagent-driven-development".into(),
-        ];
-        // Select "brainstorming" (picker index 2).
-        state.picker_state.selected = 2;
-        let result = state.resolve_marketplace_selection(&sources);
-        assert_eq!(result, Some((0, Some(1)))); // source 0, plugin index 1
-
-        // Select "systematic-debugging" (picker index 4).
-        state.picker_state.selected = 4;
-        let result = state.resolve_marketplace_selection(&sources);
-        assert_eq!(result, Some((0, Some(3)))); // source 0, plugin index 3
-    }
-
-    // ── Marketplace: build_action_from_input ─────────────────────────
-
-    #[test]
-    fn marketplace_add_source_builds_action() {
-        let texts = vec!["https://github.com/obra/superpowers".into()];
-        let action = build_action_from_input("marketplace_add_source", &texts);
-        match action {
-            Some(ButtonAction::MarketplaceAction(
-                extension_types::MarketplaceAction::AddSource { url },
-            )) => {
-                assert_eq!(url, "https://github.com/obra/superpowers");
-            }
-            other => panic!("expected MarketplaceAction::AddSource, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn marketplace_add_source_trims_whitespace() {
-        let texts = vec!["  https://github.com/obra/superpowers  ".into()];
-        let action = build_action_from_input("marketplace_add_source", &texts);
-        match action {
-            Some(ButtonAction::MarketplaceAction(
-                extension_types::MarketplaceAction::AddSource { url },
-            )) => {
-                assert_eq!(url, "https://github.com/obra/superpowers");
-            }
-            other => panic!("expected MarketplaceAction::AddSource, got {other:?}"),
-        }
-    }
-
-    // ── Marketplace: resolve_key dispatch ────────────────────────────
-
-    #[test]
-    fn marketplace_key_i_dispatches_install() {
-        let action = resolve_key(ExtensionsTab::Marketplace, 'i');
-        assert!(matches!(
-            action,
-            Some(ButtonAction::InstallSelectedMarketplacePlugin)
-        ));
-    }
-
-    #[test]
-    fn marketplace_key_d_dispatches_uninstall() {
-        let action = resolve_key(ExtensionsTab::Marketplace, 'd');
-        assert!(matches!(
-            action,
-            Some(ButtonAction::UninstallSelectedMarketplacePlugin)
-        ));
-    }
-
-    #[test]
-    fn marketplace_key_r_dispatches_refresh() {
-        let action = resolve_key(ExtensionsTab::Marketplace, 'r');
-        assert!(matches!(
-            action,
-            Some(ButtonAction::MarketplaceAction(
-                extension_types::MarketplaceAction::Refresh {
-                    source_url_or_path: None
-                }
-            ))
-        ));
-    }
-
-    #[test]
-    fn marketplace_key_a_dispatches_add_source_input() {
-        let action = resolve_key(ExtensionsTab::Marketplace, 'a');
-        match action {
-            Some(ButtonAction::StartInput {
-                command_prefix,
-                fields,
-            }) => {
-                assert_eq!(command_prefix, "marketplace_add_source");
-                assert_eq!(fields.len(), 1);
-                assert_eq!(fields[0].label, "Source");
-                assert!(fields[0].required);
-            }
-            other => panic!("expected StartInput for marketplace_add_source, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn marketplace_key_x_dispatches_remove_source() {
-        let action = resolve_key(ExtensionsTab::Marketplace, 'x');
-        assert!(matches!(
-            action,
-            Some(ButtonAction::RemoveSelectedMarketplaceSource)
-        ));
-    }
-
-    #[test]
-    fn marketplace_key_u_dispatches_update() {
-        let action = resolve_key(ExtensionsTab::Marketplace, 'u');
-        assert!(matches!(
-            action,
-            Some(ButtonAction::UpdateSelectedMarketplacePlugin)
-        ));
-    }
-
-    #[test]
-    fn plugins_key_u_dispatches_update_selected_plugin() {
-        let action = resolve_key(ExtensionsTab::Plugins, 'u');
-        assert!(matches!(action, Some(ButtonAction::UpdateSelectedPlugin)));
-    }
-
-    #[test]
-    fn plugins_action_keys_match_resolve_key() {
-        for &(ch, label) in &extensions_action_keys(ExtensionsTab::Plugins) {
-            let action = resolve_key(ExtensionsTab::Plugins, ch);
-            assert!(
-                action.is_some(),
-                "Plugins action key ('{ch}', \"{label}\") has no resolve_key arm"
-            );
-        }
     }
 
     #[test]
     fn result_notice_expires_at_absolute_deadline() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Plugins);
+        let mut state = ExtensionsModalState::new(ExtensionsTab::Hooks);
         let now = std::time::Instant::now();
         state.result_notice = Some(ActionResultNotice {
             message: "x: updated".into(),
@@ -6029,281 +4532,6 @@ mod tests {
         assert!(state.maintain_result_notice(now + std::time::Duration::from_millis(2)));
         assert!(state.result_notice.is_none(), "cleared after expiry");
         assert!(!state.maintain_result_notice(now + std::time::Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn marketplace_action_keys_match_resolve_key() {
-        for &(ch, label) in &extensions_action_keys(ExtensionsTab::Marketplace) {
-            let action = resolve_key(ExtensionsTab::Marketplace, ch);
-            assert!(
-                action.is_some(),
-                "Marketplace action key ('{ch}', \"{label}\") has no resolve_key arm"
-            );
-        }
-    }
-
-    // ── Marketplace: fuzzy search over obra/superpowers plugins ──────
-
-    #[test]
-    fn marketplace_fuzzy_matches_superpowers_plugins() {
-        let source = superpowers_source();
-        // "tdd" fuzzy-matches "test-driven-development" (t...d...d).
-        assert!(source.plugins.iter().any(|p| fuzzy_matches(&p.name, "tdd")));
-        // "brain" substring-matches "brainstorming".
-        assert!(
-            source
-                .plugins
-                .iter()
-                .any(|p| fuzzy_matches(&p.name, "brain"))
-        );
-        // "xyz" matches nothing.
-        assert!(!source.plugins.iter().any(|p| fuzzy_matches(&p.name, "xyz")));
-    }
-
-    #[test]
-    fn marketplace_fuzzy_matches_across_multiple_plugins() {
-        let source = superpowers_source();
-        // "sub" matches "subagent-driven-development" and "superpowers"
-        // (s...u...b in both).
-        let matches: Vec<&str> = source
-            .plugins
-            .iter()
-            .filter(|p| fuzzy_matches(&p.name, "sub"))
-            .map(|p| p.name.as_str())
-            .collect();
-        assert!(matches.contains(&"subagent-driven-development"));
-    }
-
-    // ── Marketplace: modal state with loaded marketplace data ────────
-
-    #[test]
-    fn marketplace_modal_state_with_loaded_data() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        state.marketplace_data = TabDataState::Loaded(extension_types::MarketplaceListResponse {
-            sources: vec![superpowers_source()],
-        });
-        assert!(matches!(state.marketplace_data, TabDataState::Loaded(_)));
-        assert_eq!(state.marketplace_selected, 0);
-        assert_eq!(state.marketplace_scroll, 0);
-    }
-
-    #[test]
-    fn marketplace_collapsed_sources_start_empty() {
-        let state = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        assert!(state.marketplace_collapsed_sources.is_empty());
-    }
-
-    #[test]
-    fn marketplace_is_group_expanded_default_open() {
-        let state = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        // Source "0" is not in collapsed set, so it's expanded.
-        assert!(state.is_group_expanded(0, "0"));
-    }
-
-    #[test]
-    fn marketplace_is_group_expanded_collapsed_source() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        state.marketplace_collapsed_sources.insert(0);
-        // Source "0" is now collapsed.
-        assert!(!state.is_group_expanded(0, "0"));
-    }
-
-    #[test]
-    fn marketplace_is_group_expanded_forced_open_during_search() {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        state.marketplace_collapsed_sources.insert(0);
-        state.picker_state.set_query("debug");
-        // During search, collapsed sources are forced open.
-        assert!(state.is_group_expanded(0, "0"));
-    }
-
-    // ── Marketplace: error source rendering ─────────────────────────
-
-    #[test]
-    fn marketplace_error_source_has_zero_plugins() {
-        let error_source = extension_types::MarketplaceScanResult {
-            source_name: "broken-source".into(),
-            featured: false,
-            source_kind: "git".into(),
-            source_url_or_path: "https://github.com/bad/repo".into(),
-            plugins: vec![],
-            error: Some("failed to clone: repository not found".into()),
-        };
-        let sources = vec![superpowers_source(), error_source];
-        // No query: source0 = 1+5=6, error_source = 1+0=1 (has_matching=true
-        // because query is empty, so 1 header + 0 plugins) → 7
-        assert_eq!(filtered_marketplace_count(&sources, ""), 7);
-    }
-
-    // ── Marketplace: components rendering + search ──────────────────
-
-    fn component(name: &str, desc: Option<&str>) -> extension_types::ComponentItem {
-        extension_types::ComponentItem::new(name, desc.map(str::to_string))
-    }
-
-    fn sample_components() -> extension_types::PluginComponents {
-        extension_types::PluginComponents {
-            skills: vec![
-                component("brainstorming", Some("Structured ideation before coding")),
-                component("test-driven-development", None),
-            ],
-            commands: vec![component("/brainstorm", Some("Start a brainstorm"))],
-            hooks: vec![component("pre_tool_use", Some("Bash"))],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn marketplace_summary_uses_catalog_components_when_present() {
-        let plugin = TestPlugin {
-            name: "superpowers",
-            components: Some(sample_components()),
-            ..Default::default()
-        }
-        .build();
-        assert_eq!(
-            marketplace_components_summary(&plugin).as_deref(),
-            Some("2 skills \u{b7} 1 command \u{b7} 1 hook")
-        );
-    }
-
-    #[test]
-    fn marketplace_summary_empty_components_is_none() {
-        let plugin = TestPlugin {
-            name: "empty",
-            components: Some(extension_types::PluginComponents::default()),
-            ..Default::default()
-        }
-        .build();
-        assert_eq!(marketplace_components_summary(&plugin), None);
-    }
-
-    #[test]
-    fn marketplace_summary_url_entry_without_data_is_none() {
-        let plugin = TestPlugin {
-            name: "remote",
-            ..Default::default()
-        }
-        .build();
-        assert!(plugin.remote_url.is_some());
-        assert_eq!(marketplace_components_summary(&plugin), None);
-    }
-
-    #[test]
-    fn marketplace_summary_local_entry_without_data_shows_nothing() {
-        let mut plugin = TestPlugin {
-            name: "bare",
-            ..Default::default()
-        }
-        .build();
-        plugin.remote_url = None;
-        assert_eq!(marketplace_components_summary(&plugin), None);
-    }
-
-    #[test]
-    fn render_components_fields_lists_names_only_per_category() {
-        let fields = render_components_fields(&sample_components());
-        assert_eq!(
-            fields,
-            vec![
-                (
-                    "skills".to_string(),
-                    "brainstorming, test-driven-development".to_string()
-                ),
-                ("commands".to_string(), "/brainstorm".to_string()),
-                ("hooks".to_string(), "pre_tool_use".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn render_components_fields_caps_names_per_category() {
-        let components = extension_types::PluginComponents {
-            skills: (0..12)
-                .map(|i| component(&format!("skill-{i}"), None))
-                .collect(),
-            ..Default::default()
-        };
-        let fields = render_components_fields(&components);
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].0, "skills");
-        assert_eq!(
-            fields[0].1,
-            "skill-0, skill-1, skill-2, skill-3, skill-4, skill-5, skill-6, skill-7 +4 more"
-        );
-    }
-
-    #[test]
-    fn render_components_fields_covers_all_six_categories() {
-        let components = extension_types::PluginComponents {
-            skills: vec![component("s", None)],
-            commands: vec![component("c", None)],
-            agents: vec![component("a", None)],
-            mcp_servers: vec![component("m", None)],
-            hooks: vec![component("h", None)],
-            lsp_servers: vec![component("l", None)],
-        };
-        let fields = render_components_fields(&components);
-        let labels: Vec<&str> = fields.iter().map(|(label, _)| label.as_str()).collect();
-        assert_eq!(
-            labels,
-            vec![
-                "skills",
-                "commands",
-                "agents",
-                "mcp servers",
-                "hooks",
-                "lsp servers"
-            ]
-        );
-    }
-
-    #[test]
-    fn marketplace_nav_and_resolve_agree_with_count_on_name_query() {
-        let sources = vec![superpowers_source(), local_plugins_source()];
-        let collapsed = std::collections::HashSet::new();
-        let query = "linter";
-        // source0 (no match) = 5 slots; source1 = 1 header + 1 plugin.
-        assert_eq!(filtered_marketplace_count(&sources, query), 7);
-        assert_eq!(
-            next_matching_marketplace(&sources, 0, query, &collapsed),
-            Some(5)
-        );
-        assert_eq!(
-            next_matching_marketplace(&sources, 6, query, &collapsed),
-            Some(6)
-        );
-        assert_eq!(
-            prev_matching_marketplace(&sources, 6, query, &collapsed),
-            Some(6)
-        );
-        match resolve_marketplace_index(&sources, 6, query, &collapsed) {
-            Some(MarketplaceHit::Plugin {
-                source_index,
-                plugin,
-                ..
-            }) => {
-                assert_eq!(source_index, 1);
-                assert_eq!(plugin.name, "my-linter");
-            }
-            other => panic!("expected name-matched plugin hit, got {other:?}"),
-        }
-    }
-
-    // ── Marketplace: collapsed/expanded row rendering ────────────────
-
-    fn render_marketplace_into_buffer(state: &mut ExtensionsModalState, w: u16, h: u16) -> Buffer {
-        let area = Rect::new(0, 0, w, h);
-        let mut buf = Buffer::empty(area);
-        render_extensions_modal(
-            &mut buf,
-            area,
-            state,
-            None,
-            false,
-            crate::motion::FrameStamp::default(),
-        );
-        buf
     }
 
     fn buffer_count(buf: &Buffer, needle: &str) -> usize {
@@ -6319,321 +4547,50 @@ mod tests {
         count
     }
 
-    fn marketplace_modal_state(
-        source: extension_types::MarketplaceScanResult,
-    ) -> ExtensionsModalState {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Marketplace);
-        state.marketplace_data = TabDataState::Loaded(extension_types::MarketplaceListResponse {
-            sources: vec![source],
-        });
-        state
-    }
-
     #[test]
-    fn marketplace_collapsed_row_shows_component_summary() {
-        let mut source = superpowers_source();
-        source.plugins[0].components = Some(sample_components());
-        let mut state = marketplace_modal_state(source);
-        let buf = render_marketplace_into_buffer(&mut state, 100, 40);
-        assert!(
-            state.picker_state.expanded.is_empty(),
-            "rows must be collapsed by default for this test to pin anything"
-        );
-        assert_eq!(
-            buffer_count(&buf, "2 skills \u{b7} 1 command \u{b7} 1 hook"),
-            1,
-            "collapsed marketplace row must show the catalog component summary"
-        );
-    }
-
-    #[test]
-    fn marketplace_legacy_fields_never_render() {
-        let mut source = superpowers_source();
-        source.plugins.truncate(1);
-        let mut state = marketplace_modal_state(source);
-        let legacy_needle = "14 skills";
-
-        let collapsed_buf = render_marketplace_into_buffer(&mut state, 100, 40);
-        assert_eq!(
-            buffer_count(&collapsed_buf, legacy_needle),
-            0,
-            "legacy scan counts must not render on collapsed rows"
-        );
-
-        state.picker_state.expanded.insert(1);
-        let expanded_buf = render_marketplace_into_buffer(&mut state, 100, 40);
-        assert_eq!(
-            buffer_count(&expanded_buf, legacy_needle),
-            0,
-            "legacy scan counts must not render in the expanded view"
-        );
-        assert_eq!(
-            buffer_count(&expanded_buf, "contents shown after install"),
-            1,
-            "catalog-less URL entry shows the install hint in the provides field"
-        );
-    }
-
-    #[test]
-    fn marketplace_catalog_summary_not_duplicated_when_expanded() {
-        let mut source = superpowers_source();
-        source.plugins.truncate(1);
-        source.plugins[0].components = Some(sample_components());
-        let mut state = marketplace_modal_state(source);
-        let summary = "2 skills \u{b7} 1 command \u{b7} 1 hook";
-
-        let collapsed_buf = render_marketplace_into_buffer(&mut state, 100, 40);
-        assert_eq!(
-            buffer_count(&collapsed_buf, summary),
-            1,
-            "collapsed row shows the catalog summary once"
-        );
-
-        state.picker_state.expanded.insert(1);
-        let expanded_buf = render_marketplace_into_buffer(&mut state, 100, 40);
-        assert_eq!(
-            buffer_count(&expanded_buf, summary),
-            0,
-            "expanded view replaces the summary with the enumeration"
-        );
-        assert_eq!(
-            buffer_count(&expanded_buf, "brainstorming, test-driven-development"),
-            1,
-            "expanded view enumerates component names once"
-        );
-    }
-
-    // ── Plugins: origin grouping ─────────────────────────────────────
-
-    fn plugins_modal_state(plugins: Vec<extension_types::PluginInfo>) -> ExtensionsModalState {
-        let mut state = ExtensionsModalState::new(ExtensionsTab::Plugins);
-        state.plugins_data = TabDataState::Loaded(extension_types::PluginsListResponse { plugins });
-        state
-    }
-
-    fn render_plugins_into_buffer(state: &mut ExtensionsModalState, w: u16, h: u16) -> Buffer {
-        let area = Rect::new(0, 0, w, h);
-        let mut buf = Buffer::empty(area);
-        render_extensions_modal(
-            &mut buf,
-            area,
-            state,
-            None,
-            false,
-            crate::motion::FrameStamp::default(),
-        );
-        buf
-    }
-
-    #[test]
-    fn plugin_group_maps_each_origin_variant() {
-        use extension_types::PluginOrigin;
-        for (origin, rank, key, label) in [
-            (PluginOrigin::ProjectGrow, 0, "origin:project", "Project"),
-            (PluginOrigin::UserGrow, 1, "origin:user", "User"),
-            (
-                PluginOrigin::MarketplaceInstall {
-                    source_name: Some("Featured Marketplace".into()),
-                    git_url: Some("https://example.com/r.git".into()),
-                },
-                2,
-                "marketplace:Featured Marketplace",
-                "Featured Marketplace",
-            ),
-            (
-                PluginOrigin::MarketplaceInstall {
-                    source_name: None,
-                    git_url: Some("https://example.com/r.git".into()),
-                },
-                3,
-                "origin:direct",
-                "Direct installs",
-            ),
-            (PluginOrigin::CliOverride, 4, "origin:cli", "CLI override"),
-            (PluginOrigin::ConfigPath, 5, "origin:config", "Custom paths"),
-        ] {
-            let group = plugin_group(&make_plugin_with_origin("p", origin.clone()));
-            assert_eq!(group.rank, rank, "{origin:?}");
-            assert_eq!(group.key, key, "{origin:?}");
-            assert_eq!(group.label, label, "{origin:?}");
+    fn toggle_scope_footer_renders_full_copy_at_standard_and_narrow_widths() {
+        for (width, height) in [(120u16, 38u16), (80u16, 24u16)] {
+            for has_session_override in [false, true] {
+                let mut state = ExtensionsModalState::new(ExtensionsTab::McpServers);
+                state.mcps_data = TabDataState::Loaded(vec![]);
+                state.modal_message = Some(ModalMessage::ToggleScope {
+                    message: "Disable MCP server \"echo\"?\nChoose scope: this session only (memory) or global (save to config).".into(),
+                    action: ToggleScopeAction::McpServer {
+                        server_name: "echo".into(),
+                        enabled: false,
+                    },
+                    pending_entry_index: Some(0),
+                    has_session_override,
+                });
+                let area = Rect::new(0, 0, width, height);
+                let mut buf = Buffer::empty(area);
+                render_extensions_modal(
+                    &mut buf,
+                    area,
+                    &mut state,
+                    None,
+                    false,
+                    crate::motion::FrameStamp::default(),
+                );
+                assert!(
+                    buffer_count(&buf, "s this session only") >= 1,
+                    "missing 's this session only' at {width}x{height} (has_reset={has_session_override})"
+                );
+                assert!(
+                    buffer_count(&buf, "g global (save to config)") >= 1,
+                    "missing 'g global (save to config)' at {width}x{height} (has_reset={has_session_override})"
+                );
+                assert!(
+                    buffer_count(&buf, "Esc cancel") >= 1,
+                    "missing 'Esc cancel' at {width}x{height} (has_reset={has_session_override})"
+                );
+                if has_session_override {
+                    assert!(
+                        buffer_count(&buf, "r reset to global") >= 1,
+                        "missing 'r reset to global' at {width}x{height}"
+                    );
+                }
+            }
         }
-    }
-
-    #[test]
-    fn plugins_render_groups_with_headers_in_rank_order() {
-        use extension_types::PluginOrigin;
-        let mut state = plugins_modal_state(vec![
-            make_plugin_with_origin(
-                "mp-tool",
-                PluginOrigin::MarketplaceInstall {
-                    source_name: Some("community".into()),
-                    git_url: None,
-                },
-            ),
-            make_plugin_with_origin("user-tool", PluginOrigin::UserGrow),
-            make_plugin_with_origin("custom-tool", PluginOrigin::ConfigPath),
-        ]);
-        let buf = render_plugins_into_buffer(&mut state, 100, 40);
-
-        assert_eq!(buffer_count(&buf, "User (1 plugin)"), 1);
-        assert_eq!(buffer_count(&buf, "Custom paths (1 plugin)"), 1);
-        assert_eq!(buffer_count(&buf, "community (1 plugin)"), 1);
-        assert_eq!(buffer_count(&buf, "user-tool"), 1);
-        assert_eq!(buffer_count(&buf, "custom-tool"), 1);
-        assert_eq!(buffer_count(&buf, "mp-tool"), 1);
-
-        assert_eq!(
-            state.entry_group_keys,
-            vec![
-                Some("origin:user".to_string()),
-                None,
-                Some("marketplace:community".to_string()),
-                None,
-                Some("origin:config".to_string()),
-                None,
-            ]
-        );
-        assert_eq!(
-            state.entry_data_indices,
-            vec![None, Some(1), None, Some(0), None, Some(2)]
-        );
-    }
-
-    #[test]
-    fn plugins_render_multiple_plugins_under_one_group() {
-        use extension_types::PluginOrigin;
-        let mut state = plugins_modal_state(vec![
-            make_plugin_with_origin("solo-tool", PluginOrigin::UserGrow),
-            make_plugin_with_origin(
-                "catalog-tool",
-                PluginOrigin::MarketplaceInstall {
-                    source_name: Some("community".into()),
-                    git_url: None,
-                },
-            ),
-            make_plugin_with_origin(
-                "installed-tool",
-                PluginOrigin::MarketplaceInstall {
-                    source_name: Some("community".into()),
-                    git_url: Some("https://example.com/community.git".into()),
-                },
-            ),
-        ]);
-        let buf = render_plugins_into_buffer(&mut state, 100, 40);
-
-        assert_eq!(
-            buffer_count(&buf, "community (2 plugins)"),
-            1,
-            "catalog and installed entries for the same marketplace share one group"
-        );
-        assert_eq!(buffer_count(&buf, "catalog-tool"), 1);
-        assert_eq!(buffer_count(&buf, "installed-tool"), 1);
-
-        assert_eq!(
-            state.entry_group_keys,
-            vec![
-                Some("origin:user".to_string()),
-                None,
-                Some("marketplace:community".to_string()),
-                None,
-                None,
-            ]
-        );
-        assert_eq!(
-            state.entry_data_indices,
-            vec![None, Some(0), None, Some(1), Some(2)],
-            "children keep data order within their group"
-        );
-
-        state
-            .plugins_collapsed_groups
-            .insert("marketplace:community".into());
-        let buf = render_plugins_into_buffer(&mut state, 100, 40);
-        assert_eq!(buffer_count(&buf, "catalog-tool"), 0);
-        assert_eq!(buffer_count(&buf, "installed-tool"), 0);
-        assert_eq!(
-            buffer_count(&buf, "solo-tool"),
-            1,
-            "collapsing one group must not hide siblings"
-        );
-    }
-
-    #[test]
-    fn plugins_collapsed_group_hides_rows_and_search_forces_open() {
-        use extension_types::PluginOrigin;
-        let mut plugin = make_plugin_with_origin("user-tool", PluginOrigin::UserGrow);
-        plugin.root = "/opt/p1".into();
-        let mut state = plugins_modal_state(vec![plugin]);
-        state.plugins_collapsed_groups.insert("origin:user".into());
-
-        let buf = render_plugins_into_buffer(&mut state, 100, 40);
-        assert_eq!(buffer_count(&buf, "User (1 plugin)"), 1);
-        assert_eq!(buffer_count(&buf, "user-tool"), 0);
-
-        state.picker_state.set_query("user");
-        let buf = render_plugins_into_buffer(&mut state, 100, 40);
-        assert_eq!(
-            buffer_count(&buf, "user-tool"),
-            1,
-            "search must flatten collapsed groups"
-        );
-    }
-
-    #[test]
-    fn plugins_status_filter_omits_empty_groups() {
-        use extension_types::PluginOrigin;
-        let mut disabled = make_plugin_with_origin("off-tool", PluginOrigin::ConfigPath);
-        disabled.enabled = false;
-        let mut state = plugins_modal_state(vec![
-            make_plugin_with_origin("user-tool", PluginOrigin::UserGrow),
-            disabled,
-        ]);
-        state.plugins_filter = StatusFilter::Disabled;
-
-        let buf = render_plugins_into_buffer(&mut state, 100, 40);
-        assert_eq!(
-            buffer_count(&buf, "User (1 plugin)"),
-            0,
-            "group with no matching plugins must be omitted"
-        );
-        assert_eq!(buffer_count(&buf, "Custom paths (1 plugin)"), 1);
-        assert_eq!(buffer_count(&buf, "off-tool"), 1);
-        assert_eq!(buffer_count(&buf, "[disabled]"), 1);
-    }
-
-    #[test]
-    fn marketplace_placeholders_render_only_when_expanded() {
-        let mut source = superpowers_source();
-        source.plugins.truncate(2);
-        source.plugins[0].components = Some(extension_types::PluginComponents::default());
-        source.plugins[1].components = None;
-        assert!(source.plugins[1].remote_url.is_some());
-        let mut state = marketplace_modal_state(source);
-
-        let collapsed_buf = render_marketplace_into_buffer(&mut state, 100, 40);
-        assert_eq!(
-            buffer_count(&collapsed_buf, "no detectable components"),
-            0,
-            "collapsed row must not show the empty-catalog placeholder"
-        );
-        assert_eq!(
-            buffer_count(&collapsed_buf, "contents shown after install"),
-            0,
-            "collapsed row must not show the install hint placeholder"
-        );
-
-        state.picker_state.expanded.insert(1);
-        state.picker_state.expanded.insert(2);
-        let expanded_buf = render_marketplace_into_buffer(&mut state, 100, 40);
-        assert_eq!(
-            buffer_count(&expanded_buf, "no detectable components"),
-            1,
-            "expanded view shows the empty-catalog placeholder exactly once"
-        );
-        assert_eq!(
-            buffer_count(&expanded_buf, "contents shown after install"),
-            1,
-            "expanded view shows the install hint placeholder exactly once"
-        );
     }
 }

@@ -231,7 +231,7 @@ fn replay_mermaid_sources_affordances_and_rows_match_eager_at_each_width() {
 
 #[test]
 fn replay_internal_image_projection_placeholders_stay_hidden_until_late_suffix() {
-    for placeholder in shell::sampling::conversation::IMAGE_PROJECTION_PLACEHOLDERS {
+    for placeholder in super::agent::IMAGE_PROJECTION_PLACEHOLDERS {
         let mut complete = AgentMessageBlock::streaming();
         let split = placeholder.len() / 2;
         complete.push_chunk_deferred(&placeholder[..split]);

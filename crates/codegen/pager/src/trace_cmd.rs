@@ -1,13 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use shell::util::grow_home::grow_home;
 
 #[derive(Debug, clap::Args, Clone)]
 pub struct TraceArgs {
     /// Session ID to save
     pub session_id: String,
-    /// Output path (default: $GROW_HOME/traces/<session-id>.tar.gz)
+    /// Output path (default: $GROW_HOME/logs/traces/<session-id>.tar.gz)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// Emit machine-readable JSON output
@@ -33,7 +32,7 @@ pub async fn run(args: TraceArgs) -> Result<()> {
 const MAX_TRACE_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 
 pub fn build_session_tar(
-    snapshot: shell::session::storage::SessionTraceSnapshot,
+    snapshot: grow_runtime::storage::SessionTraceSnapshot,
 ) -> Result<Vec<u8>> {
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -130,7 +129,7 @@ fn set_mtime(header: &mut tar::Header) {
 // ---------------------------------------------------------------------------
 
 pub fn traces_dir() -> PathBuf {
-    grow_home().join("traces")
+    config::grow_paths().traces_dir()
 }
 
 /// Creates parent directory if needed.
@@ -163,7 +162,7 @@ pub fn save_local_bundle(
 }
 
 async fn run_save(session_id: &str, output: Option<&Path>, json: bool) -> Result<()> {
-    let snapshot = shell::session::storage::load_session_trace(session_id)?
+    let snapshot = grow_runtime::storage::load_session_trace(session_id)?
         .with_context(|| format!("Session '{session_id}' not found"))?;
     let canonical_session_id = snapshot.session_id.clone();
     if !json {

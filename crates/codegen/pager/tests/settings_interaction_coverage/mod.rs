@@ -28,7 +28,7 @@ fn open(s: &mut SettingsModalState, key: &'static str, mouse: bool) -> SettingsK
 
 fn assert_enum(out: SettingsKeyOutcome, key: &str, canonical: &str, preview: bool) {
     use pager::app::actions::PermissionModeKind;
-    use workspace::permission::types::RequestPermissionMode;
+    use grow_runtime::permission::RequestPermissionMode;
     let SettingsKeyOutcome::Action(action) = out else {
         panic!("{key}={canonical}, preview={preview}: {out:?}");
     };
@@ -208,11 +208,11 @@ fn model_state() -> SettingsModalState {
             available_models: vec![
                 (
                     "First".into(),
-                    shell::agent::models::ModelId::new(Arc::from("first-model")),
+                    grow_runtime::types::ModelId::new("first-model"),
                 ),
                 (
                     "Second".into(),
-                    shell::agent::models::ModelId::new(Arc::from("second-model")),
+                    grow_runtime::types::ModelId::new("second-model"),
                 ),
             ],
             ..PagerLocalSnapshot::default()

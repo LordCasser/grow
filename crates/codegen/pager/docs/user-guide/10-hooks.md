@@ -69,7 +69,7 @@ Hooks are discovered from several places (all are merged):
 
 Config-file hooks live in the same TOML as the rest of your Grow settings; see [Hooks in Config Files](#hooks-in-config-files) for the format.
 
-**Trusting a project**: The first time you open a project with hooks, you must trust it before its project hooks will run -- until then they are silently skipped. Grant trust by running `/hooks-trust` (or launching with `--trust`); the decision is recorded in the unified folder-trust store (`~/.grow/trusted_folders.toml`), the same gate that governs repo-local MCP/LSP servers. Global hooks in `~/.grow/hooks/` are always trusted and need no entry. This prevents untrusted repos from running arbitrary code.
+**Trusting a project**: The first time you open a project with hooks, you must trust it before its project hooks will run -- until then they are silently skipped. Grant trust by running `/hooks-trust` (or launching with `--trust`); the decision is recorded in the unified folder-trust store (`~/.grow/trust.toml`), the same gate that governs repo-local MCP/LSP servers. Global hooks in `~/.grow/hooks/` are always trusted and need no entry. This prevents untrusted repos from running arbitrary code.
 
 Because hooks are unified under folder-trust, a `--trust` / `/hooks-trust` grant trusts the whole folder for **MCP, LSP, and hooks** together, and cascades to subdirectories. Conversely, disabling folder-trust (`GROW_FOLDER_TRUST=0` or `[folder_trust] enabled = false`) ungates project hooks along with MCP/LSP.
 

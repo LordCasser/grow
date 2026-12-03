@@ -1,6 +1,6 @@
 //! Session status, usage, and info dispatchers.
 
-use acp_transport::protocol as acp;
+use crate::event_model;
 
 use super::ctx::get_active_agent;
 use crate::app::actions::Effect;
@@ -130,7 +130,7 @@ fn open_usage_modal(
     app: &mut AppView,
     agent_id: AgentId,
     tab: UsageModalTab,
-    session_id: &acp::SessionId,
+    session_id: &event_model::SessionId,
 ) -> Vec<Effect> {
     let nonce = crate::views::usage_modal::next_fetch_nonce();
     let revision = app
@@ -182,8 +182,8 @@ fn usage_modal_matches(agent: &AgentView, nonce: u64) -> bool {
 pub(super) fn apply_session_usage_result(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: &acp::SessionId,
-    result: Result<Box<shell::extensions::usage::SessionUsageResponse>, String>,
+    session_id: &event_model::SessionId,
+    result: Result<Box<grow_runtime::types::SessionUsageResponse>, String>,
     nonce: u64,
 ) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&agent_id) else {
@@ -280,9 +280,9 @@ pub(super) fn notify_session_ready(
 pub(super) fn handle_session_info_complete(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     revision: u64,
-    info: Box<shell::session::SessionInfoResponse>,
+    info: Box<crate::views::usage_modal::SessionInfoResponse>,
     text: String,
     title: Option<String>,
     show_resolved_model: bool,
@@ -343,9 +343,9 @@ pub(super) fn handle_session_info_failed(
 pub(super) fn handle_context_info_complete(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: &acp::SessionId,
+    session_id: &event_model::SessionId,
     session_binding_epoch: u32,
-    info: Box<shell::session::SessionInfoResponse>,
+    info: Box<crate::views::usage_modal::SessionInfoResponse>,
     nonce: u64,
 ) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&agent_id) else {
@@ -378,7 +378,7 @@ pub(super) fn handle_context_info_complete(
 pub(super) fn handle_context_info_failed(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: &acp::SessionId,
+    session_id: &event_model::SessionId,
     session_binding_epoch: u32,
     error: String,
     nonce: u64,

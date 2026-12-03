@@ -7,7 +7,7 @@ use super::paste::paste_key_tests;
 #[cfg(test)]
 use super::test_fixtures;
 use super::{
-    AgentPane, AgentView, CtaPhase, InputMode, MULTI_CLICK_TIMEOUT_MS, PromptInputMode,
+    AgentPane, AgentView, InputMode, MULTI_CLICK_TIMEOUT_MS, PromptInputMode,
     active_contexts_for_pane, is_link_modifier_for_key, resolve_action,
 };
 use crate::actions::{ActionId, ActionRegistry, When};
@@ -112,6 +112,8 @@ impl AgentView {
         self.show_goal_detail = visible;
         if !visible {
             self.hit_goal_close = Default::default();
+            self.hit_goal_copy_objective = Default::default();
+            self.hit_goal_copy_report = Default::default();
         }
     }
 
@@ -218,17 +220,11 @@ impl AgentView {
             || self.active_modal.is_some()
             || self.image_viewer.is_some()
     }
-    pub(crate) fn workflow_runs_newest_first(
-        &self,
-    ) -> Vec<&crate::app::session::WorkflowRunSnapshot> {
-        self.session.workflow_runs.iter().rev().collect()
-    }
     /// No local selection, link or panel owns Esc ahead of normal session policy.
     pub(crate) fn no_esc_consumer_pending(&self) -> bool {
         self.persistent_text_selection.is_none()
             && self.highlighted_link_idx.is_none()
             && !self.show_goal_detail
-            && !self.show_workflows
             && self.rewind_state.is_none()
             && self.btw_state.is_none()
             && self.jump_state.is_none()
@@ -446,11 +442,6 @@ impl AgentView {
         // History browsing no longer has a dedicated viewer branch: pages
         // merge into the main transcript, and every scroll/turn navigation
         // funnels through the unified boundary check (history_navigation).
-        if matches!(ev, Event::Key(key) if key.kind != KeyEventKind::Release && key.code == KeyCode::Esc)
-            && let Some(invocation) = self.session.pending_memory_browse.take()
-        {
-            self.session.clear_live_feedback(&invocation);
-        }
         self.sync_command_selection_context();
         if self.scrollback_drag_latched() {
             let live_drag_event = matches!(
@@ -575,9 +566,6 @@ impl AgentView {
                 _ => InputOutcome::Changed,
             };
         }
-        if let Some(outcome) = self.handle_workflows_overlay_input(ev) {
-            return outcome;
-        }
         if self.show_goal_detail && self.session.goal_state.is_some() {
             if let Event::Key(key) = ev
                 && key.kind != KeyEventKind::Release
@@ -585,6 +573,27 @@ impl AgentView {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('g') | KeyCode::Char('q') => {
                         self.set_goal_detail_visible(false);
+                        return InputOutcome::Changed;
+                    }
+                    KeyCode::Char('c') | KeyCode::Char('y') if key.modifiers.is_empty() => {
+                        if let Some(objective) = self
+                            .session
+                            .goal_state
+                            .as_ref()
+                            .map(|g| g.objective.clone())
+                        {
+                            self.copy_to_clipboard(&objective);
+                        }
+                        return InputOutcome::Changed;
+                    }
+                    KeyCode::Char('r') if key.modifiers.is_empty() => {
+                        if let Some(report) = self.session.goal_state.as_ref().and_then(|g| {
+                            (g.status == crate::app::session::GoalDisplayStatus::Complete)
+                                .then(|| g.completion_report.clone())
+                                .flatten()
+                        }) {
+                            self.copy_to_clipboard(&report);
+                        }
                         return InputOutcome::Changed;
                     }
                     code if key.modifiers.is_empty()
@@ -599,16 +608,44 @@ impl AgentView {
             }
             if let Event::Mouse(mouse) = ev
                 && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                && self.hit_goal_close.contains(mouse.column, mouse.row)
             {
-                self.set_goal_detail_visible(false);
-                return InputOutcome::Changed;
+                if self.hit_goal_close.contains(mouse.column, mouse.row) {
+                    self.set_goal_detail_visible(false);
+                    return InputOutcome::Changed;
+                }
+                if self.hit_goal_copy_objective.contains(mouse.column, mouse.row) {
+                    if let Some(objective) = self
+                        .session
+                        .goal_state
+                        .as_ref()
+                        .map(|g| g.objective.clone())
+                    {
+                        self.copy_to_clipboard(&objective);
+                    }
+                    return InputOutcome::Changed;
+                }
+                if self.hit_goal_copy_report.contains(mouse.column, mouse.row) {
+                    if let Some(report) = self.session.goal_state.as_ref().and_then(|g| {
+                        (g.status == crate::app::session::GoalDisplayStatus::Complete)
+                            .then(|| g.completion_report.clone())
+                            .flatten()
+                    }) {
+                        self.copy_to_clipboard(&report);
+                    }
+                    return InputOutcome::Changed;
+                }
             }
             if let Event::Mouse(mouse) = ev
                 && matches!(mouse.kind, MouseEventKind::Moved)
             {
                 let close_changed = self.hit_goal_close.update_hover(mouse.column, mouse.row);
-                if close_changed {
+                let copy_obj_changed = self
+                    .hit_goal_copy_objective
+                    .update_hover(mouse.column, mouse.row);
+                let copy_rep_changed = self
+                    .hit_goal_copy_report
+                    .update_hover(mouse.column, mouse.row);
+                if close_changed || copy_obj_changed || copy_rep_changed {
                     return InputOutcome::Changed;
                 }
             }
@@ -1083,6 +1120,18 @@ impl AgentView {
                 if leader_continuation_matches(key, 'b') {
                     return self.handle_agent_action(ActionId::BehaviorPicker);
                 }
+                if !self.is_subagent_view && leader_continuation_matches(key, 'f') {
+                    return InputOutcome::Action(Action::Fork(
+                        crate::slash::commands::fork::ForkArgs::default(),
+                    ));
+                }
+                if !self.is_subagent_view && leader_continuation_matches(key, 't') {
+                    return InputOutcome::Action(Action::OpenTrajectory);
+                }
+                if leader_continuation_matches(key, '/') {
+                    self.open_scrollback_search(None, effects);
+                    return InputOutcome::Changed;
+                }
                 // Esc, Backspace, and unknown continuations all cancel and
                 // consume the leader so they cannot leak into the composer.
                 return InputOutcome::Changed;
@@ -1230,22 +1279,9 @@ impl AgentView {
             && registry.lookup(key, When::AgentScreen) == Some(ActionId::OpenExtensions)
         {
             return InputOutcome::Action(Action::OpenExtensionsModal {
-                tab: crate::views::extensions_modal::ExtensionsTab::Plugins,
+                tab: crate::views::extensions_modal::ExtensionsTab::Hooks,
                 trigger: diagnostics::events::ExtensionsModalTrigger::KeyboardShortcut,
             });
-        }
-        if let Event::Key(key) = ev
-            && key.kind != KeyEventKind::Release
-            && key!('/', CONTROL).matches(key)
-            && matches!(
-                self.plugin_cta.phase,
-                CtaPhase::Matched { .. } | CtaPhase::Error { .. }
-            )
-        {
-            if let Some(effect) = self.connect_matched_plugin() {
-                effects.push(effect);
-            }
-            return InputOutcome::Changed;
         }
         if let Event::Key(key) = ev
             && key.kind != KeyEventKind::Release
@@ -1267,20 +1303,9 @@ impl AgentView {
             && key.kind != KeyEventKind::Release
             && key.code == KeyCode::Char('g')
             && key.modifiers.is_empty()
-            && (self.session.goal_state.is_some() || !self.session.workflow_runs.is_empty())
+            && self.session.goal_state.is_some()
         {
-            let has_active_workflow = self
-                .session
-                .workflow_runs
-                .iter()
-                .any(|run| !run.is_terminal());
-            return InputOutcome::Action(
-                if self.session.goal_state.is_some() && !has_active_workflow {
-                    Action::ToggleGoalDetail
-                } else {
-                    Action::ToggleWorkflows
-                },
-            );
+            return InputOutcome::Action(Action::ToggleGoalDetail);
         }
         if let Event::Key(key) = ev
             && key.kind != KeyEventKind::Release
@@ -1303,29 +1328,15 @@ impl AgentView {
         InputOutcome::Unchanged
     }
     pub(crate) fn open_command_picker(&mut self, command: &str, args_query: &str) {
-        // Workflow children select only from the immutable Run snapshot that
-        // Shell will accept. Ordinary sessions keep live native/plugin
-        // discovery; `[subagents.toggle]` is unrelated to Agent switching.
-        if let Some(names) = &self.session.workflow_agent_names {
-            self.prompt.slash_controller.set_agent_catalog(
-                names
-                    .iter()
-                    .map(|name| crate::slash::command::AgentArg {
-                        name: name.clone(),
-                        description: "Workflow Run snapshot".into(),
-                        scope: "workflow".into(),
-                    })
-                    .collect(),
-            );
-        }
         self.sync_command_selection_context();
+        let intent_models = self.session.models_for_control_intent();
         let items = self
             .prompt
             .slash_controller
             .registry()
             .get(command)
             .and_then(|cmd| {
-                let ctx = self.prompt.slash_controller.app_ctx(&self.session.models);
+                let ctx = self.prompt.slash_controller.app_ctx(&intent_models);
                 cmd.suggest_args(&ctx, args_query)
             });
         match items {
@@ -1407,12 +1418,7 @@ impl AgentView {
     pub(super) fn sync_command_selection_context(&mut self) {
         let behavior = self.session.effective_behavior();
         let goal = self.behavior_supported(tools::types::BehaviorId::Goal);
-        let auto_permission = self
-            .prompt
-            .slash_controller
-            .registry()
-            .get("auto")
-            .is_some();
+        let auto_permission = self.prompt.slash_controller.auto_mode_available();
         let permission = if self.session.is_always_approve() {
             "always-approve"
         } else if self.session.is_auto() {
@@ -1643,7 +1649,7 @@ mod background_and_tasks_shortcut_tests {
             .expect("file-search context");
         agent.prompt.file_search.set_test_state(
             context,
-            vec![workspace::file_system::FuzzyMatchResult {
+            vec![crate::views::file_search::FuzzyMatchResult {
                 path: nucleo::Utf32String::from("src/lib.rs"),
                 score: 100,
                 indices: Vec::new(),
@@ -1855,7 +1861,7 @@ mod retained_plan_shortcut_tests {
     fn retained_plan_review_shortcut_reaches_viewer_during_behavior_confirmation() {
         let mut agent = make_agent();
         agent.session.behavior_mode = tools::types::BehaviorId::Plan;
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("plan-session"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("plan-session"));
         agent.show_behavior_switch_warning(tools::types::BehaviorId::Normal, 8_000);
 
         let content = "# retained plan".to_owned();
@@ -1912,7 +1918,6 @@ mod leader_key_tests {
     use crate::actions::ActionRegistry;
     use crate::app::actions::Action;
     use crate::app::root::InputOutcome;
-    use crate::views::modal::ActiveModal;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     fn ctrl_x() -> Event {
@@ -1928,10 +1933,10 @@ mod leader_key_tests {
         let mut effects = Vec::new();
         let registry = ActionRegistry::defaults();
         let mut agent = make_agent();
-        let id = shell::agent::models::ModelId::new("configured-model");
+        let id = grow_runtime::types::ModelId::new("configured-model");
         agent.session.models.available.insert(
             id.clone(),
-            shell::agent::models::ModelInfo::new(id.clone(), "Configured Model"),
+            grow_runtime::types::ModelInfo::new(id.clone(), "Configured Model"),
         );
         agent.session.models.current = Some(id);
 
@@ -1961,36 +1966,15 @@ mod leader_key_tests {
     }
 
     #[test]
-    fn workflow_child_agent_picker_uses_only_run_snapshot_names() {
-        let mut agent = make_agent();
-        agent.session.workflow_agent_names = Some(vec!["reviewer".into(), "researcher".into()]);
-
-        agent.open_command_picker("agent", "");
-
-        let Some(ActiveModal::ArgPicker { items, .. }) = agent.active_modal.as_ref() else {
-            panic!("expected Agent argument picker");
-        };
-        assert_eq!(
-            items
-                .iter()
-                .map(|item| item.insert_text.as_str())
-                .collect::<Vec<_>>(),
-            vec!["reviewer", "researcher"]
-        );
-        assert!(items.iter().all(|item| item.display.contains("(workflow)")));
-    }
-
-    #[test]
     fn ctrl_x_b_opens_behavior_picker() {
         let mut effects = Vec::new();
         let registry = ActionRegistry::defaults();
         let mut agent = make_agent();
-        agent.prompt.slash_controller.set_workflows_available(true);
         agent
             .prompt
             .slash_controller
             .registry_mut()
-            .set_acp_commands(&[agent_client_protocol::schema::v1::AvailableCommand::new(
+            .set_host_commands(&[crate::event_model::AvailableCommand::new(
                 "goal".to_string(),
                 "Goal".to_string(),
             )]);
@@ -2139,6 +2123,40 @@ mod leader_key_tests {
         assert!(agent.active_modal.is_none());
         assert!(agent.leader_key_started_at.is_none());
     }
+
+    #[test]
+    fn leader_routes_fork_trajectory_and_non_vim_scrollback_search() {
+        let mut effects = Vec::new();
+        let registry = ActionRegistry::defaults();
+
+        // Ctrl+X then f -> Fork
+        let mut agent = make_agent();
+        let _ = agent.handle_input(&ctrl_x(), &registry, &mut effects);
+        let fork_outcome = agent.handle_input(&bare('f'), &registry, &mut effects);
+        assert!(matches!(
+            fork_outcome,
+            InputOutcome::Action(Action::Fork(_))
+        ));
+
+        // Ctrl+X then t -> OpenTrajectory
+        let _ = agent.handle_input(&ctrl_x(), &registry, &mut effects);
+        let traj_outcome = agent.handle_input(&bare('t'), &registry, &mut effects);
+        assert!(matches!(
+            traj_outcome,
+            InputOutcome::Action(Action::OpenTrajectory)
+        ));
+
+        // Ctrl+X then / -> opens scrollback search even in non-Vim (Simple) mode
+        // while prompt is focused.
+        agent.input_mode = crate::views::agent::InputMode::Simple;
+        agent.force_active_pane(super::AgentPane::Prompt);
+        assert!(agent.scrollback_search.is_none());
+        let _ = agent.handle_input(&ctrl_x(), &registry, &mut effects);
+        let find_outcome = agent.handle_input(&bare('/'), &registry, &mut effects);
+        assert!(matches!(find_outcome, InputOutcome::Changed));
+        assert_eq!(agent.active_pane, super::AgentPane::Scrollback);
+        assert!(agent.scrollback_search.is_some());
+    }
 }
 #[cfg(test)]
 mod btw_focus_tests {
@@ -2177,7 +2195,7 @@ mod btw_focus_tests {
     fn page_up_resolves_to_the_shared_scrollback_action() {
         let mut agent = prompt_focused_agent();
         agent.force_active_pane(AgentPane::Scrollback);
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("history-s1"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("history-s1"));
         agent.history_cut = Some("cut".into());
         agent.history_page_cursor = Some("opaque-cursor".into());
         let mut effects = Vec::new();
@@ -2202,7 +2220,7 @@ mod btw_focus_tests {
     fn minimal_page_up_resolves_to_the_same_shared_action() {
         let mut agent = prompt_focused_agent();
         agent.force_active_pane(AgentPane::Scrollback);
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("history-minimal"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("history-minimal"));
         agent.history_cut = Some("cut".into());
         agent.history_page_cursor = Some("minimal-cursor".into());
         let mut effects = Vec::new();

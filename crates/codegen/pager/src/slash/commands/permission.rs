@@ -1,4 +1,4 @@
-//! `/permission` and the direct Ask permission shortcut.
+//! `/permission` — choose the current session permission policy.
 
 use crate::app::actions::{Action, PermissionModeKind};
 use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
@@ -70,27 +70,5 @@ impl SlashCommand for PermissionCommand {
             _ => return CommandResult::Error(format!("Unknown or unavailable Permission: {id}")),
         };
         CommandResult::Action(Action::SetPermissionMode(kind))
-    }
-}
-
-pub struct AskCommand;
-impl SlashCommand for AskCommand {
-    fn name(&self) -> &str {
-        "ask"
-    }
-    fn description(&self) -> &str {
-        "[permission] Switch to Ask"
-    }
-    fn usage(&self) -> &str {
-        "/ask"
-    }
-    fn session_scoped(&self) -> bool {
-        true
-    }
-    fn offered_when_session_less(&self) -> bool {
-        true
-    }
-    fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
-        CommandResult::Action(Action::SetPermissionMode(PermissionModeKind::Ask))
     }
 }

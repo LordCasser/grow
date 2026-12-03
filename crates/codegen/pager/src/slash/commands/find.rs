@@ -53,7 +53,7 @@ impl SlashCommand for FindCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
 
     static DEFAULT_BUNDLE_STATE: crate::app::bundle::BundleState =
         crate::app::bundle::BundleState {

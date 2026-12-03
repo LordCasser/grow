@@ -8,7 +8,7 @@ pub(crate) mod effects;
 pub(crate) mod event_loop;
 mod turn_completion;
 use super::ScreenMode;
-use crate::acp::model_state::ModelState;
+use crate::stream::model_state::ModelState;
 use crate::actions::{ActionId, ActionRegistry, When};
 use crate::appearance::AppearanceConfig;
 use crate::input::KeyboardNormalizer;
@@ -20,7 +20,7 @@ use crate::local_drafts::LocalDraftRuntime;
 use crate::notifications::NotificationService;
 use crate::render::draw::CursorState;
 use crate::scrollback::render::ScratchBuffer;
-use acp_transport::AcpAgentTx;
+use crate::event_model;
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use indexmap::IndexMap;
 use std::path::PathBuf;
@@ -105,22 +105,6 @@ impl NewWorktreeDialogState {
         }
     }
 }
-/// Per-visit announcement UI state on the welcome screen. Reset on every
-/// return-to-welcome transition (see `show_welcome`) so a previously expanded
-/// announcement can't leak into a freshly shown screen; the non-`expanded`
-/// fields are recomputed each frame, so resetting them is harmless.
-#[derive(Debug, Default)]
-pub struct WelcomeAnnouncementState {
-    /// Whether a long announcement is expanded inline (default: 2 lines + `…`).
-    pub expanded: bool,
-    /// Mouse last over the announcement block (drives hover color + redraws).
-    pub on_cta: bool,
-    /// Whether the announcement overflowed (the "expandable" signal).
-    pub truncated: bool,
-    /// Hit-test rect for the full announcement block (click anywhere to toggle).
-    pub rect: Option<ratatui::layout::Rect>,
-}
-/// Outcome of handling input in the new-worktree dialog.
 #[derive(Debug)]
 pub enum NewWorktreeDialogOutcome {
     /// User pressed Enter — create the worktree.
@@ -134,15 +118,6 @@ pub enum NewWorktreeDialogOutcome {
     Unchanged,
 }
 /// Persisted worktree preference for `/new` and `/fork`.
-///
-/// Controls whether the worktree question popup is shown when starting a
-/// new session or forking. Each command has its own config key:
-/// - `[hints] new_session_worktree_mode` (default: `ask`)
-/// - `[hints] fork_worktree_mode` (default: `ask`)
-///
-/// Startup resolution lives in
-/// [`shell::util::config::resolve_hints`]; this type is the pager's
-/// in-memory mirror.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeMode {
     /// Always show the popup.
@@ -152,9 +127,19 @@ pub enum WorktreeMode {
     /// Never create a worktree, skip the popup.
     Never,
 }
-impl From<shell::util::config::WorktreeHintMode> for WorktreeMode {
-    fn from(mode: shell::util::config::WorktreeHintMode) -> Self {
-        use shell::util::config::WorktreeHintMode;
+impl From<grow_runtime::ui_settings::WorktreeHintMode> for WorktreeMode {
+    fn from(mode: grow_runtime::ui_settings::WorktreeHintMode) -> Self {
+        use grow_runtime::ui_settings::WorktreeHintMode;
+        match mode {
+            WorktreeHintMode::Ask => Self::Ask,
+            WorktreeHintMode::Always => Self::Always,
+            WorktreeHintMode::Never => Self::Never,
+        }
+    }
+}
+impl From<grow_runtime::config::WorktreeHintMode> for WorktreeMode {
+    fn from(mode: grow_runtime::config::WorktreeHintMode) -> Self {
+        use grow_runtime::config::WorktreeHintMode;
         match mode {
             WorktreeHintMode::Ask => Self::Ask,
             WorktreeHintMode::Always => Self::Always,
@@ -163,12 +148,9 @@ impl From<shell::util::config::WorktreeHintMode> for WorktreeMode {
     }
 }
 impl WorktreeMode {
-    /// Parse from a TOML string value. Unrecognised values fall back to
-    /// [`WorktreeMode::Never`] with a debug-level log.
     pub fn from_config_str(s: &str) -> Self {
-        shell::util::config::WorktreeHintMode::from_config_str(s).into()
+        grow_runtime::ui_settings::WorktreeHintMode::from_config_str(s).into()
     }
-    /// Serialise to the TOML string representation.
     pub fn as_config_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
@@ -176,14 +158,15 @@ impl WorktreeMode {
             Self::Never => "never",
         }
     }
-    /// Resolve modes from merged effective config (`toml::Value`).
     pub fn resolve_from_hints_value(hints: Option<&toml::Value>) -> (Self, Self) {
-        let (new_session, fork) = shell::util::config::WorktreeHintMode::resolve_pair(hints);
+        let (new_session, fork) = grow_runtime::ui_settings::WorktreeHintMode::resolve_pair(hints);
         (new_session.into(), fork.into())
     }
 }
 use super::PagerTerminal;
-use super::actions::{Action, Effect};
+use super::actions::Action;
+#[cfg(test)]
+use super::actions::Effect;
 use super::agent_view::{AgentView, AppRenderParams};
 use super::bundle::BundleState;
 use super::session::AgentId;
@@ -250,7 +233,7 @@ pub struct SessionPickerEntry {
 pub(crate) struct SessionPickerBinding {
     pub root_agent_id: Option<AgentId>,
     pub child_session_key: Option<String>,
-    pub session_id: Option<acp_transport::protocol::SessionId>,
+    pub session_id: Option<event_model::SessionId>,
     pub session_binding_epoch: Option<u32>,
     pub cwd: PathBuf,
 }
@@ -262,33 +245,19 @@ pub struct CardDetail {
     pub first_prompt_preview: String,
 }
 /// Folder-trust state for the welcome screen.
-///
-/// Welcome sub-state that drives the "Do you trust the contents of this
-/// directory?" question and gates session creation until it is
-/// answered. Seeded once before the first render from the pure
-/// [`workspace::folder_trust::decide`] verdict; when the feature flag
-/// is off `decide` returns trusted, so this is always [`TrustState::Done`].
 #[derive(Debug)]
 pub enum TrustState {
-    /// No question needed (feature off, already trusted, nothing to gate) or
-    /// the question has been answered. Session creation may proceed.
     Done,
-    /// An untrusted folder with repo-local code-exec config: show the trust
-    /// question and defer session creation until the user answers.
     Pending {
-        /// The resolved workspace root (git root) that is trusted on accept and
-        /// is shown in the question.
         workspace: std::path::PathBuf,
-        /// Complete filesystem identity captured before the question became
-        /// visible. Acceptance persists only this identity.
-        expected_identity: workspace::trust::WorkspaceIdentity,
+        expected_identity: grow_runtime::trust::WorkspaceIdentity,
     },
 }
 
 #[cfg(test)]
 impl TrustState {
     fn pending_for_test(workspace: std::path::PathBuf) -> Self {
-        let expected_identity = workspace::trust::workspace_identity(&std::env::temp_dir())
+        let expected_identity = grow_runtime::trust::workspace_identity(&std::env::temp_dir())
             .expect("test temp directory must be identifiable");
         Self::Pending {
             workspace,
@@ -448,22 +417,21 @@ pub struct AppView {
     /// In-memory snapshot of the effective `UiConfig`. Seeded once at
     /// startup; updated synchronously by `set_X_inner` so dispatch
     /// stays sans-IO.
-    pub current_ui: shell::agent::config::UiConfig,
+    pub current_ui: client_support::ui_config::UiConfig,
     pub(crate) setting_persistence: crate::app::setting_persistence::SettingPersistence,
     pub(crate) transcript_file_writes: crate::app::transcript_file_writes::TranscriptFileWrites,
     /// Working directory.
     pub cwd: PathBuf,
     /// Whether the project picker question has already been shown this session.
     pub project_picker_shown: bool,
-    /// "Don't ask me again" opt-out from [`shell::util::config::resolve_hints`];
-    /// TUI writes to user `config.toml` only.
+    /// "Don't ask me again" opt-out; TUI writes to user `config.toml` only.
     pub project_picker_disabled: bool,
     /// Whether the cwd is inside a git repository (any ancestor has `.git`).
     /// Pre-computed at startup so dispatch stays free of filesystem I/O.
     pub cwd_has_git_ancestor: bool,
-    /// ACP channel for sending requests (shared resource, cloned into agents).
-    pub acp_tx: AcpAgentTx,
-    /// Local cache of bundle sync/status state from the shell.
+    /// In-process Grow v3 runtime controller (`solaris-agent` host).
+    pub runtime: Arc<grow_runtime::RuntimeController>,
+    /// Local cache of bundle sync/status state.
     pub(crate) bundle_state: BundleState,
     /// Reusable scratch buffer for rendering.
     pub scratch: ScratchBuffer,
@@ -512,63 +480,21 @@ pub struct AppView {
     /// Release-safe FPS HUD (`/debug fps`; `GROW_FPS` env on release
     /// builds, where the dev overlay is compiled out) — see the module doc.
     pub fps_hud: crate::views::fps_hud::FpsHud,
-    pub active_announcements: Vec<announcements::Announcement>,
-    /// Persisted hide keys, filtered at the banner selection gate — hiding one
-    /// critical reveals the next unhidden one, and a NEW id re-arms the banner.
-    pub hidden_announcement_ids: std::collections::BTreeSet<String>,
-    pub(crate) announcement_write_in_flight: bool,
-    pub(crate) announcement_write_pending: bool,
-    /// Selected welcome announcement for this pager launch.
-    pub announcement: Option<announcements::Announcement>,
-    /// Cached changelog markdown (for `/release-notes`). Populated by
-    /// `FetchChangelog` at startup; `None` until the fetch completes.
-    pub changelog_markdown: Option<String>,
-    /// Cached changelog bullets (for welcome screen). Populated by
-    /// `FetchChangelog` at startup; empty until the fetch completes.
-    pub changelog_bullets: Vec<String>,
     /// Resolved tip list from config layers.
     pub tips: Vec<String>,
     /// Selected tip for the current launch/session.
     pub tip: Option<String>,
     /// Whether to show the resolved model ID in /session-info output.
     pub show_resolved_model: bool,
-    /// Whether the plugin marketplace CTA is enabled by the local
-    /// `GROW_PLUGIN_CTA` environment variable; defaults to `false`.
-    pub plugin_cta_enabled: bool,
-    /// Whether the pager is connected via a leader (leader mode). The Agent
-    /// Dashboard entry points (`/agents`, `Ctrl+\`, `grow dashboard`, the
-    /// startup hook) are only meaningful when a leader is coordinating a
-    /// fleet of sessions, so they are gated on this flag. Set in
-    /// `event_loop::run` from `connection.leader_status_rx.is_some()`;
-    /// defaults to `false` (non-leader, dashboard hidden).
+    /// Whether the Agent Dashboard fleet view is enabled.
     pub leader_mode: bool,
-    /// Leader-mode session roster (FleetView dashboard). Populated from
-    /// `grow/sessions/list` polls and `grow/sessions/changed` broadcasts.
-    /// Empty in non-leader mode, which naturally gates roster rendering.
     pub leader_roster: Vec<crate::app::roster::RosterEntry>,
-    /// Local on-disk session list (dormant/idle sessions) surfaced on the
-    /// dashboard when NOT in leader mode. There is no live leader roster to
-    /// poll outside leader mode, so we fetch the same `grow/session/list` the
-    /// resume picker uses and render those as idle rows. Entries are stored as
-    /// [`crate::app::roster::RosterEntry`] (activity `Dormant`) so they reuse
-    /// the existing roster-row rendering / attach path. Empty in leader mode.
     pub dashboard_local_sessions: Vec<crate::app::roster::RosterEntry>,
-    /// Whether the dashboard is currently loading local sessions (non-leader mode).
     pub dashboard_sessions_loading: bool,
-    /// Server-authoritative shared prompt queues, keyed by `sessionId`
-    /// Reconciled from `grow/queue/changed` broadcasts so
-    /// every client renders the same ordered queue (including prompts queued
-    /// by other clients). Empty in non-leader mode.
     pub shared_prompt_queues:
-        std::collections::HashMap<String, Vec<crate::app::prompt_queue::QueueEntryWire>>,
-    /// Optimistic echo rows for prompts the pager sent server-authoritatively
-    /// (plain prompt typed while a turn is running) but for which the
-    /// confirming `grow/queue/changed` broadcast has not yet arrived. Keyed by
-    /// `sessionId`. Pinned into `shared_prompt_queues` on reconcile so the row
-    /// doesn't flicker, and dropped once the authoritative broadcast reflects
-    /// the id (or it starts running). Never persisted.
+        std::collections::HashMap<String, Vec<grow_runtime::queue::DraftQueueItem>>,
     pub optimistic_prompt_echoes:
-        std::collections::HashMap<String, Vec<crate::app::prompt_queue::QueueEntryWire>>,
+        std::collections::HashMap<String, Vec<grow_runtime::queue::DraftQueueItem>>,
     /// Whether the session picker groups entries by repo name with
     /// non-selectable headers. Gated by `GROW_SESSION_PICKER_GROUPED` env var
     /// or remote settings `session_picker_grouped`; defaults to `false`.
@@ -632,16 +558,8 @@ pub struct AppView {
     /// Last off-screen render-cache eviction sweep (see
     /// [`Self::maybe_evict_offscreen_caches`]).
     pub(super) last_cache_evict_at: Option<Instant>,
-    /// Per-visit announcement UI state on the welcome screen (expansion, hover,
-    /// overflow flag, hit-rect).
-    pub welcome_announcement: WelcomeAnnouncementState,
-    /// Hit-test rect for the welcome hero promo CTA `[label]` button
-    /// (click → `AnnouncementsOpenCta`).
-    pub welcome_promo_cta_rect: Option<ratatui::layout::Rect>,
     /// Transient welcome feedback and wall-clock expiry.
     pub welcome_toast: Option<(crate::scrollback::blocks::UiFeedback, std::time::Instant)>,
-    /// Sticky hover flag for the welcome promo CTA (redraw on enter/leave).
-    pub welcome_on_promo_cta: bool,
     /// Fetched session list for the session picker (None = not yet fetched).
     pub session_picker_entries: Option<Vec<SessionPickerEntry>>,
     /// Whether the session list is currently being fetched.
@@ -651,9 +569,8 @@ pub struct AppView {
     /// Directory whose relaxed-scope notice has fired, keyed by the browse cwd
     /// (`app.cwd`); a cwd-scoped browse clears it so a later relax re-notifies.
     pub session_picker_relaxed_notified_for: Option<std::path::PathBuf>,
-    /// Content-based (deep search) results from ACP session search.
-    pub session_picker_content_results:
-        Option<Vec<shell::extensions::session_search::SearchSessionHit>>,
+    /// Content-based (deep search) results from session search.
+    pub session_picker_content_results: Option<Vec<grow_runtime::types::SearchSessionHit>>,
     /// Whether a deep search is currently in flight.
     pub session_picker_content_loading: bool,
     /// Monotonically increasing sequence number for deep search requests.
@@ -676,19 +593,16 @@ pub struct AppView {
     /// CLI model override (`-m` / `--model`). Seeded into every new
     /// `AgentSession.deferred_model_switch` so the model is applied once
     /// the session is created.
-    pub cli_model_override: Option<shell::agent::models::ModelId>,
+    pub cli_model_override: Option<grow_runtime::types::ModelId>,
     /// CLI effort token (`--reasoning-effort`). Applied on session create.
     pub cli_effort_token: Option<String>,
     /// Canonical permission mode inherited by new sessions.
-    pub default_permission_mode: shell::util::config::PermissionMode,
+    pub default_permission_mode: grow_runtime::PermissionMode,
     /// Soft-default still owns the mode: settings/update may rewrite UI +
     /// `default_permission_mode`. Cleared when a session selector or CLI claims the mode.
     /// Not inferred from the rendered permission string.
     pub permission_mode_from_soft_default: bool,
-    /// Whether the **auto** permission-mode feature gate is enabled (resolved at
-    /// startup from env / `[auto_mode] enabled` / remote settings, default OFF). When
-    /// `false`, permission selectors omit Auto. See
-    /// `shell::util::config::resolve_auto_permission_mode_enabled`.
+    /// Whether the **auto** permission-mode feature gate is enabled.
     pub auto_mode_gate: bool,
     /// One-shot switch-back toast after a screen-mode re-exec.
     pub screen_mode_switch_hint: Option<&'static str>,
@@ -703,7 +617,7 @@ pub struct AppView {
     /// Adds the `TaskTool` for spawning subagents.
     pub subagents: bool,
     /// Settings mirror of the startup-only child permission policy.
-    pub subagent_permission_mode: workspace::permission::types::RequestPermissionMode,
+    pub subagent_permission_mode: grow_runtime::permission::RequestPermissionMode,
     /// Enable the ask-user-question tool for new sessions (`--ask-user`).
     /// Automatically enabled by `plan_mode`.
     pub ask_user: bool,
@@ -712,14 +626,8 @@ pub struct AppView {
     pub mouse_captured: bool,
     /// Active "New Worktree" dialog on the welcome screen.
     pub new_worktree_dialog: Option<NewWorktreeDialogState>,
-    /// Resolved per-tip gates for the contextual ephemeral hints (undo tip,
-    /// plan nudge, clipboard-image tip, send-now tip). Default all ON; resolved
-    /// at startup and on settings toggles from `GROW_CONTEXTUAL_HINTS` (master)
-    /// > `[ui.contextual_hints]` user config > remote tier > default.
-    pub contextual_hints: shell::util::config::ResolvedContextualHints,
-    /// Remote tier for the contextual hints, kept so a settings toggle can
-    /// re-resolve the untouched tips against the same remote defaults.
-    pub remote_contextual_hints: Option<shell::util::config::ContextualHintsRemote>,
+    /// Resolved per-tip gates for the contextual ephemeral hints.
+    pub contextual_hints: grow_runtime::ui_settings::ResolvedContextualHints,
     /// Per-key seen counts that gate seen-capped ephemeral tips; the single
     /// copy of this state. Passed to `show_ephemeral_tip`, which increments the
     /// matching key in place. In-memory only and per-session — never persisted
@@ -764,7 +672,7 @@ pub struct AppView {
     /// (AlwaysOn builtins only). Updated whenever the active agent receives
     /// an `AvailableCommandsUpdate` that includes skills, so subsequent
     /// sessions start with the full command catalog immediately.
-    pub bootstrap_acp_commands: Vec<agent_client_protocol::schema::v1::AvailableCommand>,
+    pub bootstrap_host_commands: Vec<event_model::AvailableCommand>,
     /// Folder-trust state for the welcome screen. When `Pending`, the welcome
     /// screen shows the trust question and session creation is deferred.
     pub trust_state: TrustState,
@@ -834,28 +742,37 @@ fn paint_welcome_toast(
     tone: crate::scrollback::blocks::NoticeTone,
     msg: &str,
 ) {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let theme = crate::theme::Theme::current();
     let max_msg = (area.width as usize).saturating_sub(4);
     if max_msg == 0 || area.height == 0 {
         return;
     }
-    let toast = if msg.chars().count() <= max_msg {
-        format!(" {msg} ")
+    let formatted = tone.format_toast_text(msg);
+    let toast = if formatted.width() <= max_msg {
+        format!(" {formatted} ")
     } else {
-        let truncated: String = msg.chars().take(max_msg.saturating_sub(1)).collect();
+        let budget = max_msg.saturating_sub(1);
+        let mut truncated = String::new();
+        let mut used = 0usize;
+        for ch in formatted.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if used + cw > budget {
+                break;
+            }
+            truncated.push(ch);
+            used += cw;
+        }
         format!(" {}… ", truncated.trim_end())
     };
-    let w = toast.chars().count() as u16;
+    let w = toast.width().min(area.width as usize) as u16;
     let x = area.right().saturating_sub(w + 1);
     let y = area.bottom().saturating_sub(1);
-    for (i, ch) in toast.chars().enumerate() {
-        if let Some(cell) = buf.cell_mut((x + i as u16, y)) {
-            cell.set_char(ch);
-            cell.fg = tone.color(&theme);
-            cell.bg = theme.bg_base;
-            cell.modifier = ratatui::prelude::Modifier::BOLD;
-        }
-    }
+    let style = ratatui::style::Style::default()
+        .fg(tone.color(&theme))
+        .bg(theme.bg_base)
+        .add_modifier(ratatui::prelude::Modifier::BOLD);
+    buf.set_stringn(x, y, &toast, w as usize, style);
 }
 
 pub(crate) fn paint_exit_suspension_notice(
@@ -1304,9 +1221,9 @@ impl AppView {
     }
     /// Create a new AppView with the given ACP connection details.
     pub fn new(
-        acp_tx: AcpAgentTx,
+        runtime: Arc<grow_runtime::RuntimeController>,
         models: ModelState,
-        bootstrap_acp_commands: Vec<agent_client_protocol::schema::v1::AvailableCommand>,
+        bootstrap_host_commands: Vec<event_model::AvailableCommand>,
     ) -> Self {
         let slash_mru =
             std::rc::Rc::new(std::cell::RefCell::new(crate::slash::mru::SlashMru::new()));
@@ -1321,7 +1238,7 @@ impl AppView {
             models,
             registry: ActionRegistry::defaults(),
             settings_registry: Arc::new(crate::settings::SettingsRegistry::defaults()),
-            current_ui: shell::agent::config::UiConfig::default(),
+            current_ui: client_support::ui_config::UiConfig::default(),
             setting_persistence: Default::default(),
             transcript_file_writes: Default::default(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -1330,7 +1247,7 @@ impl AppView {
             cwd_has_git_ancestor: std::env::current_dir()
                 .ok()
                 .is_some_and(|c| c.ancestors().any(|p| p.join(".git").exists())),
-            acp_tx,
+            runtime,
             bundle_state: BundleState::default(),
             scratch: ScratchBuffer::new(),
             cursor: CursorState::new(),
@@ -1346,13 +1263,6 @@ impl AppView {
             deferred_notification: None,
             scroll_debug_hud: crate::views::scroll_debug_hud::ScrollDebugHud::new(),
             fps_hud: crate::views::fps_hud::FpsHud::new(),
-            active_announcements: Vec::new(),
-            hidden_announcement_ids: Default::default(),
-            announcement_write_in_flight: false,
-            announcement_write_pending: false,
-            announcement: None,
-            changelog_markdown: None,
-            changelog_bullets: Vec::new(),
             tips: Vec::new(),
             tip: None,
             slash_mru,
@@ -1367,10 +1277,7 @@ impl AppView {
             last_mouse_pos: None,
             last_scroll_pos: None,
             last_cache_evict_at: None,
-            welcome_announcement: WelcomeAnnouncementState::default(),
-            welcome_promo_cta_rect: None,
             welcome_toast: None,
-            welcome_on_promo_cta: false,
             session_picker_entries: None,
             session_picker_loading: false,
             session_picker_state: crate::views::picker::PickerState::with_mode(
@@ -1386,9 +1293,9 @@ impl AppView {
             session_picker_entries_query: None,
             cli_model_override: None,
             cli_effort_token: None,
-            default_permission_mode: shell::util::config::PermissionMode::Ask,
+            default_permission_mode: grow_runtime::PermissionMode::Ask,
             permission_mode_from_soft_default: true,
-            auto_mode_gate: shell::util::config::auto_permission_mode_enabled_from_disk(),
+            auto_mode_gate: true,
             screen_mode_switch_hint: None,
             require_plan_approval: false,
             plan_mode: false,
@@ -1398,7 +1305,6 @@ impl AppView {
             mouse_captured: true,
             new_worktree_dialog: None,
             contextual_hints: Default::default(),
-            remote_contextual_hints: None,
             tip_seen_counts: Default::default(),
             last_known_terminal_rows: 0,
             small_screen_tip_evaluated: false,
@@ -1409,7 +1315,7 @@ impl AppView {
             restore_code: None,
             resume_local_miss: None,
             agent_override: None,
-            bootstrap_acp_commands,
+            bootstrap_host_commands,
             trust_state: TrustState::Done,
             deferred_startup: Default::default(),
             show_tips: None,
@@ -1424,8 +1330,7 @@ impl AppView {
             screen_mode_control_handoffs: Default::default(),
             screen_mode: ScreenMode::Inline,
             show_resolved_model: true,
-            plugin_cta_enabled: false,
-            leader_mode: false,
+            leader_mode: true,
             leader_roster: Vec::new(),
             dashboard_local_sessions: Vec::new(),
             dashboard_sessions_loading: false,
@@ -1441,24 +1346,14 @@ impl AppView {
             keyboard_normalizer: KeyboardNormalizer::from_terminal_context(),
         }
     }
-    /// Seed `deferred_model_switch` from CLI `-m`. The CLI effort token is
-    /// resolved later against the authoritative session catalog in
-    /// [`take_deferred_model_switch`](crate::app::root::dispatch::session::lifecycle::take_deferred_model_switch);
-    /// resolving it here would use the pre-session dashboard catalog and a
-    /// remapped menu id could resolve differently.
     pub fn deferred_model_switch_from_cli(
         &self,
     ) -> Option<(
-        shell::agent::models::ModelId,
-        Option<shell::sampling::types::ReasoningEffort>,
+        grow_runtime::types::ModelId,
+        Option<grow_runtime::ReasoningEffort>,
     )> {
         Some((self.cli_model_override.clone()?, None))
     }
-    /// Sync the auto permission-mode feature gate into every slash surface.
-    /// `/auto` is hard-hidden when `self.auto_mode_gate` is off; otherwise both
-    /// `/always-approve` and `/auto` stay offered as idempotent selections. Call after
-    /// gate flips, startup,
-    /// reconnect, and session create/switch (so new agents inherit the gate).
     pub fn sync_permission_mode_slash_gate(&mut self) {
         let available = self.auto_mode_gate;
         for agent in self.agents.values_mut() {
@@ -1466,57 +1361,6 @@ impl AppView {
         }
         if let Some(dashboard) = self.dashboard.as_mut() {
             dashboard.set_auto_mode_available(available);
-        }
-    }
-    /// Start one write, or defer to the latest in-memory state while busy.
-    pub(crate) fn request_announcement_persistence(&mut self) -> Option<Effect> {
-        if self.announcement_write_in_flight {
-            self.announcement_write_pending = true;
-            return None;
-        }
-        self.announcement_write_in_flight = true;
-        Some(Effect::PersistAnnouncementsHidden {
-            hidden_ids: self.hidden_announcement_ids.clone(),
-        })
-    }
-
-    pub(crate) fn finish_announcement_persistence(&mut self) -> Option<Effect> {
-        self.announcement_write_in_flight = false;
-        if std::mem::take(&mut self.announcement_write_pending) {
-            self.request_announcement_persistence()
-        } else {
-            None
-        }
-    }
-
-    /// Draw-time expiry can flip the live-announcement predicate between
-    /// pushes; resync the slash gate only when it diverges from the stored
-    /// flags (checked per frame, fan-out runs only on change).
-    pub fn resync_announcement_slash_gate_on_divergence(&mut self) {
-        let has =
-            crate::views::announcements::has_session_announcements(&self.active_announcements);
-        if self
-            .agents
-            .values()
-            .any(|a| a.prompt.slash_controller.has_session_announcements() != has)
-        {
-            self.sync_session_announcement_slash_gate();
-        }
-    }
-    /// Offer `/announcements` only when session items (critical or promo)
-    /// exist (even if currently hidden — user may still run `/announcements
-    /// show`).
-    pub fn sync_session_announcement_slash_gate(&mut self) {
-        let has =
-            crate::views::announcements::has_session_announcements(&self.active_announcements);
-        for agent in self.agents.values_mut() {
-            agent
-                .prompt
-                .slash_controller
-                .set_has_session_announcements(has);
-            for child in agent.subagent_views.values_mut() {
-                child.set_has_session_announcements(has);
-            }
         }
     }
     /// App-level Esc owners that consume the key BEFORE any agent input
@@ -1570,7 +1414,10 @@ impl AppView {
     /// fires. On welcome, a bottom-right overlay for
     /// [`WELCOME_TOAST_DURATION`].
     pub fn show_toast(&mut self, msg: &str) {
-        self.show_typed_toast(crate::scrollback::blocks::NoticeTone::Info, msg);
+        self.show_typed_toast(
+            crate::scrollback::blocks::NoticeTone::infer_from_message(msg),
+            msg,
+        );
     }
 
     /// Show one latest-wins transient notice using the same tone vocabulary
@@ -1635,61 +1482,19 @@ impl AppView {
     /// authoritative: it fully replaces the previously-known queue for that
     /// session. An empty list clears the entry.
     ///
-    pub fn apply_queue_changed(&mut self, changed: crate::app::prompt_queue::QueueChanged) {
-        let crate::app::prompt_queue::QueueChanged {
-            session_id,
-            mut entries,
-            running_prompt_id,
-            running_text: _,
-            running_kind: _,
-            running_combined_texts: _,
-            ..
-        } = changed;
-        if let Some(opt) = self.optimistic_prompt_echoes.get_mut(&session_id) {
-            opt.retain(|e| {
-                let id_matches_running = running_prompt_id.as_deref() == Some(e.id.as_str());
-                let id_matches_entry = entries.iter().any(|x| x.id == e.id);
-                !id_matches_running && !id_matches_entry
-            });
-            for e in opt.iter() {
-                if !entries.iter().any(|x| x.id == e.id) {
-                    let mut pinned = e.clone();
-                    pinned.position = entries.len();
-                    entries.push(pinned);
-                }
-            }
-            if opt.is_empty() {
-                self.optimistic_prompt_echoes.remove(&session_id);
-            }
-        }
-        if entries.is_empty() {
-            self.shared_prompt_queues.remove(&session_id);
-        } else {
-            self.shared_prompt_queues.insert(session_id, entries);
-        }
-    }
-    /// Push an optimistic echo row for a server-authoritative prompt the pager
-    /// just sent (a plain prompt or agent-bound kind typed while a turn is
-    /// running). The row is keyed by `prompt_id` so the authoritative
-    /// `grow/queue/changed` broadcast replaces it (matched by `id`) rather than
-    /// duplicating it. `kind` (`"prompt"`/`"bash"`/…) drives the row's display
-    /// and, on adoption, the turn-start shim's block + focus flag.
     pub fn push_optimistic_prompt_echo(
         &mut self,
         session_id: &str,
         prompt_id: &str,
         text: &str,
-        kind: &str,
+        _kind: &str,
     ) {
-        let entry = crate::app::prompt_queue::QueueEntryWire {
+        let entry = grow_runtime::queue::DraftQueueItem {
             id: prompt_id.to_string(),
-            version: 0,
-            owner: None,
-            last_editor: None,
-            kind: kind.to_string(),
+            version: 1,
             text: text.to_string(),
-            combined_texts: None,
-            position: 0,
+            attachments: Vec::new(),
+            held_by_edit_id: None,
         };
         let opt = self
             .optimistic_prompt_echoes
@@ -1703,16 +1508,14 @@ impl AppView {
             .entry(session_id.to_string())
             .or_default();
         if !shared.iter().any(|e| e.id == entry.id) {
-            let mut e = entry;
-            e.position = shared.len();
-            shared.push(e);
+            shared.push(entry);
         }
     }
     /// The shared (server-authoritative) prompt queue for a session, if any.
     pub fn shared_prompt_queue(
         &self,
         session_id: &str,
-    ) -> Option<&Vec<crate::app::prompt_queue::QueueEntryWire>> {
+    ) -> Option<&Vec<grow_runtime::queue::DraftQueueItem>> {
         self.shared_prompt_queues.get(session_id)
     }
     /// Apply a (possibly hot-reloaded) appearance config to all agents.
@@ -1723,11 +1526,6 @@ impl AppView {
                 child.scrollback.set_appearance(config.clone());
                 child.prompt.sync_tab_width_from_appearance();
             }
-            agent
-                .prompt
-                .slash_controller
-                .registry_mut()
-                .set_plugins_visible(!config.disable_plugins);
             agent.prompt.sync_tab_width_from_appearance();
         }
         self.appearance = config;
@@ -1943,6 +1741,22 @@ impl AppView {
                     return InputOutcome::Action(Action::RetryExitSuspension);
                 }
                 return self.handle_global_action(ActionId::Quit, key);
+            }
+            // Welcome home (no picker/dialog open and no busy session turn):
+            // quit immediately on the first Ctrl+Q / Ctrl+D press so the
+            // advertised shortcut matches clicking or pressing Enter on Quit
+            // without an invisible double-press trap.
+            let welcome_immediate_quit = self.active_view == ActiveView::Welcome
+                && self.session_picker_entries.is_none()
+                && !self.session_picker_loading
+                && self.new_worktree_dialog.is_none()
+                && !self
+                    .agents
+                    .values()
+                    .any(|agent| !agent.session.state.is_idle());
+            if welcome_immediate_quit {
+                self.pending_action = None;
+                return InputOutcome::Action(Action::Quit);
             }
             if self.pending_action.as_ref().is_some_and(|pending| {
                 matches!(pending.action, Action::Quit)
@@ -2160,11 +1974,6 @@ impl AppView {
             }
             return InputOutcome::Changed;
         }
-        let welcome_pinned_promo_cta = crate::views::announcements::promo_cta(
-            &self.active_announcements,
-            &self.hidden_announcement_ids,
-        )
-        .is_some_and(|(owner, _, _)| !crate::views::announcements::is_dismissible(owner));
         let sp_loading = crate::views::session_picker::loading_spinner_active(
             self.session_picker_entries.as_deref(),
             self.session_picker_loading,
@@ -2179,14 +1988,7 @@ impl AppView {
                     new_worktree_dialog: &mut self.new_worktree_dialog,
                     menu_index: &mut self.welcome_menu_index,
                     menu_rects: &self.welcome_menu_rects,
-                    menu_count: 3,
-                    promo_cta_rect: self.welcome_promo_cta_rect.as_ref(),
-                    on_promo_cta: &mut self.welcome_on_promo_cta,
-                    promo_cta_keyboard: welcome_pinned_promo_cta,
-                    announcement_truncated: self.welcome_announcement.truncated,
-                    announcement_rect: self.welcome_announcement.rect.as_ref(),
-                    on_announcement: &mut self.welcome_announcement.on_cta,
-                    announcement_expanded: &mut self.welcome_announcement.expanded,
+                    menu_count: 4,
                     sp_entries: &mut self.session_picker_entries,
                     sp_loading,
                     sp_state: &mut self.session_picker_state,
@@ -2293,7 +2095,6 @@ impl AppView {
                     Some(agent) => {
                         let mut child_effects = Vec::new();
                         let transcript_before = agent.active_subagent.clone();
-                        let workflows_before = agent.show_workflows;
                         let outcome = if self.screen_mode.is_minimal() {
                             agent.handle_minimal_input(ev, &self.registry, &mut child_effects)
                         } else if prompt_paging {
@@ -2307,8 +2108,7 @@ impl AppView {
                         };
                         let transcript_opened =
                             transcript_before.is_none() && agent.active_subagent.is_some();
-                        let workflows_opened = !workflows_before && agent.show_workflows;
-                        if transcript_opened || workflows_opened {
+                        if transcript_opened {
                             self.scroll_state.cancel_stream();
                             self.last_scroll_pos = None;
                         }
@@ -2450,7 +2250,12 @@ impl AppView {
             }
             _ => return InputOutcome::Unchanged,
         };
-        if def.requires_confirmation {
+        let skip_welcome_confirm = matches!(self.active_view, ActiveView::Welcome)
+            && action_id == ActionId::NewSession
+            && self.session_picker_entries.is_none()
+            && !self.session_picker_loading
+            && self.new_worktree_dialog.is_none();
+        if def.requires_confirmation && !skip_welcome_confirm {
             let shortcut = KeyShortcut::from(*key);
             let action = if action_id == ActionId::NewSession
                 && matches!(self.active_view, ActiveView::Agent(_))
@@ -2515,42 +2320,17 @@ use crate::views::session_picker::{
 /// Context for welcome-view input handling.
 struct WelcomeInputCtx<'a> {
     registry: &'a ActionRegistry,
-    /// Folder-trust state. When `Pending`, the trust question intercepts keys
-    /// and swallows the rest so no session starts.
     trust_state: &'a TrustState,
-    /// Live working directory (tracks `Effect::SetWorkingDir`), used to pin
-    /// the current repo's group to the top of the session picker.
     cwd: &'a std::path::Path,
     new_worktree_dialog: &'a mut Option<NewWorktreeDialogState>,
     menu_index: &'a mut Option<usize>,
     menu_rects: &'a [ratatui::layout::Rect],
     menu_count: usize,
-    /// Hit-test rect for the welcome hero promo CTA `[label]` button
-    /// (click → open the promo url).
-    promo_cta_rect: Option<&'a ratatui::layout::Rect>,
-    /// Sticky hover flag for the promo CTA (redraw on enter/leave so the
-    /// button brightens/dims).
-    on_promo_cta: &'a mut bool,
-    /// A pinned (non-dismissible) promo CTA is live, so `Ctrl+O` opens it
-    /// (the welcome screen has no always-approve toggle to preserve).
-    promo_cta_keyboard: bool,
-    /// Whether the announcement overflowed — the "expandable" signal for click-to-toggle.
-    announcement_truncated: bool,
-    /// Hit-test rect for the full announcement block (click anywhere to toggle).
-    announcement_rect: Option<&'a ratatui::layout::Rect>,
-    /// Sticky hover flag for the announcement block (redraw on enter/leave).
-    on_announcement: &'a mut bool,
-    /// Whether the long announcement is currently expanded inline.
-    announcement_expanded: &'a mut bool,
     sp_entries: &'a mut Option<Vec<SessionPickerEntry>>,
-    /// Mirrors the render's `session_picker_loading` param: the spinner-only
-    /// picker still owns input (Esc must dismiss it, not hit the hidden menu).
     sp_loading: bool,
     sp_state: &'a mut crate::views::picker::PickerState,
-    sp_content_results: &'a Option<Vec<shell::extensions::session_search::SearchSessionHit>>,
+    sp_content_results: &'a Option<Vec<grow_runtime::types::SearchSessionHit>>,
     sp_content_loading: bool,
-    /// The query `sp_entries` were server-fetched with (see
-    /// [`crate::views::session_picker::effective_filter_query`]).
     sp_entries_query: &'a Option<String>,
     has_pending_update: bool,
     cwd_has_git_ancestor: bool,
@@ -2807,9 +2587,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             // Home page input model (no input box): captured shortcuts first,
             // then menu navigation / Enter / Esc — any other key starts a new
             // session and is forwarded into its prompt.
-            if ctx.promo_cta_keyboard && key!('o', CONTROL).matches(key) {
-                return InputOutcome::Action(Action::AnnouncementsOpenCta);
-            }
             if key!('w', CONTROL).matches(key) && ctx.cwd_has_git_ancestor {
                 return InputOutcome::Action(Action::OpenNewWorktreeDialog);
             }
@@ -2868,18 +2645,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                         return dispatch_menu_action(i);
                     }
                 }
-                if let Some(rect) = ctx.promo_cta_rect
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    return InputOutcome::Action(Action::AnnouncementsOpenCta);
-                }
-                if let Some(rect) = ctx.announcement_rect
-                    && (ctx.announcement_truncated || *ctx.announcement_expanded)
-                    && rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                {
-                    *ctx.announcement_expanded = !*ctx.announcement_expanded;
-                    return InputOutcome::Changed;
-                }
             }
             MouseEventKind::Moved => {
                 let mut new_index = None;
@@ -2895,18 +2660,6 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 }
                 if new_index != *ctx.menu_index {
                     *ctx.menu_index = new_index;
-                    return InputOutcome::Changed;
-                }
-                let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
-                let over_promo_cta = ctx.promo_cta_rect.is_some_and(|r| r.contains(pos));
-                if over_promo_cta != *ctx.on_promo_cta {
-                    *ctx.on_promo_cta = over_promo_cta;
-                    return InputOutcome::Changed;
-                }
-                let over_ann = (ctx.announcement_truncated || *ctx.announcement_expanded)
-                    && ctx.announcement_rect.is_some_and(|r| r.contains(pos));
-                if over_ann != *ctx.on_announcement {
-                    *ctx.on_announcement = over_ann;
                     return InputOutcome::Changed;
                 }
             }
@@ -2942,12 +2695,13 @@ fn handle_menu_nav(
 }
 /// Dispatch an action for a welcome menu item by index.
 ///
-/// Menu order: New worktree, Resume session, Quit.
+/// Menu order: New session, New worktree, Resume session, Quit.
 fn dispatch_menu_action(index: usize) -> InputOutcome {
     match index {
-        0 => InputOutcome::Action(Action::OpenNewWorktreeDialog),
-        1 => InputOutcome::Action(Action::FetchSessionList),
-        2 => InputOutcome::Action(Action::Quit),
+        0 => InputOutcome::Action(Action::NewSession),
+        1 => InputOutcome::Action(Action::OpenNewWorktreeDialog),
+        2 => InputOutcome::Action(Action::FetchSessionList),
+        3 => InputOutcome::Action(Action::Quit),
         _ => InputOutcome::Unchanged,
     }
 }
@@ -3129,7 +2883,6 @@ impl AppView {
 
         let frame_stamp = crate::motion::FrameStamp::capture(self.motion_origin);
         self.update_notifications(frame_stamp);
-        self.resync_announcement_slash_gate_on_divergence();
         if self.screen_mode.is_minimal() {
             if let Some(hooks) = crate::minimal_hook::hooks() {
                 let started = self.fps_hud.enabled().then(std::time::Instant::now);
@@ -3209,38 +2962,25 @@ impl AppView {
                     ActiveView::Welcome => {
                         let mut flags_vec: Vec<crate::views::prompt_widget::PromptFlag<'_>> =
                             Vec::new();
-                        if self.default_permission_mode.is_always_approve() {
+                        if matches!(
+                            self.default_permission_mode,
+                            grow_runtime::PermissionMode::AlwaysApprove
+                        ) {
                             flags_vec.push(crate::views::prompt_widget::PromptFlag {
                                 text: "always-approve",
                                 color: None,
                                 bold: false,
                             });
                         }
-                        // The home page has no input box, so the tip is never
-                        // dismissed by typing into a welcome prompt.
                         let tip = self.tip.as_deref();
                         let model_name_base = self.models.current_model_name().unwrap_or_default();
                         let model_name = match self.models.reasoning_effort {
                             Some(eff) => format!("{model_name_base} ({eff})"),
                             None => model_name_base,
                         };
-                        let hero_cta = crate::views::announcements::promo_cta(
-                            &self.active_announcements,
-                            &self.hidden_announcement_ids,
-                        );
-                        let hero_announcement = hero_cta
-                            .map(|(owner, _, _)| owner)
-                            .or_else(|| {
-                                crate::views::announcements::first_session_announcement(
-                                    &self.active_announcements,
-                                    &self.hidden_announcement_ids,
-                                )
-                            })
-                            .or(self.announcement.as_ref());
                         let welcome_params = crate::views::welcome::WelcomeRenderParams {
                             cwd: &self.cwd,
                             trust_state: &self.trust_state,
-                            announcement: hero_announcement,
                             tip,
                             model_name: &model_name,
                             flags: &flags_vec,
@@ -3265,8 +3005,6 @@ impl AppView {
                                 .as_deref(),
                             frame: frame_stamp,
                             session_picker_grouped: self.session_picker_grouped,
-                            welcome_announcement_expanded: self.welcome_announcement.expanded,
-                            promo_cta: hero_cta.map(|(_owner, label, _)| label),
                         };
                         let result = crate::views::welcome::render_welcome(
                             view_area,
@@ -3275,7 +3013,6 @@ impl AppView {
                             &mut self.session_picker_state,
                         );
                         self.welcome_menu_rects = result.menu_rects;
-                        self.welcome_promo_cta_rect = result.promo_cta_rect;
                         if let Some((ref feedback, _)) = self.welcome_toast {
                             paint_welcome_toast(
                                 f.buffer_mut(),
@@ -3284,8 +3021,6 @@ impl AppView {
                                 feedback.as_str(),
                             );
                         }
-                        self.welcome_announcement.truncated = result.announcement_truncated;
-                        self.welcome_announcement.rect = result.announcement_rect;
                         self.session_picker_state.hit_areas = result.session_picker_hit_areas;
                         if let Some(dialog) = self.new_worktree_dialog.as_ref() {
                             crate::views::new_worktree_dialog::render_new_worktree_dialog(
@@ -3378,18 +3113,9 @@ impl AppView {
                             d.restore_peek_viewport(agents);
                         }
                         if let Some(agent) = agents.get_mut(&id) {
-                            let announcement_banner_h =
-                                crate::views::announcements::session_banner_height(
-                                    &self.active_announcements,
-                                    &self.hidden_announcement_ids,
-                                );
                             let show_session_tip = self.tip.is_some() && agent.should_show_tip();
                             let has_mode_banner = agent.mode_switch_banner.is_some();
-                            let banner_height = if has_mode_banner {
-                                1
-                            } else if announcement_banner_h > 0 {
-                                announcement_banner_h
-                            } else if show_session_tip {
+                            let banner_height = if has_mode_banner || show_session_tip {
                                 1
                             } else {
                                 0
@@ -3403,8 +3129,6 @@ impl AppView {
                                 overlay_focused,
                                 crate::app::agent_view::BannerSlotParams {
                                     height: banner_height,
-                                    announcements: &self.active_announcements,
-                                    hidden_ids: &self.hidden_announcement_ids,
                                     tip: if show_session_tip {
                                         self.tip.as_deref()
                                     } else {
@@ -3464,17 +3188,6 @@ impl AppView {
                                 } else {
                                     &self.dashboard_local_sessions
                                 };
-                            let dash_promo_cta = crate::views::announcements::promo_cta(
-                                &self.active_announcements,
-                                &self.hidden_announcement_ids,
-                            )
-                            .map(
-                                |(owner, label, _)| crate::views::dashboard::HeaderPromoCta {
-                                    label,
-                                    pinned: !crate::views::announcements::is_dismissible(owner),
-                                    caption: crate::views::announcements::usable_cta_caption(owner),
-                                },
-                            );
                             let dash_cursor = crate::views::dashboard::render_dashboard(
                                 f.buffer_mut(),
                                 view_area,
@@ -3484,7 +3197,6 @@ impl AppView {
                                 pending_hint,
                                 dashboard_roster,
                                 self.dashboard_sessions_loading,
-                                dash_promo_cta,
                                 self.dashboard_return.map(|target| target.agent_id()),
                             );
                             let overview_post_flush = Self::dashboard_stale_image_clears(
@@ -3616,7 +3328,7 @@ impl AppView {
     /// settings live-apply path so a runtime toggle reaches existing agents.
     pub fn apply_contextual_hints(
         &mut self,
-        resolved: shell::util::config::ResolvedContextualHints,
+        resolved: grow_runtime::ui_settings::ResolvedContextualHints,
     ) {
         self.contextual_hints = resolved;
         for agent in self.agents.values_mut() {
@@ -3851,9 +3563,7 @@ impl AppView {
             self.pending_action = None;
             needs_redraw = true;
         }
-        let mut bootstrap_commands_update: Option<
-            Vec<agent_client_protocol::schema::v1::AvailableCommand>,
-        > = None;
+        let mut bootstrap_commands_update: Option<Vec<event_model::AvailableCommand>> = None;
         if let ActiveView::Agent(id) = self.active_view
             && let Some(agent) = self.agents.get_mut(&id)
         {
@@ -3878,18 +3588,13 @@ impl AppView {
                 needs_redraw |= Self::tick_agent_block_viewer(child_view);
             }
             needs_redraw |= agent.drain_blocked();
-            let workflows_available = agent.behavior_supported(tools::types::BehaviorId::Workflow);
-            agent
-                .prompt
-                .slash_controller
-                .set_workflows_available(workflows_available);
-            if agent.acp_synced_generation != agent.session.available_commands_generation {
-                agent.prompt.sync_acp_commands(
+            if agent.host_commands_synced_generation != agent.session.available_commands_generation {
+                agent.prompt.sync_host_commands(
                     &agent.session.available_commands,
                     agent.session.available_tools.as_ref(),
                     &agent.session.models,
                 );
-                agent.acp_synced_generation = agent.session.available_commands_generation;
+                agent.host_commands_synced_generation = agent.session.available_commands_generation;
                 bootstrap_commands_update = Some(agent.session.available_commands.clone());
                 needs_redraw = true;
             }
@@ -3906,9 +3611,9 @@ impl AppView {
         }
         if let Some(commands) = bootstrap_commands_update {
             if let Some(d) = self.dashboard.as_mut() {
-                d.dispatch.sync_acp_commands(&commands, None, &self.models);
+                d.dispatch.sync_host_commands(&commands, None, &self.models);
             }
-            self.bootstrap_acp_commands = commands;
+            self.bootstrap_host_commands = commands;
         }
         if self
             .deferred_notification
@@ -4030,7 +3735,7 @@ impl AppView {
             ActiveView::Welcome => false,
             ActiveView::AgentDashboard => false,
             ActiveView::Agent(id) => self.agents.get(&id).is_some_and(|agent| {
-                agent.acp_synced_generation != agent.session.available_commands_generation
+                agent.host_commands_synced_generation != agent.session.available_commands_generation
                     || agent.has_drag_autoscroll()
                     || agent.selection_created_at.is_some()
                     || agent.block_viewer.is_some()
@@ -4108,9 +3813,15 @@ impl AppView {
                 }
                 crate::views::block_viewer::ViewerKind::BgTask => {
                     if let Some(ref task_id) = viewer.bg_task_id.clone()
-                        && let Some(task) = agent.session.bg_tasks.get(task_id)
+                        && let Some(task) = agent.session.bg_tasks.get_mut(task_id)
                     {
                         let is_running = task.status == crate::app::session::BgTaskStatus::Running;
+                        let finishing = viewer.is_running_bg_task() && !is_running;
+                        if (is_running || finishing)
+                            && viewer.should_poll_bg_task_file(&task.output_file, finishing)
+                        {
+                            task.refresh_stdout_from_file();
+                        }
                         needs_redraw |= viewer.tick_bg_task(&task.stdout, is_running);
                     } else {
                         agent.block_viewer = None;
@@ -4170,12 +3881,15 @@ impl AppView {
                     || agent.mode_banner_animating(now)
                     || agent.scrollback.needs_animation()
                     || agent.tasks.has_live_motion()
+                    || agent
+                        .block_viewer
+                        .as_ref()
+                        .is_some_and(|v| v.is_running_bg_task())
                     || agent.session.loading_replay
                     || agent
                         .session
                         .mcp_init_progress()
                         .is_some_and(McpInitProgress::is_visible)
-                    || agent.plugin_cta.phase.is_spinner()
                     || agent.has_visible_inline_media_load()
                     || agent
                         .extensions_modal
@@ -4242,10 +3956,9 @@ impl AppView {
                 // spinner icon / blinking bullet): a turn-idle agent with a
                 // running bg task / scheduled loop still classifies Working
                 // (`has_background_work`), and a pending `question_view`
-                // classifies NeedsInput. Subagent-only and active-workflow
-                // work are kept as explicit terms (the live dashboard does
-                // not surface subagent rows, and workflows are not part of
-                // `classify_top_level`).
+                // classifies NeedsInput. Subagent-only work is kept as an
+                // explicit term (the live dashboard does not surface subagent
+                // rows).
                 let agents_need = self.agents.values().any(|agent| {
                     crate::views::dashboard::row::classify_top_level(agent)
                         != crate::views::dashboard::RowState::Idle
@@ -4253,12 +3966,7 @@ impl AppView {
                             .session
                             .subagent_sessions
                             .values()
-                            .any(|info| !info.finished && info.workflow_run_id.is_none())
-                        || agent
-                            .session
-                            .workflow_runs
-                            .iter()
-                            .any(|run| run.is_active())
+                            .any(|info| !info.finished)
                 });
                 // Leader-roster sessions are not local agents; a Working /
                 // NeedsInput roster row still paints a spinner / blinking
@@ -4353,7 +4061,7 @@ impl AppView {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::agent_view::{AgentView, PromptMode};
     use crate::app::bundle::BundleState;
     use crate::app::session::{AgentSession, AgentState};
@@ -4384,7 +4092,12 @@ pub(crate) mod tests {
         );
     }
     pub(crate) fn test_app() -> AppView {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = grow_runtime::RuntimeController::new(
+            std::path::PathBuf::from("/tmp"),
+            Some(std::env::temp_dir()),
+            grow_runtime::RuntimeConfig::default(),
+            None,
+        );
         AppView {
             motion_origin: Instant::now(),
             active_view: ActiveView::Welcome,
@@ -4394,14 +4107,14 @@ pub(crate) mod tests {
             models: ModelState::default(),
             registry: ActionRegistry::defaults(),
             settings_registry: std::sync::Arc::new(crate::settings::SettingsRegistry::defaults()),
-            current_ui: shell::agent::config::UiConfig::default(),
+            current_ui: client_support::ui_config::UiConfig::default(),
             setting_persistence: Default::default(),
             transcript_file_writes: Default::default(),
             cwd: std::path::PathBuf::from("/tmp"),
             project_picker_shown: true,
             project_picker_disabled: false,
             cwd_has_git_ancestor: false,
-            acp_tx: tx,
+            runtime,
             scratch: crate::scrollback::render::ScratchBuffer::new(),
             cursor: CursorState::new(),
             pending_action: None,
@@ -4414,18 +4127,11 @@ pub(crate) mod tests {
             notification_service: NotificationService::new(Default::default()),
             pending_notification_escapes: None,
             deferred_notification: None,
-            active_announcements: vec![],
-            hidden_announcement_ids: Default::default(),
-            announcement_write_in_flight: false,
-            announcement_write_pending: false,
-            announcement: None,
-            changelog_markdown: None,
-            changelog_bullets: Vec::new(),
             tips: Vec::new(),
             tip: None,
             cli_model_override: None,
             cli_effort_token: None,
-            default_permission_mode: shell::util::config::PermissionMode::Ask,
+            default_permission_mode: grow_runtime::PermissionMode::Ask,
             permission_mode_from_soft_default: true,
             auto_mode_gate: true,
             screen_mode_switch_hint: None,
@@ -4437,7 +4143,6 @@ pub(crate) mod tests {
             mouse_captured: true,
             new_worktree_dialog: None,
             contextual_hints: Default::default(),
-            remote_contextual_hints: None,
             tip_seen_counts: Default::default(),
             last_known_terminal_rows: 0,
             small_screen_tip_evaluated: false,
@@ -4448,7 +4153,7 @@ pub(crate) mod tests {
             restore_code: None,
             resume_local_miss: None,
             agent_override: None,
-            bootstrap_acp_commands: Vec::new(),
+            bootstrap_host_commands: Vec::new(),
             trust_state: TrustState::Done,
             deferred_startup: Default::default(),
             show_tips: None,
@@ -4469,10 +4174,7 @@ pub(crate) mod tests {
             last_mouse_pos: None,
             last_scroll_pos: None,
             last_cache_evict_at: None,
-            welcome_announcement: WelcomeAnnouncementState::default(),
-            welcome_promo_cta_rect: None,
             welcome_toast: None,
-            welcome_on_promo_cta: false,
             session_picker_entries: None,
             session_picker_loading: false,
             session_picker_state: crate::views::picker::PickerState::with_mode(
@@ -4499,8 +4201,7 @@ pub(crate) mod tests {
             minimal_state: crate::minimal_api::MinimalState::default(),
             reconnect_pending: false,
             show_resolved_model: true,
-            plugin_cta_enabled: false,
-            leader_mode: true,
+            leader_mode: false,
             leader_roster: Vec::new(),
             dashboard_local_sessions: Vec::new(),
             dashboard_sessions_loading: false,
@@ -4516,23 +4217,20 @@ pub(crate) mod tests {
             keyboard_normalizer: KeyboardNormalizer::from_terminal_context(),
         }
     }
-    /// Build a test `AgentSession` bound to `app`'s ACP channel. Centralises
+    /// Build a test `AgentSession` bound to `app`. Centralises
     /// the fixture so multi-agent tests don't duplicate the large literal.
     fn make_test_session(
-        app: &AppView,
+        _app: &AppView,
         id: super::super::session::AgentId,
         sid: &str,
     ) -> AgentSession {
-        {
-            AgentSession::new(
-                id,
-                app.acp_tx.clone(),
-                Some(sid.to_string().into()),
-                ModelState::default(),
-                std::path::PathBuf::from("/tmp"),
-                shell::util::config::PermissionMode::Ask,
-            )
-        }
+        AgentSession::new(
+            id,
+            Some(sid.to_string().into()),
+            ModelState::default(),
+            std::path::PathBuf::from("/tmp"),
+            grow_runtime::PermissionMode::Ask,
+        )
     }
     pub(crate) fn test_app_with_agent() -> AppView {
         let mut app = test_app();
@@ -4563,6 +4261,82 @@ pub(crate) mod tests {
         assert!(
             agent.block_viewer.is_some(),
             "a static permission detail modal must not be mistaken for a deleted transcript entry"
+        );
+    }
+
+    #[test]
+    fn bg_task_block_viewer_ticks_live_output_file_and_final_flush() {
+        use std::io::Write;
+
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp output file");
+        writeln!(tmp, "booting build").unwrap();
+        tmp.flush().unwrap();
+
+        let mut app = test_app_with_agent();
+        let agent = app
+            .agents
+            .get_mut(&super::super::session::AgentId(0))
+            .unwrap();
+        agent.session.bg_tasks.insert(
+            "bg-live".into(),
+            super::super::session::BgTaskState {
+                task_id: "bg-live".into(),
+                tool_call_id: "bg-live".into(),
+                command: "make images".into(),
+                description: Some("Build images".into()),
+                cwd: "/tmp".into(),
+                output_file: tmp.path().to_string_lossy().into_owned(),
+                status: super::super::session::BgTaskStatus::Running,
+                start_time: std::time::SystemTime::now(),
+                end_time: None,
+                exit_code: None,
+                signal: None,
+                stdout: String::new(),
+                stdout_line_count: 0,
+                truncated: false,
+                pending_kill: false,
+                kill_requested_at: None,
+                scrollback_entry_id: None,
+                is_monitor: false,
+                restored_from_replay: false,
+            },
+        );
+        agent.block_viewer = Some(crate::views::block_viewer::BlockViewerPane::for_bg_task(
+            crate::scrollback::entry::EntryId::new(0),
+            "bg-live",
+            "",
+            true,
+        ));
+
+        // First tick reads initial file contents and triggers redraw.
+        assert!(AppView::tick_agent_block_viewer(agent));
+        assert_eq!(agent.session.bg_tasks["bg-live"].stdout, "booting build\n");
+        // Unchanged file requires no redraw on subsequent tick.
+        assert!(!AppView::tick_agent_block_viewer(agent));
+
+        // Appending more bytes while running streams into the open viewer.
+        writeln!(tmp, "compiling poc").unwrap();
+        tmp.flush().unwrap();
+        assert!(AppView::tick_agent_block_viewer(agent));
+        assert!(
+            agent.session.bg_tasks["bg-live"]
+                .stdout
+                .contains("compiling poc")
+        );
+
+        // Completion triggers a final forced flush and disables follow mode.
+        writeln!(tmp, "done!").unwrap();
+        tmp.flush().unwrap();
+        agent.session.bg_tasks.get_mut("bg-live").unwrap().status =
+            super::super::session::BgTaskStatus::Done;
+        assert!(AppView::tick_agent_block_viewer(agent));
+        assert!(agent.session.bg_tasks["bg-live"].stdout.contains("done!"));
+        assert!(
+            !agent
+                .block_viewer
+                .as_ref()
+                .unwrap()
+                .is_running_bg_task()
         );
     }
     /// Give the test agent a non-empty scrollback so the empty-state logo
@@ -4654,50 +4428,30 @@ pub(crate) mod tests {
 
     #[test]
     fn visible_frame_interval_tracks_idle_control_feedback_until_terminal() {
-        use shell::extensions::notification::{
-            ControlDomain, ControlPhase, ControlStateUpdate, ControlTarget,
-        };
-
         let mut app = test_app_with_agent();
         let id = super::super::session::AgentId(0);
         idle_agent_with_content(&mut app, id);
-        let update = |phase, desired: Option<&str>| ControlStateUpdate {
-            epoch: "epoch-a".into(),
-            domain: ControlDomain::Agent,
-            revision: 1,
-            intent: None,
-            snapshot: phase == ControlPhase::Pending,
-            receipt_only: false,
-            phase,
-            current: ControlTarget::Agent {
-                agent_name: "builder".into(),
-            },
-            desired: desired.map(|name| ControlTarget::Agent {
-                agent_name: name.into(),
-            }),
-            message: None,
-        };
 
-        assert!(
-            app.agents
-                .get_mut(&id)
-                .unwrap()
-                .session
-                .apply_shell_control_state(update(ControlPhase::Pending, Some("reviewer")), false)
-        );
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .session
+            .set_live_feedback(
+                "agent",
+                crate::scrollback::blocks::NoticeTone::Info,
+                "Applying reviewer...",
+            );
         assert_eq!(
             app.visible_frame_interval(TEST_FRAME_INTERVAL),
             Some(TEST_FRAME_INTERVAL),
-            "idle pending feedback must animate and advance into Applying text"
+            "idle pending feedback must animate"
         );
 
-        assert!(
-            app.agents
-                .get_mut(&id)
-                .unwrap()
-                .session
-                .apply_shell_control_state(update(ControlPhase::Applied, None), false)
-        );
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .session
+            .clear_live_feedback("agent");
         assert_eq!(
             app.visible_frame_interval(TEST_FRAME_INTERVAL),
             None,
@@ -5007,17 +4761,14 @@ pub(crate) mod tests {
         );
     }
     /// Build an idle subagent child `AgentView` for child gate↔tick symmetry tests.
-    fn idle_child_view(app: &AppView, id_n: usize, sid: &str) -> Box<AgentView> {
-        let session = {
-            AgentSession::new(
-                super::super::session::AgentId(id_n),
-                app.acp_tx.clone(),
-                Some(sid.to_string().into()),
-                ModelState::default(),
-                std::path::PathBuf::from("/tmp"),
-                shell::util::config::PermissionMode::Ask,
-            )
-        };
+    fn idle_child_view(_app: &AppView, id_n: usize, sid: &str) -> Box<AgentView> {
+        let session = AgentSession::new(
+            super::super::session::AgentId(id_n),
+            Some(sid.to_string().into()),
+            ModelState::default(),
+            std::path::PathBuf::from("/tmp"),
+            grow_runtime::PermissionMode::Ask,
+        );
         Box::new(AgentView::new(session, ScrollbackState::new()))
     }
 
@@ -5148,11 +4899,11 @@ pub(crate) mod tests {
         assert_eq!(child_owner.child_session_id.as_deref(), Some(key));
 
         let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
-        let request = agent_client_protocol::schema::v1::RequestPermissionRequest::new(
-            agent_client_protocol::schema::v1::SessionId::new(std::sync::Arc::from("root")),
-            agent_client_protocol::schema::v1::ToolCallUpdate::new(
-                agent_client_protocol::schema::v1::ToolCallId::new(std::sync::Arc::from("call")),
-                agent_client_protocol::schema::v1::ToolCallUpdateFields::default(),
+        let request = event_model::RequestPermissionRequest::new(
+            event_model::SessionId::new(std::sync::Arc::from("root")),
+            event_model::ToolCallUpdate::new(
+                event_model::ToolCallId::new(std::sync::Arc::from("call")),
+                event_model::ToolCallUpdateFields::default(),
             ),
             vec![],
         );
@@ -5161,7 +4912,7 @@ pub(crate) mod tests {
             .unwrap()
             .permission_queue
             .push_back(crate::views::permission_view::PermissionViewState {
-                request: acp_transport::AcpArgs {
+                request: crate::views::permission_view::PermissionRequestArgs {
                     request,
                     response_tx,
                 },
@@ -5506,7 +5257,7 @@ pub(crate) mod tests {
         assert_eq!(app.visible_frame_interval(TEST_FRAME_INTERVAL), None);
         app.agents.get_mut(&id).unwrap().extensions_modal =
             Some(crate::views::extensions_modal::ExtensionsModalState::new(
-                crate::views::extensions_modal::ExtensionsTab::Plugins,
+                crate::views::extensions_modal::ExtensionsTab::Hooks,
             ));
         assert_eq!(
             app.visible_frame_interval(TEST_FRAME_INTERVAL),
@@ -5611,47 +5362,6 @@ pub(crate) mod tests {
         assert!(
             !app.needs_animation(),
             "expired mode banner must stop requesting ticks"
-        );
-    }
-    /// Draw-entry resync: an `expires_at` crossing between pushes must close
-    /// the `/announcements` gate on the next frame; a later live list re-opens
-    /// it through the same divergence check.
-    #[test]
-    fn slash_gate_resyncs_when_critical_expires_between_pushes() {
-        let mut app = test_app_with_agent();
-        let id = super::super::session::AgentId(0);
-        app.agents
-            .get_mut(&id)
-            .unwrap()
-            .set_has_session_announcements(true);
-        app.active_announcements = vec![announcements::Announcement {
-            id: Some("expired".into()),
-            message: Some("gone".into()),
-            severity: Some("critical".into()),
-            expires_at: Some("2000-01-01T00:00:00Z".into()),
-            ..Default::default()
-        }];
-        app.resync_announcement_slash_gate_on_divergence();
-        assert!(
-            !app.agents[&id]
-                .prompt
-                .slash_controller
-                .has_session_announcements(),
-            "expired-only list must close the gate on the next frame"
-        );
-        app.active_announcements = vec![announcements::Announcement {
-            id: Some("live".into()),
-            message: Some("new outage".into()),
-            severity: Some("critical".into()),
-            ..Default::default()
-        }];
-        app.resync_announcement_slash_gate_on_divergence();
-        assert!(
-            app.agents[&id]
-                .prompt
-                .slash_controller
-                .has_session_announcements(),
-            "a live critical must re-open the gate"
         );
     }
     /// Critical freezes tip TTL without arming either the motion or UI clock.
@@ -6083,10 +5793,10 @@ pub(crate) mod tests {
             .get_mut(&id)
             .unwrap()
             .todo
-            .update_todos(vec![shell::tools::TodoItem {
+            .update_todos(vec![tools::implementations::grow_build::todo::TodoItem {
                 content: "do the thing".into(),
                 priority: Default::default(),
-                status: shell::tools::TodoStatus::InProgress,
+                status: tools::implementations::grow_build::todo::TodoStatus::InProgress,
                 meta: None,
             }]);
         assert!(
@@ -6127,7 +5837,7 @@ pub(crate) mod tests {
             .session
             .available_commands_generation += 1;
         assert!(
-            app.agents[&id].acp_synced_generation
+            app.agents[&id].host_commands_synced_generation
                 != app.agents[&id].session.available_commands_generation,
             "fixture: a commands update must leave the catalog sync pending"
         );
@@ -6141,7 +5851,7 @@ pub(crate) mod tests {
         );
         let _ = app.tick();
         assert_eq!(
-            app.agents[&id].acp_synced_generation,
+            app.agents[&id].host_commands_synced_generation,
             app.agents[&id].session.available_commands_generation,
             "tick() must reconcile the slash-command catalog generation"
         );
@@ -6295,14 +6005,44 @@ pub(crate) mod tests {
         assert_eq!(counts.get("t_seen"), Some(&2));
     }
     #[test]
-    fn welcome_ctrl_q_requires_confirmation() {
+    fn welcome_ctrl_q_quits_immediately_when_idle_and_confirms_when_busy() {
         let mut app = test_app();
-        assert!(matches!(app.handle_input(&ctrl_q()), InputOutcome::Changed));
-        assert!(app.pending_action.is_some());
+        pin_non_vscode_registry(&mut app);
+        // Idle Welcome home quits on first Ctrl+Q without a silent pending trap.
         assert!(matches!(
             app.handle_input(&ctrl_q()),
             InputOutcome::Action(Action::Quit)
         ));
+        assert!(app.pending_action.is_none());
+
+        // When a resident session has an active turn behind /home, Ctrl+Q still
+        // requires double-press confirmation so running work isn't interrupted.
+        let mut busy_app = test_app_with_agent();
+        pin_non_vscode_registry(&mut busy_app);
+        let id = super::super::session::AgentId(0);
+        busy_app
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .session
+            .state = crate::app::session::AgentState::TurnRunning;
+        busy_app.active_view = ActiveView::Welcome;
+        assert!(matches!(
+            busy_app.handle_input(&ctrl_q()),
+            InputOutcome::Changed
+        ));
+        assert!(busy_app.pending_action.is_some());
+        assert!(matches!(
+            busy_app.handle_input(&ctrl_q()),
+            InputOutcome::Action(Action::Quit)
+        ));
+        assert!(busy_app.pending_action.is_none());
+    }
+    #[test]
+    fn welcome_ctrl_n_starts_session_immediately() {
+        let mut app = test_app();
+        let outcome = app.handle_input(&key_event(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(matches!(outcome, InputOutcome::Action(Action::NewSession)));
         assert!(app.pending_action.is_none());
     }
     #[test]
@@ -6751,10 +6491,8 @@ pub(crate) mod tests {
         }
     }
     #[test]
-    fn welcome_ctrl_d_requires_confirmation() {
+    fn welcome_ctrl_d_quits_immediately_when_idle() {
         let mut app = test_app();
-        assert!(matches!(app.handle_input(&ctrl_d()), InputOutcome::Changed));
-        assert!(app.pending_action.is_some());
         assert!(matches!(
             app.handle_input(&ctrl_d()),
             InputOutcome::Action(Action::Quit)
@@ -6763,21 +6501,25 @@ pub(crate) mod tests {
     }
     #[test]
     fn menu_action_indices() {
-        // Menu order: New worktree, Resume session, Quit.
+        // Menu order: New session, New worktree, Resume session, Quit.
         assert!(matches!(
             dispatch_menu_action(0),
-            InputOutcome::Action(Action::OpenNewWorktreeDialog)
+            InputOutcome::Action(Action::NewSession)
         ));
         assert!(matches!(
             dispatch_menu_action(1),
-            InputOutcome::Action(Action::FetchSessionList)
+            InputOutcome::Action(Action::OpenNewWorktreeDialog)
         ));
         assert!(matches!(
             dispatch_menu_action(2),
+            InputOutcome::Action(Action::FetchSessionList)
+        ));
+        assert!(matches!(
+            dispatch_menu_action(3),
             InputOutcome::Action(Action::Quit)
         ));
         // Out-of-range indices are a no-op.
-        assert!(matches!(dispatch_menu_action(3), InputOutcome::Unchanged));
+        assert!(matches!(dispatch_menu_action(4), InputOutcome::Unchanged));
     }
     #[test]
     fn page_keys_from_prompt_page_conversation_without_mutating_prompt() {
@@ -8510,24 +8252,27 @@ pub(crate) mod tests {
     }
     #[test]
     fn welcome_done_enter_with_selection_dispatches_menu_action() {
-        // No import row: 0 = New worktree, 1 = Resume session, 2 = Quit.
+        // Menu order: 0 = New session, 1 = New worktree, 2 = Resume session, 3 = Quit.
         let mut app = test_app();
         app.welcome_menu_index = Some(0);
+        let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(outcome, InputOutcome::Action(Action::NewSession)));
+        app.welcome_menu_index = Some(1);
         let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
             outcome,
             InputOutcome::Action(Action::OpenNewWorktreeDialog)
         ));
-        app.welcome_menu_index = Some(1);
+        app.welcome_menu_index = Some(2);
         let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
             outcome,
             InputOutcome::Action(Action::FetchSessionList)
         ));
-        // Quit (index 2) on the welcome screen quits on the first press:
+        // Quit (index 3) on the welcome screen quits on the first press:
         // no session to lose, so no double-press confirmation. A second
         // Enter also quits and must not arm a pending action.
-        app.welcome_menu_index = Some(2);
+        app.welcome_menu_index = Some(3);
         let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
         assert!(
             matches!(outcome, InputOutcome::Action(Action::Quit)),
@@ -8560,9 +8305,9 @@ pub(crate) mod tests {
         let outcome = app.handle_input(&key_event(KeyCode::Up, KeyModifiers::NONE));
         assert!(matches!(outcome, InputOutcome::Changed));
         assert_eq!(app.welcome_menu_index, Some(0));
-        // Up from the first row wraps to the last (3 items, no import).
+        // Up from the first row wraps to the last (4 items).
         let _ = app.handle_input(&key_event(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.welcome_menu_index, Some(2));
+        assert_eq!(app.welcome_menu_index, Some(3));
     }
     #[test]
     fn welcome_done_ctrl_s_opens_session_picker() {
@@ -8576,20 +8321,24 @@ pub(crate) mod tests {
     #[test]
     fn welcome_mouse_click_menu_row_dispatches_action() {
         let mut app = test_app();
-        // 3 rows (no import) at y = 10..13, x = 0..40.
+        // 4 rows at y = 10..14, x = 0..40.
         app.welcome_menu_rects = vec![
             ratatui::layout::Rect::new(0, 10, 40, 1),
             ratatui::layout::Rect::new(0, 11, 40, 1),
             ratatui::layout::Rect::new(0, 12, 40, 1),
+            ratatui::layout::Rect::new(0, 13, 40, 1),
         ];
-        // Row 1 (Resume session).
-        let outcome = app.handle_input(&left_mouse(MouseEventKind::Down(MouseButton::Left), 5, 11));
+        // Row 0 (New session).
+        let outcome = app.handle_input(&left_mouse(MouseEventKind::Down(MouseButton::Left), 5, 10));
+        assert!(matches!(outcome, InputOutcome::Action(Action::NewSession)));
+        // Row 2 (Resume session).
+        let outcome = app.handle_input(&left_mouse(MouseEventKind::Down(MouseButton::Left), 5, 12));
         assert!(matches!(
             outcome,
             InputOutcome::Action(Action::FetchSessionList)
         ));
-        // Row 2 (Quit).
-        let outcome = app.handle_input(&left_mouse(MouseEventKind::Down(MouseButton::Left), 5, 12));
+        // Row 3 (Quit).
+        let outcome = app.handle_input(&left_mouse(MouseEventKind::Down(MouseButton::Left), 5, 13));
         assert!(matches!(outcome, InputOutcome::Action(Action::Quit)));
     }
     #[test]
@@ -9084,63 +8833,6 @@ pub(crate) mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         })
-    }
-    #[test]
-    fn opening_workflow_transcript_cancels_pending_scroll_stream() {
-        use crate::input::mouse::{ScrollConfig, ScrollDirection};
-        let mut app = test_app_with_agent();
-        let ActiveView::Agent(id) = app.active_view else {
-            panic!("test app must start on an agent");
-        };
-        let child_sid = "workflow-child";
-        let child = idle_child_view(&app, 1, child_sid);
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.subagent_views.insert(child_sid.to_owned(), child);
-        agent
-            .session
-            .workflow_runs
-            .push(crate::app::session::WorkflowRunSnapshot {
-                run_id: "wf_run".to_owned(),
-                definition_id: None,
-                definition_scope: None,
-                definition_hash: None,
-                name: "deep-research".to_owned(),
-                objective: "obj".to_owned(),
-                status: "active".to_owned(),
-                management_available: true,
-                phases: vec![("Research".to_owned(), "active".to_owned())],
-                current_phase: Some("Research".to_owned()),
-                agents: vec![crate::app::session::WorkflowAgentRowView {
-                    agent_id: child_sid.to_owned(),
-                    label: "researcher".to_owned(),
-                    phase: Some("Research".to_owned()),
-                    model: None,
-                    state: "running".to_owned(),
-                    tokens_used: 0,
-                    duration_ms: 0,
-                }],
-                agent_budget: None,
-                agents_used: 0,
-                agents_remaining: None,
-                agent_usage_incomplete: false,
-                active_agents: 1,
-                elapsed_ms: 0,
-                received_at: std::time::Instant::now(),
-                pause_message: None,
-                result_summary: None,
-            });
-        agent.show_workflows = true;
-        agent.workflows_view.detail_run_id = Some("wf_run".to_owned());
-        let _ = app
-            .scroll_state
-            .on_scroll_event(ScrollDirection::Up, ScrollConfig::default());
-        app.last_scroll_pos = Some((30, 12));
-        assert!(app.scroll_state.has_active_stream());
-        let out = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(out, InputOutcome::Changed));
-        assert_eq!(app.agents[&id].active_subagent.as_deref(), Some(child_sid));
-        assert!(!app.scroll_state.has_active_stream());
-        assert_eq!(app.last_scroll_pos, None);
     }
     #[test]
     fn scroll_event_stashes_origin_for_residual_flush() {
@@ -9663,7 +9355,7 @@ pub(crate) mod tests {
                 crate::views::file_search::context::detect("@", 1).expect("@-context must parse");
             agent.prompt.file_search.set_test_state(
                 ctx,
-                vec![workspace::file_system::FuzzyMatchResult {
+                vec![crate::views::file_search::FuzzyMatchResult {
                     path: nucleo::Utf32String::from("src"),
                     score: 100,
                     indices: Vec::new(),
@@ -9727,7 +9419,7 @@ pub(crate) mod tests {
             agent.active_pane = crate::app::agent_view::AgentPane::Prompt;
             agent.extensions_modal =
                 Some(crate::views::extensions_modal::ExtensionsModalState::new(
-                    crate::views::extensions_modal::ExtensionsTab::Plugins,
+                    crate::views::extensions_modal::ExtensionsTab::Hooks,
                 ));
         }
         let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
@@ -9745,7 +9437,7 @@ pub(crate) mod tests {
             agent.active_pane = crate::app::agent_view::AgentPane::Prompt;
             agent.extensions_modal =
                 Some(crate::views::extensions_modal::ExtensionsModalState::new(
-                    crate::views::extensions_modal::ExtensionsTab::Plugins,
+                    crate::views::extensions_modal::ExtensionsTab::Hooks,
                 ));
         }
         let outcome = app.handle_input(&key_event(KeyCode::Left, KeyModifiers::NONE));
@@ -10345,7 +10037,7 @@ pub(crate) mod tests {
         let mut other = test_app_with_agent();
         let mut child = other.agents.shift_remove(&id).unwrap();
         child.mark_as_subagent_view();
-        child.bind_session_id(acp_transport::protocol::SessionId::new("prefix-child"));
+        child.bind_session_id(event_model::SessionId::new("prefix-child"));
         let root = app.agents.get_mut(&id).unwrap();
         root.subagent_views
             .insert("prefix-child".into(), Box::new(child));

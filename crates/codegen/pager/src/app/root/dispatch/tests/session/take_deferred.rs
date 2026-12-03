@@ -1,19 +1,14 @@
-use crate::acp::model_state::{EffortTokenError, ModelState};
+use crate::stream::model_state::{EffortTokenError, ModelState};
 use crate::app::root::dispatch::session::lifecycle::{
     DeferredSwitchOutcome, apply_deferred_switch_outcome, take_deferred_model_switch,
 };
 use crate::scrollback::block::RenderBlock;
-use shell::sampling::types::ReasoningEffort;
+use grow_runtime::ReasoningEffort;
+use grow_runtime::types::{ModelId, ModelInfo};
 use std::sync::Arc;
 
-fn model_with_support(
-    id: &str,
-    supports: bool,
-) -> (
-    shell::agent::models::ModelId,
-    shell::agent::models::ModelInfo,
-) {
-    let id = shell::agent::models::ModelId::new(Arc::from(id));
+fn model_with_support(id: &str, supports: bool) -> (ModelId, ModelInfo) {
+    let id = ModelId::new(Arc::from(id));
     let meta = if supports {
         Some(serde_json::json!({
             "reasoningEffort": "medium",
@@ -25,8 +20,8 @@ fn model_with_support(
     } else {
         Some(serde_json::json!({ "reasoningEffort": "medium" }))
     };
-    let info = shell::agent::models::ModelInfo::new(id.clone(), id.0.to_string())
-        .meta(meta.and_then(|v| v.as_object().cloned()));
+    let info =
+        ModelInfo::new(id.clone(), id.0.to_string()).meta(meta.and_then(|v| v.as_object().cloned()));
     (id, info)
 }
 
@@ -126,7 +121,7 @@ fn effort_only_errors_on_unknown_token() {
 #[test]
 fn stashed_model_switch_prefers_explicit_stash() {
     let models = models_with_current(true);
-    let other = shell::agent::models::ModelId::new(Arc::from("other-model"));
+    let other = ModelId::new(Arc::from("other-model"));
     let out = take_deferred_model_switch(
         Some((other.clone(), Some(ReasoningEffort::Low))),
         &models,

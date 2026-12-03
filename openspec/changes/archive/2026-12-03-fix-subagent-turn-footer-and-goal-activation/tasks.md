@@ -1,0 +1,6 @@
+# Tasks
+
+- [x] 1. Extend `SessionEvent::TurnCompleted` with `delivered_to: Option<String>` and `SessionEventBlock` with `delivered_to_id: Option<String>` in `pager`, rendering child turn completion with an `accent_assistant` left rail and `↗ Reported to <parent> [· Worked for <elapsed>]` while keeping root `Worked for <elapsed>` unchanged.
+- [x] 2. Track `parent_id` and `last_finalized_turn_id` on `SubagentInfo`, make `RuntimeEvent::TurnCompleted` the single authoritative per-turn child footer emitter (resetting child turn state cleanly, preventing `0.0s` / duplicate `Worked for` from `SubagentUpdated` or `ConversationPhaseChanged("idle")`, using `TurnCancelled` on cancel/kill, and refreshing nested parent labels in place).
+- [x] 3. Add immediate Goal bootstrap at root prompt admission in `grow-runtime` when `behavior == BehaviorId::Goal` and no active/paused/blocked Goal exists (covering direct submit and idle draft drain after mid-turn switch), update the Goal overlay prompt, reset `GoalDisplayState` elapsed floor across distinct Goals, and expose `/goal set` whenever `!has_unfinished_goal`.
+- [x] 4. Add unit and integration tests in `grow-runtime` and `pager`, run `grow-runtime --lib`, `pager --lib`, release build, `pty_e2e_smoke`, record `verification.md`, run strict OpenSpec validation, and archive the change.

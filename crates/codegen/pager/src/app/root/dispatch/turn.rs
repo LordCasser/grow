@@ -14,7 +14,7 @@ use std::time::Instant;
 /// `cancel_subagents` for the cancel wire payload. `None` means prompt.
 fn effective_cancel_subagents_preference(
     agent_pref: Option<bool>,
-    ui: &shell::agent::config::UiConfig,
+    ui: &client_support::ui_config::UiConfig,
 ) -> Option<bool> {
     agent_pref.or(match ui.cancel_subagents_on_turn_cancel.as_deref() {
         Some("always_stop") => Some(true),
@@ -31,7 +31,7 @@ fn cancel_subagents_pref_canonical(stop: bool) -> &'static str {
     }
 }
 
-fn cancel_subagents_pref_canonical_from_ui(ui: &shell::agent::config::UiConfig) -> &'static str {
+fn cancel_subagents_pref_canonical_from_ui(ui: &client_support::ui_config::UiConfig) -> &'static str {
     match ui.cancel_subagents_on_turn_cancel.as_deref() {
         Some("always_stop") => "always_stop",
         Some("always_continue") => "always_continue",
@@ -117,7 +117,7 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
                 .session
                 .subagent_sessions
                 .values()
-                .filter(|s| s.is_running() && s.workflow_run_id.is_none())
+                .filter(|s| s.is_running())
                 .count()
                 > 0;
             agent.goal_interrupt_view = Some(crate::views::modal::GoalInterruptViewState {
@@ -151,7 +151,7 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
                 .session
                 .subagent_sessions
                 .values()
-                .filter(|s| s.is_running() && s.workflow_run_id.is_none())
+                .filter(|s| s.is_running())
                 .count();
             if running_count > 0 && agent.cancel_turn_view.is_none() {
                 agent.cancel_turn_view = Some(crate::views::modal::CancelTurnViewState {
@@ -470,7 +470,7 @@ pub(crate) fn poll_stalled_prompt_submissions(
         now: Instant,
         out: &mut Vec<(
             AgentId,
-            acp_transport::protocol::SessionId,
+            crate::event_model::SessionId,
             u32,
             Option<String>,
         )>,
@@ -768,35 +768,31 @@ pub(super) fn dispatch_kill_subagent(app: &mut AppView, subagent_id: String) -> 
     }]
 }
 
-pub(super) fn dispatch_demote_to_background(app: &mut AppView) -> Vec<Effect> {
-    let ActiveView::Agent(id) = app.active_view else {
+pub(super) fn dispatch_steer_subagent(
+    app: &mut AppView,
+    subagent_id: String,
+    message: String,
+) -> Vec<Effect> {
+    let ActiveView::Agent(agent_id) = app.active_view else {
         return vec![];
     };
-    let Some(agent) = app.agents.get_mut(&id) else {
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
-    if !agent.session.state.is_turn_running() {
-        return vec![];
-    }
     let Some(session_id) = agent.session.session_id.clone() else {
         return vec![];
     };
-    // Get the tool_call_id of the currently running execute tool
-    let Some(tool_call_id) = agent
-        .session
-        .tracker
-        .running_execute_tool_call_id()
-        .map(|s| s.to_string())
-    else {
-        return vec![];
-    };
-
-    tracing::info!(tool_call_id = %tool_call_id, "Demoting execute tool to background");
-
-    vec![Effect::DemoteToBackground {
+    vec![Effect::SteerSubagent {
+        agent_id,
         session_id,
-        tool_call_id,
+        subagent_id,
+        message,
     }]
+}
+
+pub(super) fn dispatch_demote_to_background(app: &mut AppView) -> Vec<Effect> {
+    app.show_toast("Tools already run asynchronously under Solaris Async ReAct.");
+    vec![]
 }
 
 // TaskResult handlers.

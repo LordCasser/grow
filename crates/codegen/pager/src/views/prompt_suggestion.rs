@@ -183,7 +183,7 @@ pub fn suggestion_size(text: &str) -> (usize, usize) {
 /// catalog-guards the effective model and skips the request entirely when
 /// it is not sampleable — the session model is never used for suggestion
 /// calls.
-pub fn resolve_model(models: &crate::acp::model_state::ModelState) -> Option<String> {
+pub fn resolve_model(models: &crate::stream::model_state::ModelState) -> Option<String> {
     if let Ok(model) = std::env::var(PROMPT_SUGGESTIONS_MODEL_ENV)
         && !model.trim().is_empty()
     {

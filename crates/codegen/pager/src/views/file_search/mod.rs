@@ -10,10 +10,15 @@
 
 pub mod context;
 pub mod dropdown;
+pub mod fuzzy;
 pub mod line_viewer;
 mod state;
 
 pub use context::AtContext;
+pub use fuzzy::{
+    FuzzyFileMatcher, FuzzyFileMatcherDaemon, FuzzyMatchResult, FuzzyMatcherDaemonResults,
+    FuzzyMatcherStatus,
+};
 pub use state::{FileSearchReplacement, FileSearchState};
 
 use ratatui::style::Style;

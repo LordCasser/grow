@@ -1,25 +1,34 @@
-//! Shared, observational projection for offline export, replay, and history pages.
+//! Shared, observational projection for offline export, replay, and history views
+//! over Grow v3 Solaris session volumes (`$GROW_HOME/sessions/<id>/`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::path::Path;
+#[cfg(test)]
 use std::time::Duration;
 
-use crate::acp::meta::NotificationMeta;
-use crate::acp::tracker::AcpUpdateTracker;
-use crate::scrollback::block::RenderBlock;
-use crate::scrollback::blocks::tool::{HookPhase, HookRunEntry, HookRunStatus};
-use crate::scrollback::blocks::{
-    BgTaskBlock, NoticeCategory, NoticeTone, SessionEvent, SubagentBlock, SubagentPermissionEvent,
-    WorkflowBlock, WorkflowBlockPhase, WorkflowBlockStatus,
+use anyhow::{Context, Result};
+use grow_runtime::BehaviorId;
+use grow_runtime::events::{TranscriptMessage, TranscriptToolCall};
+use grow_runtime::storage::{
+    GrowSessionMeta, SESSION_JOURNAL_FILENAME, SessionTraceSnapshot,
+    extract_session_meta_from_journal_bytes, load_session_trace_in,
 };
+use serde_json::{Value, json};
+
+use crate::stream::meta::NotificationMeta;
+use crate::stream::tracker::StreamUpdateTracker;
+use crate::event_model;
+use crate::scrollback::block::RenderBlock;
+use crate::scrollback::blocks::{NoticeCategory, NoticeTone, SubagentBlock};
 use crate::scrollback::entry::EntryId;
 use crate::scrollback::state::ScrollbackState;
-use shell::extensions::notification::{
-    HookRunStatusDto, ImageRecoveryOperationState, RetryState, SessionUpdate as GrowUpdate,
-    UiNoticeTone,
-};
-use shell::session::storage::SessionUpdate;
-use shell::session::storage::transcript::TranscriptEvent;
+
 mod surfaces;
+
+pub(crate) fn delegated_prompt_message_id(conversation_id: &str) -> String {
+    format!("delegated-prompt:{conversation_id}")
+}
 
 pub(crate) fn assistant_message_text(
     scrollback: &ScrollbackState,
@@ -44,35 +53,1078 @@ pub(crate) fn assistant_message_text(
     Err(error)
 }
 
+#[derive(Debug, Clone)]
+pub struct TranscriptNode {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub parent_id: Option<String>,
+    pub children: Vec<String>,
+    pub spawn_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProjectedUpdate {
+    SessionUpdate(Box<event_model::SessionNotification>),
+    SubagentSpawned {
+        subagent_id: String,
+        child_session_id: String,
+        subagent_type: String,
+        description: String,
+        model: Option<String>,
+    },
+    #[cfg(test)]
+    SubagentFinished {
+        child_session_id: String,
+        status: String,
+        duration_ms: u64,
+        error: Option<String>,
+    },
+    #[cfg(test)]
+    GoalUpdated {
+        goal_id: String,
+        objective: String,
+        status: String,
+        tokens_used: u64,
+        token_budget: Option<u64>,
+        status_message: Option<String>,
+    },
+    #[cfg(test)]
+    TurnCompleted {
+        prompt_id: String,
+        stop_reason: String,
+        agent_result: Option<String>,
+    },
+    Notice {
+        message: String,
+        details: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptEvent {
+    pub update: ProjectedUpdate,
+    pub timestamp_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptSession {
+    pub messages: Vec<TranscriptMessage>,
+    pub events: Vec<TranscriptEvent>,
+    pub activity: Vec<Range<u64>>,
+    pub recovery_gaps: Vec<Range<u64>>,
+    pub offline_gaps: Vec<Range<u64>>,
+    pub open_activity: Vec<u64>,
+    pub unknown_activity: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptSnapshot {
+    pub nodes: Vec<TranscriptNode>,
+    sessions: BTreeMap<String, TranscriptSession>,
+}
+
+impl TranscriptSnapshot {
+    /// Capture a session volume from `$GROW_HOME/sessions/<session_id>/`.
+    pub fn capture_in(grow_home: &Path, session_id: &str) -> Result<Self> {
+        let trace = load_session_trace_in(grow_home, session_id)?
+            .with_context(|| format!("session '{session_id}' not found"))?;
+        Self::from_trace(&trace)
+    }
+
+    /// Reconstruct conversation nodes, `TranscriptMessage`s, and replay events from a Solaris trace.
+    pub fn from_trace(trace: &SessionTraceSnapshot) -> Result<Self> {
+        let meta: Option<GrowSessionMeta> = trace
+            .files
+            .iter()
+            .find(|f| {
+                f.relative_path == Path::new(SESSION_JOURNAL_FILENAME)
+                    || f.relative_path.file_name().and_then(|n| n.to_str())
+                        == Some(SESSION_JOURNAL_FILENAME)
+            })
+            .and_then(|f| extract_session_meta_from_journal_bytes(&trace.session_id, &f.bytes));
+
+        let artifacts: HashMap<String, String> = trace
+            .files
+            .iter()
+            .filter_map(|f| {
+                let rel = f.relative_path.to_string_lossy();
+                if rel.starts_with("artifacts/")
+                    || rel.contains("/artifacts/")
+                    || rel.contains(".artifacts/")
+                {
+                    let stem = f.relative_path.file_stem()?.to_str()?.to_owned();
+                    let text = String::from_utf8(f.bytes.clone()).ok()?;
+                    Some((stem, text))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let parsed = parse_session_trace(trace, meta.as_ref(), &artifacts);
+
+        let root_id = trace.session_id.clone();
+        let root_title = meta
+            .as_ref()
+            .and_then(|m| m.title.clone().or_else(|| m.last_prompt.clone()));
+
+        let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (cid, conv) in &parsed {
+            if cid == "main" {
+                continue;
+            }
+            let parent_key = match conv.parent_id.as_deref() {
+                None | Some("main") => root_id.clone(),
+                Some(other) => other.to_owned(),
+            };
+            children_by_parent
+                .entry(parent_key)
+                .or_default()
+                .push(cid.clone());
+        }
+
+        let mut nodes = Vec::new();
+        let mut sessions = BTreeMap::new();
+
+        // BFS / parent-first traversal starting at root ("main").
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((root_id.clone(), "main".to_owned(), None::<String>, 0usize));
+
+        while let Some((node_id, conv_key, parent_id, depth)) = queue.pop_front() {
+            let children = children_by_parent.remove(&node_id).unwrap_or_default();
+            let conv = parsed.get(&conv_key);
+            let title = if conv_key == "main" {
+                root_title.clone()
+            } else {
+                conv.and_then(|c| c.title.clone())
+                    .or_else(|| Some(node_id.clone()))
+            };
+            let spawn_at_ms = if conv_key == "main" {
+                meta.as_ref()
+                    .and_then(|m| u64::try_from(m.created_at_ms).ok())
+            } else {
+                conv.and_then(|c| c.spawn_at_ms)
+            };
+
+            let messages = conv.map(|c| c.messages.clone()).unwrap_or_default();
+            let delegated_from = if conv_key == "main" {
+                None
+            } else {
+                Some(
+                    conv.and_then(|c| c.parent_id.as_deref())
+                        .unwrap_or("main"),
+                )
+            };
+            let main_agent_name = meta
+                .as_ref()
+                .and_then(|m| {
+                    if m.behavior == BehaviorId::Orchestrator {
+                        Some("orchestrator")
+                    } else {
+                        m.agent_name.as_deref()
+                    }
+                })
+                .or_else(|| parsed.get("main").and_then(|c| c.profile_id.as_deref()))
+                .unwrap_or("grow");
+            let delegated_agent_owned = if conv_key == "main" {
+                None
+            } else {
+                conv.and_then(|c| c.profile_id.as_deref())
+                    .map(|p| p.trim().strip_prefix("agent:").unwrap_or(p.trim()).replace("__", "/"))
+                    .filter(|p| {
+                        !p.is_empty()
+                            && !p.eq_ignore_ascii_case("subagent")
+                            && !p.eq_ignore_ascii_case(main_agent_name)
+                    })
+            };
+            let mut events = build_events_from_messages(
+                &node_id,
+                &messages,
+                if conv_key == "main" {
+                    meta.as_ref()
+                } else {
+                    None
+                },
+                delegated_from,
+                delegated_agent_owned.as_deref(),
+            );
+
+            // Emit `SubagentSpawned` events in parent so replay/export links children cleanly.
+            for child_id in &children {
+                let child_conv = parsed.get(child_id);
+                let subagent_type = child_conv
+                    .and_then(|c| c.profile_id.clone())
+                    .unwrap_or_else(|| "subagent".to_owned());
+                let description = child_conv
+                    .and_then(|c| c.title.clone())
+                    .unwrap_or_else(|| child_id.clone());
+                let model = child_conv.and_then(|c| c.model.clone());
+                let child_ts = child_conv.and_then(|c| c.spawn_at_ms);
+                events.push(TranscriptEvent {
+                    update: ProjectedUpdate::SubagentSpawned {
+                        subagent_id: child_id.clone(),
+                        child_session_id: child_id.clone(),
+                        subagent_type,
+                        description,
+                        model,
+                    },
+                    timestamp_ms: child_ts,
+                });
+                queue.push_back((child_id.clone(), child_id.clone(), Some(node_id.clone()), depth + 1));
+            }
+
+            // Sort events chronologically when timestamps exist while preserving relative order.
+            if events.iter().any(|e| e.timestamp_ms.is_some()) {
+                let mut last_seen = spawn_at_ms;
+                for ev in &mut events {
+                    if ev.timestamp_ms.is_none() {
+                        ev.timestamp_ms = last_seen;
+                    } else {
+                        last_seen = ev.timestamp_ms;
+                    }
+                }
+            }
+
+            nodes.push(TranscriptNode {
+                session_id: node_id.clone(),
+                title: title.clone(),
+                parent_id,
+                children,
+                spawn_at_ms,
+            });
+            sessions.insert(
+                node_id.clone(),
+                TranscriptSession {
+                    messages,
+                    events,
+                    activity: Vec::new(),
+                    recovery_gaps: Vec::new(),
+                    offline_gaps: Vec::new(),
+                    open_activity: Vec::new(),
+                    unknown_activity: false,
+                },
+            );
+        }
+
+        Ok(Self {
+            nodes,
+            sessions,
+        })
+    }
+
+    pub fn read_session(&mut self, session_id: &str) -> Result<TranscriptSession> {
+        self.sessions
+            .get(session_id)
+            .cloned()
+            .with_context(|| format!("transcript node '{session_id}' not found"))
+    }
+}
+
+#[derive(Default)]
+struct ParsedConversation {
+    parent_id: Option<String>,
+    profile_id: Option<String>,
+    title: Option<String>,
+    model: Option<String>,
+    spawn_at_ms: Option<u64>,
+    messages: Vec<TranscriptMessage>,
+}
+
+fn preview_single_line(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim_start_matches(|c: char| c.is_whitespace() || c == '#');
+    let mut out = String::new();
+    let mut last_ws = true;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !last_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+            }
+            last_ws = true;
+        } else {
+            if count >= max_chars {
+                out.push('\u{2026}');
+                break;
+            }
+            out.push(ch);
+            count += 1;
+            last_ws = false;
+        }
+    }
+    let out = out.trim_end().to_owned();
+    (!out.is_empty()).then_some(out)
+}
+
+fn upsert_parsed_message(messages: &mut Vec<TranscriptMessage>, msg: TranscriptMessage) {
+    if let Some(existing) = messages.iter_mut().find(|m| m.index == msg.index) {
+        *existing = msg;
+    } else {
+        messages.push(msg);
+    }
+}
+
+fn parse_message_object_into(
+    conv: &mut ParsedConversation,
+    m: &Value,
+    default_index: Option<u64>,
+    fallback_ts: Option<String>,
+    artifacts: &HashMap<String, String>,
+) {
+    let Some(role) = m.get("role").and_then(Value::as_str) else {
+        return;
+    };
+    if role == "tool" {
+        let call_id = m
+            .get("callId")
+            .or_else(|| m.get("callRef"))
+            .or_else(|| m.get("toolCallId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (res_text, _) = extract_text_from_msg_obj(m, artifacts);
+        let is_err = m.get("isError").and_then(Value::as_bool).unwrap_or(false);
+        attach_tool_result(&mut conv.messages, call_id, res_text, is_err);
+        return;
+    }
+
+    let (text, images_count) = extract_text_from_msg_obj(m, artifacts);
+    let reasoning = m
+        .get("thinking")
+        .or_else(|| m.get("reasoning"))
+        .and_then(Value::as_str)
+        .map(|s| resolve_artifact_str(s, artifacts));
+    let tool_calls = m
+        .get("toolCalls")
+        .or_else(|| m.get("tool_calls"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|tc| TranscriptToolCall {
+                    call_id: tc
+                        .get("id")
+                        .or_else(|| tc.get("callId"))
+                        .or_else(|| tc.get("callRef"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    name: tc
+                        .get("name")
+                        .or_else(|| tc.pointer("/function/name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    arguments: tc
+                        .get("arguments")
+                        .or_else(|| tc.get("input"))
+                        .or_else(|| tc.pointer("/function/arguments"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    result_text: tc
+                        .get("resultText")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    is_error: tc
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let created_at = m
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or(fallback_ts);
+    let fallback_idx = default_index.unwrap_or(conv.messages.len() as u64);
+    let index = m
+        .get("index")
+        .and_then(Value::as_u64)
+        .unwrap_or(fallback_idx);
+    upsert_parsed_message(
+        &mut conv.messages,
+        TranscriptMessage {
+            index,
+            role: role.to_owned(),
+            text,
+            reasoning,
+            images_count,
+            tool_calls,
+            synthetic: m
+                .get("synthetic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            created_at,
+        },
+    );
+}
+
+fn parse_rfc3339_ms(raw: Option<&str>) -> Option<u64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ms) = s.parse::<u64>() {
+        return Some(ms);
+    }
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+}
+
+fn resolve_artifact_str(raw: &str, artifacts: &HashMap<String, String>) -> String {
+    let trimmed = raw.trim();
+    if let Some(hash) = trimmed.strip_prefix("p1.")
+        && let Some(resolved) = artifacts.get(hash).or_else(|| artifacts.get(trimmed))
+    {
+        return resolved.clone();
+    }
+    raw.to_owned()
+}
+
+fn extract_text_from_msg_obj(obj: &Value, artifacts: &HashMap<String, String>) -> (String, usize) {
+    let mut images_count = 0usize;
+    if let Some(parts) = obj.get("parts").and_then(Value::as_array) {
+        let mut texts = Vec::new();
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("image") => images_count += 1,
+                Some("text") | None => {
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        texts.push(resolve_artifact_str(t, artifacts));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !texts.is_empty() || images_count > 0 {
+            return (texts.join("\n"), images_count);
+        }
+    }
+    if let Some(s) = obj.get("text").and_then(Value::as_str) {
+        let imgs = obj
+            .get("imagesCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        return (resolve_artifact_str(s, artifacts), imgs);
+    }
+    match obj.get("content") {
+        Some(Value::String(s)) => (resolve_artifact_str(s, artifacts), images_count),
+        Some(Value::Array(arr)) => {
+            let mut texts = Vec::new();
+            for item in arr {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("image" | "image_url") => images_count += 1,
+                    _ => {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            texts.push(resolve_artifact_str(t, artifacts));
+                        }
+                    }
+                }
+            }
+            (texts.join("\n"), images_count)
+        }
+        _ => (String::new(), images_count),
+    }
+}
+
+fn parse_session_trace(
+    trace: &SessionTraceSnapshot,
+    meta: Option<&GrowSessionMeta>,
+    artifacts: &HashMap<String, String>,
+) -> BTreeMap<String, ParsedConversation> {
+    let mut convs: BTreeMap<String, ParsedConversation> = BTreeMap::new();
+    convs.insert("main".to_owned(), ParsedConversation::default());
+
+    let mut journal_files: Vec<_> = trace
+        .files
+        .iter()
+        .filter(|f| {
+            let rel = f.relative_path.to_string_lossy();
+            rel == "journal.jsonl"
+                || rel == "sessions/main.jsonl"
+                || (rel.starts_with("sessions/") && rel.ends_with(".jsonl"))
+                || rel == "messages.json"
+                || rel == "transcript.json"
+        })
+        .collect();
+    journal_files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    for file in journal_files {
+        let rel = file.relative_path.to_string_lossy();
+        if rel.ends_with(".json") {
+            if let Ok(msgs) = serde_json::from_slice::<Vec<TranscriptMessage>>(&file.bytes) {
+                convs.entry("main".to_owned()).or_default().messages.extend(msgs);
+            }
+            continue;
+        }
+
+        let Ok(raw_str) = std::str::from_utf8(&file.bytes) else {
+            continue;
+        };
+        for line in raw_str.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+
+            // Solaris v1 KV journal batch (`{"version":1,"seq":...,"changes":[{"id":...,"value":...}]}`).
+            if let Some(changes) = val.get("changes").and_then(Value::as_array) {
+                for change in changes {
+                    let Some(id) = change.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(cval) = change.get("value").filter(|v| v.is_object()) else {
+                        continue;
+                    };
+                    if let Some(cid_suffix) = id.strip_prefix("conversation:") {
+                        let cid = cval
+                            .get("conversationId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(cid_suffix)
+                            .to_owned();
+                        let entry = convs.entry(cid).or_default();
+                        if entry.spawn_at_ms.is_none() {
+                            entry.spawn_at_ms = parse_rfc3339_ms(
+                                cval.get("createdAt").and_then(Value::as_str),
+                            );
+                        }
+                        if let Some(pid) = cval.get("parentId").and_then(Value::as_str) {
+                            entry.parent_id = Some(pid.to_owned());
+                        }
+                        if let Some(prof) = cval
+                            .pointer("/metadata/agentName")
+                            .or_else(|| cval.get("profileKey"))
+                            .or_else(|| cval.get("profileId"))
+                            .or_else(|| cval.pointer("/metadata/profileId"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            entry.profile_id = Some(prof.to_owned());
+                        }
+                        if let Some(model) = cval
+                            .pointer("/activeBinding/model")
+                            .or_else(|| cval.pointer("/binding/model"))
+                            .or_else(|| cval.pointer("/metadata/model"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            entry.model = Some(model.to_owned());
+                        }
+                        if let Some(desc) = cval
+                            .pointer("/metadata/title")
+                            .or_else(|| cval.pointer("/metadata/description"))
+                            .or_else(|| cval.get("title"))
+                            .or_else(|| cval.get("description"))
+                            .and_then(Value::as_str)
+                            .and_then(|s| preview_single_line(s, 120))
+                        {
+                            entry.title = Some(desc);
+                        }
+                        continue;
+                    }
+                    if let Some(rest) = id.strip_prefix("conv:")
+                        && let Some((cid, idx_str)) = rest.rsplit_once(":msg:")
+                    {
+                        let conv = convs.entry(cid.to_owned()).or_default();
+                        let parsed_idx = idx_str.parse::<u64>().ok();
+                        let fallback_ts = cval
+                            .get("createdAt")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        parse_message_object_into(conv, cval, parsed_idx, fallback_ts, artifacts);
+                    }
+                }
+                continue;
+            }
+
+            // Fast path: serialized `TranscriptMessage` line.
+            if val.get("role").is_some()
+                && val.get("text").is_some()
+                && val.get("toolCalls").is_some()
+                && let Ok(tm) = serde_json::from_value::<TranscriptMessage>(val.clone())
+            {
+                let cid = val
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("main")
+                    .to_owned();
+                convs.entry(cid).or_default().messages.push(tm);
+                continue;
+            }
+
+            let cid = val
+                .get("conversationId")
+                .or_else(|| val.pointer("/payload/conversationId"))
+                .and_then(Value::as_str)
+                .unwrap_or("main")
+                .to_owned();
+            let line_ts_str = val
+                .get("createdAt")
+                .or_else(|| val.get("timestamp"))
+                .or_else(|| val.get("ts"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let line_ts_ms = parse_rfc3339_ms(line_ts_str.as_deref()).or_else(|| {
+                val.get("timestampMs")
+                    .or_else(|| val.get("ts"))
+                    .and_then(Value::as_u64)
+            });
+
+            let kind = val
+                .get("type")
+                .or_else(|| val.get("kind"))
+                .or_else(|| val.get("event"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+
+            if matches!(kind, "conversation_created" | "subagent_spawned") || cid != "main" {
+                let entry = convs.entry(cid.clone()).or_default();
+                if entry.spawn_at_ms.is_none() {
+                    entry.spawn_at_ms = line_ts_ms;
+                }
+                if let Some(pid) = val
+                    .get("parentId")
+                    .or_else(|| val.pointer("/payload/parentId"))
+                    .and_then(Value::as_str)
+                {
+                    entry.parent_id = Some(pid.to_owned());
+                }
+                if let Some(prof) = val
+                    .get("profileId")
+                    .or_else(|| val.pointer("/payload/profileId"))
+                    .and_then(Value::as_str)
+                {
+                    entry.profile_id = Some(prof.to_owned());
+                }
+                if let Some(desc) = val
+                    .get("description")
+                    .or_else(|| val.pointer("/metadata/description"))
+                    .or_else(|| val.pointer("/payload/description"))
+                    .and_then(Value::as_str)
+                {
+                    entry.title = Some(desc.to_owned());
+                }
+            }
+
+            if matches!(kind, "rewound" | "rewind" | "conversation_rewound") {
+                if let Some(keep) = val
+                    .get("messageCount")
+                    .or_else(|| val.get("targetMessageCount"))
+                    .and_then(Value::as_u64)
+                {
+                    convs
+                        .entry(cid)
+                        .or_default()
+                        .messages
+                        .truncate(keep as usize);
+                }
+                continue;
+            }
+
+            // Locate message-bearing object if present.
+            let msg_obj = val
+                .get("message")
+                .filter(|v| v.is_object())
+                .or_else(|| val.get("entry").filter(|v| v.is_object()))
+                .or_else(|| {
+                    val.get("payload")
+                        .filter(|v| v.is_object() && v.get("role").is_some())
+                })
+                .or_else(|| val.get("role").is_some().then_some(&val));
+
+            if let Some(m) = msg_obj
+                && let Some(role) = m.get("role").and_then(Value::as_str)
+            {
+                let conv = convs.entry(cid).or_default();
+                if role == "tool" {
+                    let call_id = m
+                        .get("callId")
+                        .or_else(|| m.get("callRef"))
+                        .or_else(|| m.get("toolCallId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (res_text, _) = extract_text_from_msg_obj(m, artifacts);
+                    let is_err = m.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    attach_tool_result(&mut conv.messages, call_id, res_text, is_err);
+                    continue;
+                }
+
+                let (text, images_count) = extract_text_from_msg_obj(m, artifacts);
+                let reasoning = m
+                    .get("thinking")
+                    .or_else(|| m.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .map(|s| resolve_artifact_str(s, artifacts));
+                let tool_calls = m
+                    .get("toolCalls")
+                    .or_else(|| m.get("tool_calls"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|tc| TranscriptToolCall {
+                                call_id: tc
+                                    .get("id")
+                                    .or_else(|| tc.get("callId"))
+                                    .or_else(|| tc.get("callRef"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                name: tc
+                                    .get("name")
+                                    .or_else(|| tc.pointer("/function/name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                arguments: tc
+                                    .get("arguments")
+                                    .or_else(|| tc.get("input"))
+                                    .or_else(|| tc.pointer("/function/arguments"))
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                                result_text: tc
+                                    .get("resultText")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                is_error: tc
+                                    .get("isError")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let created_at = m
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or(line_ts_str);
+                let idx = conv.messages.len() as u64;
+                conv.messages.push(TranscriptMessage {
+                    index: m.get("index").and_then(Value::as_u64).unwrap_or(idx),
+                    role: role.to_owned(),
+                    text,
+                    reasoning,
+                    images_count,
+                    tool_calls,
+                    synthetic: m
+                        .get("synthetic")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    created_at,
+                });
+                continue;
+            }
+
+            // Handle standalone Solaris tool completion records if emitted separately.
+            if matches!(kind, "tool" | "tool_result" | "tool_settled" | "tool_completed") {
+                let status = val.get("status").and_then(Value::as_str).unwrap_or("completed");
+                if matches!(status, "succeeded" | "completed" | "failed" | "denied") {
+                    let call_id = val
+                        .get("callRef")
+                        .or_else(|| val.get("callId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let out_txt = val
+                        .get("promptText")
+                        .or_else(|| val.get("output"))
+                        .or_else(|| val.get("result"))
+                        .and_then(Value::as_str)
+                        .map(|s| resolve_artifact_str(s, artifacts))
+                        .unwrap_or_default();
+                    let is_err = matches!(status, "failed" | "denied")
+                        || val.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    let conv = convs.entry(cid).or_default();
+                    attach_tool_result(&mut conv.messages, call_id, out_txt, is_err);
+                }
+            }
+        }
+    }
+
+    // Fallback: if `"main"` has no journal messages yet, seed from `grow-session.json` summary fields.
+    if let Some(m) = meta {
+        let main_conv = convs.entry("main".to_owned()).or_default();
+        if main_conv.messages.is_empty() {
+            let created_iso = chrono::DateTime::from_timestamp_millis(m.created_at_ms)
+                .map(|dt| dt.to_rfc3339());
+            if let Some(ref prompt) = m.last_prompt {
+                main_conv.messages.push(TranscriptMessage {
+                    index: 0,
+                    role: "user".to_owned(),
+                    text: prompt.clone(),
+                    reasoning: None,
+                    images_count: 0,
+                    tool_calls: Vec::new(),
+                    synthetic: false,
+                    created_at: created_iso,
+                });
+            }
+        }
+    }
+
+    // Normalize message ordering and derive child fallback titles from their opening delegated prompt.
+    for (cid, conv) in &mut convs {
+        conv.messages.sort_by_key(|m| m.index);
+        if cid != "main" && conv.title.is_none() {
+            conv.title = conv
+                .messages
+                .iter()
+                .find(|m| m.role == "user" && !m.synthetic && !m.text.trim().is_empty())
+                .and_then(|m| preview_single_line(&m.text, 120));
+        }
+    }
+
+    convs
+}
+
+fn attach_tool_result(
+    messages: &mut [TranscriptMessage],
+    call_id: &str,
+    result_text: String,
+    is_error: bool,
+) {
+    if call_id.is_empty() {
+        return;
+    }
+    for msg in messages.iter_mut().rev() {
+        for tc in &mut msg.tool_calls {
+            if tc.call_id == call_id {
+                tc.result_text = Some(result_text);
+                tc.is_error = is_error;
+                return;
+            }
+        }
+    }
+}
+
+fn infer_protocol_tool_kind(name: &str) -> event_model::ToolKind {
+    let normalized = name
+        .strip_prefix("Grow:")
+        .or_else(|| name.strip_prefix("GrowHashline:"))
+        .unwrap_or(name);
+    match normalized {
+        "read_file" | "hashline_read" => event_model::ToolKind::Read,
+        "write_file" | "write" | "search_replace" | "edit_file" | "apply_patch"
+        | "hashline_edit" => event_model::ToolKind::Edit,
+        "grep" | "hashline_grep" | "glob" => event_model::ToolKind::Search,
+        "bash" | "run_terminal_command" => event_model::ToolKind::Execute,
+        "web_fetch" | "web_search" => event_model::ToolKind::Fetch,
+        "switch_mode" => event_model::ToolKind::SwitchMode,
+        _ => event_model::ToolKind::Other,
+    }
+}
+
+fn build_events_from_messages(
+    session_id: &str,
+    messages: &[TranscriptMessage],
+    meta: Option<&GrowSessionMeta>,
+    delegated_from: Option<&str>,
+    delegated_agent: Option<&str>,
+) -> Vec<TranscriptEvent> {
+    let mut events = Vec::new();
+    let sid = event_model::SessionId::new(session_id.to_owned());
+
+    if let Some(m) = meta {
+        let created_ms = u64::try_from(m.created_at_ms).ok();
+        if m.behavior != BehaviorId::Normal {
+            events.push(TranscriptEvent {
+                update: ProjectedUpdate::SessionUpdate(Box::new(event_model::SessionNotification::new(
+                    sid.clone(),
+                    event_model::SessionUpdate::CurrentModeUpdate(event_model::CurrentModeUpdate::new(
+                        event_model::SessionModeId::new(m.behavior.as_id()),
+                    )),
+                ))),
+                timestamp_ms: created_ms,
+            });
+        }
+    }
+
+    let mut prompt_seq = 0u64;
+    let mut active_prompt_id = "turn-0".to_owned();
+
+    for msg in messages {
+        let ts_ms = parse_rfc3339_ms(msg.created_at.as_deref());
+        let make_notif = |update: event_model::SessionUpdate, prompt_id: &str| -> TranscriptEvent {
+            let mut m = event_model::Meta::new();
+            m.insert("promptId".into(), Value::String(prompt_id.to_owned()));
+            if let Some(ms) = ts_ms {
+                m.insert("agentTimestampMs".into(), json!(ms));
+            }
+            TranscriptEvent {
+                update: ProjectedUpdate::SessionUpdate(Box::new(
+                    event_model::SessionNotification::new(sid.clone(), update).meta(Some(m)),
+                )),
+                timestamp_ms: ts_ms,
+            }
+        };
+
+        match msg.role.as_str() {
+            "user" => {
+                prompt_seq += 1;
+                active_prompt_id = format!("turn-{prompt_seq}");
+                let mut chunk_meta = event_model::Meta::new();
+                let is_initial_delegated = prompt_seq == 1 && delegated_from.is_some();
+                let msg_id = if is_initial_delegated {
+                    delegated_prompt_message_id(session_id)
+                } else {
+                    format!("user-{}", msg.index)
+                };
+                chunk_meta.insert(
+                    crate::stream::meta::user_message_chunk_meta::MESSAGE_ID.into(),
+                    Value::String(msg_id),
+                );
+                if let Some(parent) = delegated_from.filter(|_| is_initial_delegated) {
+                    chunk_meta.insert(
+                        crate::stream::meta::user_message_chunk_meta::DELEGATED_FROM.into(),
+                        Value::String(parent.to_owned()),
+                    );
+                    if let Some(agent) = delegated_agent {
+                        chunk_meta.insert(
+                            crate::stream::meta::user_message_chunk_meta::DELEGATED_AGENT.into(),
+                            Value::String(agent.to_owned()),
+                        );
+                    }
+                }
+                if msg.synthetic {
+                    chunk_meta.insert("hideFromScrollback".into(), Value::Bool(true));
+                }
+                let text = if msg.text.is_empty() && msg.images_count > 0 {
+                    format!("[{} attached image(s)]", msg.images_count)
+                } else {
+                    msg.text.clone()
+                };
+                events.push(make_notif(
+                    event_model::SessionUpdate::UserMessageChunk(
+                        event_model::ContentChunk::new(event_model::ContentBlock::Text(event_model::TextContent::new(
+                            text,
+                        )))
+                        .meta(Some(chunk_meta)),
+                    ),
+                    &active_prompt_id,
+                ));
+            }
+            "assistant" => {
+                if prompt_seq == 0 {
+                    prompt_seq = 1;
+                    active_prompt_id = "turn-1".to_owned();
+                }
+                if let Some(ref reasoning) = msg.reasoning
+                    && !reasoning.is_empty()
+                {
+                    events.push(make_notif(
+                        event_model::SessionUpdate::AgentThoughtChunk(event_model::ContentChunk::new(
+                            event_model::ContentBlock::Text(event_model::TextContent::new(reasoning.clone())),
+                        )),
+                        &active_prompt_id,
+                    ));
+                }
+                if !msg.text.is_empty() {
+                    events.push(make_notif(
+                        event_model::SessionUpdate::AgentMessageChunk(event_model::ContentChunk::new(
+                            event_model::ContentBlock::Text(event_model::TextContent::new(msg.text.clone())),
+                        )),
+                        &active_prompt_id,
+                    ));
+                }
+                for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                    let call_id = if tc.call_id.is_empty() {
+                        format!("call-{}-{tc_idx}", msg.index)
+                    } else {
+                        tc.call_id.clone()
+                    };
+                    let kind = infer_protocol_tool_kind(&tc.name);
+                    let mut tool_meta = event_model::Meta::new();
+                    tool_meta.insert("grow/tool".into(), json!({ "name": tc.name }));
+                    let normalized_args = match &tc.arguments {
+                        Value::String(raw) => serde_json::from_str::<Value>(raw)
+                            .ok()
+                            .filter(|v| matches!(v, Value::Object(_) | Value::Array(_)))
+                            .unwrap_or_else(|| tc.arguments.clone()),
+                        other => other.clone(),
+                    };
+                    let call = event_model::ToolCall::new(call_id.clone(), tc.name.clone())
+                        .kind(kind)
+                        .status(event_model::ToolCallStatus::Pending)
+                        .raw_input(Some(normalized_args))
+                        .meta(Some(tool_meta));
+                    events.push(make_notif(
+                        event_model::SessionUpdate::ToolCall(call),
+                        &active_prompt_id,
+                    ));
+
+                    if tc.result_text.is_some() || tc.is_error {
+                        let status = if tc.is_error {
+                            event_model::ToolCallStatus::Failed
+                        } else {
+                            event_model::ToolCallStatus::Completed
+                        };
+                        let content = tc
+                            .result_text
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| vec![event_model::ToolCallContent::from(s)])
+                            .unwrap_or_default();
+                        let raw_output = tc.result_text.as_ref().map(|text| {
+                            serde_json::from_str::<Value>(text)
+                                .ok()
+                                .filter(|v| matches!(v, Value::Object(_) | Value::Array(_)))
+                                .unwrap_or_else(|| Value::String(text.clone()))
+                        });
+                        let update = event_model::ToolCallUpdate::new(
+                            call_id,
+                            event_model::ToolCallUpdateFields::new()
+                                .status(Some(status))
+                                .content(Some(content))
+                                .raw_output(raw_output),
+                        );
+                        events.push(make_notif(
+                            event_model::SessionUpdate::ToolCallUpdate(update),
+                            &active_prompt_id,
+                        ));
+                    }
+                }
+            }
+            "system" if !msg.synthetic && !msg.text.is_empty() => {
+                events.push(TranscriptEvent {
+                    update: ProjectedUpdate::Notice {
+                        message: msg.text.clone(),
+                        details: None,
+                    },
+                    timestamp_ms: ts_ms,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    events
+}
+
 pub struct TranscriptProjection {
     pub(crate) surfaces: surfaces::RecordedSurfaces,
     pub scrollback: ScrollbackState,
-    tracker: AcpUpdateTracker,
-    subagents: HashMap<String, (String, String, Option<String>, bool)>,
+    tracker: StreamUpdateTracker,
+    subagents: HashMap<String, (String, String, Option<String>)>,
     finished_subagents: HashSet<String>,
-    workflows: HashMap<String, EntryId>,
-    workflow_revisions: HashMap<String, u64>,
-    cleared_workflows: HashSet<String>,
     goal: Option<(String, EntryId, String)>,
+    #[cfg(test)]
     retired_goals: HashSet<String>,
-    behavior: Option<(tools::types::BehaviorId, Option<String>)>,
-    background_tasks: HashMap<String, EntryId>,
-    finished_background_tasks: HashSet<String>,
+    behavior: Option<(BehaviorId, Option<String>)>,
     user_messages: HashSet<String>,
     current_prompt: Option<String>,
     terminal_prompts: HashSet<String>,
-    image_recovery_operations: HashMap<String, EntryId>,
 }
 
 impl Default for TranscriptProjection {
     fn default() -> Self {
         let mut scrollback = ScrollbackState::new();
         let mut appearance = scrollback.appearance().clone();
-        // Entries constructed from history otherwise inherit Local::now() and
-        // would render a fabricated current-time timestamp in replay.
         appearance.show_timestamps = false;
         scrollback.set_appearance(appearance);
-        let mut tracker = AcpUpdateTracker::new();
+        let mut tracker = StreamUpdateTracker::new();
         tracker.include_historical_thinking();
         Self {
             surfaces: Default::default(),
@@ -80,98 +1132,46 @@ impl Default for TranscriptProjection {
             tracker,
             subagents: HashMap::new(),
             finished_subagents: HashSet::new(),
-            workflows: HashMap::new(),
-            workflow_revisions: HashMap::new(),
-            cleared_workflows: HashSet::new(),
             goal: None,
+            #[cfg(test)]
             retired_goals: HashSet::new(),
             behavior: None,
-            background_tasks: HashMap::new(),
-            finished_background_tasks: HashSet::new(),
             user_messages: HashSet::new(),
             current_prompt: None,
             terminal_prompts: HashSet::new(),
-            image_recovery_operations: HashMap::new(),
         }
     }
 }
 
 impl TranscriptProjection {
-    fn upsert_image_recovery_operation(
-        &mut self,
-        operation_id: String,
-        prompt_id: Option<String>,
-        state: ImageRecoveryOperationState,
-    ) {
-        use ImageRecoveryOperationState as State;
-        let (message, running, failed) = match state {
-            State::Started { message } | State::Vision { message } | State::Ocr { message } => {
-                (message, true, false)
-            }
-            State::Completed { message } => (message, false, false),
-            State::Failed { message } => (message, false, true),
-        };
-        let id = if let Some(id) = self.image_recovery_operations.get(&operation_id).copied() {
-            let Some(entry) = self.scrollback.get_by_id_mut(id) else {
-                self.image_recovery_operations.remove(&operation_id);
-                return;
-            };
-            let Some(block) = entry.block.as_image_recovery_mut() else {
-                self.image_recovery_operations.remove(&operation_id);
-                return;
-            };
-            if !block.running && running {
-                return;
-            }
-            block.message = message;
-            block.prompt_id = prompt_id;
-            block.running = running;
-            block.failed = failed;
-            entry.invalidate_cache();
-            id
-        } else {
-            self.scrollback.push_block(RenderBlock::image_recovery(
-                operation_id.clone(),
-                prompt_id,
-                message,
-                running,
-                failed,
-            ))
-        };
-        self.image_recovery_operations.insert(operation_id, id);
-        self.scrollback.set_entry_running(id, running);
+    /// Project a slice of [`TranscriptMessage`]s into a [`ScrollbackState`] via [`StreamUpdateTracker`].
+    pub fn from_messages(messages: &[TranscriptMessage]) -> Self {
+        let mut projection = Self::default();
+        for event in build_events_from_messages("session", messages, None, None, None) {
+            projection.apply(event);
+        }
+        projection.finish_snapshot();
+        projection
     }
 
-    fn settle_image_recovery_operations(&mut self, prompt_id: Option<&str>, message: &str) {
-        for id in self
-            .image_recovery_operations
-            .values()
-            .copied()
-            .collect::<Vec<_>>()
+    /// Project a [`SessionTraceSnapshot`] (`$GROW_HOME/sessions/<id>/`) into a [`ScrollbackState`].
+    #[cfg(test)]
+    pub fn from_trace(trace: &SessionTraceSnapshot) -> Self {
+        let mut projection = Self::default();
+        if let Ok(mut snap) = TranscriptSnapshot::from_trace(trace)
+            && let Ok(root) = snap.read_session(&trace.session_id)
         {
-            let mut settled = false;
-            if let Some(entry) = self.scrollback.get_by_id_mut(id)
-                && let Some(block) = entry.block.as_image_recovery_mut()
-                && block.running
-                && prompt_id.is_none_or(|prompt| block.prompt_id.as_deref() == Some(prompt))
-            {
-                block.message = message.to_owned();
-                block.running = false;
-                block.failed = true;
-                entry.invalidate_cache();
-                settled = true;
-            }
-            if settled {
-                self.scrollback.set_entry_running(id, false);
+            for event in root.events {
+                projection.apply(event);
             }
         }
+        projection.finish_snapshot();
+        projection
     }
 
-    /// Stop live animation at the end of an offline transcript snapshot. The
-    /// source event remains historical; only this read-only projection is
-    /// annotated as incomplete at its captured boundary.
     pub fn finish_snapshot(&mut self) {
-        self.settle_image_recovery_operations(None, "Image recovery incomplete at snapshot");
+        self.tracker.finish_transcript_turn(&mut self.scrollback);
+        self.surfaces.turn_active = false;
     }
 
     pub fn behavior_label(&self) -> Option<String> {
@@ -194,8 +1194,16 @@ impl TranscriptProjection {
         self.subagents.contains_key(child_session_id)
     }
 
-    fn apply_behavior(&mut self, update: &acp_transport::protocol::CurrentModeUpdate) {
-        let Some(mode) = tools::types::BehaviorId::try_from_id(update.current_mode_id.0.as_ref())
+    pub fn unresolved_tools(&self) -> usize {
+        self.tracker.unresolved_transcript_tools()
+    }
+
+    pub(crate) fn activity(&self) -> Option<crate::stream::tracker::TurnActivity> {
+        self.tracker.activity()
+    }
+
+    fn apply_behavior(&mut self, update: &event_model::CurrentModeUpdate) {
+        let Some(mode) = BehaviorId::try_from_id(update.current_mode_id.0.as_ref())
         else {
             return;
         };
@@ -203,8 +1211,8 @@ impl TranscriptProjection {
             .meta
             .as_ref()
             .and_then(|meta| meta.get("grow/planPhase"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|_| mode == tools::types::BehaviorId::Plan)
+            .and_then(Value::as_str)
+            .filter(|_| mode == BehaviorId::Plan)
             .map(str::to_owned);
         let next = (mode, phase);
         if self.behavior.as_ref() != Some(&next) {
@@ -212,104 +1220,74 @@ impl TranscriptProjection {
             self.scrollback.push_block(RenderBlock::typed_notice(
                 NoticeTone::Info,
                 NoticeCategory::Control,
-                format!("Behavior · {}", self.behavior_label().expect("set above")),
-                None,
-            ));
-        }
-        if let Some(change) = update
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("grow/behaviorChange"))
-            && matches!(
-                change.get("status").and_then(serde_json::Value::as_str),
-                Some("confirmation_required" | "rejected")
-            )
-            && let Some(message) = change.get("message").and_then(serde_json::Value::as_str)
-        {
-            self.scrollback.push_block(RenderBlock::typed_notice(
-                NoticeTone::Warning,
-                NoticeCategory::Control,
-                message,
+                format!(
+                    "Switched to {} mode",
+                    self.behavior_label().expect("set above")
+                ),
                 None,
             ));
         }
     }
 
+    #[cfg(test)]
     fn clear_goal(&mut self) {
         if let Some((goal_id, entry_id, _)) = self.goal.take() {
-            self.retired_goals.insert(goal_id);
+            if !goal_id.is_empty() {
+                self.retired_goals.insert(goal_id);
+            }
             self.scrollback.remove_entry(entry_id);
         }
     }
 
-    pub fn unresolved_tools(&self) -> usize {
-        self.tracker.unresolved_transcript_tools()
-    }
-
-    pub(crate) fn activity(&self) -> Option<crate::acp::tracker::TurnActivity> {
-        self.tracker.activity()
-    }
-
     pub fn apply(&mut self, event: TranscriptEvent) {
         let at = match &event.update {
-            SessionUpdate::Acp(n) => {
-                NotificationMeta::from_json(n.meta.as_ref()).agent_timestamp_ms
-            }
-            SessionUpdate::Grow(n) => {
-                NotificationMeta::from_json(n.meta.as_ref().and_then(|m| m.as_object()))
-                    .agent_timestamp_ms
-            }
-            // Shell exposes one additional storage-oracle variant only in test builds.
-            #[allow(unreachable_patterns)]
-            _ => None,
-        }
-        .and_then(|at| u64::try_from(at).ok())
-        .or(event.timestamp_ms);
+            ProjectedUpdate::SessionUpdate(n) => NotificationMeta::from_json(n.meta.as_ref())
+                .agent_timestamp_ms
+                .and_then(|ts| u64::try_from(ts).ok())
+                .or(event.timestamp_ms),
+            _ => event.timestamp_ms,
+        };
         self.surfaces.observe_time(at);
+
         match event.update {
-            SessionUpdate::Acp(notification) => {
-                if let acp_transport::protocol::SessionUpdate::CurrentModeUpdate(update) =
-                    &notification.update
-                {
+            ProjectedUpdate::SessionUpdate(notification) => {
+                if let event_model::SessionUpdate::CurrentModeUpdate(update) = &notification.update {
                     self.apply_behavior(update);
                     return;
                 }
-                if let acp_transport::protocol::SessionUpdate::UserMessageChunk(chunk) =
-                    &notification.update
+                if let event_model::SessionUpdate::UserMessageChunk(chunk) = &notification.update
                     && let Some(message_id) = chunk
                         .meta
                         .as_ref()
                         .and_then(|meta| meta.get("messageId"))
-                        .and_then(|value| value.as_str())
+                        .and_then(Value::as_str)
                     && !self.user_messages.insert(message_id.to_owned())
                 {
-                    // A persisted duplicate echo must not create a second
-                    // stream boundary halfway through its existing reply.
                     return;
                 }
+
                 let mut meta = NotificationMeta::from_json(notification.meta.as_ref());
                 meta.is_replay = true;
                 if let Some(tokens) = meta.context_used_tokens {
                     self.surfaces.total_tokens = Some(tokens);
                 }
-                let prompt = meta
-                    .prompt_id
-                    .clone()
-                    .or_else(|| match &notification.update {
-                        acp_transport::protocol::SessionUpdate::UserMessageChunk(chunk) => chunk
-                            .meta
-                            .as_ref()
-                            .and_then(|meta| meta.get("messageId"))
-                            .and_then(|value| value.as_str())
-                            .map(str::to_owned),
-                        _ => None,
-                    });
+
+                let prompt = meta.prompt_id.clone().or_else(|| match &notification.update {
+                    event_model::SessionUpdate::UserMessageChunk(chunk) => chunk
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("messageId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    _ => None,
+                });
+
                 let starts_activity = matches!(
                     &notification.update,
-                    acp_transport::protocol::SessionUpdate::UserMessageChunk(_)
-                        | acp_transport::protocol::SessionUpdate::AgentMessageChunk(_)
-                        | acp_transport::protocol::SessionUpdate::AgentThoughtChunk(_)
-                        | acp_transport::protocol::SessionUpdate::ToolCall(_)
+                    event_model::SessionUpdate::UserMessageChunk(_)
+                        | event_model::SessionUpdate::AgentMessageChunk(_)
+                        | event_model::SessionUpdate::AgentThoughtChunk(_)
+                        | event_model::SessionUpdate::ToolCall(_)
                 );
                 if starts_activity
                     && !prompt
@@ -320,23 +1298,21 @@ impl TranscriptProjection {
                         || prompt
                             .as_ref()
                             .is_some_and(|id| self.current_prompt.as_ref() != Some(id))
-                        || matches!(
-                            &notification.update,
-                            acp_transport::protocol::SessionUpdate::UserMessageChunk(_)
-                        )
+                        || matches!(&notification.update, event_model::SessionUpdate::UserMessageChunk(_))
                     {
                         self.surfaces.turn_started_ms = meta
                             .turn_start_ms
-                            .and_then(|at| u64::try_from(at).ok())
+                            .and_then(|ts| u64::try_from(ts).ok())
                             .or(at);
                     }
                     self.surfaces.turn_active = true;
                 }
+
                 if matches!(
                     &notification.update,
-                    acp_transport::protocol::SessionUpdate::UserMessageChunk(_)
-                        | acp_transport::protocol::SessionUpdate::AgentMessageChunk(_)
-                        | acp_transport::protocol::SessionUpdate::AgentThoughtChunk(_)
+                    event_model::SessionUpdate::UserMessageChunk(_)
+                        | event_model::SessionUpdate::AgentMessageChunk(_)
+                        | event_model::SessionUpdate::AgentThoughtChunk(_)
                 ) && let Some(prompt) = prompt
                 {
                     if self
@@ -349,178 +1325,70 @@ impl TranscriptProjection {
                     }
                     self.current_prompt = Some(prompt);
                 }
+
                 self.tracker.handle_transcript_update(
                     notification.update,
                     &meta,
                     &mut self.scrollback,
                 );
             }
-            SessionUpdate::Grow(notification) => {
-                let captured_snapshot = notification
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get("transcriptSnapshot"))
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let mut meta = NotificationMeta::from_json(
-                    notification.meta.as_ref().and_then(|v| v.as_object()),
-                );
-                meta.is_replay = true;
-                self.apply_grow(notification.update, meta, captured_snapshot);
-            }
-            #[allow(unreachable_patterns)]
-            // Only the test-support legacy oracle adds another variant.
-            _ => {
-                unreachable!("reader expands projections")
-            }
-        }
-    }
-
-    fn apply_grow(&mut self, update: GrowUpdate, meta: NotificationMeta, captured_snapshot: bool) {
-        // Feed the shared widgets through exactly the same acceptance guards as
-        // the transcript. Late progress/old Goal or Workflow snapshots must not
-        // resurrect a finished or cleared historical entity.
-        let accepted = match &update {
-            GrowUpdate::SubagentSpawned {
-                child_session_id, ..
+            ProjectedUpdate::SubagentSpawned {
+                subagent_id,
+                child_session_id,
+                subagent_type,
+                description,
+                model,
             } => {
-                !self.subagents.contains_key(child_session_id)
-                    && !self.finished_subagents.contains(child_session_id)
-            }
-            GrowUpdate::SubagentFinished {
-                child_session_id, ..
-            } => !self.finished_subagents.contains(child_session_id),
-            GrowUpdate::WorkflowUpdated {
-                run_id,
-                revision,
-                status,
-                ..
-            } => {
-                !(self.workflow_revisions.get(run_id).is_some_and(|last| {
-                    (*revision > 0 && revision <= last)
-                        || (status != "cleared" && *revision == 0 && *last > 0)
-                }) || (status != "cleared"
-                    && *revision == 0
-                    && self.cleared_workflows.contains(run_id)))
-            }
-            GrowUpdate::GoalUpdated {
-                goal_id, status, ..
-            } => {
-                status == "cleared"
-                    || (!goal_id.is_empty()
-                        && crate::app::session::GoalDisplayStatus::parse(status).is_some()
-                        && (captured_snapshot || !self.retired_goals.contains(goal_id)))
-            }
-            GrowUpdate::TaskBackgrounded { task_id, .. } => {
-                !self.finished_background_tasks.contains(task_id)
-            }
-            GrowUpdate::TaskCompleted { task_snapshot } => !self
-                .finished_background_tasks
-                .contains(&task_snapshot.task_id),
-            _ => true,
-        };
-        if accepted {
-            self.surfaces.apply(&update);
-        }
-        match update {
-            GrowUpdate::ToolOutputFragment(_) => {}
-            GrowUpdate::ControlStateUpdate(update) => {
-                use shell::extensions::notification::ControlPhase;
-                if update.current.domain() != update.domain
-                    || update
-                        .desired
-                        .as_ref()
-                        .is_some_and(|target| target.domain() != update.domain)
-                    || !matches!(update.phase, ControlPhase::Applied | ControlPhase::Rejected)
+                if self.subagents.contains_key(&child_session_id)
+                    || self.finished_subagents.contains(&child_session_id)
                 {
                     return;
                 }
-                if let Some(message) = update.message {
-                    let id = meta.event_id.unwrap_or_else(|| {
-                        format!(
-                            "control:{}:{:?}:{}",
-                            update.epoch, update.domain, update.revision
-                        )
-                    });
-                    self.scrollback.push_block(RenderBlock::terminal_notice(
-                        id,
-                        if update.phase == ControlPhase::Applied {
-                            NoticeTone::Success
-                        } else {
-                            NoticeTone::Error
-                        },
-                        NoticeCategory::Control,
-                        message,
-                        None,
-                    ));
-                }
-            }
-            GrowUpdate::SamplingAttempt {
-                request_id,
-                attempt,
-                state,
-            } => {
-                self.tracker.handle_sampling_attempt(
-                    request_id,
-                    attempt,
-                    state,
-                    &mut self.scrollback,
+                self.surfaces.record_subagent_spawned(
+                    &subagent_id,
+                    &child_session_id,
+                    &description,
+                    &subagent_type,
+                    model.as_deref(),
                 );
-            }
-            GrowUpdate::UiNotice(notice) if notice.tone != UiNoticeTone::Progress => {
-                crate::app::project_ui_notice(&mut self.scrollback, notice, meta.event_id, true);
-            }
-            GrowUpdate::SubagentSpawned {
-                child_session_id,
-                description,
-                subagent_type,
-                model,
-                workflow_run_id,
-                ..
-            } => {
-                if self.subagents.contains_key(&child_session_id) {
-                    return;
-                }
                 self.subagents.insert(
                     child_session_id.clone(),
                     (
                         description.clone(),
                         subagent_type.clone(),
                         model.clone(),
-                        workflow_run_id.is_some(),
                     ),
                 );
-                if workflow_run_id.is_none() {
-                    self.scrollback.push_block(RenderBlock::Subagent(
-                        SubagentBlock::started(
-                            description,
-                            child_session_id,
-                            subagent_type,
-                            model,
-                            false,
-                        )
-                        .with_event_id(meta.event_id),
-                    ));
-                }
+                self.scrollback.push_block(RenderBlock::Subagent(
+                    SubagentBlock::started(
+                        description,
+                        child_session_id,
+                        subagent_type,
+                        model,
+                    ),
+                ));
             }
-            GrowUpdate::SubagentFinished {
+            #[cfg(test)]
+            ProjectedUpdate::SubagentFinished {
                 child_session_id,
                 status,
                 duration_ms,
                 error,
-                ..
             } => {
                 if !self.finished_subagents.insert(child_session_id.clone()) {
                     return;
                 }
-                let (description, kind, model, is_workflow_child) = self
+                self.surfaces.record_subagent_finished(
+                    &child_session_id,
+                    &status,
+                    duration_ms,
+                    error.as_deref(),
+                );
+                let (description, kind, model) = self
                     .subagents
                     .get(&child_session_id)
                     .cloned()
-                    .unwrap_or_else(|| (String::new(), "subagent".into(), None, false));
-                if is_workflow_child {
-                    return;
-                }
+                    .unwrap_or_else(|| (String::new(), "subagent".into(), None));
                 let elapsed = Duration::from_millis(duration_ms);
                 let block = match status.as_str() {
                     "completed" => {
@@ -531,153 +1399,17 @@ impl TranscriptProjection {
                     }
                     _ => SubagentBlock::failed(&description, &child_session_id, elapsed, error),
                 };
-                self.scrollback.push_block(RenderBlock::Subagent(
-                    block
-                        .with_identity(&kind, model)
-                        .with_event_id(meta.event_id),
-                ));
-            }
-            GrowUpdate::HookExecution {
-                occurrence_id,
-                event_name,
-                tool_call_id,
-                runs,
-                annotations,
-                ..
-            } => {
-                if !self.tracker.claim_hook_occurrence(&occurrence_id) {
-                    return;
-                }
-                let entries = runs
-                    .into_iter()
-                    .map(|run| HookRunEntry {
-                        name: run.name,
-                        status: match run.status {
-                            HookRunStatusDto::Success { elapsed_ms } => HookRunStatus::Success {
-                                elapsed: Duration::from_millis(elapsed_ms),
-                            },
-                            HookRunStatusDto::Skipped => HookRunStatus::Skipped,
-                            HookRunStatusDto::Blocked { detail, elapsed_ms } => {
-                                HookRunStatus::Blocked {
-                                    detail,
-                                    elapsed: Duration::from_millis(elapsed_ms),
-                                }
-                            }
-                            HookRunStatusDto::Failed { error, elapsed_ms } => {
-                                HookRunStatus::Failed {
-                                    error,
-                                    elapsed: Duration::from_millis(elapsed_ms),
-                                }
-                            }
-                        },
-                        output: run.output,
-                    })
-                    .collect();
-                let tool_exists = tool_call_id
-                    .as_deref()
-                    .and_then(|id| self.tracker.tool_entry_id(id, &self.scrollback))
-                    .is_some();
-                if let Some(id) = tool_call_id.as_deref().filter(|_| tool_exists)
-                    && matches!(event_name.as_str(), "pre_tool_use" | "post_tool_use")
-                {
-                    self.tracker.attach_tool_hooks(
-                        id,
-                        if event_name == "pre_tool_use" {
-                            HookPhase::Pre
-                        } else {
-                            HookPhase::Post
-                        },
-                        entries,
-                        &mut self.scrollback,
-                    );
-                } else {
-                    self.tracker.restore_hook_history(
-                        format!("{event_name} · {occurrence_id}"),
-                        entries,
-                        annotations,
-                        &mut self.scrollback,
-                    );
-                }
-            }
-            GrowUpdate::WorkflowUpdated {
-                run_id,
-                revision,
-                name,
-                objective,
-                status,
-                phases,
-                current_phase,
-                active_agents,
-                elapsed_ms,
-                ..
-            } => {
-                let elapsed = Duration::from_millis(elapsed_ms);
-                if self.workflow_revisions.get(&run_id).is_some_and(|last| {
-                    (revision > 0 && revision <= *last)
-                        || (status != "cleared" && revision == 0 && *last > 0)
-                }) || (status != "cleared"
-                    && revision == 0
-                    && self.cleared_workflows.contains(&run_id))
-                {
-                    return;
-                }
-                if revision > 0 {
-                    self.workflow_revisions.insert(run_id.clone(), revision);
-                }
-                if status == "cleared" {
-                    self.cleared_workflows.insert(run_id.clone());
-                    if let Some(id) = self.workflows.get(&run_id).copied() {
-                        self.scrollback.finish_running(id);
-                    }
-                    return;
-                }
-                let entry_id = match self.workflows.get(&run_id).copied() {
-                    Some(id) if self.scrollback.get_by_id(id).is_some() => id,
-                    _ => {
-                        let id = self.scrollback.push_block(RenderBlock::Workflow(
-                            WorkflowBlock::started(&run_id, &name, &objective),
-                        ));
-                        self.workflows.insert(run_id.clone(), id);
-                        id
-                    }
-                };
-                if let Some(entry) = self.scrollback.get_by_id_mut(entry_id)
-                    && let RenderBlock::Workflow(block) = &mut entry.block
-                {
-                    block.status = match status.as_str() {
-                        "active" => WorkflowBlockStatus::Running,
-                        "complete" => WorkflowBlockStatus::Done { elapsed },
-                        "failed" | "interrupted" => WorkflowBlockStatus::Failed { elapsed },
-                        "cancelled" => WorkflowBlockStatus::Cancelled { elapsed },
-                        _ => WorkflowBlockStatus::Paused { elapsed },
-                    };
-                    block.phases = phases
-                        .into_iter()
-                        .map(|phase| WorkflowBlockPhase {
-                            title: phase.title,
-                            state: phase.state,
-                        })
-                        .collect();
-                    block.current_phase = current_phase;
-                    block.active_agents = active_agents;
-                    block.elapsed = elapsed;
-                    entry.invalidate_cache();
-                }
                 self.scrollback
-                    .set_entry_running_with_clock(entry_id, status == "active", false);
+                    .push_block(RenderBlock::Subagent(block.with_identity(&kind, model)));
             }
-            GrowUpdate::GoalUpdated {
+            #[cfg(test)]
+            ProjectedUpdate::GoalUpdated {
                 goal_id,
                 objective,
                 status,
-                status_message,
-                completion_report,
-                token_budget,
                 tokens_used,
-                usage_incomplete,
-                usage_breakdown,
-                elapsed_ms,
-                ..
+                token_budget,
+                status_message,
             } => {
                 if status == "cleared" {
                     if goal_id.is_empty()
@@ -690,15 +1422,7 @@ impl TranscriptProjection {
                     }
                     return;
                 }
-                if crate::app::session::GoalDisplayStatus::parse(&status).is_none()
-                    || goal_id.is_empty()
-                {
-                    return;
-                }
-                if captured_snapshot {
-                    self.retired_goals.remove(&goal_id);
-                }
-                if self.retired_goals.contains(&goal_id) {
+                if goal_id.is_empty() || self.retired_goals.contains(&goal_id) {
                     return;
                 }
                 if self
@@ -709,58 +1433,24 @@ impl TranscriptProjection {
                     self.clear_goal();
                 }
                 let message = format!(
-                    "Goal · {objective} · {status} · {}{tokens_used} tokens{}{}",
-                    if usage_incomplete { ">=" } else { "" },
+                    "Goal · {objective} · {status} · {tokens_used} tokens{}{}",
                     token_budget.map_or_else(
                         || " · no token budget".to_owned(),
-                        |budget| format!(" / {budget}")
+                        |b| format!(" / {b}"),
                     ),
                     status_message
                         .as_deref()
-                        .map_or(String::new(), |s| format!(" · {s}"))
+                        .map_or(String::new(), |s| format!(" · {s}")),
                 );
-                let historical = tokens_used.saturating_sub(usage_breakdown.total()).max(0);
-                let marker = if usage_incomplete || historical > 0 {
-                    ">="
-                } else {
-                    ""
-                };
-                let (cache_rate, measured) = crate::app::status_blocks::goal_cache_hit_rate(
-                    usage_breakdown,
-                    usage_incomplete || historical > 0,
-                );
-                let cache_rate = if measured && cache_rate != "N/A" {
-                    format!("measured {cache_rate}")
-                } else {
-                    cache_rate
-                };
-                let report = if status == "complete" {
-                    format!(
-                        "Completion report:\n{}\n\n",
-                        completion_report
-                            .as_deref()
-                            .unwrap_or("No completion report was archived for this Goal.")
-                    )
-                } else {
-                    String::new()
-                };
-                let details = Some(format!(
-                    "{report}Recorded elapsed: {elapsed_ms} ms\nInput (cache hit): {marker}{}\nInput (cache miss): {marker}{}\nInput (unclassified): {marker}{}\nCache hit rate: {cache_rate}\nOutput: {marker}{}\nHistory without categories: {historical}\nBudget basis: all input + output, including cache hits",
-                    usage_breakdown.cached_input_tokens,
-                    usage_breakdown.uncached_input_tokens,
-                    usage_breakdown.unclassified_input_tokens,
-                    usage_breakdown.output_tokens,
-                ));
                 match self.goal.as_ref().map(|(_, id, _)| *id) {
                     Some(id) => {
-                        if let Some((_, _, current_status)) = &mut self.goal {
-                            *current_status = status;
+                        if let Some((_, _, cur_status)) = &mut self.goal {
+                            *cur_status = status;
                         }
                         if let Some(entry) = self.scrollback.get_by_id_mut(id)
                             && let RenderBlock::Notice(block) = &mut entry.block
                         {
                             block.text = message;
-                            block.details = details;
                             entry.invalidate_cache();
                         }
                     }
@@ -769,131 +1459,17 @@ impl TranscriptProjection {
                             NoticeTone::Info,
                             NoticeCategory::Control,
                             message,
-                            details,
+                            None,
                         ));
                         self.goal = Some((goal_id, id, status));
                     }
                 }
             }
-            GrowUpdate::TaskBackgrounded {
-                tool_call_id,
-                task_id,
-                command,
-                mut description,
-                monitor_description,
-                ..
-            } => {
-                if self.background_tasks.contains_key(&task_id)
-                    || self.finished_background_tasks.contains(&task_id)
-                {
-                    return;
-                }
-                let pending = self.tracker.pending_tool_entry_id(&tool_call_id);
-                description = monitor_description.or(description).or_else(|| {
-                    self.tracker
-                        .bg_deferred_tools
-                        .remove(&tool_call_id)
-                        .flatten()
-                });
-                self.tracker.remove_pending_tool(&tool_call_id);
-                // Execution updates after demotion belong to the background
-                // task, not to a new foreground tool row.
-                self.tracker.bg_deferred_tools.insert(tool_call_id, None);
-                if description.is_none()
-                    && let Some(entry) = pending.and_then(|id| self.scrollback.get_by_id(id))
-                    && let RenderBlock::ToolCall(crate::scrollback::ToolCallBlock::Execute(tool)) =
-                        &entry.block
-                {
-                    description = tool.description.clone();
-                }
-                let block = RenderBlock::BgTask(
-                    BgTaskBlock::started(command, &task_id).with_description(description),
-                );
-                let entry = if let Some(id) =
-                    pending.filter(|id| self.scrollback.get_by_id(*id).is_some())
-                {
-                    let entry = self.scrollback.get_by_id_mut(id).expect("checked above");
-                    entry.block = block;
-                    entry.invalidate_cache();
-                    self.scrollback.finish_running(id);
-                    self.scrollback.mark_height_dirty(id);
-                    id
-                } else {
-                    self.scrollback.push_block(block)
-                };
-                self.background_tasks.insert(task_id, entry);
-            }
-            GrowUpdate::TaskCompleted { task_snapshot } => {
-                let task_id = task_snapshot.task_id;
-                if !self.finished_background_tasks.insert(task_id.clone()) {
-                    return;
-                }
-                let elapsed = task_snapshot
-                    .end_time
-                    .and_then(|end| end.duration_since(task_snapshot.start_time).ok())
-                    .unwrap_or_default();
-                let success = task_snapshot.exit_code == Some(0)
-                    || (task_snapshot.exit_code.is_none() && task_snapshot.signal.is_none());
-                let description = task_snapshot
-                    .display_command
-                    .filter(|d| d.trim() != task_snapshot.command.trim());
-                if let Some(entry_id) = self.background_tasks.remove(&task_id) {
-                    self.scrollback.finish_running(entry_id);
-                }
-                if task_snapshot.signal.as_deref() != Some("session_restart") {
-                    let block = if success {
-                        BgTaskBlock::completed(task_snapshot.command, task_id, elapsed)
-                    } else {
-                        BgTaskBlock::failed(
-                            task_snapshot.command,
-                            task_id,
-                            elapsed,
-                            task_snapshot.exit_code,
-                            task_snapshot.signal,
-                        )
-                    };
-                    self.scrollback
-                        .push_block(RenderBlock::BgTask(block.with_description(description)));
-                }
-            }
-            GrowUpdate::SubagentPermissionDecision {
-                child_session_id,
-                subagent_type,
-                description,
-                tool_call_id,
-                tool_name,
-                access_kind,
-                access_summary,
-                access_detail,
-                outcome,
-                source,
-                reason,
-                classifier_reason,
-                latency_ms,
-            } => {
-                self.scrollback
-                    .push_subagent_permission(SubagentPermissionEvent {
-                        child_session_id,
-                        subagent_title: None,
-                        subagent_type,
-                        description,
-                        tool_call_id,
-                        tool_name,
-                        access_kind,
-                        access_summary,
-                        access_detail,
-                        outcome,
-                        source,
-                        reason,
-                        classifier_reason,
-                        latency_ms,
-                    });
-            }
-            GrowUpdate::TurnCompleted {
+            #[cfg(test)]
+            ProjectedUpdate::TurnCompleted {
                 prompt_id,
                 stop_reason,
                 agent_result,
-                ..
             } => {
                 if !self.terminal_prompts.insert(prompt_id.clone()) {
                     return;
@@ -904,124 +1480,37 @@ impl TranscriptProjection {
                     .is_none_or(|current| current == &prompt_id)
                 {
                     self.surfaces.turn_active = false;
-                }
-                // A delayed terminal belongs to its original prompt. It must
-                // not end a newer response or its permission-audit epoch.
-                if self
-                    .current_prompt
-                    .as_ref()
-                    .is_none_or(|current| *current == prompt_id)
-                {
-                    self.settle_image_recovery_operations(
-                        Some(&prompt_id),
-                        if matches!(stop_reason.as_str(), "cancelled" | "canceled") {
-                            "Image recovery cancelled"
-                        } else {
-                            "Image recovery interrupted"
-                        },
-                    );
                     self.tracker.finish_transcript_turn(&mut self.scrollback);
                     self.scrollback.seal_subagent_permission_group();
                     self.current_prompt = None;
                 }
-                let reason = if stop_reason.is_empty() {
-                    "unknown"
-                } else {
-                    &stop_reason
+                let (tone, mut text) = match stop_reason.as_str() {
+                    "error" => (NoticeTone::Error, "Turn failed".to_string()),
+                    "rate_limit" => (NoticeTone::Warning, "Turn rate-limited".to_string()),
+                    "cancelled" | "interrupted" => (NoticeTone::Info, "Turn cancelled".to_string()),
+                    "" | "end_turn" => (NoticeTone::Info, "Turn completed".to_string()),
+                    other => (NoticeTone::Info, format!("Turn ended ({other})")),
                 };
-                let mut text = format!("Turn {prompt_id} · {reason}");
-                if matches!(reason, "error" | "rate_limit")
-                    && let Some(result) = agent_result.filter(|value| !value.is_empty())
+                if matches!(stop_reason.as_str(), "error" | "rate_limit")
+                    && let Some(result) = agent_result.filter(|v| !v.is_empty())
                 {
                     text.push_str(&format!(": {result}"));
                 }
-                let block = match meta.event_id {
-                    Some(id) => RenderBlock::terminal_notice(
-                        id,
-                        NoticeTone::Info,
-                        NoticeCategory::Control,
-                        text,
-                        None,
-                    ),
-                    None => RenderBlock::typed_notice(
-                        NoticeTone::Info,
-                        NoticeCategory::Control,
-                        text,
-                        None,
-                    ),
-                };
-                self.scrollback.push_block(block);
+                self.scrollback.push_block(RenderBlock::typed_notice(
+                    tone,
+                    NoticeCategory::Control,
+                    text,
+                    None,
+                ));
             }
-            GrowUpdate::RetryState(RetryState::Exhausted { reason, .. }) => {
-                self.scrollback
-                    .push_block(RenderBlock::notice(format!("Retry exhausted: {reason}")));
+            ProjectedUpdate::Notice { message, details } => {
+                self.scrollback.push_block(RenderBlock::typed_notice(
+                    NoticeTone::Info,
+                    NoticeCategory::Lifecycle,
+                    message,
+                    details,
+                ));
             }
-            GrowUpdate::RetryState(RetryState::Failed { message, .. }) => {
-                self.scrollback.push_block(RenderBlock::notice(message));
-            }
-            GrowUpdate::AutoCompactCompleted {
-                tokens_before,
-                tokens_after,
-                elapsed_ms,
-                ..
-            } => {
-                self.scrollback
-                    .push_block(RenderBlock::session_event_with_id(
-                        SessionEvent::CompactionCompleted {
-                            tokens_before,
-                            tokens_after,
-                            elapsed_ms,
-                        },
-                        meta.event_id,
-                    ));
-            }
-            GrowUpdate::AutoCompactFailed { error } => {
-                self.scrollback
-                    .push_block(RenderBlock::session_event_with_id(
-                        SessionEvent::CompactionFailed { error },
-                        meta.event_id,
-                    ));
-            }
-            GrowUpdate::AutoCompactCancelled { reason } => {
-                self.scrollback
-                    .push_block(RenderBlock::session_event_with_id(
-                        SessionEvent::CompactionCancelled(reason),
-                        meta.event_id,
-                    ));
-            }
-            GrowUpdate::ImageDropped { notes } | GrowUpdate::ImageProjected { notes } => {
-                self.scrollback
-                    .push_block(RenderBlock::notice(notes.join("\n")));
-            }
-            GrowUpdate::ImageProcessing { message } => {
-                self.scrollback.push_block(RenderBlock::notice(message));
-            }
-            GrowUpdate::ImageRecoveryOperation {
-                operation_id,
-                prompt_id,
-                state,
-            } => {
-                self.upsert_image_recovery_operation(operation_id, prompt_id, state);
-            }
-            GrowUpdate::ImageCompressed { images, message } if images.is_empty() => {
-                self.scrollback.push_block(RenderBlock::notice(message));
-            }
-            GrowUpdate::MemoryFlushCompleted { result, .. }
-            | GrowUpdate::MemoryDreamCompleted { result, .. } => {
-                self.scrollback.push_block(RenderBlock::notice(result));
-            }
-            GrowUpdate::MemorySessionSaved { path } => {
-                self.scrollback
-                    .push_block(RenderBlock::notice(format!("Memory saved: {path}")));
-            }
-            GrowUpdate::SessionRecap { summary, auto, .. } => {
-                self.scrollback
-                    .push_block(RenderBlock::session_event_with_id(
-                        SessionEvent::Recap { summary, auto },
-                        meta.event_id,
-                    ));
-            }
-            _ => {}
         }
     }
 }

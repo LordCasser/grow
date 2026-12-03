@@ -534,18 +534,17 @@ impl ExecuteToolCallBlock {
             true, // include $ command when expanded/truncated
         );
 
-        if self.output.is_none()
+        if self.output.as_deref().is_none_or(str::is_empty)
             && let Some(error) = &self.error
             && !error.is_empty()
         {
             lines.push(BlockLine::separator(Line::from("")));
-            let error_style = ratatui::style::Style::default().fg(theme.accent_error);
-            for line in error.lines() {
-                lines.push(BlockLine::separator(Line::from(Span::styled(
-                    line.to_string(),
-                    error_style,
-                ))));
-            }
+            lines.extend(super::structured::render_structured_error_lines(
+                error,
+                usize::MAX,
+                width,
+                theme,
+            ));
         }
 
         if let Some(output) = &self.output

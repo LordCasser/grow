@@ -1,0 +1,49 @@
+# `grow-runtime`
+
+`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v0.16.0`）之间。
+
+## 职责边界
+
+`grow-runtime` 只承接终端本地编程（Local Coding）宿主语义，不重复维护状态机、对话历史账本、任务板或模型采样协议：
+
+1. **多活跃会话池、精确路由与分层 `PerSessionDir` 存储（[`controller`](src/controller.rs)、[`storage`](src/storage.rs)）**：
+   - 通过纯值 `config::GrowPaths` 将 `AgentServer` 根路径指向 `$GROW_HOME/state/sessions/`，声明 `StorageLayout::PerSessionDir` + `StorageLockScope::Session` + `sessions_dir = ""`（`$GROW_HOME/state/sessions/<grow_session_id>/{journal.jsonl, artifacts/, index/, .lock}`），直接使用 `<grow_session_id>` 作为引擎 `session_id`，保持引擎卷 100% 纯净；会话元数据统一存于 Solaris `session:meta.metadata`（通过 `Session::update_metadata` 写入、无锁 `list_session_summaries()` / `inspect_session()` 读取，零独立 `meta.json`）；宿主侧 `checkpoint.index` 与工具每会话文件隔离在 `$GROW_HOME/state/session-files/<grow_session_id>/`；
+   - `RuntimeController` 维护进程内多活跃会话池（`sessions: IndexMap<String, Arc<ActiveSessionState>>` + `focused_id`），提供 `focus_session` / `close_session` 与全套 `*_for(Option<&str>, ...)` 显式寻址接口，并将广播封装为 `RuntimeEventEnvelope { session_id, event }` 严格路由至目标会话视图；
+   - 独占写锁完全交由 Solaris 内核维护（宿主代码从不直接打开 `.lock`），多终端并发打开不同会话零争用，重复打开同一活跃会话触发 `409 session-already-open -> StorageError::VolumeLocked`；
+   - 对已打开的静止父会话执行 `/fork` 时原位调用 `parent_state.server.fork_session` 而不关闭父会话、不丢失父会话易失 `SessionOverlay`，删除直调 `AgentServer::delete_session`；
+   - `/rewind` 在调用 `Session::rewind(point_id)` 回退对话时间线的同时，同步依据每工作区裸 shadow git 仓库（`$GROW_HOME/state/checkpoints/<ws-hash>.git`，每会话独立 `GIT_INDEX_FILE` + `refs/grow/<sid>/<point_id>`）还原文件编辑与 `bash` 工具引起的工作区变更（单会话单写者）。
+2. **控制面优先快照、Solaris `v0.10.1` 索引分页/无锁检视与启动缓存（[`events`](src/events.rs)、[`controller`](src/controller.rs)、[`storage`](src/storage.rs)）**：
+   - `SessionRuntimeSnapshot` 仅返回控制面状态与轻量 `history: HistoryMeta`（经 `Session::message_summaries` 零正文 `pread` 计算），彻底与全量 transcript 解耦；
+   - 统一收敛历史读取至 `read_messages_page(Latest|Before|After|Around, max_bytes)`、`read_timeline_catalog`、`read_prompt_history`、`read_all_messages`、`inspect_session` 与 `list_session_summaries`：在线会话直调 Solaris `v0.10.1` `Session::{messages_page, message_summaries}`，离线或他进程持锁会话经 100% 无写锁 `AgentServer::inspect_session` 读取，消除全量 `messages()` 与手写 `journal.jsonl` 解析；
+   - `PromptCatalog` 启用带热更新失效的缓存，`SessionStart` Hooks 异步触发不阻塞会话打开。
+3. **Coding Agents 加载、分层系统提示词与纯数据 Skills（[`presets`](src/presets.rs)、[`controller`](src/controller.rs)）**：
+   - 完整保留 Grow 作为 coding agent 的 `agents` 发现与加载链路：内置 agents（`grow` / `grow-build-concise` / `general-purpose` / `explore` / `browser-use`）、项目 `.grow/agents/**/*.md`（cwd→git-root）、用户 `~/.grow/agents/**/*.md`、CLI `--agent <name|path>` / `--agents <json>` 及 `[agent].name` / `[agent].definition` / `GROW_AGENT` 默认值；
+   - 复用 `crates/codegen/agent` 的 `PromptContext` + `TemplateRenderer` 组合系统提示词：严格尊重 `PromptComposition::Extend | Full`、预加载 `skills`、`agentsMd` 开关（加载 `~/.grow/` + repo→cwd 的 `AGENTS.md` 与 `.grow/rules/*.md`）以及 `tools`/`disallowedTools`/`effort` 约束；
+   - 通过 Solaris 纯内存 `AgentServerOptions.skills` / `UpdateSurfacePatch::with_skills` 注册并热更新 Skills（零磁盘写入，不引入 `SkillLoader`）；
+   - 保持 `Profile("grow")` 静态指纹与完整 `birth_tools` 上限，将 `/agent`、`/model`、`/effort` 与四种 `Behavior`（`Normal` / `Orchestrator` / `Plan` / `Goal`）映射为原子 Solaris `Directive`（同步切换 `instructions`、`tools`、`allowAskUser` 与 `settlePolicy`，未收窄时显式传 `tools: null` 保留动态 `mcp:*` 工具），并在跨会话恢复时自动持久化/重绑；其中 `Orchestrator` 锁定前台为内置协调角色（拒绝 `/agent` 切换）、仅保留只读探查与根会话专用 `worktree_land` 工具，并通过多对话调度任意子代理完成任务；
+   - 同步为启用的子代理（内置 + 自定义 `.grow/agents/*.md` + `--agents`）合成 Solaris 子代理 `ProfileDefinition`（支持 `isolation: worktree` 与 `[subagent].isolate_worktrees`，只读子代理采用 `RetentionPolicy::Ephemeral`，写工具强制 worktree 路径逃逸围栏 `403 worktree-escape-denied`，主对话提供 `worktree_land(diff | apply | discard)` 审阅与检查点保护落地）。
+4. **多协议 BYOK 路由、动态安全门与 `CompletionGate` 统合（[`config`](src/config.rs)、[`permission`](src/permission.rs)、[`auto_classifier`](src/auto_classifier.rs)、[`hooks_bridge`](src/hooks_bridge.rs)）**：
+   - 解析 `~/.grow/config.toml` 与受信任工作区 `.grow/config.toml`，映射至 Solaris 原生三协议（`chat-completions`、`openai-responses`、`anthropic-messages`）；
+   - 通过 `ApprovalPolicy::Dynamic` 读取 `eval_ctx.conversation_metadata["cwd"]`，串联本地 `PreToolUse` Hooks、不可绕过的宿主受保护路径门控（硬拒 `trust.toml`/`bin/`/`cache/`/`logs/`/`state/`，对 `config.toml`/`AGENTS.md`/扩展目录强制 Diff 审批并对 `config.toml` 写入执行加锁语法校验与原子回滚）、`deny > allow > ask` 规则、Unified Diff 预览及 `ConversationHandle::probe()` `Auto` 安全分类器；子进程沙箱由 `sandbox::install_subprocess_policy` 统一下沉到每个 `bash`/Hook/MCP/LSP 子进程（`$GROW_HOME` 内核只读）；
+   - 通过 Solaris `CompletionGate.on_before_settle` + `settle_presets["hooks" | "goal"]` 原生承接本地 `Stop` / `SubagentStop` Hooks 与轮内 `Goal` 续跑门控（支持 `SettleDecision::Continue` / `Pause`，无虚假 `Idle`；按 `ctx.bounce_count >= ctx.max_settle_bounces` 短路杜绝重复计数，结合真实 `session.usage()` 累计 token 与 `LiveToolGateState` 根工具推进计数执行预算/阻塞判定，并支持可选 `[goal].verify_completion` 12s 有界超时 fail-open 同模型单次 `ctx.probe()` 完成度审计）。
+5. **原生 Lane-1 `TaskBoard`、多会话常驻 MCP 池、子代理隔离与异步任务统合（[`tools`](src/tools.rs)、[`queue`](src/queue.rs)、[`goal`](src/goal.rs)、[`sideband`](src/sideband.rs)、[`trajectory`](src/trajectory.rs)）**：
+   - 在主 `grow` 与可写子代理上原生启用 Solaris Lane-1 `TaskBoard`（取代旧串行 `todo_write`/`todo_read`），通过 `WatchStream` `task_board` 事件实时投影至 `TodoPane` 与 `SubagentEntry.active_headline`；
+   - 共享 `McpPool` 按池内所有已打开会话的并集维护后端连接，单会话 MCP 与核心内置工具覆盖通过 Solaris 分支级 `OverrideScope::Session` 持久化于会话日志中（跨 `--resume`/`/fork`/`/rewind` 自动回填并按需连接磁盘禁用但本会话启用的 MCP server），另提供 `update_session_limits_for` 封装 `Session::update_limits` 正整数硬上限（与 Goal 软预算解耦）；热更新与 `tools/list_changed` 自动广播刷新全部已打开会话；
+   - 通过 `AgentServerOptions.resolve_spawn` 在 `conversation_spawn` 时绑定只读 `conversation_metadata`（含动态 `fast-worktree` 隔离路径）并透传至 `ToolContext`、`ApprovalEvaluationContext` 与 `TurnSettleContext`；
+   - `Monitor`、`scheduler_*`（`/loop`）与跨安全点 `Goal` 续跑通过 `Session::post_event(...)`（`synthetic: true`）唤醒主循环；
+   - `/btw` 与 `/recap` 走 Solaris `probe()` 旁路零主历史污染；`/trajectory` 读取 `journal.jsonl` 启动本地只读 HTTP 检视服务。
+
+## 模块导航
+
+| 模块 | 说明 |
+| --- | --- |
+| [`controller.rs`](src/controller.rs) | `RuntimeController` 门面：多活跃会话池、显式 `session_id` 寻址、分页历史与时间轴目录读接缝、原位 `fork_session`/`delete_session`、`PromptCatalog` 缓存、`TaskBoard`/`CompletionGate`/`resolve_spawn` 装配与多会话热更新 |
+| [`events.rs`](src/events.rs) | 轻量 `SessionRuntimeSnapshot`（`HistoryMeta`）、`HistoryPageQuery`/`HistoryPage`/`TimelineCatalogEntry` 与带会话路由标签的 `RuntimeEventEnvelope` |
+| [`presets.rs`](src/presets.rs) | Coding Agents 发现与解析、`PromptContext` 分层系统提示词渲染、纯数据 Solaris Skills 构建、`AGENTS.md`/`.grow/rules/` 加载、`AgentDefinition × BehaviorId` 预设与子代理 Profile 合成 |
+| [`storage.rs`](src/storage.rs) | `PerSessionDir` + `StorageLockScope::Session` 纯引擎卷（`state/sessions/`）、Solaris `session:meta.metadata` 编解码与无锁枚举/重命名、Solaris 错误映射、`open_maintenance_server` 与 `ShadowGitCheckpoints` shadow-git `/rewind` 检查点 |
+| [`tools.rs`](src/tools.rs) | 本地工具与 `McpPool` 桥接、`conversation_metadata["cwd"]` 路径限定、多模态 `to_model_parts` 投影、动态审批门与 `ToolNotification -> post_event` 泵 |
+| [`config.rs`](src/config.rs) | 分层配置加载、三协议模型目录校验、`[agent]`/`[subagents]` 选项、带写锁和语法保护的原子 TOML 写回与 MCP `doctor` 探针 |
+| [`live_config.rs`](src/live_config.rs) | 三层配置模型（`DiskConfigSnapshot` / `SessionOverlay` / `EffectiveConfig`）、`ConfigEchoGuard` 自写回声抑制、自有文件内容哈希与扩展目录纯元数据热更新指纹 |
+| [`hooks_bridge.rs`](src/hooks_bridge.rs) | 本地 `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/`SubagentStop`/`SessionStart`/`SessionEnd` Hooks 桥接 |
+| [`permission.rs`](src/permission.rs) / [`bash_splitting.rs`](src/bash_splitting.rs) / [`auto_classifier.rs`](src/auto_classifier.rs) | 静态权限规则、`tree-sitter-bash` 命令拆解、Unified Diff 预览与 `probe()` `Auto` 安全分类 |
+| [`queue.rs`](src/queue.rs) / [`goal.rs`](src/goal.rs) / [`sideband.rs`](src/sideband.rs) / [`trajectory.rs`](src/trajectory.rs) | 草稿队列（编辑锁）、`Goal` 续跑仲裁、旁路记忆与 `/trajectory` 检视器 |

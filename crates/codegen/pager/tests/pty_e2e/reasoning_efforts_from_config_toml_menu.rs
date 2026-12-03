@@ -27,7 +27,7 @@ api_backend = "chat_completions"
 [provider.mock.options]
 base_url = "{}"
 
-[provider.mock.models.grow-4.5]
+[provider.mock.models."grow-4.5"]
 context_window = 128000
 reasoning_efforts = [{{ value = "high", label = "ConfigHigh" }}]
 "#,

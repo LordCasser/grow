@@ -23,6 +23,29 @@ use crate::util::format_duration;
 /// Shared text-selection range id for recap body lines (header is excluded).
 const RECAP_BODY_RANGE: u16 = 0;
 
+/// Why an automatic compaction attempt was cancelled or skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoCompactCancelReason {
+    UserCancelled,
+    TooFewMessages,
+    AlreadyCompacted,
+    BelowThreshold,
+    NoSummary,
+}
+
+impl AutoCompactCancelReason {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::UserCancelled => "Compaction cancelled",
+            Self::TooFewMessages => "Compaction skipped (too few messages)",
+            Self::AlreadyCompacted => "Compaction skipped (already compacted)",
+            Self::BelowThreshold => "Compaction skipped (below threshold)",
+            Self::NoSummary => "Compaction skipped (empty summary)",
+        }
+    }
+}
+
 /// A session-level event with structured data.
 ///
 /// Each variant carries the information needed to render a concise,
@@ -33,9 +56,14 @@ pub enum SessionEvent {
     /// Agent turn completed normally.
     TurnCompleted {
         /// Wall-clock elapsed time for the turn. `None` when unknown — a
-        /// wake turn whose deltas carried no `turnStartMs` (old shells)
-        /// renders without a duration rather than lying with "0.0s".
+        /// wake turn whose deltas carried no `turnStartMs` (old shells) or a
+        /// replayed child with no persisted duration renders without a duration
+        /// rather than lying with "0.0s".
         elapsed: Option<Duration>,
+        /// When present, this turn belongs to a child conversation whose final
+        /// reply was reported back to its parent conversation (`"main"` or the
+        /// parent's semantic title).
+        delivered_to: Option<String>,
     },
     /// Agent turn was cancelled.
     TurnCancelled {
@@ -69,7 +97,7 @@ pub enum SessionEvent {
         error: String,
     },
     /// Auto-compaction was cancelled (turn was cancelled mid-compact).
-    CompactionCancelled(shell::extensions::notification::AutoCompactCancelReason),
+    CompactionCancelled(AutoCompactCancelReason),
     /// Retry failed — all retries exhausted or a non-retryable error.
     ///
     /// Covers both `RetryState::Exhausted` (tried N times, all failed) and
@@ -100,13 +128,6 @@ pub enum SessionEvent {
         new_model_id: String,
         reason: String,
     },
-    /// Memory was saved (flush, dream, or session-end).
-    MemorySaved {
-        /// File path that was written.
-        path: String,
-        /// What triggered the save: "session-end", "flush", or "dream".
-        trigger: String,
-    },
     /// A session recap — a short "where was I" summary of the session so far.
     /// Surfaced on demand via `/recap` (`auto = false`) or automatically when
     /// the user returns to the terminal after being away (`auto = true`).
@@ -125,10 +146,27 @@ impl SessionEvent {
             // Deliberately period-less — don't re-punctuate.
             SessionEvent::TurnCompleted {
                 elapsed: Some(elapsed),
+                delivered_to: Some(parent),
+            } => {
+                format!(
+                    "Reported to {parent} \u{00b7} Worked for {}",
+                    format_duration(*elapsed)
+                )
+            }
+            SessionEvent::TurnCompleted {
+                elapsed: None,
+                delivered_to: Some(parent),
+            } => format!("Reported to {parent}"),
+            SessionEvent::TurnCompleted {
+                elapsed: Some(elapsed),
+                delivered_to: None,
             } => {
                 format!("Worked for {}", format_duration(*elapsed))
             }
-            SessionEvent::TurnCompleted { elapsed: None } => "Turn completed.".to_string(),
+            SessionEvent::TurnCompleted {
+                elapsed: None,
+                delivered_to: None,
+            } => "Turn completed.".to_string(),
             SessionEvent::TurnCancelled { elapsed } => {
                 format!("Turn cancelled in {}.", format_duration(*elapsed))
             }
@@ -199,10 +237,6 @@ impl SessionEvent {
                     format!("{reason} Switched to \"{new_model_id}\".")
                 }
             }
-            SessionEvent::MemorySaved { path, trigger } => {
-                let short_path = crate::util::abbreviate_path(path);
-                format!("Memory saved ({trigger}) \u{2192} {short_path}  \u{00b7}  /memory to view")
-            }
             SessionEvent::Recap { summary, auto: _ } => {
                 // Always "Recap —" (manual `/recap` and auto return-from-away).
                 format!("Recap \u{2014} {summary}")
@@ -264,6 +298,10 @@ pub struct SessionEventBlock {
     /// The prompt turn a terminal marker belongs to, when known. Gates
     /// which stop-hook batches may merge into it.
     pub prompt_id: Option<String>,
+    /// Target parent conversation ID when this is a child `TurnCompleted`
+    /// delivery footer, enabling in-place title refresh when a nested parent's
+    /// semantic title updates via sideband summarization.
+    pub delivered_to_id: Option<String>,
 }
 
 impl SessionEventBlock {
@@ -274,6 +312,7 @@ impl SessionEventBlock {
             event_id: None,
             stop_hooks: Vec::new(),
             prompt_id: None,
+            delivered_to_id: None,
         }
     }
 
@@ -289,7 +328,23 @@ impl SessionEventBlock {
             event_id: None,
             stop_hooks,
             prompt_id,
+            delivered_to_id: None,
         }
+    }
+
+    /// Update the rendered parent delivery label for a child `TurnCompleted`
+    /// footer when the parent conversation's semantic title changes.
+    pub fn retarget_delivered_to_label(&mut self, new_label: &str) -> bool {
+        if let SessionEvent::TurnCompleted {
+            delivered_to: Some(current),
+            ..
+        } = &mut self.event
+            && current != new_label
+        {
+            *current = new_label.to_owned();
+            return true;
+        }
+        false
     }
 
     /// Whether any attached stop hook actually ran (non-skipped). Gates the
@@ -472,27 +527,104 @@ impl BlockContent for SessionEventBlock {
             return self.recap_output(ctx, summary);
         }
 
+        // Child turn completion with parent-delivery provenance renders a crisp
+        // subagent-accented footer bookending the top `↳ Delegated from …` header.
+        if let SessionEvent::TurnCompleted {
+            elapsed,
+            delivered_to: Some(parent),
+        } = &self.event
+        {
+            let theme = Theme::current();
+            let accent_color = match theme.accent_assistant {
+                ratatui::style::Color::Reset => ratatui::style::Color::Magenta,
+                c => c,
+            };
+            let badge_style = ratatui::style::Style::default()
+                .fg(accent_color)
+                .add_modifier(Modifier::BOLD);
+            let target_style = ratatui::style::Style::default()
+                .fg(theme.gray_bright)
+                .add_modifier(Modifier::BOLD);
+            let mut spans = vec![
+                Span::styled("\u{2197} Reported".to_owned(), badge_style),
+                Span::styled(" to ".to_owned(), theme.muted()),
+                Span::styled(parent.clone(), target_style),
+            ];
+            if let Some(elapsed) = elapsed {
+                spans.push(Span::styled(
+                    format!(" \u{00b7} Worked for {}", format_duration(*elapsed)),
+                    theme.muted(),
+                ));
+            }
+            let wrapped = word_wrap_lines(std::iter::once(Line::from(spans)), ctx.width as usize);
+            let mut lines: Vec<BlockLine> = wrapped
+                .into_iter()
+                .map(|line| BlockLine::styled(line).with_selection_range(Some(0)))
+                .collect();
+            if lines.is_empty() {
+                lines.push(BlockLine::styled(Line::from("")).with_selection_range(Some(0)));
+            }
+            self.append_stop_hooks(&mut lines, ctx);
+            return BlockOutput { lines };
+        }
+
         let theme = Theme::current();
-        // Failures and context-overflow prompts are actionable, not
-        // informational — render them in the warning color, not muted noise.
-        let style = if matches!(
+        let is_error = matches!(
             self.event,
-            SessionEvent::ContextTooLarge | SessionEvent::CompactionFailed { .. }
-        ) {
-            ratatui::style::Style::default().fg(theme.warning)
+            SessionEvent::TurnFailed { .. }
+                | SessionEvent::RetryFailed { .. }
+                | SessionEvent::ModelUnavailable { .. }
+        );
+        let is_warning = matches!(
+            self.event,
+            SessionEvent::ContextTooLarge
+                | SessionEvent::CompactionFailed { .. }
+                | SessionEvent::TurnHalted { .. }
+        );
+        // Error and warning events carry semantic colors and an accent rail so
+        // failures never blend into routine `"Worked for Xs"` markers.
+        let style = if is_error || is_warning {
+            ratatui::style::Style::default().fg(theme.text_primary)
         } else {
             theme.muted()
         };
 
         let text = self.event.message();
+        let make_line = |s: &str, first: bool| -> Line<'static> {
+            if first && is_error {
+                let err_prefix = format!("{} ", crate::glyphs::ballot_x());
+                Line::from(vec![
+                    Span::styled(
+                        err_prefix,
+                        ratatui::style::Style::default()
+                            .fg(theme.accent_error)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(s.to_owned(), style),
+                ])
+            } else if first && is_warning {
+                Line::from(vec![
+                    Span::styled(
+                        "! ".to_string(),
+                        ratatui::style::Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(s.to_owned(), style),
+                ])
+            } else {
+                Line::from(Span::styled(s.to_owned(), style))
+            }
+        };
         let wrapped = if text.contains('\n') {
             let input_lines = text
                 .split('\n')
-                .map(|s| Line::from(Span::styled(s.to_owned(), style)));
+                .enumerate()
+                .map(|(idx, s)| make_line(s, idx == 0));
             word_wrap_lines(input_lines, ctx.width as usize)
         } else {
             word_wrap_lines(
-                std::iter::once(Line::from(Span::styled(text, style))),
+                std::iter::once(make_line(&text, true)),
                 ctx.width as usize,
             )
         };
@@ -523,9 +655,30 @@ impl BlockContent for SessionEventBlock {
         }
         if matches!(
             self.event,
-            SessionEvent::ContextTooLarge | SessionEvent::CompactionFailed { .. }
+            SessionEvent::TurnFailed { .. }
+                | SessionEvent::RetryFailed { .. }
+                | SessionEvent::ModelUnavailable { .. }
+        ) {
+            Some(AccentStyle::static_color(theme.accent_error))
+        } else if matches!(
+            self.event,
+            SessionEvent::ContextTooLarge
+                | SessionEvent::CompactionFailed { .. }
+                | SessionEvent::TurnHalted { .. }
         ) {
             Some(AccentStyle::static_color(theme.warning))
+        } else if matches!(
+            self.event,
+            SessionEvent::TurnCompleted {
+                delivered_to: Some(_),
+                ..
+            }
+        ) {
+            let color = match theme.accent_assistant {
+                ratatui::style::Color::Reset => ratatui::style::Color::Magenta,
+                c => c,
+            };
+            Some(AccentStyle::static_color(color))
         } else {
             None
         }
@@ -603,8 +756,52 @@ mod tests {
     fn turn_completed_message() {
         let event = SessionEvent::TurnCompleted {
             elapsed: Some(Duration::from_secs(125)),
+            delivered_to: None,
         };
         assert_eq!(event.message(), "Worked for 2m5s");
+    }
+
+    #[test]
+    fn child_turn_completed_renders_parent_delivery_and_accent() {
+        let mut block = SessionEventBlock::new(SessionEvent::TurnCompleted {
+            elapsed: Some(Duration::from_secs(644)),
+            delivered_to: Some("main".into()),
+        });
+        block.delivered_to_id = Some("main".into());
+        assert_eq!(block.event.message(), "Reported to main \u{00b7} Worked for 10m44s");
+
+        let theme = Theme::current();
+        let expected_color = match theme.accent_assistant {
+            ratatui::style::Color::Reset => ratatui::style::Color::Magenta,
+            c => c,
+        };
+        assert_eq!(block.accent(&ctx()).map(|a| a.color), Some(expected_color));
+        let out = block.output(&ctx());
+        let rendered = crate::scrollback::types::line_plain_text(&out.lines[0].content);
+        assert_eq!(
+            rendered,
+            "\u{2197} Reported to main \u{00b7} Worked for 10m44s"
+        );
+
+        // Retargeting updates nested parent title cleanly.
+        assert!(block.retarget_delivered_to_label("Architect: parser"));
+        assert!(!block.retarget_delivered_to_label("Architect: parser"));
+        assert_eq!(
+            block.event.message(),
+            "Reported to Architect: parser \u{00b7} Worked for 10m44s"
+        );
+
+        // Unknown elapsed omits duration rather than fabricating 0.0s.
+        let unknown = SessionEventBlock::new(SessionEvent::TurnCompleted {
+            elapsed: None,
+            delivered_to: Some("main".into()),
+        });
+        assert_eq!(unknown.event.message(), "Reported to main");
+        let unknown_out = unknown.output(&ctx());
+        assert_eq!(
+            crate::scrollback::types::line_plain_text(&unknown_out.lines[0].content),
+            "\u{2197} Reported to main"
+        );
     }
 
     #[test]
@@ -770,17 +967,6 @@ mod tests {
             is_selected: false,
             cwd: None,
         }
-    }
-
-    #[test]
-    fn memory_saved_message_formats_correctly() {
-        let event = SessionEvent::MemorySaved {
-            path: "/some/absolute/path/MEMORY.md".into(),
-            trigger: "flush".into(),
-        };
-        let msg = event.message();
-        assert!(msg.starts_with("Memory saved (flush)"));
-        assert!(msg.contains("/memory to view"));
     }
 
     #[test]
@@ -1010,6 +1196,7 @@ mod tests {
     fn non_recap_events_stay_non_interactive() {
         let block = SessionEventBlock::new(SessionEvent::TurnCompleted {
             elapsed: Some(Duration::from_secs(5)),
+            delivered_to: None,
         });
         assert!(!block.is_foldable());
         assert!(!block.is_selectable());
@@ -1035,6 +1222,7 @@ mod tests {
         SessionEventBlock::with_stop_hooks(
             SessionEvent::TurnCompleted {
                 elapsed: Some(Duration::from_secs(5)),
+                delivered_to: None,
             },
             vec![stop_group("stop")],
             None,
@@ -1172,6 +1360,7 @@ mod tests {
         let skipped = SessionEventBlock::with_stop_hooks(
             SessionEvent::TurnCompleted {
                 elapsed: Some(Duration::from_secs(5)),
+                delivered_to: None,
             },
             vec![(
                 "stop".into(),
@@ -1229,6 +1418,7 @@ mod tests {
     fn only_turn_terminal_events_accept_stop_hooks() {
         let settled = SessionEventBlock::new(SessionEvent::TurnCompleted {
             elapsed: Some(Duration::from_secs(24)),
+            delivered_to: None,
         });
         assert!(settled.event.is_turn_terminal());
         let recap = SessionEventBlock::new(SessionEvent::Recap {
@@ -1236,5 +1426,48 @@ mod tests {
             auto: false,
         });
         assert!(!recap.event.is_turn_terminal());
+    }
+
+    #[test]
+    fn failure_and_halt_events_have_semantic_rails_and_prefix() {
+        let context = ctx();
+        let theme = crate::theme::Theme::current();
+        for event in [
+            SessionEvent::TurnFailed {
+                error: "upstream 500".into(),
+                elapsed: Some(Duration::from_secs(2)),
+            },
+            SessionEvent::RetryFailed {
+                error: "rate limited".into(),
+                error_type: None,
+            },
+            SessionEvent::ModelUnavailable {
+                previous_model_id: "old".into(),
+                new_model_id: "fallback".into(),
+                reason: "Model offline.".into(),
+            },
+        ] {
+            let block = SessionEventBlock::new(event);
+            assert_eq!(
+                block.accent(&context),
+                Some(AccentStyle::static_color(theme.accent_error)),
+                "error session events must carry accent_error left rail"
+            );
+            let out = block.output(&context);
+            let first = plain(&out.lines[0]);
+            assert!(
+                first.starts_with(crate::glyphs::ballot_x()),
+                "error session event must start with error icon, got: {first:?}"
+            );
+        }
+
+        let halted = SessionEventBlock::new(SessionEvent::TurnHalted {
+            elapsed: Duration::from_secs(4),
+        });
+        assert_eq!(
+            halted.accent(&context),
+            Some(AccentStyle::static_color(theme.warning)),
+            "TurnHalted must carry warning left rail"
+        );
     }
 }

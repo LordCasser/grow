@@ -4,16 +4,11 @@
 //! command structs and provides `builtin_commands()` for registry
 //! construction.
 pub mod agent;
-pub mod always_approve;
-pub mod announcements;
-pub mod auto;
 pub mod behavior;
 pub mod btw;
 pub mod cd;
 pub mod compact;
-pub mod compact_mode;
 pub mod config_agents;
-pub mod context;
 pub mod copy;
 pub mod dashboard;
 pub mod debug;
@@ -29,10 +24,12 @@ pub mod export;
 pub mod feedback;
 pub mod find;
 pub mod fork;
+pub mod goal;
 pub mod help;
-pub mod history;
 pub mod home;
+pub mod info;
 pub mod jump;
+pub mod limits;
 pub mod loop_cmd;
 pub mod mcps;
 pub mod model;
@@ -40,34 +37,25 @@ pub mod multiline;
 pub mod new;
 pub mod permission;
 pub mod plan;
-pub mod plugin;
 pub mod queue;
 pub mod recap;
-pub mod release_notes;
-pub mod remember;
 pub mod rename;
 pub mod resume;
 pub mod rewind;
 pub mod screen_mode_switch;
-pub mod session_info;
 pub mod settings_cmd;
-pub mod shortcuts;
 pub mod tasks;
 pub mod theme;
 pub mod timeline;
-pub mod timestamps;
 pub mod toggle_mouse_reporting;
 pub mod trajectory;
 pub mod transcript;
 pub mod tutorial;
 pub mod usage;
-pub mod view_plan;
-pub mod vim_mode;
-pub mod workflow;
-pub mod workflow_run;
-pub mod workflows;
+
 use super::command::SlashCommand;
 use std::sync::Arc;
+
 /// All pager-local builtin commands, in display order.
 ///
 /// This is the single source of truth for the builtin command set.
@@ -76,7 +64,6 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
     vec![
         Arc::new(exit::ExitCommand),
         Arc::new(help::HelpCommand),
-        Arc::new(shortcuts::ShortcutsCommand),
         Arc::new(docs::DocsCommand),
         Arc::new(home::HomeCommand),
         Arc::new(delete::DeleteCommand),
@@ -85,12 +72,10 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(compact::CompactCommand),
         Arc::new(copy::CopyCommand),
         Arc::new(find::FindCommand),
-        Arc::new(history::HistoryCommand),
         Arc::new(export::ExportCommand),
         Arc::new(transcript::TranscriptCommand),
         Arc::new(edit_prompt::EditPromptCommand),
         Arc::new(expand::ExpandCommand),
-        Arc::new(context::ContextCommand),
         // Screen-mode switchers: visible only in the opposite mode.
         Arc::new(screen_mode_switch::ScreenModeSwitchCommand::minimal()),
         Arc::new(screen_mode_switch::ScreenModeSwitchCommand::fullscreen()),
@@ -98,39 +83,22 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(effort::EffortCommand),
         Arc::new(agent::AgentCommand),
         Arc::new(permission::PermissionCommand),
-        Arc::new(permission::AskCommand),
-        Arc::new(always_approve::AlwaysApproveCommand),
-        Arc::new(auto::AutoCommand),
         Arc::new(behavior::BehaviorCommand),
-        Arc::new(behavior::BehaviorShortcutCommand::normal()),
-        Arc::new(behavior::BehaviorShortcutCommand::clarify()),
         Arc::new(multiline::MultilineCommand),
-        Arc::new(compact_mode::CompactModeCommand),
-        Arc::new(vim_mode::VimModeCommand),
-        Arc::new(plugin::HooksCommand),
-        Arc::new(plugin::PluginsCommand),
-        Arc::new(plugin::MarketplaceCommand),
-        Arc::new(plugin::SkillsCommand),
-        Arc::new(session_info::SessionInfoCommand),
+        Arc::new(mcps::ExtensionsCommand),
         Arc::new(rename::RenameCommand),
         Arc::new(dashboard::DashboardCommand),
         Arc::new(cd::CdCommand),
         Arc::new(theme::ThemeCommand),
         Arc::new(feedback::FeedbackCommand),
-        Arc::new(announcements::AnnouncementsCommand),
-        Arc::new(remember::RememberCommand),
         Arc::new(plan::PlanCommand),
-        Arc::new(view_plan::ViewPlanCommand),
         Arc::new(resume::ResumeCommand),
-        Arc::new(mcps::McpsCommand),
-        Arc::new(workflows::WorkflowsCommand),
-        Arc::new(workflow_run::WorkflowRunCommand),
-        Arc::new(workflow::WorkflowCommand),
+        Arc::new(goal::GoalCommand),
         Arc::new(btw::BtwCommand),
         Arc::new(recap::RecapCommand),
         Arc::new(doctor::DoctorCommand),
+        Arc::new(limits::LimitsCommand),
         Arc::new(loop_cmd::LoopCommand),
-        Arc::new(timestamps::TimestampsCommand),
         Arc::new(timeline::TimelineCommand),
         Arc::new(trajectory::TrajectoryCommand),
         Arc::new(toggle_mouse_reporting::ToggleMouseReportingCommand),
@@ -138,39 +106,42 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(rewind::RewindCommand),
         Arc::new(jump::JumpCommand),
         Arc::new(usage::UsageCommand),
+        Arc::new(info::InfoCommand),
         Arc::new(queue::QueueCommand),
         Arc::new(tasks::TasksCommand),
-        Arc::new(release_notes::ReleaseNotesCommand),
         Arc::new(tutorial::TutorialCommand),
         Arc::new(config_agents::ConfigAgentsCommand),
         // Debug toggles: always registered, listed only on debug binaries.
         Arc::new(debug::DebugCommand),
     ]
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::actions::Action;
+    use crate::event_model;
     use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand};
     use crate::slash::registry::CommandRegistry;
-    use agent_client_protocol::schema::v1 as acp;
+
     /// Build a ModelState with two models for testing.
     fn sample_models() -> ModelState {
         let mut models = ModelState::default();
-        let id_fast = shell::agent::models::ModelId::new(Arc::from("grow-4.5"));
+        let id_fast = grow_runtime::types::ModelId::new(Arc::from("grow-4.5"));
         models.available.insert(
             id_fast.clone(),
-            shell::agent::models::ModelInfo::new(id_fast.clone(), "Grow 4.5".to_string()),
+            grow_runtime::types::ModelInfo::new(id_fast.clone(), "Grow 4.5".to_string()),
         );
-        let id_pro = shell::agent::models::ModelId::new(Arc::from("grow-4.3"));
+        let id_pro = grow_runtime::types::ModelId::new(Arc::from("grow-4.3"));
         models.available.insert(
             id_pro.clone(),
-            shell::agent::models::ModelInfo::new(id_pro.clone(), "Grow 4.3".to_string()),
+            grow_runtime::types::ModelInfo::new(id_pro.clone(), "Grow 4.3".to_string()),
         );
         models.current = Some(id_fast);
         models
     }
+
     static DEFAULT_BUNDLE_STATE: crate::app::bundle::BundleState =
         crate::app::bundle::BundleState {
             has_cache: false,
@@ -178,6 +149,7 @@ mod tests {
             agents: Vec::new(),
             skills: Vec::new(),
         };
+
     pub(crate) fn make_ctx(models: &ModelState) -> CommandExecCtx<'_> {
         CommandExecCtx {
             models,
@@ -186,11 +158,12 @@ mod tests {
             screen_mode: crate::app::ScreenMode::Inline,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: false,
-                permission_mode: shell::util::config::PermissionMode::Ask,
+                permission_mode: grow_runtime::PermissionMode::Ask,
                 ..crate::settings::PagerLocalSnapshot::default()
             },
         }
     }
+
     #[test]
     fn builtin_registry_lookup_by_canonical() {
         let mut reg = CommandRegistry::new(builtin_commands());
@@ -199,22 +172,22 @@ mod tests {
         assert!(reg.get("compact").is_some());
         assert!(reg.get("model").is_some());
         assert!(reg.get("home").is_some());
-        assert!(reg.get("view-plan").is_some());
+        assert!(reg.get("goal").is_some());
+        assert!(reg.get("extensions").is_some());
+        assert!(reg.get("recap").is_some());
         reg.set_available_tools(std::collections::HashSet::from([
-            "scheduler_create".to_string()
+            "scheduler_create".to_string(),
         ]));
         assert!(reg.get("loop").is_some(), "/loop should be registered");
-        assert!(
-            reg.get("vim-mode").is_some(),
-            "/vim-mode should be registered"
-        );
         assert!(reg.get("find").is_some(), "/find should be registered");
     }
+
     #[test]
     fn loop_command_declares_scheduler_tool_requirement() {
         let loop_cmd = loop_cmd::LoopCommand;
         assert_eq!(loop_cmd.required_tools(), &["scheduler_create"]);
     }
+
     #[test]
     fn trajectory_command_opens_the_active_session_debugger() {
         let models = sample_models();
@@ -228,6 +201,7 @@ mod tests {
         let result = trajectory::TrajectoryCommand.run(&mut ctx, "another-session");
         assert!(matches!(result, CommandResult::Error(_)));
     }
+
     #[test]
     fn loop_command_hidden_when_scheduler_tools_absent() {
         let mut reg = CommandRegistry::new(builtin_commands());
@@ -239,30 +213,22 @@ mod tests {
         assert!(reg.get("quit").is_some());
         assert!(reg.get("compact").is_some());
         reg.set_available_tools(std::collections::HashSet::from([
-            "scheduler_create".to_string()
+            "scheduler_create".to_string(),
         ]));
         assert!(reg.get("loop").is_some());
     }
+
     #[test]
     fn shell_collision_contract_covers_every_pager_command() {
         const SHELL_RESERVED: &[&str] = &[
             "agent",
-            "agents",
-            "always-approve",
-            "announcements",
-            "ask",
-            "auto",
             "behavior",
             "btw",
             "cd",
-            "chat",
-            "cloud",
-            "clarify",
             "compact",
-            "compact-mode",
             "config-agents",
-            "context",
             "copy",
+            "dashboard",
             "debug",
             "delete",
             "docs",
@@ -271,61 +237,50 @@ mod tests {
             "effort",
             "expand",
             "export",
+            "extensions",
             "feedback",
             "find",
             "fork",
             "fullscreen",
+            "goal",
             "help",
-            "history",
             "home",
-            "hooks",
+            "info",
             "jump",
+            "limits",
             "loop",
-            "marketplace",
-            "mcps",
             "minimal",
             "model",
             "multiline",
             "new",
-            "normal",
             "permission",
             "plan",
-            "plugins",
             "queue",
             "quit",
             "recap",
-            "release-notes",
-            "remember",
             "rename",
             "resume",
             "rewind",
-            "session-info",
             "settings",
-            "shortcuts",
-            "skills",
             "tasks",
             "theme",
             "timeline",
-            "timestamps",
             "toggle-mouse-reporting",
             "trajectory",
             "transcript",
             "tutorial",
             "usage",
-            "view-plan",
-            "vim-mode",
-            "workflow",
-            "workflow-run",
-            "workflows",
         ];
+        assert_eq!(builtin_commands().len(), SHELL_RESERVED.len());
         for command in builtin_commands() {
             for key in std::iter::once(command.name()).chain(command.aliases().iter().copied()) {
                 assert!(SHELL_RESERVED.contains(&key), "unreserved pager key {key}");
             }
         }
     }
+
     #[test]
-    fn removed_aliases_are_not_registered() {
+    fn removed_legacy_commands_and_aliases_are_not_registered() {
         let reg = CommandRegistry::new(builtin_commands());
         for removed in [
             "m",
@@ -352,10 +307,34 @@ mod tests {
             "guides",
             "welcome",
             "title",
+            // Removed in v3 convergence & memory removal:
+            "release-notes",
+            "remember",
+            "ask",
+            "always-approve",
+            "auto",
+            "normal",
+            "clarify",
+            "workflow",
+            "workflows",
+            "workflow-run",
+            "history",
+            "context",
+            "session-info",
+            "mcps",
+            "skills",
+            "hooks",
+            "view-plan",
+            "shortcuts",
+            "compact-mode",
+            "timestamps",
+            "vim-mode",
+            "agents",
         ] {
             assert!(reg.get(removed).is_none(), "/{removed} must remain unknown");
         }
     }
+
     #[test]
     fn production_builtin_catalog_registers_no_aliases() {
         for command in builtin_commands() {
@@ -367,6 +346,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn exit_returns_quit_action() {
         let models = ModelState::default();
@@ -375,6 +355,7 @@ mod tests {
         let result = cmd.run(&mut ctx, "");
         assert!(matches!(result, CommandResult::Action(Action::Quit)));
     }
+
     #[test]
     fn new_returns_new_session_action() {
         let models = ModelState::default();
@@ -383,6 +364,7 @@ mod tests {
         let result = cmd.run(&mut ctx, "");
         assert!(matches!(result, CommandResult::Action(Action::NewSession)));
     }
+
     #[test]
     fn home_returns_exit_session_action() {
         let models = ModelState::default();
@@ -391,27 +373,30 @@ mod tests {
         let result = cmd.run(&mut ctx, "");
         assert!(matches!(result, CommandResult::Action(Action::ExitSession)));
     }
+
     #[test]
     fn delete_requires_session_and_dispatches() {
         let models = ModelState::default();
         let cmd = delete::DeleteCommand;
         let mut ctx = make_ctx(&models);
         assert!(matches!(cmd.run(&mut ctx, ""), CommandResult::Error(_)));
-        let session_id = acp::SessionId::new("sess-delete");
+        let session_id = event_model::SessionId::new("sess-delete");
         ctx.session_id = Some(&session_id);
         assert!(matches!(
             cmd.run(&mut ctx, ""),
             CommandResult::Action(Action::DeleteCurrentSession)
         ));
     }
+
     #[test]
-    fn view_plan_returns_show_plan_action() {
+    fn plan_view_returns_show_plan_action() {
         let models = ModelState::default();
         let mut ctx = make_ctx(&models);
-        let cmd = view_plan::ViewPlanCommand;
-        let result = cmd.run(&mut ctx, "");
+        let cmd = plan::PlanCommand;
+        let result = cmd.run(&mut ctx, "view");
         assert!(matches!(result, CommandResult::Action(Action::ShowPlan)));
     }
+
     #[test]
     fn compact_no_args_returns_queue_command() {
         let models = ModelState::default();
@@ -423,6 +408,7 @@ mod tests {
             other => panic!("expected QueueCommand, got {other:?}"),
         }
     }
+
     #[test]
     fn compact_with_context_returns_queue_command_with_args() {
         let models = ModelState::default();
@@ -436,6 +422,7 @@ mod tests {
             other => panic!("expected QueueCommand, got {other:?}"),
         }
     }
+
     #[test]
     fn compact_whitespace_only_args_treated_as_no_args() {
         let models = ModelState::default();
@@ -447,6 +434,7 @@ mod tests {
             other => panic!("expected QueueCommand, got {other:?}"),
         }
     }
+
     /// Display names are rejected; only catalog ids switch the session.
     #[test]
     fn model_rejects_display_name() {
@@ -459,6 +447,7 @@ mod tests {
             "got {result:?}"
         );
     }
+
     #[test]
     fn model_resolves_by_model_id() {
         let models = sample_models();
@@ -475,6 +464,7 @@ mod tests {
             other => panic!("expected Action(SwitchModel), got {other:?}"),
         }
     }
+
     #[test]
     fn model_resolves_case_insensitively() {
         let models = sample_models();
@@ -491,6 +481,7 @@ mod tests {
             other => panic!("expected Action(SwitchModel), got {other:?}"),
         }
     }
+
     #[test]
     fn model_invalid_arg_returns_error() {
         let models = sample_models();
@@ -507,6 +498,7 @@ mod tests {
             other => panic!("expected Error, got {other:?}"),
         }
     }
+
     #[test]
     fn model_empty_arg_opens_picker() {
         let models = sample_models();
@@ -519,6 +511,7 @@ mod tests {
                 if command == "model"
         ));
     }
+
     #[test]
     fn model_whitespace_only_arg_opens_picker() {
         let models = sample_models();
@@ -531,6 +524,7 @@ mod tests {
                 if command == "model"
         ));
     }
+
     #[test]
     fn model_suggest_args_returns_available_models() {
         let models = sample_models();
@@ -544,8 +538,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         let cmd = model::ModelCommand;
@@ -562,6 +554,7 @@ mod tests {
                 .any(|i| i.display == "grow-4.3" && i.insert_text == "grow-4.3")
         );
     }
+
     #[test]
     fn model_suggest_args_empty_models_returns_none() {
         let models = ModelState::default();
@@ -575,70 +568,99 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         let cmd = model::ModelCommand;
         assert!(cmd.suggest_args(&ctx, "").is_none());
     }
+
     #[test]
-    fn remember_no_args_enters_remember_mode() {
+    fn usage_dispatches_usage_and_context_only() {
         let models = ModelState::default();
         let mut ctx = make_ctx(&models);
-        let cmd = remember::RememberCommand;
-        let result = cmd.run(&mut ctx, "");
+        assert!(usage::UsageCommand.takes_args());
         assert!(matches!(
-            result,
-            CommandResult::Action(Action::EnterRememberMode)
-        ));
-    }
-    #[test]
-    fn remember_with_args_sends_note() {
-        let models = ModelState::default();
-        let mut ctx = make_ctx(&models);
-        let cmd = remember::RememberCommand;
-        let result = cmd.run(&mut ctx, "important detail");
-        match result {
-            CommandResult::Action(Action::SendRememberNote(text)) => {
-                assert_eq!(text, "important detail");
-            }
-            other => panic!("expected SendRememberNote, got {other:?}"),
-        }
-    }
-    #[test]
-    fn remember_whitespace_only_enters_remember_mode() {
-        let models = ModelState::default();
-        let mut ctx = make_ctx(&models);
-        let cmd = remember::RememberCommand;
-        let result = cmd.run(&mut ctx, "   ");
-        assert!(matches!(
-            result,
-            CommandResult::Action(Action::EnterRememberMode)
-        ));
-    }
-    fn run_usage(args: &str) -> CommandResult {
-        let models = ModelState::default();
-        let mut ctx = make_ctx(&models);
-        usage::UsageCommand.run(&mut ctx, args)
-    }
-    #[test]
-    fn usage_is_local_and_takes_no_arguments() {
-        assert!(!usage::UsageCommand.takes_args());
-        assert!(matches!(
-            run_usage(""),
+            usage::UsageCommand.run(&mut ctx, ""),
             CommandResult::Action(Action::ShowUsage)
         ));
-        assert!(matches!(run_usage("manage"), CommandResult::Error(_)));
-        assert!(matches!(run_usage("show"), CommandResult::Error(_)));
+        assert!(matches!(
+            usage::UsageCommand.run(&mut ctx, "context"),
+            CommandResult::Error(_)
+        ));
+        assert!(matches!(
+            usage::UsageCommand.run(&mut ctx, "info"),
+            CommandResult::Error(_)
+        ));
+
+        let sid = event_model::SessionId::new("sess-usage");
+        ctx.session_id = Some(&sid);
+        assert!(matches!(
+            usage::UsageCommand.run(&mut ctx, "context"),
+            CommandResult::Action(Action::ShowContextInfo)
+        ));
+        assert!(matches!(
+            usage::UsageCommand.run(&mut ctx, "info"),
+            CommandResult::Error(_)
+        ));
+        assert!(matches!(
+            usage::UsageCommand.run(&mut ctx, "manage"),
+            CommandResult::Error(_)
+        ));
     }
+
     #[test]
-    fn usage_registered_in_builtin_commands() {
-        assert!(
-            CommandRegistry::new(builtin_commands())
-                .get("usage")
-                .is_some()
-        );
+    fn info_command_dispatches_session_info() {
+        let models = ModelState::default();
+        let mut ctx = make_ctx(&models);
+        assert!(!info::InfoCommand.takes_args());
+        assert!(matches!(
+            info::InfoCommand.run(&mut ctx, ""),
+            CommandResult::Error(msg) if msg.contains("No active session")
+        ));
+
+        let sid = event_model::SessionId::new("sess-info");
+        ctx.session_id = Some(&sid);
+        assert!(matches!(
+            info::InfoCommand.run(&mut ctx, ""),
+            CommandResult::Action(Action::ShowSessionInfo)
+        ));
+        assert!(matches!(
+            info::InfoCommand.run(&mut ctx, "extra"),
+            CommandResult::Error(_)
+        ));
+    }
+
+    #[test]
+    fn extensions_dispatches_all_tabs() {
+        let models = ModelState::default();
+        let mut ctx = make_ctx(&models);
+        for (arg, expected) in [
+            ("", crate::views::extensions_modal::ExtensionsTab::McpServers),
+            (
+                "mcps",
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ),
+            (
+                "skills",
+                crate::views::extensions_modal::ExtensionsTab::Skills,
+            ),
+            (
+                "hooks",
+                crate::views::extensions_modal::ExtensionsTab::Hooks,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    mcps::ExtensionsCommand.run(&mut ctx, arg),
+                    CommandResult::Action(Action::OpenExtensionsModal { tab, .. }) if tab == expected
+                ),
+                "arg={arg:?}"
+            );
+        }
+        assert!(matches!(
+            mcps::ExtensionsCommand.run(&mut ctx, "bogus"),
+            CommandResult::Error(_)
+        ));
     }
 
     #[test]
@@ -646,14 +668,15 @@ mod tests {
         let commands = builtin_commands();
         let uncategorized: Vec<&str> = commands
             .iter()
-            .filter(|command| command.kind() == crate::slash::CommandKind::Extension)
+            .filter(|command| crate::slash::CommandKind::for_builtin(command.name()).is_none())
             .map(|command| command.name())
             .collect();
         assert!(
             uncategorized.is_empty(),
-            "builtins must not fall through to the external Extension category: {uncategorized:?}"
+            "builtins must have an explicit CommandKind mapping: {uncategorized:?}"
         );
     }
+
     #[test]
     fn cd_registered_in_builtin_commands() {
         let reg = CommandRegistry::new(builtin_commands());
@@ -662,6 +685,7 @@ mod tests {
             "/cd should be registered in builtins"
         );
     }
+
     #[test]
     fn queue_registered_in_builtin_commands() {
         let reg = CommandRegistry::new(builtin_commands());
@@ -670,6 +694,7 @@ mod tests {
             "/queue should be registered in builtins"
         );
     }
+
     #[test]
     fn tasks_registered_in_builtin_commands() {
         let reg = CommandRegistry::new(builtin_commands());
@@ -678,17 +703,22 @@ mod tests {
             "/tasks should be registered in builtins"
         );
     }
+
     #[test]
-    fn usage_has_only_its_canonical_name() {
+    fn usage_and_info_have_only_their_canonical_names() {
         let reg = CommandRegistry::new(builtin_commands());
         assert_eq!(reg.get("usage").expect("/usage").name(), "usage");
+        assert_eq!(reg.get("info").expect("/info").name(), "info");
         assert!(reg.get("cost").is_none());
+        assert!(reg.get("session-info").is_none());
     }
+
     #[test]
     fn debug_is_registered_and_executable() {
         let reg = CommandRegistry::new(builtin_commands());
         assert!(reg.get("debug").is_some(), "/debug must be executable");
     }
+
     #[test]
     fn minimal_and_fullscreen_are_the_only_screen_commands() {
         let reg = CommandRegistry::new(builtin_commands());
@@ -696,18 +726,14 @@ mod tests {
         assert!(reg.get("fullscreen").is_some());
         assert!(reg.get("full").is_none());
     }
+
     #[test]
-    fn recap_registered_in_builtin_commands() {
-        let mut reg = CommandRegistry::new(builtin_commands());
-        assert!(reg.get("recap").is_none());
-        assert!(reg.get("summarize").is_none());
-        reg.set_recap_visible(true);
-        assert!(
-            reg.get("recap").is_some(),
-            "/recap should be registered in builtins"
-        );
+    fn recap_registered_and_visible_by_default() {
+        let reg = CommandRegistry::new(builtin_commands());
+        assert!(reg.get("recap").is_some());
         assert!(reg.get("summarize").is_none());
     }
+
     #[test]
     fn recap_returns_manual_send_recap_action() {
         let models = ModelState::default();
@@ -718,17 +744,5 @@ mod tests {
             result,
             CommandResult::Action(Action::SendRecap { auto: false })
         ));
-    }
-    #[test]
-    fn recap_hidden_by_default_in_registry_until_revealed() {
-        let mut reg = CommandRegistry::new(builtin_commands());
-        assert!(
-            reg.get("recap").is_none(),
-            "/recap must be fail-closed until shell advertises sessionRecap"
-        );
-        reg.set_recap_visible(true);
-        assert!(reg.get("recap").is_some());
-        reg.set_recap_visible(false);
-        assert!(reg.get("recap").is_none());
     }
 }

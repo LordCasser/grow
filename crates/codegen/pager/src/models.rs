@@ -1,29 +1,29 @@
 //! `grow models` subcommand.
 
 use anyhow::Result;
-use shell::agent::config::Config as AgentConfig;
-use shell::cli_models::list_models;
-use tokio_util::sync::CancellationToken;
+use grow_runtime::config::RuntimeConfig;
 
-use crate::client_identity::{PAGER_CLIENT_TYPE, PAGER_CLIENT_VERSION};
+pub async fn list_available_models() -> Result<()> {
+    let cwd = std::env::current_dir().ok();
+    let cfg = RuntimeConfig::load(cwd.as_deref())
+        .map_err(|e| anyhow::anyhow!("Failed to load configuration: {e}"))?;
 
-pub async fn list_available_models(agent_config: &AgentConfig) -> Result<()> {
-    let cancel = CancellationToken::new();
-    let spawned = crate::acp::spawn::spawn_shell(agent_config.clone(), &cancel, None).await?;
-    // Cancel + join on every return path, including the `?` below.
-    let _agent_guard =
-        crate::acp::spawn::AgentShutdownGuard::new(cancel.clone(), Some(spawned.thread_handle));
-
-    let state = list_models(&spawned.channel.tx, PAGER_CLIENT_TYPE, PAGER_CLIENT_VERSION).await?;
-
-    println!("Default model: {}", state.current_model_id.0);
+    if let Some(ref def) = cfg.default_model {
+        println!("Default model: {def}");
+    } else {
+        println!("Default model: (unset)");
+    }
     println!();
     println!("Available models:");
-    for m in state.available_models {
-        if m.model_id == state.current_model_id {
-            println!("  * {} (default)", m.model_id.0);
+    if cfg.models.is_empty() {
+        println!("  (none configured in ~/.grow/config.toml)");
+        return Ok(());
+    }
+    for key in cfg.models.keys() {
+        if cfg.default_model.as_deref() == Some(key.as_str()) {
+            println!("  * {key} (default)");
         } else {
-            println!("  - {}", m.model_id.0);
+            println!("  - {key}");
         }
     }
 

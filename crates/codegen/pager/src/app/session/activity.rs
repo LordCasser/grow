@@ -18,7 +18,6 @@ pub struct AgentActivityProjection {
     pub background_tasks: bool,
     pub scheduled_work: bool,
     pub subagents: bool,
-    pub workflows: bool,
     pub goal_active: bool,
 }
 
@@ -52,8 +51,7 @@ impl AgentActivityProjection {
             subagents: session
                 .subagent_sessions
                 .values()
-                .any(|info| !info.finished && info.workflow_run_id.is_none()),
-            workflows: session.workflow_runs.iter().any(|run| run.is_active()),
+                .any(|info| !info.finished),
             goal_active: session
                 .goal_state
                 .as_ref()
@@ -68,7 +66,6 @@ impl AgentActivityProjection {
             || self.background_tasks
             || self.scheduled_work
             || self.subagents
-            || self.workflows
             || self.goal_active
     }
 
@@ -79,7 +76,6 @@ impl AgentActivityProjection {
             || self.background_tasks
             || self.scheduled_work
             || self.subagents
-            || self.workflows
             || self.goal_active
     }
 }
@@ -126,90 +122,11 @@ mod tests {
         assert!(projection(&agent).needs_input);
     }
 
-    #[test]
-    fn active_workflow_projects_work_and_motion() {
-        let mut agent = test_agent_view(Some("workflow-session"), "/tmp".into());
-        agent
-            .session
-            .workflow_runs
-            .push(crate::app::session::WorkflowRunSnapshot {
-                run_id: "wf_workflow".into(),
-                definition_id: None,
-                definition_scope: None,
-                definition_hash: None,
-                name: "deep-research".into(),
-                objective: "investigate".into(),
-                status: "active".into(),
-                management_available: true,
-                phases: vec![("Research".into(), "active".into())],
-                current_phase: Some("Research".into()),
-                agents: vec![crate::app::session::WorkflowAgentRowView {
-                    agent_id: "a1".into(),
-                    label: "researcher-0".into(),
-                    phase: Some("Research".into()),
-                    model: None,
-                    state: "running".into(),
-                    tokens_used: 0,
-                    duration_ms: 0,
-                }],
-                agent_budget: None,
-                agents_used: 0,
-                agents_remaining: None,
-                agent_usage_incomplete: false,
-                active_agents: 1,
-                elapsed_ms: 1_000,
-                received_at: std::time::Instant::now(),
-                pause_message: None,
-                result_summary: None,
-            });
-        let projection = projection(&agent);
-        assert!(
-            projection.workflows,
-            "an active run must set the workflows projection flag"
-        );
-        assert!(projection.working());
-        assert!(projection.animates());
-        assert_eq!(agent.session.workflow_runs.len(), 1);
-    }
-
-    #[test]
-    fn settled_workflow_does_not_project_work() {
-        let mut agent = test_agent_view(Some("settled-workflow-session"), "/tmp".into());
-        agent
-            .session
-            .workflow_runs
-            .push(crate::app::session::WorkflowRunSnapshot {
-                run_id: "wf_workflow".into(),
-                definition_id: None,
-                definition_scope: None,
-                definition_hash: None,
-                name: "deep-research".into(),
-                objective: "investigate".into(),
-                status: "complete".into(),
-                management_available: true,
-                phases: Vec::new(),
-                current_phase: None,
-                agents: Vec::new(),
-                agent_budget: None,
-                agents_used: 0,
-                agents_remaining: None,
-                agent_usage_incomplete: false,
-                active_agents: 0,
-                elapsed_ms: 1_000,
-                received_at: std::time::Instant::now(),
-                pause_message: None,
-                result_summary: None,
-            });
-        let projection = projection(&agent);
-        assert!(!projection.workflows);
-        assert!(!projection.working());
-        assert!(!projection.animates());
-    }
-
     fn make_subagent_info(finished: bool) -> crate::app::subagent::SubagentInfo {
         crate::app::subagent::SubagentInfo {
             subagent_id: std::sync::Arc::from("sa-child-1"),
             child_session_id: std::sync::Arc::from("child-1"),
+            parent_id: None,
             description: std::sync::Arc::from("test child"),
             subagent_type: std::sync::Arc::from("general-purpose"),
             model: None,
@@ -219,7 +136,6 @@ mod tests {
             capability_mode: None,
             permission_mode: None,
             effective_permission_mode: None,
-            workflow_run_id: None,
             context_normalized: false,
             parent_prompt_id: None,
             started_at: std::time::Instant::now(),
@@ -247,6 +163,7 @@ mod tests {
             worktree_path: None,
             child_updates_replayed: false,
             history_unavailable: false,
+            last_finalized_turn_id: None,
         }
     }
 

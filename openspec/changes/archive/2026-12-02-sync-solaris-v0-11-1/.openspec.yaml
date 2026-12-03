@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-02
+skip_specs: true
+skip_specs_reason: "Upstream dependency patch sync (solaris-agent 0.11.0 -> 0.11.1) fixing DeepSeek openai-responses reasoning_text replay and Layer 7 / synthetic tool projection without changing any Grow OpenSpec behavioral contract."

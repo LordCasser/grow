@@ -5,19 +5,42 @@
 
 use super::ctx::with_active_agent;
 use super::interject::record_interject_prompt_history;
-use crate::acp::meta::user_prompt_meta;
+use crate::stream::meta::user_prompt_meta;
 use crate::app::actions::Effect;
 use crate::app::agent_view::{AgentView, PromptMode};
 use crate::app::root::{ActiveView, AppView};
 use crate::app::session::{AgentCommand, AgentId, AgentSession, PendingSessionControl};
+use crate::event_model;
 use crate::scrollback::EntryId;
 use crate::scrollback::block::RenderBlock;
-use acp_transport::protocol as acp;
 use std::time::Instant;
+
+const COMBINED_DISPLAY_TEXTS_META: &str = "combinedDisplayTexts";
+
+fn is_combined_segments(segs: &[String]) -> bool {
+    segs.len() >= 2
+}
+
+fn stamp_combined_display_texts(map: &mut event_model::Meta, segs: &[String]) {
+    if segs.len() >= 2 {
+        map.insert(
+            COMBINED_DISPLAY_TEXTS_META.to_owned(),
+            serde_json::Value::Array(
+                segs.iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+fn join_combined_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    texts.into_iter().collect::<Vec<_>>().join("\n\n")
+}
 
 fn control_effect(
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     token: crate::app::session::SessionControlToken,
     control: PendingSessionControl,
 ) -> Effect {
@@ -51,10 +74,10 @@ fn control_effect(
 
 pub(super) fn enqueue_model_control(
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     session: &mut AgentSession,
-    model_id: shell::agent::models::ModelId,
-    effort: Option<shell::sampling::types::ReasoningEffort>,
+    model_id: grow_runtime::types::ModelId,
+    effort: Option<grow_runtime::ReasoningEffort>,
     dispatch_now: bool,
 ) -> Vec<Effect> {
     let control = PendingSessionControl::Model {
@@ -75,10 +98,10 @@ pub(super) fn enqueue_model_control(
 
 pub(super) fn enqueue_effort_control(
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     session: &mut AgentSession,
-    model_id: shell::agent::models::ModelId,
-    effort: shell::sampling::types::ReasoningEffort,
+    model_id: grow_runtime::types::ModelId,
+    effort: grow_runtime::ReasoningEffort,
     dispatch_now: bool,
 ) -> Vec<Effect> {
     let control = PendingSessionControl::Model {
@@ -99,7 +122,7 @@ pub(super) fn enqueue_effort_control(
 
 pub(super) fn enqueue_agent_control(
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     session: &mut AgentSession,
     agent_name: String,
     dispatch_now: bool,
@@ -120,7 +143,7 @@ pub(super) fn enqueue_agent_control(
 /// Shell's typed control projection owns pending/applying/terminal feedback.
 pub(super) fn enqueue_behavior_control(
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     session: &mut AgentSession,
     mode: tools::types::BehaviorId,
     dispatch_now: bool,
@@ -139,7 +162,7 @@ pub(super) fn enqueue_behavior_control(
 
 pub(crate) fn next_control_effect(
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     session: &mut AgentSession,
 ) -> Option<Effect> {
     session
@@ -149,7 +172,7 @@ pub(crate) fn next_control_effect(
 
 pub(crate) fn pending_control_effects(
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     session: &mut AgentSession,
 ) -> Vec<Effect> {
     let mut effects = Vec::new();
@@ -258,9 +281,9 @@ pub(super) fn push_server_queue_echo(
 pub(super) fn retire_optimistic_echo(
     optimistic: &mut std::collections::HashMap<
         String,
-        Vec<crate::app::prompt_queue::QueueEntryWire>,
+        Vec<grow_runtime::queue::DraftQueueItem>,
     >,
-    shared: &mut std::collections::HashMap<String, Vec<crate::app::prompt_queue::QueueEntryWire>>,
+    shared: &mut std::collections::HashMap<String, Vec<grow_runtime::queue::DraftQueueItem>>,
     session_id: &str,
     prompt_id: &str,
 ) {
@@ -513,7 +536,7 @@ pub(crate) fn maybe_drain_queue(agent: &mut AgentView) -> QueueDrain {
             // Scrollback shows display text (never raw skill XML). Combined
             // drains paint one bubble per original follow-up.
             let is_skill = queued.display_as_skill;
-            let multi = prompt_queue::is_combined(&queued.combined_texts);
+            let multi = is_combined_segments(&queued.combined_texts);
             let (prompt_idx, prompt_entry_id, combined_entries) = if multi {
                 let (first_idx, _, last_id, all_ids) =
                     paint_or_reuse_combined_user_bubbles(agent, &queued.combined_texts, &prompt_id);
@@ -574,8 +597,8 @@ pub(crate) fn maybe_drain_queue(agent: &mut AgentView) -> QueueDrain {
                 // so the pager can reconstruct the clean prompt on session
                 // restore (replay). Without this, replay shows the raw skill
                 // instructions instead of the user-facing display text.
-                if let Some(acp::ContentBlock::Text(tb)) = blocks.first_mut() {
-                    let map = tb.meta.get_or_insert_with(acp::Meta::new);
+                if let Some(event_model::ContentBlock::Text(tb)) = blocks.first_mut() {
+                    let map = tb.meta.get_or_insert_with(event_model::Meta::new);
                     map.insert(
                         user_prompt_meta::DISPLAY_TEXT.into(),
                         serde_json::Value::String(queued.text),
@@ -586,7 +609,7 @@ pub(crate) fn maybe_drain_queue(agent: &mut AgentView) -> QueueDrain {
                             serde_json::Value::Bool(true),
                         );
                     }
-                    prompt_queue::stamp_combined_display_texts(map, &combined_segs);
+                    stamp_combined_display_texts(map, &combined_segs);
                 } else {
                     tracing::debug!(
                         "wire_blocks[0] is not TextContent — displayText annotation skipped"
@@ -600,18 +623,13 @@ pub(crate) fn maybe_drain_queue(agent: &mut AgentView) -> QueueDrain {
                     prompt_id,
                 }]
             } else if !queued.images.is_empty() {
-                // Image-bearing prompt: build text + image content blocks.
-                // Only explicit attachments belong to this submission. Text
-                // copied from history must not resurrect an old image path.
-                // Token ranges are NOT stamped here: the builder rewrites the
-                // text (placeholder stripping), which would shift byte offsets.
-                let text = shell::session::placeholder_images::strip_paths_from_image_placeholders(
+                let text = client_support::placeholder_images::strip_paths_from_image_placeholders(
                     queued.text,
                 );
-                let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
-                if let Some(acp::ContentBlock::Text(tb)) = blocks.first_mut() {
-                    let map = tb.meta.get_or_insert_with(acp::Meta::new);
-                    prompt_queue::stamp_combined_display_texts(map, &combined_segs);
+                let mut blocks = vec![event_model::ContentBlock::Text(event_model::TextContent::new(text))];
+                if let Some(event_model::ContentBlock::Text(tb)) = blocks.first_mut() {
+                    let map = tb.meta.get_or_insert_with(event_model::Meta::new);
+                    stamp_combined_display_texts(map, &combined_segs);
                 }
                 vec![Effect::SendPromptBlocks {
                     agent_id,
@@ -621,16 +639,13 @@ pub(crate) fn maybe_drain_queue(agent: &mut AgentView) -> QueueDrain {
                     prompt_id,
                 }]
             } else if multi {
-                // Stamp combinedDisplayTexts so reload paints multi-bubble. No
-                // skillTokenRanges: dequeue_combined_prompt clears them on every
-                // combined drain (multi paints plain per-segment bubbles).
-                let mut tb = acp::TextContent::new(queued.text);
-                let map = tb.meta.get_or_insert_with(acp::Meta::new);
-                prompt_queue::stamp_combined_display_texts(map, &combined_segs);
+                let mut tb = event_model::TextContent::new(queued.text);
+                let map = tb.meta.get_or_insert_with(event_model::Meta::new);
+                stamp_combined_display_texts(map, &combined_segs);
                 vec![Effect::SendPromptBlocks {
                     agent_id,
                     session_id,
-                    blocks: vec![acp::ContentBlock::Text(tb)],
+                    blocks: vec![event_model::ContentBlock::Text(tb)],
                     images: Vec::new(),
                     prompt_id,
                 }]
@@ -692,10 +707,10 @@ pub(crate) fn maybe_drain_queue(agent: &mut AgentView) -> QueueDrain {
 }
 
 fn frozen_skill_selection_from_blocks(
-    blocks: &[acp::ContentBlock],
+    blocks: &[event_model::ContentBlock],
 ) -> Option<crate::app::session::FrozenSkillSelection> {
     blocks.iter().find_map(|block| {
-        let acp::ContentBlock::Text(text) = block else {
+        let event_model::ContentBlock::Text(text) = block else {
             return None;
         };
         text.meta
@@ -861,7 +876,7 @@ pub(crate) fn apply_turn_start_shim(
         if rewindable {
             let restore = text
                 .clone()
-                .unwrap_or_else(|| prompt_queue::join_texts(segments.iter().map(String::as_str)));
+                .unwrap_or_else(|| join_combined_texts(segments.iter().map(String::as_str)));
             let earlier = all_ids.into_iter().filter(|id| *id != last_id).collect();
             // An adopted turn arrives with text only, never the original
             // attachments, so a Ctrl+C rewind restores just the joined text.
@@ -935,17 +950,11 @@ pub(crate) fn apply_turn_start_shim(
     if agent.session.tracker.activity().is_some() {
         agent.session.in_flight_prompt = None;
     }
-    if let Some(commands) = agent.session.tracker.take_pending_acp_commands() {
+    if let Some(commands) = agent.session.tracker.take_pending_host_commands() {
         agent.session.available_commands = commands;
         agent.session.available_commands_generation += 1;
     }
-    if let Some(definitions) = agent.session.tracker.take_pending_workflow_definitions() {
-        agent.workflows_view.definitions = definitions;
-    }
-    if let Some(diagnostics) = agent.session.tracker.take_pending_workflow_diagnostics() {
-        agent.workflows_view.diagnostics = diagnostics;
-    }
-    if let Some(tools) = agent.session.tracker.take_pending_acp_tools() {
+    if let Some(tools) = agent.session.tracker.take_pending_runtime_tools() {
         agent.session.available_tools = Some(tools.into_iter().collect());
     }
     page_flip_entry
@@ -1033,8 +1042,8 @@ mod frozen_skill_queue_tests {
         let mut app = crate::app::root::tests::test_app_with_agent();
         let id = *app.agents.keys().next().expect("test agent");
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.session_id = Some(acp::SessionId::new("selected-skill-checkpoint"));
-        let mut block = acp::TextContent::new("/local:review inspect".to_owned());
+        agent.session.session_id = Some(event_model::SessionId::new("selected-skill-checkpoint"));
+        let mut block = event_model::TextContent::new("/local:review inspect".to_owned());
         block.meta = Some(
             [(
                 "grow/skillSelection".into(),
@@ -1051,7 +1060,7 @@ mod frozen_skill_queue_tests {
             .session
             .pending_prompts
             .push_back(crate::app::session::QueuedPrompt {
-                wire_blocks: Some(vec![acp::ContentBlock::Text(block)]),
+                wire_blocks: Some(vec![event_model::ContentBlock::Text(block)]),
                 display_as_skill: true,
                 ..crate::app::session::QueuedPrompt::plain(
                     1,

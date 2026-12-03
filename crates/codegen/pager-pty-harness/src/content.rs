@@ -107,6 +107,24 @@ impl AgentTurnExpectation {
 pub struct ContentController {
     server: MockInferenceServer,
     sandbox: TestSandbox,
+    models: Vec<MockModel>,
+}
+
+fn toml_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 impl ContentController {
@@ -117,11 +135,15 @@ impl ContentController {
         Self::start_with_models(vec![MockModel::new("test-model")]).await
     }
 
-    /// Start the mock server with a custom set of models returned by
-    /// `GET /v1/models`. Use [`MockModel::with_agent_type`] to configure
-    /// models with different harness types for agent-type-mismatch tests.
+    /// Start the mock server with a custom set of models and automatically
+    /// seed `$HOME/.grow/config.toml` with a matching Grow v3 mock provider.
     pub async fn start_with_models(models: Vec<MockModel>) -> Result<Self> {
-        let server = MockInferenceServer::start_with_models(models)
+        let models = if models.is_empty() {
+            vec![MockModel::new("test-model")]
+        } else {
+            models
+        };
+        let server = MockInferenceServer::start_with_models(models.clone())
             .await
             .context("start mock inference server")?;
         // Pre-delegation parity, both load-bearing for PTY tests: settings
@@ -134,7 +156,30 @@ impl ContentController {
         // Keep unrelated autocomplete work out of PTY timing assertions.
         sandbox.set_env("GROW_PROMPT_SUGGESTIONS", "false");
 
-        Ok(Self { server, sandbox })
+        let controller = Self {
+            server,
+            sandbox,
+            models,
+        };
+        controller
+            .seed_llm_config()
+            .context("seed mock LLM config")?;
+        controller
+            .seed_project_picker_disabled()
+            .context("seed project_picker_disabled ui state")?;
+        Ok(controller)
+    }
+
+    /// Suppress the non-project-dir `ProjectSelect` modal in isolated temp sandboxes.
+    fn seed_project_picker_disabled(&self) -> Result<()> {
+        let state_dir = self.home().join(".grow").join("state");
+        std::fs::create_dir_all(&state_dir).context("create .grow/state")?;
+        std::fs::write(
+            state_dir.join("ui.json"),
+            r#"{"hints":{"project_picker_disabled":true}}"#,
+        )
+        .context("write state/ui.json")?;
+        Ok(())
     }
 
     /// Base URL of the mock server, e.g. `http://127.0.0.1:41823/v1`.
@@ -154,23 +199,68 @@ impl ContentController {
     }
 
     /// Seed `$GROW_HOME/config.toml` with a mock LLM provider pointing at
-    /// this controller's server.
+    /// this controller's server for every configured [`MockModel`].
     ///
-    /// Since the provider-neutral refactor (095ab55), the pager's BYOK gate
-    /// refuses to start without `[models].default` + a provider `base_url`;
-    /// a fresh sandbox home has neither. Spawn-based tests must call this
-    /// before spawning the pager.
+    /// Called automatically by [`Self::start`] / [`Self::start_with_models`];
+    /// calling it again resets `config.toml` back to the seeded mock provider.
     pub fn seed_llm_config(&self) -> Result<()> {
         let grow_home = self.home().join(".grow");
         std::fs::create_dir_all(&grow_home).context("create .grow")?;
-        let config = format!(
-            "[models]\ndefault = \"mock/mock\"\n\n\
-             [provider.mock]\napi_backend = \"chat_completions\"\n\n\
-             [provider.mock.options]\nbase_url = \"{}\"\n\n\
-             [provider.mock.models.mock]\nname = \"Mock\"\ncontext_window = 128000\n",
-            self.url()
+
+        let default_model = &self.models[0];
+        let default_backend = default_model
+            .api_backend
+            .as_deref()
+            .unwrap_or("chat_completions");
+        let default_key = format!("mock/{}", default_model.id);
+
+        let mut config = format!(
+            "[models]\ndefault = {}\n\n\
+             [provider.mock]\napi_backend = {}\n\n\
+             [provider.mock.options]\nbase_url = {}\n",
+            toml_quote(&default_key),
+            toml_quote(default_backend),
+            toml_quote(&self.url()),
         );
+
+        let mut seen = std::collections::HashSet::new();
+        for model in &self.models {
+            if !seen.insert(model.id.as_str()) {
+                continue;
+            }
+            let quoted_id = toml_quote(&model.id);
+            config.push_str(&format!(
+                "\n[provider.mock.models.{quoted_id}]\nname = {quoted_id}\ncontext_window = 128000\n"
+            ));
+            if let Some(backend) = model.api_backend.as_deref() {
+                config.push_str(&format!("api_backend = {}\n", toml_quote(backend)));
+            }
+        }
+
         std::fs::write(grow_home.join("config.toml"), config).context("write config.toml")?;
+        Ok(())
+    }
+
+    /// Append additional TOML tables (such as `[ui]`, `[mcp_servers.*]`, or
+    /// `[plugins]`) to `$GROW_HOME/config.toml` without overwriting the seeded
+    /// mock LLM provider configuration.
+    pub fn append_config(&self, extra_toml: &str) -> Result<()> {
+        let grow_home = self.home().join(".grow");
+        std::fs::create_dir_all(&grow_home).context("create .grow")?;
+        let config_path = grow_home.join("config.toml");
+        if !config_path.exists() {
+            self.seed_llm_config()?;
+        }
+        let mut config = std::fs::read_to_string(&config_path).context("read config.toml")?;
+        if !config.is_empty() && !config.ends_with('\n') {
+            config.push('\n');
+        }
+        config.push('\n');
+        config.push_str(extra_toml.trim_start_matches('\n'));
+        if !config.ends_with('\n') {
+            config.push('\n');
+        }
+        std::fs::write(&config_path, config).context("write config.toml")?;
         Ok(())
     }
 

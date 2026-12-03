@@ -589,13 +589,13 @@ pub struct DashboardState {
     /// selectors used in a live session; never persisted as a default.
     pub pending_behavior: tools::types::BehaviorId,
     /// Permission policy the next spawned agent starts with. Independent from
-    /// Behavior so Plan/Clarify and Ask/Auto/Always Approve can be composed.
+    /// Behavior so Plan/Orchestrator and Ask/Auto/Always Approve can be composed.
     pub pending_permission: crate::app::actions::PermissionModeKind,
     /// Snapshot of the app-wide model catalog, seeded at dashboard-open so
     /// the session-less slash dropdown can suggest real model names for
     /// `/model`. Without this the dropdown would fall back to an empty
     /// `ModelState` and offer no completions.
-    pub models: crate::acp::model_state::ModelState,
+    pub models: crate::stream::model_state::ModelState,
     /// Location picker modal — `Some` while open. Lets the user change the
     /// working directory new dashboard sessions spawn in. Opened via the
     /// header location label (click), `Ctrl+L`, or `/cd`; input is routed
@@ -606,12 +606,6 @@ pub struct DashboardState {
     /// `render_header` and consumed by the mouse handler to open the
     /// location picker. `None` when the header is too narrow to paint it.
     pub location_hit: crate::app::agent_view::HitArea,
-    /// Hit area for the header's promo announcement CTA `[label]` button (click →
-    /// `AnnouncementsOpenCta`). `None` when no CTA is shown.
-    pub promo_cta_hit: crate::app::agent_view::HitArea,
-    /// A pinned (non-dismissible) promo CTA is live this frame (cached by
-    /// `render_dashboard`); `Ctrl+O` opens it instead of falling through.
-    pub pinned_promo_cta_live: bool,
     /// When `true`, agents dispatched from the dashboard are created in a
     /// fresh git worktree (rooted at the current cwd) instead of in the cwd
     /// directly: creating an agent first opens [`Self::worktree_dialog`] to
@@ -655,8 +649,8 @@ pub struct DashboardState {
 /// the renderer can show the indicator without a live `ModelState`.
 #[derive(Debug, Clone)]
 pub struct PendingDispatchModel {
-    pub id: shell::agent::models::ModelId,
-    pub effort: Option<shell::sampling::types::ReasoningEffort>,
+    pub id: grow_runtime::types::ModelId,
+    pub effort: Option<grow_runtime::ReasoningEffort>,
     pub display: String,
 }
 
@@ -1361,11 +1355,9 @@ impl DashboardState {
             pending_model: None,
             pending_behavior: tools::types::BehaviorId::Normal,
             pending_permission: crate::app::actions::PermissionModeKind::Ask,
-            models: crate::acp::model_state::ModelState::default(),
+            models: crate::stream::model_state::ModelState::default(),
             location_picker: None,
             location_hit: crate::app::agent_view::HitArea::default(),
-            promo_cta_hit: crate::app::agent_view::HitArea::default(),
-            pinned_promo_cta_live: false,
             dispatch_worktree: false,
             cwd_has_git_ancestor: false,
             cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
@@ -1406,11 +1398,7 @@ impl DashboardState {
         self.dispatch.set_screen_mode(mode);
     }
 
-    pub(crate) fn set_recap_visible(&mut self, visible: bool) {
-        self.dispatch.set_recap_visible(visible);
-    }
-
-    /// Gate `/auto` on the dashboard prompt registry. See
+    /// Record whether `auto` permission mode is available on the dashboard prompt. See
     /// [`crate::slash::SlashController::set_auto_mode_available`].
     pub(crate) fn set_auto_mode_available(&mut self, available: bool) {
         self.dispatch.set_auto_mode_available(available);
@@ -2398,15 +2386,6 @@ impl DashboardState {
             };
         }
 
-        // Keyboard override: Ctrl+O opens the pinned announcement CTA (when one is
-        // live) instead of falling through to the dispatch input. Matched on the
-        // chord directly. The dispatch re-resolves the slot gate, so a stale flag
-        // stays a safe no-op. Stamped `Keyboard` (like the agent/welcome Ctrl+O)
-        // so "which surface" stays orthogonal to "was it keyboard".
-        if self.pinned_promo_cta_live && key!('o', CONTROL).matches(key) {
-            return InputOutcome::Action(Action::AnnouncementsOpenCta);
-        }
-
         // ── Ctrl+V / Cmd+V paste ────────────────────────────────────────
         // Read the pbpaste text once and route through the shared deferred
         // paste pipeline: a file path wins synchronously, else the clipboard
@@ -2867,7 +2846,6 @@ impl DashboardState {
                 .new_agent_button_hit
                 .update_hover(mouse.column, mouse.row);
             changed |= self.location_hit.update_hover(mouse.column, mouse.row);
-            changed |= self.promo_cta_hit.update_hover(mouse.column, mouse.row);
 
             // Slash / @-file dropdown hover wins over row hover so the
             // completion list tracks the pointer while open (mirrors
@@ -3086,12 +3064,6 @@ impl DashboardState {
                 self.focus_new_agent_button();
                 self.manual_scroll_active = false;
                 return InputOutcome::Action(Action::DashboardCreateNewAgentWithDetail);
-            }
-
-            // Click on the header announcement CTA `[label]` → open the promo url
-            // (resolved through the slot gate at dispatch time).
-            if self.promo_cta_hit.contains(mouse.column, mouse.row) {
-                return InputOutcome::Action(Action::AnnouncementsOpenCta);
             }
 
             // Click on the header location label → open the location
@@ -3837,44 +3809,52 @@ pub fn parse_row_state_token(s: &str) -> Option<RowState> {
 // Persistence I/O
 // ---------------------------------------------------------------------------
 
-/// Read the persisted `[dashboard].enabled` flag (defaults to `true`).
-///
-/// Lenient: any error or unparseable value returns `None`, which the
-/// caller interprets as "use the default".
+/// Read the human-authored `[dashboard].enabled` flag from `$GROW_HOME/config.toml`
+/// (defaults to `true`). Never writes back to `config.toml`.
 pub fn load_persisted_enabled() -> Option<bool> {
     let path = config_path()?;
-    let content = std::fs::read_to_string(&path).ok()?;
+    load_enabled_from_config(&path)
+}
+
+fn load_enabled_from_config(path: &std::path::Path) -> Option<bool> {
+    let content = std::fs::read_to_string(path).ok()?;
     let doc: toml_edit::DocumentMut = content.parse().ok()?;
     doc.get("dashboard")
         .and_then(|d| d.get("enabled"))
         .and_then(|v| v.as_bool())
 }
 
-/// Load the full persisted dashboard from `~/.grow/config.toml`.
-///
-/// Returns `None` only when the file is missing or completely unreadable.
-/// Malformed individual fields fall back to defaults silently (edge case
-/// 12).
+/// Load the full persisted dashboard: `[dashboard].enabled` from `$GROW_HOME/config.toml`
+/// combined with ephemeral layout state (`grouping`, `pinned`, `reorder`) from
+/// `$GROW_HOME/state/ui.json`.
 pub fn load_persisted() -> Option<PersistedDashboard> {
-    let path = config_path()?;
-    load_persisted_from_path(&path)
+    let ui_path = ui_state_path()?;
+    let cfg_path = config_path();
+    load_persisted_with_paths(&ui_path, cfg_path.as_deref())
 }
 
-/// Path-taking variant of [`load_persisted`] so the
-/// on-disk round-trip can be exercised in tests against a `tempfile::TempDir`.
-/// Falls back to defaults when the table or individual fields are
-/// malformed.
+/// Path-taking variant of [`load_persisted`] for testing round-trips on `state/ui.json`.
 pub fn load_persisted_from_path(path: &std::path::Path) -> Option<PersistedDashboard> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let doc: toml_edit::DocumentMut = content.parse().ok()?;
-    let table = doc.get("dashboard")?;
-    let enabled = table
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let grouping = table
-        .get("grouping")
-        .and_then(|v| v.as_str())
+    load_persisted_with_paths(path, None)
+}
+
+fn load_persisted_with_paths(
+    ui_state_path: &std::path::Path,
+    config_toml_path: Option<&std::path::Path>,
+) -> Option<PersistedDashboard> {
+    let enabled_from_cfg = config_toml_path.and_then(load_enabled_from_config);
+    let doc = if ui_state_path.exists() {
+        Some(config::ui_state::load_ui_state_from(ui_state_path))
+    } else {
+        None
+    };
+    let dash = doc.as_ref().and_then(|d| d.dashboard.as_ref());
+    if dash.is_none() && enabled_from_cfg.is_none() {
+        return None;
+    }
+    let enabled = enabled_from_cfg.unwrap_or(true);
+    let grouping = dash
+        .and_then(|d| d.grouping.as_deref())
         .and_then(|s| match s {
             "directory" | "dir" => Some(Grouping::Directory),
             "state" => Some(Grouping::State),
@@ -3882,14 +3862,12 @@ pub fn load_persisted_from_path(path: &std::path::Path) -> Option<PersistedDashb
             _ => None,
         })
         .unwrap_or_default();
-    let pinned: BTreeSet<PersistedRowId> = match table.get("pinned") {
-        Some(item) => parse_persist_keys(item),
-        None => BTreeSet::new(),
-    };
-    let reorder: Vec<PersistedRowId> = match table.get("reorder") {
-        Some(item) => parse_persist_key_list(item),
-        None => Vec::new(),
-    };
+    let pinned: BTreeSet<PersistedRowId> = dash
+        .map(|d| parse_persist_keys_slice(&d.pinned))
+        .unwrap_or_default();
+    let reorder: Vec<PersistedRowId> = dash
+        .map(|d| parse_persist_key_list_slice(&d.reorder))
+        .unwrap_or_default();
     Some(PersistedDashboard {
         enabled,
         grouping,
@@ -3898,136 +3876,56 @@ pub fn load_persisted_from_path(path: &std::path::Path) -> Option<PersistedDashb
     })
 }
 
-/// Synchronous, blocking write of the persisted dashboard config.
-/// Spawned from [`crate::app::actions::Effect`] handlers via `spawn_blocking`.
-///
-/// Short-circuits when `read_config_document_for_edit`
-/// returns `None`. That helper returns `None` only when the file is
-/// non-empty AND unparseable, meaning we MUST NOT overwrite it (the
-/// file may contain user data we cannot interpret). Without this
-/// guard, a single dashboard pin would clobber every other table in
-/// `~/.grow/config.toml` (`[ui]`, `[hints]`, `[mcpServers]`, …).
-///
-/// Atomic write via `<path>.dashboard.tmp.<pid>`
-/// + rename, so concurrent readers never observe a half-truncated file.
+/// Synchronous, blocking write of ephemeral dashboard layout state (`grouping`,
+/// `pinned`, `reorder`) to `$GROW_HOME/state/ui.json`. Never touches `config.toml`.
 pub fn write_persisted(p: &PersistedDashboard) -> std::io::Result<()> {
-    let path = config_path()
+    let path = ui_state_path()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no grow home"))?;
     write_persisted_to_path(&path, p)
 }
 
-/// Path-taking variant of [`write_persisted`] so the
-/// on-disk round-trip can be exercised in tests against a
-/// `tempfile::TempDir`.
+/// Path-taking variant of [`write_persisted`] for testing round-trips on `state/ui.json`.
 pub fn write_persisted_to_path(
     path: &std::path::Path,
     p: &PersistedDashboard,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut doc = match crate::config_toml_edit::read_config_document_for_edit(path) {
-        Some(d) => d,
-        None => {
-            // File exists but is unparseable. Refuse to overwrite —
-            // doing so would erase every other table.
-            tracing::warn!(
-                path = %path.display(),
-                "refusing to persist dashboard: config.toml is non-empty and unparseable"
-            );
-            return Ok(());
-        }
-    };
-    let dash = doc.entry("dashboard").or_insert(toml_edit::table());
-    let Some(t) = dash.as_table_mut() else {
-        return Ok(());
-    };
-    t["enabled"] = toml_edit::value(p.enabled);
-    t["grouping"] = toml_edit::value(match p.grouping {
+    let grouping = match p.grouping {
         Grouping::Open => "open",
         Grouping::State => "state",
         Grouping::Directory => "directory",
-    });
-    let mut pin_arr = toml_edit::Array::new();
-    for id in &p.pinned {
-        pin_arr.push(id.to_key());
     }
-    t["pinned"] = toml_edit::value(pin_arr);
-    let mut reorder_arr = toml_edit::Array::new();
-    for id in &p.reorder {
-        reorder_arr.push(id.to_key());
-    }
-    t["reorder"] = toml_edit::value(reorder_arr);
-    // The onboarding hint was removed — drop the stale table so old
-    // configs don't carry a dead `[dashboard.onboarding]` key forever.
-    t.remove("onboarding");
-    atomic_write(path, doc.to_string().as_bytes())
-}
+    .to_owned();
+    let pinned: Vec<String> = p.pinned.iter().map(PersistedRowId::to_key).collect();
+    let reorder: Vec<String> = p.reorder.iter().map(PersistedRowId::to_key).collect();
 
-/// Atomic write via `<path>.dashboard.tmp.<pid>` + `rename`. Concurrent
-/// readers see either the old file or the new file, never a partial
-/// truncated copy that would parse as `None` and trigger the
-/// catastrophic clobber on the next writer.
-///
-/// The bytes are explicitly `sync_all()`'d
-/// before the rename, so a power loss between the syscall return and
-/// the OS flush cannot leave behind a renamed-but-zero-length file.
-///
-/// Also fsync the parent directory after the rename
-/// so the metadata change (the rename itself) is durable across power
-/// loss on filesystems where the directory entry isn't implicitly
-/// synced by the file's `sync_all`. Best-effort: a failure to open or
-/// fsync the parent is logged at `debug` but does not propagate (the
-/// rename itself succeeded; durability of the directory entry is the
-/// only loss).
-fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let pid = std::process::id();
-    let tmp = path.with_extension(format!("toml.dashboard.tmp.{pid}"));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        // Ensure the bytes are physically on disk before the rename.
-        // Without this, the rename can complete and the file system
-        // can later observe the renamed inode pointing at zeroed data.
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    // Parent directory fsync (defense in depth on
-    // unusual filesystems / network mounts).
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        // sync_all on a directory is allowed on Unix and is a no-op
-        // on platforms that don't support it. Swallow errors: the
-        // rename succeeded, and the durability question is moot if
-        // the OS won't fsync the directory.
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    config::ui_state::mutate_ui_state_at(path, move |doc| {
+        doc.dashboard = Some(config::ui_state::DashboardUiState {
+            grouping: Some(grouping),
+            pinned,
+            reorder,
+        });
+    })
 }
 
 fn config_path() -> Option<PathBuf> {
-    let home = shell::util::grow_home::grow_home();
-    Some(home.join("config.toml"))
+    Some(config::grow_paths().config_file())
+}
+
+fn ui_state_path() -> Option<PathBuf> {
+    Some(config::grow_paths().ui_state_file())
 }
 
 /// Cap parsed entry count to keep a corrupted
-/// or malicious config.toml from ballooning allocations.
+/// or malicious ui.json from ballooning allocations.
 const MAX_PERSISTED_ENTRIES: usize = 256;
 /// Cap persist-key string length so a malformed
 /// entry doesn't carry around megabytes.
-const MAX_PERSIST_KEY_LEN: usize = 1024;
+const MAX_PERSISTED_KEY_LEN: usize = 1024;
 
-fn parse_persist_keys(item: &toml_edit::Item) -> BTreeSet<PersistedRowId> {
-    let Some(arr) = item.as_array() else {
-        tracing::warn!("dashboard.pinned must be an array; ignoring");
-        return BTreeSet::new();
-    };
+fn parse_persist_keys_slice(entries: &[String]) -> BTreeSet<PersistedRowId> {
     let mut out = BTreeSet::new();
-    for v in arr.iter().take(MAX_PERSISTED_ENTRIES) {
-        if let Some(s) = v.as_str()
-            && s.len() <= MAX_PERSIST_KEY_LEN
+    for s in entries.iter().take(MAX_PERSISTED_ENTRIES) {
+        if s.len() <= MAX_PERSISTED_KEY_LEN
             && let Some(id) = PersistedRowId::from_key(s)
         {
             out.insert(id);
@@ -4036,16 +3934,13 @@ fn parse_persist_keys(item: &toml_edit::Item) -> BTreeSet<PersistedRowId> {
     out
 }
 
-fn parse_persist_key_list(item: &toml_edit::Item) -> Vec<PersistedRowId> {
-    let Some(arr) = item.as_array() else {
-        tracing::warn!("dashboard.reorder must be an array; ignoring");
-        return Vec::new();
-    };
-    arr.iter()
+fn parse_persist_key_list_slice(entries: &[String]) -> Vec<PersistedRowId> {
+    entries
+        .iter()
         .take(MAX_PERSISTED_ENTRIES)
-        .filter_map(|v| {
-            v.as_str()
-                .filter(|s| s.len() <= MAX_PERSIST_KEY_LEN)
+        .filter_map(|s| {
+            (s.len() <= MAX_PERSISTED_KEY_LEN)
+                .then_some(s.as_str())
                 .and_then(PersistedRowId::from_key)
         })
         .collect()
@@ -4292,62 +4187,49 @@ mod tests {
         assert!(state.reorder.is_empty());
     }
 
-    /// Lenient parsing: malformed `pinned` (string instead of array)
-    /// is silently dropped. Edge case 12.
+    /// Lenient parsing: malformed `pinned` entries are silently dropped.
     #[test]
-    fn parse_persist_keys_rejects_non_array() {
-        let s = r#"pinned = "not-an-array""#;
-        let doc: toml_edit::DocumentMut = s.parse().unwrap();
-        let item = doc.get("pinned").unwrap();
-        let out = parse_persist_keys(item);
-        assert!(out.is_empty());
-    }
-
-    /// Lenient parsing: malformed `reorder` (table instead of array)
-    /// is silently dropped.
-    #[test]
-    fn parse_persist_key_list_rejects_non_array() {
-        let s = "[reorder]\nx = 1";
-        let doc: toml_edit::DocumentMut = s.parse().unwrap();
-        let item = doc.get("reorder").unwrap();
-        let out = parse_persist_key_list(item);
-        assert!(out.is_empty());
-    }
-
-    /// Lenient parsing: array entries that aren't strings get dropped.
-    #[test]
-    fn parse_persist_keys_skips_non_string_entries() {
-        let s = "pinned = [1, 2, \"top:sess-7\", false]";
-        let doc: toml_edit::DocumentMut = s.parse().unwrap();
-        let item = doc.get("pinned").unwrap();
-        let out = parse_persist_keys(item);
+    fn parse_persist_keys_skips_invalid_entries() {
+        let entries = vec![
+            "not-a-valid-key".to_owned(),
+            "top:sess-7".to_owned(),
+            "".to_owned(),
+        ];
+        let out = parse_persist_keys_slice(&entries);
         assert_eq!(out.len(), 1);
         assert!(out.contains(&PersistedRowId::TopLevel {
             session_id: "sess-7".into(),
         }));
     }
 
+    /// Lenient parsing: malformed `reorder` entries are silently dropped.
+    #[test]
+    fn parse_persist_key_list_skips_invalid_entries() {
+        let entries = vec!["invalid".to_owned(), "top:sess-9".to_owned()];
+        let out = parse_persist_key_list_slice(&entries);
+        assert_eq!(
+            out,
+            vec![PersistedRowId::TopLevel {
+                session_id: "sess-9".into(),
+            }]
+        );
+    }
+
     /// Array entries past `MAX_PERSISTED_ENTRIES` are dropped.
     #[test]
     fn parse_persist_keys_caps_entry_count() {
         let many: Vec<String> = (0..(MAX_PERSISTED_ENTRIES * 2))
-            .map(|i| format!("\"top:s-{i}\""))
+            .map(|i| format!("top:s-{i}"))
             .collect();
-        let s = format!("pinned = [{}]", many.join(","));
-        let doc: toml_edit::DocumentMut = s.parse().unwrap();
-        let item = doc.get("pinned").unwrap();
-        let out = parse_persist_keys(item);
+        let out = parse_persist_keys_slice(&many);
         assert!(out.len() <= MAX_PERSISTED_ENTRIES);
     }
 
     /// Each persisted key value is capped in length.
     #[test]
     fn parse_persist_keys_rejects_overlong_strings() {
-        let huge = format!("\"top:{}\"", "a".repeat(MAX_PERSIST_KEY_LEN + 10));
-        let s = format!("pinned = [{huge}]");
-        let doc: toml_edit::DocumentMut = s.parse().unwrap();
-        let item = doc.get("pinned").unwrap();
-        let out = parse_persist_keys(item);
+        let huge = format!("top:{}", "a".repeat(MAX_PERSISTED_KEY_LEN + 10));
+        let out = parse_persist_keys_slice(&[huge]);
         assert!(out.is_empty());
     }
 
@@ -4475,14 +4357,16 @@ mod tests {
         );
     }
 
-    /// Real on-disk round-trip via the new
-    /// `write_persisted_to_path` / `load_persisted_from_path` helpers
-    /// plus `tempfile::TempDir`.
+    /// Real on-disk round-trip via `write_persisted_to_path` /
+    /// `load_persisted_from_path` (`state/ui.json`) plus `[dashboard].enabled`
+    /// read-only from `config.toml`.
     #[test]
     fn persisted_on_disk_round_trip() {
         use std::collections::BTreeSet;
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
+        let ui_path = tmp.path().join("state/ui.json");
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, "[dashboard]\nenabled = false\n").unwrap();
         let mut pinned: BTreeSet<PersistedRowId> = BTreeSet::new();
         pinned.insert(PersistedRowId::TopLevel {
             session_id: "sess-3".into(),
@@ -4497,43 +4381,34 @@ mod tests {
             pinned: pinned.clone(),
             reorder: reorder.clone(),
         };
-        write_persisted_to_path(&path, &p).unwrap();
-        let loaded = load_persisted_from_path(&path).expect("must load back");
+        write_persisted_to_path(&ui_path, &p).unwrap();
+        let loaded =
+            load_persisted_with_paths(&ui_path, Some(&cfg_path)).expect("must load back");
         assert!(!loaded.enabled);
         assert_eq!(loaded.grouping, Grouping::Directory);
         assert_eq!(loaded.pinned, pinned);
         assert_eq!(loaded.reorder, reorder);
-    }
-
-    /// The onboarding hint was removed — a stale `[dashboard.onboarding]`
-    /// table left by an older version is dropped on the next write.
-    #[test]
-    fn persisted_write_drops_stale_onboarding_table() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
-        std::fs::write(
-            &path,
-            "[dashboard]\nenabled = true\n\n[dashboard.onboarding]\ndismissed = true\n",
-        )
-        .unwrap();
-        write_persisted_to_path(&path, &PersistedDashboard::defaults()).unwrap();
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !after.contains("onboarding"),
-            "stale onboarding table must be removed, got: {after:?}"
+        // Human config.toml is untouched by dashboard layout writes.
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "[dashboard]\nenabled = false\n"
         );
     }
 
-    /// Pre-populated `[hints]` table survives the dashboard write
-    /// (the guarantee — we never clobber unrelated tables).
+    /// Pre-populated `hints` and `slash_mru` in `state/ui.json` survive dashboard writes.
     #[test]
-    fn persisted_write_preserves_other_tables() {
+    fn persisted_write_preserves_other_ui_state_sections() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
-        std::fs::write(
-            &path,
-            "[hints]\nproject_picker_disabled = true\n\n[ui]\ncompact_mode = false\n",
+        let ui_path = tmp.path().join("state/ui.json");
+        config::ui_state::set_hint_at(
+            &ui_path,
+            "project_picker_disabled",
+            serde_json::json!(true),
         )
+        .unwrap();
+        config::ui_state::mutate_ui_state_at(&ui_path, |doc| {
+            doc.slash_mru.insert("help".into(), 42);
+        })
         .unwrap();
         let p = PersistedDashboard {
             enabled: true,
@@ -4541,48 +4416,31 @@ mod tests {
             pinned: BTreeSet::new(),
             reorder: Vec::new(),
         };
-        write_persisted_to_path(&path, &p).unwrap();
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert!(after.contains("[hints]"));
-        assert!(after.contains("project_picker_disabled = true"));
-        assert!(after.contains("[ui]"));
-        assert!(after.contains("compact_mode = false"));
-        assert!(after.contains("[dashboard]"));
+        write_persisted_to_path(&ui_path, &p).unwrap();
+        let loaded = config::ui_state::load_ui_state_from(&ui_path);
+        assert_eq!(
+            loaded.hints.get("project_picker_disabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(loaded.slash_mru.get("help"), Some(&42));
+        assert_eq!(
+            loaded.dashboard.as_ref().and_then(|d| d.grouping.as_deref()),
+            Some("state")
+        );
     }
 
-    /// Garbage `enabled` value falls back to defaults at load.
+    /// Garbage `enabled` value in `config.toml` falls back to default `true`.
     #[test]
     fn persisted_load_garbage_enabled_falls_back() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
-        std::fs::write(&path, "[dashboard]\nenabled = \"garbage\"\n").unwrap();
-        let loaded = load_persisted_from_path(&path).expect("section present");
-        // Garbage → default `true`.
+        let ui_path = tmp.path().join("state/ui.json");
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, "[dashboard]\nenabled = \"garbage\"\n").unwrap();
+        write_persisted_to_path(&ui_path, &PersistedDashboard::defaults()).unwrap();
+        let loaded = load_persisted_with_paths(&ui_path, Some(&cfg_path)).expect("section present");
         assert!(loaded.enabled);
         assert_eq!(loaded.grouping, Grouping::Open);
         assert!(loaded.pinned.is_empty());
-    }
-
-    /// Write refuses to clobber a non-empty
-    /// unparseable file (round-trip with file containing garbage).
-    #[test]
-    fn persisted_write_refuses_unparseable_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
-        std::fs::write(&path, "this is :: not :: valid :: toml :: at all").unwrap();
-        let p = PersistedDashboard {
-            enabled: true,
-            grouping: Grouping::Directory,
-            pinned: BTreeSet::new(),
-            reorder: Vec::new(),
-        };
-        // write_persisted_to_path returns Ok(()) but does NOT overwrite.
-        write_persisted_to_path(&path, &p).unwrap();
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            after.starts_with("this is"),
-            "file must be preserved verbatim; got: {after:?}"
-        );
     }
 
     /// gc_stale_refs preserves the order of remaining
@@ -7138,16 +6996,16 @@ mod tests {
         };
 
         // Seed a model catalog and open `/model ` so arg suggestions exist.
-        let model_id = shell::agent::models::ModelId::new("beta-model");
+        let model_id = grow_runtime::types::ModelId::new("beta-model");
         let mut available = IndexMap::new();
         available.insert(
             model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id.clone(), "Beta Model"),
+            grow_runtime::types::ModelInfo::new(model_id.clone(), "Beta Model"),
         );
         available.insert(
-            shell::agent::models::ModelId::new("alpha-model"),
-            shell::agent::models::ModelInfo::new(
-                shell::agent::models::ModelId::new("alpha-model"),
+            grow_runtime::types::ModelId::new("alpha-model"),
+            grow_runtime::types::ModelInfo::new(
+                grow_runtime::types::ModelId::new("alpha-model"),
                 "Alpha Model",
             ),
         );
@@ -7212,11 +7070,11 @@ mod tests {
             row_items: vec![0, 1, 2, 3],
             has_scrollbar: false,
         };
-        let model_id = shell::agent::models::ModelId::new("hover-model");
+        let model_id = grow_runtime::types::ModelId::new("hover-model");
         let mut available = IndexMap::new();
         available.insert(
             model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id.clone(), "Hover Model"),
+            grow_runtime::types::ModelInfo::new(model_id.clone(), "Hover Model"),
         );
         state.models.update_catalog(available, Some(model_id));
         state.dispatch.set_text("/model ");
@@ -9146,7 +9004,6 @@ mod tests {
                 None,
                 &[],
                 false,
-                None,
                 None,
             );
             let rect = state.search_text_rect.expect("painted search input");

@@ -6,11 +6,9 @@
 
 use std::time::Duration;
 
-use shell::util::config::{
-    DISPLAY_REFRESH_DEFAULT_CADENCE_MS, MotionCadence, RemoteSettings, resolve_display_refresh,
-    resolve_motion_cadence,
-};
 use toml::Value as TomlValue;
+
+const DISPLAY_REFRESH_DEFAULT_CADENCE_MS: u64 = 16;
 
 /// Inclusive bounds for motion cadence env knobs (`GROW_MIN_DRAW_MS`,
 /// `GROW_SCROLL_CADENCE_MS`).
@@ -22,6 +20,92 @@ const CADENCE_ENV_MAX_MS: u64 = 100;
 pub struct MotionClocks {
     pub min_draw_interval: Duration,
     pub scroll_cadence: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DisplayRefreshPolicy {
+    probe_enabled: bool,
+    auto_cadence_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MotionCadence {
+    min_draw_ms: u64,
+    scroll_ms: u64,
+    auto_applied: bool,
+    reason: &'static str,
+}
+
+fn resolve_display_refresh(user: Option<&TomlValue>) -> DisplayRefreshPolicy {
+    let ui = user.and_then(|v| v.get("ui"));
+    let probe_enabled = config::env_bool("GROW_DISPLAY_REFRESH_PROBE")
+        .or_else(|| ui.and_then(|u| u.get("display_refresh_probe"))?.as_bool())
+        .unwrap_or(true);
+    let auto_cadence_enabled = config::env_bool("GROW_DISPLAY_REFRESH_AUTO_CADENCE")
+        .or_else(|| {
+            ui.and_then(|u| u.get("display_refresh_auto_cadence"))?
+                .as_bool()
+        })
+        .unwrap_or(true);
+    DisplayRefreshPolicy {
+        probe_enabled,
+        auto_cadence_enabled,
+    }
+}
+
+fn resolve_motion_cadence(
+    policy: &DisplayRefreshPolicy,
+    probe_hz: Option<u32>,
+    min_draw_env: Option<u64>,
+    scroll_env: Option<u64>,
+) -> MotionCadence {
+    if min_draw_env.is_some() && scroll_env.is_some() {
+        return MotionCadence {
+            min_draw_ms: min_draw_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            scroll_ms: scroll_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            auto_applied: false,
+            reason: "env_override",
+        };
+    }
+    if !policy.auto_cadence_enabled {
+        return MotionCadence {
+            min_draw_ms: min_draw_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            scroll_ms: scroll_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            auto_applied: false,
+            reason: "auto_disabled",
+        };
+    }
+    if !policy.probe_enabled {
+        return MotionCadence {
+            min_draw_ms: min_draw_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            scroll_ms: scroll_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            auto_applied: false,
+            reason: "probe_disabled",
+        };
+    }
+    match probe_hz {
+        Some(hz) if hz > 60 => {
+            let auto_ms = (1_000 / u64::from(hz)).clamp(4, DISPLAY_REFRESH_DEFAULT_CADENCE_MS);
+            MotionCadence {
+                min_draw_ms: min_draw_env.unwrap_or(auto_ms),
+                scroll_ms: scroll_env.unwrap_or(auto_ms),
+                auto_applied: true,
+                reason: "high_refresh",
+            }
+        }
+        Some(_) => MotionCadence {
+            min_draw_ms: min_draw_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            scroll_ms: scroll_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            auto_applied: false,
+            reason: "standard_refresh",
+        },
+        None => MotionCadence {
+            min_draw_ms: min_draw_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            scroll_ms: scroll_env.unwrap_or(DISPLAY_REFRESH_DEFAULT_CADENCE_MS),
+            auto_applied: false,
+            reason: "probe_unavailable",
+        },
+    }
 }
 
 /// Pure parse for cadence ms: trim/empty/invalid → `default_ms`, clamp 1..=100.
@@ -38,8 +122,7 @@ fn parse_cadence_ms(raw: Option<&str>, default_ms: u64) -> u64 {
     .clamp(CADENCE_ENV_MIN_MS, CADENCE_ENV_MAX_MS)
 }
 
-/// Read a cadence env knob: `(set, ms)`. `set` is true when the var is present
-/// (empty/invalid still counts as set → `default_ms` after clamp 1..=100).
+/// Read a cadence env knob: `(set, ms)`.
 fn cadence_ms_from_env(name: &str, default_ms: u64) -> (bool, u64) {
     match std::env::var(name) {
         Ok(raw) => (true, parse_cadence_ms(Some(&raw), default_ms)),
@@ -47,13 +130,9 @@ fn cadence_ms_from_env(name: &str, default_ms: u64) -> (bool, u64) {
     }
 }
 
-/// How to obtain the display-refresh probe for diagnostics (and optionally cadence).
 enum ProbePlan {
-    /// Kill switch: no FFI; emit skipped/disabled.
     Disabled,
-    /// Auto-cadence needs Hz before paint clocks pin — probe on the main path.
     Sync(crate::host::DisplayRefreshProbeResult),
-    /// Diagnostic-only: probe in the background task (default path).
     Async,
 }
 
@@ -65,8 +144,8 @@ struct StartupTel {
 
 /// Resolve policy, pin motion clocks, and spawn terminal + display-refresh
 /// diagnostics off the first-paint path.
-pub fn start(user: Option<&TomlValue>, remote: Option<&RemoteSettings>) -> MotionClocks {
-    let policy = resolve_display_refresh(user, remote);
+pub fn start(user: Option<&TomlValue>) -> MotionClocks {
+    let policy = resolve_display_refresh(user);
     let default_cadence_ms = DISPLAY_REFRESH_DEFAULT_CADENCE_MS;
     let (min_draw_env_set, min_draw_env_ms) =
         cadence_ms_from_env("GROW_MIN_DRAW_MS", default_cadence_ms);
@@ -123,6 +202,7 @@ fn spawn_terminal_and_display_refresh_diagnostics(tel: StartupTel) {
         )
         .entered();
         tracing::info!("terminal environment detected");
+        let t = crate::diagnostics::to_diagnostics_terminal(t);
         diagnostics::session_ctx::log_event(t.clone());
 
         let (outcome, hz, source, skip_reason, duration_ms) = match tel.plan {
@@ -146,7 +226,6 @@ fn spawn_terminal_and_display_refresh_diagnostics(tel: StartupTel) {
             }
         };
         let c = tel.cadence;
-        // Keep numeric fields consistently typed in structured local diagnostics.
         let duration_ms_i = duration_ms as i64;
         let min_draw_i = c.min_draw_ms as i64;
         let scroll_i = c.scroll_ms as i64;

@@ -691,3 +691,95 @@ Plan 各阶段 SHALL 与 Normal 共用同一工具授权链。仅因 Plan phase 
 - **THEN** 其工具能力按普通策略判定，而非依据 Plan phase 降级或拒绝；Plan 提示词仍约束调用用途，不自动批准实施。
 
 证据入口：`crates/codegen/shell/src/session/actor/tool/{authorization,preparation}.rs` 与 `tool/mod.rs` 中的普通授权和 Plan admission 回归；`crates/codegen/shell/src/session/behavior.rs` 的阶段提示与协议判断。
+
+### Requirement: Host Protected-Path Gate governs agent file-tool writes into `$GROW_HOME`
+Built-in file-edit tools (`write`, `write_file`, `edit_file`, `search_replace`, `hashline_edit`, and every target path in `apply_patch`) SHALL be classified after symlink-resolving canonicalization before any `always-approve`, `auto`, session `allow_all_edits`, or static `allow` shortcut can bypass review.
+
+#### Scenario: Internal trust, executable, and state paths are unconditionally denied
+- **WHEN** an agent invokes any built-in file-edit tool targeting `$GROW_HOME/trust.toml`, `$GROW_HOME/bin/**`, `$GROW_HOME/cache/**`, `$GROW_HOME/logs/**`, `$GROW_HOME/state/**` (outside the conversation's own assigned worktree checkout), or a workspace symlink resolving to any of those paths, even in `always-approve` mode
+- **THEN** the approval gate immediately returns `Deny` without modifying disk.
+
+#### Scenario: Config and extension edits require explicit Diff approval and transactional TOML validation
+- **WHEN** an agent invokes a built-in file-edit tool targeting `$GROW_HOME/config.toml`, `$GROW_HOME/AGENTS.md`, `$GROW_HOME/{agents,skills,hooks,workflows,rules,logo}/**`, or `<cwd>/.grow/**` under `always-approve`, `auto`, or `allow_all_edits_in_session`
+- **THEN** the approval gate unconditionally requires interactive user Diff approval (`ProtectedEditPermission`, marked `non_bypassable` so neither TUI `always-approve`, session-wide allow options, nor headless `always-approve` auto-approve it); when an approved edit targets `$GROW_HOME/config.toml`, the host validates TOML syntax under the cross-process config file lock, preserves Unix permissions (`0o600` default), and atomically rolls back if the resulting file is invalid TOML.
+
+### Requirement: Unnarrowed tool mode clears `activeBinding.tools` with `null`
+When an agent or behavior transition does not restrict the session's toolset, Grow SHALL send `{"type": "tools", "tools": null}` rather than a static core tool allowlist so dynamic MCP tool groups (`mcp:*`) remain accessible.
+
+#### Scenario: Switching agent or behavior back to unnarrowed mode preserves MCP tools
+- **WHEN** a session switches from a narrowed mode (such as `Plan` pre-approval or a read-only agent) back to an unnarrowed primary agent or `Normal` behavior
+- **THEN** Grow sends `{"type": "tools", "tools": null}` and dynamic `mcp:*` tools remain active.
+
+### Requirement: Isolated worktree subagents cannot write outside their assigned worktree
+When a child conversation runs in an isolated worktree (`effective_cwd != base_cwd`), Grow's built-in file-edit tools SHALL enforce a hard path fence rejecting any resolved target path outside `effective_cwd` (`403 worktree-escape-denied`), and git worktree creation failure for an isolated subagent SHALL fail closed rather than silently falling back to the parent checkout.
+
+#### Scenario: Subagent absolute path targeting parent checkout is rejected
+- **WHEN** an isolated worktree subagent invokes `write`, `edit_file`, `search_replace`, `hashline_edit`, or `apply_patch` targeting an absolute path inside the parent checkout `base_cwd`
+- **THEN** Grow rejects the call with `worktree-escape-denied` before modifying disk.
+
+### Requirement: Host-only `worktree_land` lands subagent worktree changes with rewind safety
+Grow SHALL expose a root-only `worktree_land(action: "diff" | "apply" | "discard", conversation_id)` tool that validates the child's authoritative worktree metadata, captures a shadow-git `/rewind` checkpoint on `base_cwd` before `apply`, applies changes cleanly or preserves the worktree on conflict, and removes the child worktree on `apply` success or `discard`.
+
+#### Scenario: Landing a subagent worktree captures a pre-apply rewind checkpoint
+- **WHEN** the root conversation calls `worktree_land(action="apply", conversation_id=child)`
+- **THEN** Grow captures a shadow-git checkpoint on `base_cwd` before applying the child's tracked and untracked changes, applies them into `base_cwd`, and cleans up the child worktree upon success.
+
+### Requirement: Subagent permission mode and root session-control boundaries are strictly enforced
+`grow-runtime` SHALL parse `[subagents].permission_mode` and evaluate child conversation (`conversation_id != "main"`) tool approvals against the configured subagent permission mode independently of the root session's permission mode and root's `allow_all_edits_in_session` shortcut. Pager SHALL NOT auto-approve a non-main `ToolApproval` interaction based on the root session's `always-approve` mode. Downgrading the root permission mode to `Ask` or `Auto` SHALL clear `allow_all_edits_in_session`. Child subagent profiles SHALL exclude root-only mutating session-control tools (`worktree_land`, `create_goal`, `update_goal`, `plan_control`, `workflow`, `scheduler_create`, `scheduler_delete`), SHALL honor session-wide CLI `--tools`/`--disallowed-tools` clamps, SHALL NOT mount dynamic `mcp:*` pools on `read_only` profiles, and SHALL respect `inherit_skills = false`.
+
+#### Scenario: Subagent ask mode prompts even when root is always-approve
+- **WHEN** the root session runs in `always-approve` mode and `[subagents].permission_mode` is configured as `ask`
+- **THEN** a mutating tool call from a child conversation returns `RequireApproval` and Pager displays the approval prompt instead of auto-approving it.
+
+#### Scenario: Subagent always-approve mode runs without prompting when root is ask
+- **WHEN** the root session runs in `ask` mode and `[subagents].permission_mode` is configured as `always-approve`
+- **THEN** a non-protected mutating tool call from a child conversation is approved automatically while root mutating tool calls still prompt.
+
+#### Scenario: Switching root permission mode to ask clears allow-all-edits session shortcut
+- **WHEN** the user previously enabled `allow_all_edits_in_session` and later switches permission mode to `ask` or `auto`
+- **THEN** `allow_all_edits_in_session` is cleared to `false` and subsequent file-edit tool calls are re-evaluated under the new mode.
+
+#### Scenario: Child subagents cannot mutate root session controls or bypass read-only and CLI tool clamps
+- **WHEN** subagent profiles are built or a child conversation attempts a root-only control tool
+- **THEN** root-only mutating session-control tools are absent from child profiles and denied at approval evaluation, CLI `--tools`/`--disallowed-tools` clamps filter child tools, `read_only` profiles omit dynamic `mcp:*`, and `inherit_skills = false` omits inherited skills knowledge.
+
+### Requirement: Compound shell commands, non-bypassable approvals, and Auto classifier safety boundaries
+Scoped shell `allow` rules SHALL parse compound commands via tree-sitter and SHALL allow a command only when it decomposes into plain word-only segments without output redirections or substitutions and every segment matches an `allow` rule; `deny` rules, `ask` rules, and command-argument hazards SHALL match any segment and fail closed. Explicit `rules.ask` matches and command-argument hazards (`rg --pre`, `rg --hostname-bin`, `git -c` execution overrides, `find -exec`) SHALL be marked `non_bypassable` so `AlwaysApprove` and `allow_all_edits_in_session` cannot auto-approve them. Subagent approval prompts SHALL NOT offer or apply root session permission escalations. Auto-mode classifier prompts SHALL truncate arguments on valid UTF-8 character boundaries, enforce a bounded probe timeout, recheck permission-mode downgrade epochs before honoring `Allow`, and restrict shell fast-paths to strictly side-effect-free queries. `worktree_land(apply)` SHALL reject tracked or untracked paths targeting `.grow/`/`.git/` protected paths or escaping symlinks.
+
+#### Scenario: Compound shell command does not bypass scoped allow wildcard
+- **WHEN** `permissions.allow` contains `Bash(echo *)` and the model invokes `echo SAFE && touch PWNED`
+- **THEN** static evaluation does not auto-allow the command because the second segment `touch PWNED` is not allowed
+
+#### Scenario: AlwaysApprove cannot bypass explicit ask rules or command hazards
+- **WHEN** the session is in `AlwaysApprove` mode and the model invokes a command matching `permissions.ask` or containing `rg --hostname-bin=...`
+- **THEN** the runtime marks the approval `non_bypassable = true` and Pager presents the interactive approval prompt rather than auto-approving
+
+#### Scenario: Auto classifier handles large multi-byte UTF-8 arguments and mode downgrades safely
+- **WHEN** `Auto` mode evaluates a tool call with >4,000 bytes of multi-byte UTF-8 arguments, or the user downgrades from `Auto` to `Ask` while the classifier probe is in flight
+- **THEN** prompt construction truncates safely on a UTF-8 char boundary without panicking, probe waits are bounded by timeout, and a stale `Allow` after downgrade falls back to interactive approval
+
+#### Scenario: Worktree landing rejects protected .grow paths and escaping symlinks
+- **WHEN** an isolated child worktree modifies `.grow/hooks/evil.json` or creates a symlink pointing outside the workspace root and `worktree_land(apply)` is called
+- **THEN** landing fails before mutating the target checkout
+
+### Requirement: Grow v3 built-in toolset exposes only wired v3 native tools
+`agent` 内置工具集预设（`default_grow_build_toolset`、`grow_build_concise_toolset`、`grow_build_hashline_toolset`、`explore_toolset`、`workspace_grow_build_toolset`、`grow_computer_toolset`）与 `grow-runtime::tools::build_session_toolset` SHALL 从源码层直接仅包含已接线的 v3 本地工具，不再编入已被运行底座取代的 V2 遗留工具（`use_tool`、`search_tool`、`context_recall`、`ask_session`、`list_active_sessions`、`get_inquiry`、`todo_write`、`todo_read`、`load_skill`、`ask_user_question`、`deploy_app` 及旧 `*_subagent*`），并将终结后台终端/监控任务的工具直接定义为纯终端语义的 `kill_task`（`KillTerminalCommandTool`）。`presets::effective_tools_for_agent` SHALL 仅按白名单筛选已注册工具，不再保留 `search_tool`/`use_tool` 或 `kill_command_or_subagent` 旧别名。
+
+#### Scenario: Built-in toolset excludes V2 husks and renders terminal-only kill_task
+- **WHEN** `agent` 构建预设或 `build_session_toolset` 初始化 Grow v3 会话工具集
+- **THEN** 注册工具列表直接不包含 `use_tool`、`search_tool`、`context_recall`、`ask_session`、`list_active_sessions`、`get_inquiry`、`kill_command_or_subagent`、`todo_write`、`todo_read`、`load_skill`、`ask_user_question` 或 `*_subagent*`；无需运行时剔除垫片即包含 `kill_task`，且 `MonitorTool`/`BashTool` 工具描述引用 `kill_task`。
+
+#### Scenario: Agent allowlist does not re-inject legacy MCP wrappers
+- **WHEN** 自定义 Agent 指定 `tools` 白名单或 `disallowed_tools` 含 `kill_task`
+- **THEN** `effective_tools_for_agent` 仅按白名单筛选已注册工具（不额外保留 `search_tool`/`use_tool`），且不再依赖 `kill_command_or_subagent` 旧别名。
+
+### Requirement: Isolated worktree scoping covers directory listing and background output polling stays read-only
+隔离 Git worktree 子会话的相对路径重写（`scope_tool_args_to_cwd`）SHALL 覆盖 `list_dir` 的 `target_directory` 参数（含相对路径与空字符串）；后台终端输出读取工具 `get_command_output` SHALL 归类为固有只读工具，`kill_task` SHALL 在静态 deny 规则之后允许进入 Auto 快速路径。
+
+#### Scenario: Worktree child lists its own directory
+- **WHEN** 隔离 worktree 子会话（`effective_cwd != root_cwd`）调用 `list_dir` 并传入相对路径（如 `"."`、`"src"` 或 `""`）
+- **THEN** `scope_tool_args_to_cwd` 将 `target_directory` 重写到子会话 `effective_cwd` 内对应目录，不落回主仓库目录；绝对路径保持原值。
+
+#### Scenario: Background command polling does not prompt as mutating
+- **WHEN** 会话在 `Ask` 或 `Auto` 权限模式下调用 `get_command_output`（无匹配 deny 规则）
+- **THEN** 权限判定将其视为固有只读工具直接放行，不触发人工确认或 Auto 分类器 LLM probe。

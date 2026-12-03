@@ -1,9 +1,10 @@
-//! Shared utilities used by both `shell` and its downstream clients
-//! (e.g. `pager-render`). This crate sits upstream of `shell`
-//! so it must never depend on it.
+//! Shared leaf utilities for Grow TUI and runtime clients:
+//! clipboard access, image structural validation, UI config, and session path helpers.
 
 pub mod clipboard;
+pub mod image_validate;
 pub mod placeholder_images;
 pub mod session;
 pub mod stderr;
+pub mod tokens;
 pub mod ui_config;

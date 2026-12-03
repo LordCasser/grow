@@ -1,4 +1,4 @@
-//! `/docs` -- open How-to Guides (in-TUI) or online Build docs.
+//! `/docs` -- open How-to Guides (in-TUI) or online Grow docs.
 //!
 //! Bare `/docs` opens the same DocPicker as command-palette "How-to Guides".
 //! `/docs web` opens the Grow repository documentation in the browser.
@@ -8,9 +8,9 @@ use crate::app::actions::Action;
 use crate::docs::{all_titles, find_doc};
 use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
 
-pub const BUILD_DOCS_URL: &str = "https://github.com/LordCasser/grow#readme";
+pub const GROW_DOCS_URL: &str = "https://github.com/LordCasser/grow#readme";
 
-/// Open How-to Guides or online Build docs.
+/// Open How-to Guides or online Grow docs.
 pub struct DocsCommand;
 
 impl SlashCommand for DocsCommand {
@@ -19,7 +19,7 @@ impl SlashCommand for DocsCommand {
     }
 
     fn description(&self) -> &str {
-        "Open How-to Guides or online Build docs"
+        "Open How-to Guides or online Grow docs"
     }
 
     fn usage(&self) -> &str {
@@ -68,7 +68,7 @@ impl SlashCommand for DocsCommand {
             return CommandResult::Action(Action::OpenHowtoGuides);
         }
         if is_web_arg(trimmed) {
-            return CommandResult::Action(Action::OpenUrl(BUILD_DOCS_URL.into()));
+            return CommandResult::Action(Action::OpenUrl(GROW_DOCS_URL.into()));
         }
         match find_doc(trimmed) {
             Some(doc) => CommandResult::Action(Action::ShowReleaseNotes {
@@ -99,7 +99,7 @@ fn is_web_arg(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
 
     static DEFAULT_BUNDLE_STATE: crate::app::bundle::BundleState =
         crate::app::bundle::BundleState {
@@ -117,7 +117,7 @@ mod tests {
             screen_mode: crate::app::ScreenMode::Inline,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: false,
-                permission_mode: shell::util::config::PermissionMode::Ask,
+                permission_mode: grow_runtime::PermissionMode::Ask,
                 ..crate::settings::PagerLocalSnapshot::default()
             },
         }
@@ -149,13 +149,13 @@ mod tests {
     }
 
     #[test]
-    fn web_opens_build_docs_url() {
+    fn web_opens_grow_docs_url() {
         let models = ModelState::default();
         let mut ctx = make_ctx(&models);
         for args in ["web", "online", "browser"] {
             match DocsCommand.run(&mut ctx, args) {
                 CommandResult::Action(Action::OpenUrl(url)) => {
-                    assert_eq!(url, BUILD_DOCS_URL, "args={args:?}");
+                    assert_eq!(url, GROW_DOCS_URL, "args={args:?}");
                 }
                 other => panic!("expected OpenUrl for args={args:?}, got {other:?}"),
             }
@@ -207,8 +207,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd,
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         let items = DocsCommand.suggest_args(&ctx, "").expect("suggestions");

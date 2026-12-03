@@ -424,13 +424,13 @@ fn assemble_diff_line_outputs(
         ChangeTag::Insert => Some(theme.diff_insert_bg),
     };
 
-    let content_char_count: usize = content_spans
+    let content_display_width: usize = content_spans
         .iter()
-        .map(|s| s.content.chars().count())
+        .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
         .sum();
     let raw_content: String = content_spans.iter().map(|s| s.content.as_ref()).collect();
 
-    if content_width == 0 || content_char_count <= content_width {
+    if content_width == 0 || content_display_width <= content_width {
         let mut spans = Vec::new();
         render_gutter(&mut spans, line, layout, theme, config);
         let gutter_count = spans.len();
@@ -447,47 +447,133 @@ fn assemble_diff_line_outputs(
         }];
     }
 
-    // Wrap: fall back to solid FG for wrapped segments (same as hunk-only path).
+    // Wrap styled spans by Unicode display width so syntect/hunk highlights
+    // survive line breaks and wide CJK characters never overflow `content_width`.
     let mut outputs = Vec::new();
-    let gutter_padding = " ".repeat(layout.total);
-    let wrapped_lines = wrap_text(&raw_content, content_width);
+    let wrapped_rows = wrap_styled_spans(&content_spans, content_width);
     let bg_start = compute_bg_start(config, layout.total, indent_width);
-    for (i, wrapped) in wrapped_lines.iter().enumerate() {
+    for (i, (row_spans, row_text)) in wrapped_rows.into_iter().enumerate() {
         let mut spans = Vec::new();
         let gutter_count = if i == 0 {
             render_gutter(&mut spans, line, layout, theme, config);
             spans.len()
         } else {
-            spans.push(Span::raw(gutter_padding.clone()));
-            1
+            render_continuation_gutter(&mut spans, line.tag, layout, theme, config);
+            spans.len()
         };
-        let style = match line.tag {
-            ChangeTag::Equal => Style::default().fg(theme.diff_equal_fg),
-            ChangeTag::Delete | ChangeTag::Insert => {
-                if theme.diff_uses_line_fg() {
-                    let fg = if line.tag == ChangeTag::Delete {
-                        theme.diff_delete_fg
-                    } else {
-                        theme.diff_insert_fg
-                    };
-                    Style::default().fg(fg)
-                } else {
-                    Style::default().fg(theme.text_primary)
-                }
-            }
-        };
-        spans.push(Span::styled(wrapped.clone(), style));
+        spans.extend(row_spans);
         outputs.push(DiffLineOutput {
             line: Line::from(spans),
             background: bg,
             content_start_col: bg_start,
             gutter_span_count: gutter_count,
-            content_text: wrapped.clone(),
+            content_text: row_text,
             joiner: if i == 0 { None } else { Some(String::new()) },
             is_separator: false,
         });
     }
     outputs
+}
+
+/// Wrap styled spans into display-width-bounded rows while preserving every
+/// span's style across soft-wrap boundaries.
+///
+/// Prefers breaking at whitespace boundaries; falls back to character-level
+/// wrapping for single runs wider than `max_width` (e.g., long URLs or CJK
+/// text without spaces). Returns `(row_spans, plain_row_text)` per row.
+fn wrap_styled_spans(
+    spans: &[Span<'static>],
+    max_width: usize,
+) -> Vec<(Vec<Span<'static>>, String)> {
+    use unicode_width::UnicodeWidthChar;
+
+    if max_width == 0 {
+        let raw: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        return vec![(spans.to_vec(), raw)];
+    }
+
+    // Flatten into (char, Style, display_width) tokens so we can split at word
+    // or char boundaries cleanly without losing span styles.
+    let mut chars: Vec<(char, Style, usize)> = Vec::new();
+    for sp in spans {
+        for ch in sp.content.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            chars.push((ch, sp.style, cw));
+        }
+    }
+    if chars.is_empty() {
+        return vec![(vec![], String::new())];
+    }
+
+    // Group into whitespace-inclusive tokens (matching prior split_inclusive behavior).
+    let mut tokens: Vec<&[(char, Style, usize)]> = Vec::new();
+    let mut start = 0usize;
+    for (idx, &(ch, _, _)) in chars.iter().enumerate() {
+        if ch.is_whitespace() {
+            tokens.push(&chars[start..=idx]);
+            start = idx + 1;
+        }
+    }
+    if start < chars.len() {
+        tokens.push(&chars[start..]);
+    }
+
+    let push_slice = |row: &mut Vec<Span<'static>>,
+                      raw: &mut String,
+                      slice: &[(char, Style, usize)]| {
+        for &(ch, style, _) in slice {
+            raw.push(ch);
+            if let Some(last) = row.last_mut()
+                && last.style == style
+            {
+                last.content.to_mut().push(ch);
+            } else {
+                row.push(Span::styled(ch.to_string(), style));
+            }
+        }
+    };
+
+    let mut rows: Vec<(Vec<Span<'static>>, String)> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_raw = String::new();
+    let mut cur_w = 0usize;
+
+    for token in tokens {
+        let tok_w: usize = token.iter().map(|&(_, _, w)| w).sum();
+        if cur_w + tok_w <= max_width {
+            push_slice(&mut cur_spans, &mut cur_raw, token);
+            cur_w += tok_w;
+            continue;
+        }
+        // Start a fresh line if current row already has content and the token
+        // itself fits on one line.
+        if !cur_spans.is_empty() && tok_w <= max_width {
+            rows.push((std::mem::take(&mut cur_spans), std::mem::take(&mut cur_raw)));
+            push_slice(&mut cur_spans, &mut cur_raw, token);
+            cur_w = tok_w;
+            continue;
+        }
+        // Token itself exceeds `max_width` (e.g., long identifier or CJK run):
+        // break cleanly at display-width char boundaries.
+        if !cur_spans.is_empty() && cur_w + token.first().map_or(0, |t| t.2) > max_width {
+            rows.push((std::mem::take(&mut cur_spans), std::mem::take(&mut cur_raw)));
+            cur_w = 0;
+        }
+        for item in token {
+            let cw = item.2;
+            if cur_w > 0 && cur_w + cw > max_width {
+                rows.push((std::mem::take(&mut cur_spans), std::mem::take(&mut cur_raw)));
+                cur_w = 0;
+            }
+            push_slice(&mut cur_spans, &mut cur_raw, std::slice::from_ref(item));
+            cur_w += cw;
+        }
+    }
+
+    if !cur_spans.is_empty() || rows.is_empty() {
+        rows.push((cur_spans, cur_raw));
+    }
+    rows
 }
 
 /// Compute where background starts based on config.
@@ -507,47 +593,13 @@ fn compute_bg_start(config: &DiffRenderConfig, gutter_width: usize, indent_width
     }
 }
 
-/// Simple word-wrap implementation.
-fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 || text.is_empty() {
-        return vec![text.to_string()];
-    }
-
-    let mut lines = Vec::new();
-    let mut current_line = String::new();
-    let mut current_width = 0;
-
-    for word in text.split_inclusive(|c: char| c.is_whitespace()) {
-        let word_width = word.chars().count();
-
-        if current_width + word_width > max_width && !current_line.is_empty() {
-            lines.push(current_line);
-            current_line = String::new();
-            current_width = 0;
-        }
-
-        current_line.push_str(word);
-        current_width += word_width;
-    }
-
-    if !current_line.is_empty() {
-        lines.push(current_line);
-    }
-
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-
-    lines
-}
-
 /// Gutter layout computed from a hunk and config.
 struct GutterLayout {
     /// Width of old-file column (0 in single mode).
     width_old: usize,
     /// Width of new-file column.
     width_new: usize,
-    /// Total gutter width including indent and gaps.
+    /// Total gutter width including indent, optional sign, and gaps.
     total: usize,
     /// Whether dual mode is active.
     dual: bool,
@@ -578,7 +630,8 @@ fn gutter_layout(hunk: &DiffHunk, config: &DiffRenderConfig) -> GutterLayout {
     } else {
         let max_num = max_old.max(max_new);
         let width_new = max_num.ilog10() as usize + 1;
-        let total = indent_width + width_new + CONTENT_GAP.len();
+        // Single mode carries an explicit 3-col sign gap: `" - "` / `" + "` / `"   "`.
+        let total = indent_width + width_new + 3;
         GutterLayout {
             width_old: 0,
             width_new,
@@ -630,16 +683,23 @@ fn render_gutter(
                 ));
             }
         }
+        // Gap between gutter and content
+        spans.push(Span::raw(CONTENT_GAP));
     } else {
-        // Single mode: one column with the relevant line number
+        // Single mode: line number + explicit accessible sign (`-` / `+` / ` `)
         let w = layout.width_new;
         match line.tag {
             ChangeTag::Equal => {
                 spans.push(Span::styled(format!("{:>w$}", line.ln), gutter_style));
+                spans.push(Span::raw("   "));
             }
             ChangeTag::Delete => {
                 spans.push(Span::styled(
                     format!("{:>w$}", line.lo),
+                    Style::default().fg(theme.diff_delete_fg),
+                ));
+                spans.push(Span::styled(
+                    " - ",
                     Style::default().fg(theme.diff_delete_fg),
                 ));
             }
@@ -648,12 +708,52 @@ fn render_gutter(
                     format!("{:>w$}", line.ln),
                     Style::default().fg(theme.diff_insert_fg),
                 ));
+                spans.push(Span::styled(
+                    " + ",
+                    Style::default().fg(theme.diff_insert_fg),
+                ));
             }
         }
     }
+}
 
-    // Gap between gutter and content
-    spans.push(Span::raw(CONTENT_GAP));
+/// Render the gutter for a soft-wrapped continuation segment of a diff line,
+/// displaying the `↪` continuation glyph aligned in the line-number column.
+fn render_continuation_gutter(
+    spans: &mut Vec<Span<'static>>,
+    tag: ChangeTag,
+    layout: &GutterLayout,
+    theme: &Theme,
+    config: &DiffRenderConfig,
+) {
+    let gutter_style = Style::default().fg(theme.diff_gutter_fg);
+    let cont = crate::glyphs::wrap_continuation();
+    if config.indent {
+        spans.push(Span::raw(INDENT));
+    }
+    if layout.dual {
+        let pad = layout
+            .width_old
+            .saturating_add(GUTTER_GAP.len())
+            .saturating_add(layout.width_new)
+            .saturating_sub(1);
+        spans.push(Span::styled(format!("{}{cont}", " ".repeat(pad)), gutter_style));
+        spans.push(Span::raw(CONTENT_GAP));
+    } else {
+        let pad = layout.width_new.saturating_sub(1);
+        spans.push(Span::styled(format!("{}{cont}", " ".repeat(pad)), gutter_style));
+        match tag {
+            ChangeTag::Equal => spans.push(Span::raw("   ")),
+            ChangeTag::Delete => spans.push(Span::styled(
+                " - ",
+                Style::default().fg(theme.diff_delete_fg),
+            )),
+            ChangeTag::Insert => spans.push(Span::styled(
+                " + ",
+                Style::default().fg(theme.diff_insert_fg),
+            )),
+        }
+    }
 }
 
 /// Span with `style`; empty text paints a single space so the row keeps a
@@ -746,7 +846,6 @@ pub struct EditToolCallBlock {
     pub elapsed_ms: Option<i64>,
     /// Header prefix (e.g. "Edit " or "Creating ").
     pub prefix: &'static str,
-    pub display_name: Option<String>,
     /// One-liner summary can't be trusted: the call touched multiple files
     /// (apply_patch emits one Diff per file, only the first becomes hunks) or
     /// the path fell back to the tool title. Suppresses the diffstat suffix;
@@ -756,21 +855,6 @@ pub struct EditToolCallBlock {
     change_counts: (usize, usize),
     /// Hunk-only first paint; may upgrade to FileScoped via the edit-HL worker.
     pub highlight: EditHighlightPhase,
-}
-
-fn workflow_script_name(path: &str) -> Option<String> {
-    let p = Path::new(path);
-    if p.extension().is_none_or(|e| e != "rhai") {
-        return None;
-    }
-    if !p
-        .ancestors()
-        .skip(1)
-        .any(|a| a.file_name().is_some_and(|n| n == "workflows"))
-    {
-        return None;
-    }
-    Some(p.file_stem()?.to_string_lossy().into_owned())
 }
 
 impl EditToolCallBlock {
@@ -783,7 +867,6 @@ impl EditToolCallBlock {
         let path = path.into();
         let edit_count = hunks.len().max(1);
         let change_counts = Self::compute_changes(&hunks);
-        let display_name = workflow_script_name(&path);
         Self {
             path,
             hunks,
@@ -791,12 +874,7 @@ impl EditToolCallBlock {
             error: None,
             started_at: None,
             elapsed_ms: None,
-            prefix: if display_name.is_some() {
-                "Editing workflow "
-            } else {
-                "Edit "
-            },
-            display_name,
+            prefix: "Edit ",
             summary_untrusted: false,
             change_counts,
             highlight: EditHighlightPhase::HunkOnly,
@@ -804,11 +882,7 @@ impl EditToolCallBlock {
     }
 
     pub fn with_prefix(mut self, prefix: &'static str) -> Self {
-        self.prefix = if self.display_name.is_some() && prefix == "Creating " {
-            "Creating workflow "
-        } else {
-            prefix
-        };
+        self.prefix = prefix;
         self
     }
 
@@ -973,16 +1047,13 @@ impl EditToolCallBlock {
             .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
             .sum();
 
-        let path = match &self.display_name {
-            Some(name) => name.clone(),
-            None => crate::render::tool_paths::path_for_tool_surface(
-                &self.path,
-                surface,
-                cwd,
-                width,
-                prefix.len() + suffix_width,
-            ),
-        };
+        let path = crate::render::tool_paths::path_for_tool_surface(
+            &self.path,
+            surface,
+            cwd,
+            width,
+            prefix.len() + suffix_width,
+        );
 
         let mut spans = vec![
             Span::styled(prefix, bold_style),
@@ -1289,15 +1360,15 @@ impl EditToolCallBlock {
                     });
                 }
 
-                // Error message (non-selectable decoration)
+                // Error message (wrapped in error style and selectable for copying)
                 if let Some(err) = &self.error {
                     lines.push(BlockLine::separator(Line::from("")));
-                    for line in err.lines() {
-                        lines.push(BlockLine::separator(Line::from(Span::styled(
-                            line.to_string(),
-                            theme.muted(),
-                        ))));
-                    }
+                    lines.extend(super::structured::render_structured_error_lines(
+                        err,
+                        usize::MAX,
+                        ctx.content_width(),
+                        &theme,
+                    ));
                 }
 
                 // Diff content with syntax highlighting and full-width backgrounds
@@ -1557,51 +1628,6 @@ mod tests {
         );
         let text: String = header.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "Edit main.rs (3 edits)");
-    }
-
-    #[test]
-    fn workflow_script_header_hides_rhai_path() {
-        let theme = Theme::current();
-        let block = EditToolCallBlock::new(".grow/workflows/cc-deep-research.rhai", vec![]);
-        let header = block.header_line(
-            &theme,
-            false,
-            false,
-            false,
-            ToolPathSurface::Expanded,
-            None,
-            None,
-        );
-        let text: String = header.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "Editing workflow cc-deep-research");
-        assert!(
-            block
-                .path_link_target(Some(Path::new("/repo")))
-                .and_then(|target| crate::render::osc8::resolve_link_target(&target))
-                .and_then(|resolved| resolved.osc8_url)
-                .is_some_and(|u| u.contains("cc-deep-research.rhai")),
-        );
-
-        let block =
-            EditToolCallBlock::new(".grow/workflows/triage.rhai", vec![]).with_prefix("Creating ");
-        let header = block.header_line(
-            &theme,
-            false,
-            false,
-            false,
-            ToolPathSurface::Expanded,
-            None,
-            None,
-        );
-        let text: String = header.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "Creating workflow triage");
-
-        let block = EditToolCallBlock::new("scripts/build.rhai", vec![]);
-        assert_eq!(block.prefix, "Edit ");
-        assert!(block.display_name.is_none());
-
-        let block = EditToolCallBlock::new("workflows/wf_0199abc/script.rhai", vec![]);
-        assert_eq!(block.display_name.as_deref(), Some("script"));
     }
 
     #[test]
@@ -1895,10 +1921,10 @@ mod tests {
         let outputs = render_diff_hunk_highlighted(&hunk, path, &theme, 80, &config);
 
         assert_eq!(outputs.len(), 2);
-        assert_eq!(line_to_string(&outputs[0].line), "  5  old line");
-        assert_eq!(line_to_string(&outputs[1].line), "  5  new line");
-        assert_eq!(outputs[0].content_start_col, 5);
-        assert_eq!(outputs[1].content_start_col, 5);
+        assert_eq!(line_to_string(&outputs[0].line), "  5 - old line");
+        assert_eq!(line_to_string(&outputs[1].line), "  5 + new line");
+        assert_eq!(outputs[0].content_start_col, 6);
+        assert_eq!(outputs[1].content_start_col, 6);
     }
 
     #[test]
@@ -1936,13 +1962,13 @@ mod tests {
         let outputs = render_diff_hunk_highlighted(&hunk, path, &theme, 80, &config);
 
         assert_eq!(outputs.len(), 4);
-        assert_eq!(line_to_string(&outputs[0].line), "  10  context");
-        assert_eq!(line_to_string(&outputs[1].line), "  11  deleted");
-        assert_eq!(line_to_string(&outputs[2].line), "  11  inserted");
-        assert_eq!(line_to_string(&outputs[3].line), "  12  more context");
+        assert_eq!(line_to_string(&outputs[0].line), "  10   context");
+        assert_eq!(line_to_string(&outputs[1].line), "  11 - deleted");
+        assert_eq!(line_to_string(&outputs[2].line), "  11 + inserted");
+        assert_eq!(line_to_string(&outputs[3].line), "  12   more context");
 
         for output in &outputs {
-            assert_eq!(output.content_start_col, 6);
+            assert_eq!(output.content_start_col, 7);
         }
     }
 
@@ -1992,14 +2018,77 @@ mod tests {
         assert!(outputs.len() > 1, "got {} lines", outputs.len());
 
         let first = line_to_string(&outputs[0].line);
-        assert_eq!(&first[..5], "  1  ");
+        assert_eq!(&first[..6], "  1   ");
 
         let second = line_to_string(&outputs[1].line);
-        assert_eq!(&second[..5], "     ");
+        assert!(
+            second.starts_with("  \u{21aa}   "),
+            "expected continuation gutter with ↪ aligned to line-number column, got: {second:?}"
+        );
 
         for output in &outputs {
-            assert_eq!(output.content_start_col, 5);
+            assert_eq!(output.content_start_col, 6);
             assert_eq!(output.background, None);
+        }
+    }
+
+    #[test]
+    fn test_diff_reflow_preserves_syntax_highlighting() {
+        let hunk = vec![DiffLine {
+            text: "pub fn render_long_highlighted_diff_line(value: usize, other: &str) -> bool { value > 42 && !other.is_empty() }\n".into(),
+            lo: 0,
+            ln: 12,
+            tag: ChangeTag::Insert,
+        }];
+        let theme = Theme::current();
+        let config = DiffRenderConfig::default();
+        let outputs =
+            render_diff_hunk_highlighted(&hunk, Path::new("sample.rs"), &theme, 36, &config);
+
+        assert!(outputs.len() >= 3, "expected >=3 wrapped lines, got {}", outputs.len());
+        // Syntect highlighting must survive across wrapped continuation lines
+        // (i.e. continuation segments carry multiple distinct styled spans, not a
+        // single flattened text_primary span).
+        let continuation_distinct_colors: std::collections::HashSet<_> = outputs[1..]
+            .iter()
+            .flat_map(|out| out.line.spans.iter().skip(out.gutter_span_count))
+            .filter_map(|span| span.style.fg)
+            .collect();
+        assert!(
+            continuation_distinct_colors.len() >= 2,
+            "wrapped continuation rows should preserve multiple syntect colors, got: {continuation_distinct_colors:?}"
+        );
+    }
+
+    #[test]
+    fn test_diff_reflow_cjk_display_width() {
+        use unicode_width::UnicodeWidthStr;
+        let hunk = vec![DiffLine {
+            text: "这是一段包含中文全角字符的长差异行，用于验证按显示宽度折行不会溢出右边界。\n".into(),
+            lo: 0,
+            ln: 8,
+            tag: ChangeTag::Insert,
+        }];
+        let theme = Theme::current();
+        let config = DiffRenderConfig::default();
+        let max_width = 30u16;
+        let outputs =
+            render_diff_hunk_highlighted(&hunk, Path::new("notes.txt"), &theme, max_width, &config);
+
+        assert!(outputs.len() >= 3, "CJK line must wrap into multiple rows");
+        for (i, out) in outputs.iter().enumerate() {
+            let rendered = line_to_string(&out.line);
+            assert!(
+                rendered.width() <= max_width as usize,
+                "row {i} display width {} exceeded max_width {max_width}: {rendered:?}",
+                rendered.width()
+            );
+            if i > 0 {
+                assert!(
+                    rendered.contains(crate::glyphs::wrap_continuation()),
+                    "continuation row {i} must show wrap glyph: {rendered:?}"
+                );
+            }
         }
     }
 

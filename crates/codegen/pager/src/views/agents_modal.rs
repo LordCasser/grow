@@ -11,7 +11,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use shell::agent::config::AgentSelectionConfig;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tools::registry::types::ToolServerConfig;
@@ -282,100 +281,7 @@ pub fn build_switch_agent_catalog(cwd: &Path) -> Vec<crate::slash::command::Agen
             scope: entry.scope.label().to_string(),
         });
     }
-    append_plugin_switch_agents(cwd, &mut catalog, &mut seen);
     catalog
-}
-
-fn append_plugin_switch_agents(
-    cwd: &Path,
-    catalog: &mut Vec<crate::slash::command::AgentArg>,
-    seen: &mut HashSet<String>,
-) {
-    use agent::plugins::{PluginRegistry, TrustStore, discover_plugins};
-
-    let project_trusted = shell::agent::folder_trust::project_scope_allowed(cwd);
-    let trust_store = TrustStore::load();
-    let mut plugin_config = load_plugins_discovery_config();
-    let discovered = discover_plugins(Some(cwd), &plugin_config, &trust_store, project_trusted);
-    if discovered.is_empty() {
-        return;
-    }
-    plugin_config.populate_plugin_lists(&discovered);
-    let registry = PluginRegistry::from_discovered(
-        discovered,
-        &plugin_config.disabled,
-        &plugin_config.enabled,
-    );
-    for plugin in registry.enabled_plugins() {
-        for agent_dir in &plugin.agent_dirs {
-            let Ok(entries) = std::fs::read_dir(agent_dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
-                    continue;
-                }
-                let definition = if plugin.trusted {
-                    AgentDefinition::from_file(&path).ok()
-                } else {
-                    AgentDefinition::from_file_frontmatter_only(&path).ok()
-                };
-                let Some(definition) = definition else {
-                    continue;
-                };
-                if !definition.is_primary_agent_eligible() {
-                    continue;
-                }
-                let qualified = format!("{}:{}", plugin.name, definition.name);
-                if !seen.insert(qualified.clone()) {
-                    continue;
-                }
-                let scope = match plugin.scope {
-                    agent::plugins::PluginScope::Project => "project",
-                    _ => "user",
-                };
-                catalog.push(crate::slash::command::AgentArg {
-                    name: qualified,
-                    description: definition.description,
-                    scope: scope.to_string(),
-                });
-            }
-        }
-    }
-}
-
-fn load_plugins_discovery_config() -> agent::plugins::discovery::DiscoveryConfig {
-    use agent::plugins::discovery::DiscoveryConfig;
-
-    let Ok(text) = std::fs::read_to_string(config::grow_home().join("config.toml")) else {
-        return DiscoveryConfig::default();
-    };
-    let Ok(value) = text.parse::<toml::Value>() else {
-        return DiscoveryConfig::default();
-    };
-    let Some(plugins) = value.get("plugins") else {
-        return DiscoveryConfig::default();
-    };
-    let strings = |key: &str| {
-        plugins
-            .get(key)
-            .and_then(toml::Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-    DiscoveryConfig {
-        cli_plugin_dirs: Vec::new(),
-        config_paths: strings("paths").into_iter().map(PathBuf::from).collect(),
-        disabled: strings("disabled"),
-        enabled: strings("enabled"),
-    }
 }
 
 pub fn build_agent_list(cwd: &Path, toggle: &HashMap<String, bool>) -> Vec<AgentListEntry> {
@@ -437,7 +343,7 @@ pub fn build_agent_list(cwd: &Path, toggle: &HashMap<String, bool>) -> Vec<Agent
 }
 
 pub fn load_agent_toggle() -> HashMap<String, bool> {
-    let Ok(root) = shell::config::load_effective_config() else {
+    let Ok(root) = config::load_effective_config_disk_only() else {
         return HashMap::new();
     };
     root.get("subagents")
@@ -452,29 +358,24 @@ pub fn load_agent_toggle() -> HashMap<String, bool> {
         .unwrap_or_default()
 }
 
-fn load_agent_selection_config() -> AgentSelectionConfig {
-    shell::config::load_effective_config()
-        .ok()
-        .and_then(|root| shell::agent::config::Config::new_from_toml_cfg(&root).ok())
-        .map(|config| config.agent)
-        .unwrap_or_default()
-}
-
 fn load_config_agent_name() -> Option<String> {
-    load_agent_selection_config()
-        .name
+    let root = config::load_effective_config_disk_only().ok()?;
+    root.get("agent")
+        .and_then(|value| value.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
         .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 pub fn resolve_default_agent_name(cwd: &Path) -> String {
-    let selection = load_agent_selection_config();
-    if let Some(name) = selection.name.as_ref().filter(|name| !name.is_empty()) {
-        return name.clone();
+    if let Some(name) = load_config_agent_name() {
+        if let Some(def) = agent::discovery::by_name_in_cwd(&name, cwd) {
+            return def.selector_identity();
+        }
+        return name;
     }
-    shell::agent::mvp_agent::MvpAgent::resolve_agent_definition(
-        cwd, None, None, &selection, None, None,
-    )
-    .selector_identity()
+    AgentDefinition::default_grow_build().selector_identity()
 }
 
 fn refresh_default_agent(state: &mut AgentsModalState) {
@@ -483,51 +384,50 @@ fn refresh_default_agent(state: &mut AgentsModalState) {
 
 pub fn set_default_agent(name: Option<&str>) -> Result<(), String> {
     let path = config::grow_home().join("config.toml");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let Some(mut document) = crate::config_toml_edit::read_config_document_for_edit(&path) else {
-        return Err("Could not read or parse config.toml".to_string());
-    };
-    if let Some(name) = name {
-        if !document.contains_key("agent") {
-            document["agent"] = toml_edit::Item::Table(toml_edit::Table::new());
+    let owned = name.map(str::to_owned);
+    grow_runtime::config::mutate_toml_file_atomically_sync(&path, None, move |document| {
+        if let Some(name) = owned {
+            if !document.contains_key("agent") {
+                document["agent"] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            document["agent"]
+                .as_table_mut()
+                .ok_or_else(|| anyhow::anyhow!("[agent] is not a table"))?["name"] =
+                toml_edit::value(name);
+            Ok((true, ()))
+        } else if let Some(table) = document
+            .get_mut("agent")
+            .and_then(toml_edit::Item::as_table_mut)
+        {
+            let removed = table.remove("name").is_some();
+            Ok((removed, ()))
+        } else {
+            Ok((false, ()))
         }
-        document["agent"]
-            .as_table_mut()
-            .ok_or("[agent] is not a table")?["name"] = toml_edit::value(name);
-    } else if let Some(table) = document
-        .get_mut("agent")
-        .and_then(toml_edit::Item::as_table_mut)
-    {
-        table.remove("name");
-    }
-    std::fs::write(path, document.to_string())
-        .map_err(|error| format!("Failed to write config.toml: {error}"))
+    })
+    .map_err(|error| format!("Failed to write config.toml: {error}"))
 }
 
 pub fn toggle_agent(name: &str, enabled: bool) -> Result<(), String> {
     let path = config::grow_home().join("config.toml");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let Some(mut document) = crate::config_toml_edit::read_config_document_for_edit(&path) else {
-        return Err("Could not read or parse config.toml".to_string());
-    };
-    if !document.contains_key("subagents") {
-        document["subagents"] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-    let subagents = document["subagents"]
-        .as_table_mut()
-        .ok_or("subagents is not a table")?;
-    if !subagents.contains_key("toggle") {
-        subagents["toggle"] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-    subagents["toggle"]
-        .as_table_mut()
-        .ok_or("subagents.toggle is not a table")?[name] = toml_edit::value(enabled);
-    std::fs::write(path, document.to_string())
-        .map_err(|error| format!("Failed to write config.toml: {error}"))
+    let name = name.to_owned();
+    grow_runtime::config::mutate_toml_file_atomically_sync(&path, None, move |document| {
+        if !document.contains_key("subagents") {
+            document["subagents"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        let subagents = document["subagents"]
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("subagents is not a table"))?;
+        if !subagents.contains_key("toggle") {
+            subagents["toggle"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        subagents["toggle"]
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("subagents.toggle is not a table"))?[&name] =
+            toml_edit::value(enabled);
+        Ok((true, ()))
+    })
+    .map_err(|error| format!("Failed to write config.toml: {error}"))
 }
 
 pub fn format_agent_detail(entry: &AgentListEntry) -> Vec<String> {

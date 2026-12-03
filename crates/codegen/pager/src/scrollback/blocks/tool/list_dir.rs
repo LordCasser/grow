@@ -189,6 +189,15 @@ impl BlockContent for ListDirToolCallBlock {
                         lines.push(block_line);
                     }
                 }
+                if let Some(ref err) = self.error {
+                    lines.push(BlockLine::separator(Line::from("")));
+                    lines.extend(super::structured::render_structured_error_lines(
+                        err,
+                        usize::MAX,
+                        ctx.content_width(),
+                        &theme,
+                    ));
+                }
 
                 BlockOutput { lines }
             }
@@ -221,11 +230,7 @@ impl BlockContent for ListDirToolCallBlock {
     }
 
     fn is_foldable(&self) -> bool {
-        // Not foldable if failed
-        if self.error.is_some() {
-            return false;
-        }
-        !self.output.is_empty()
+        !self.output.is_empty() || self.error.is_some()
     }
 
     fn default_display_mode(&self) -> DisplayMode {

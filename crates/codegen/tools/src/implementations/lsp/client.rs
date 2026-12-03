@@ -161,12 +161,18 @@ type TransportHandles = (
 async fn spawn_transport(
     server_name: &str,
     config: &LspServerConfig,
+    workspace_root: &Path,
     main_loop: LspMainLoop,
 ) -> Result<TransportHandles, LspError> {
     match config.transport {
         LspTransport::Stdio => {
-            let (handle, stderr, child) =
-                LspClient::start_stdio(server_name, config, main_loop).await?;
+            let (handle, stderr, child) = LspClient::start_stdio(
+                server_name,
+                config,
+                config.effective_root(workspace_root),
+                main_loop,
+            )
+            .await?;
             Ok((handle, stderr, Some(child)))
         }
         LspTransport::Socket => {
@@ -257,7 +263,7 @@ impl LspClient {
         );
 
         let (main_loop_handle, stderr_task, mut child_process) =
-            spawn_transport(&server_name, &config, main_loop).await?;
+            spawn_transport(&server_name, &config, workspace_root, main_loop).await?;
 
         let init_params = build_initialize_params(&config, workspace_root);
 
@@ -374,6 +380,7 @@ impl LspClient {
     async fn start_stdio(
         server_name: &str,
         config: &LspServerConfig,
+        effective_root: &Path,
         main_loop: LspMainLoop,
     ) -> Result<
         (
@@ -383,8 +390,10 @@ impl LspClient {
         ),
         LspError,
     > {
-        let mut cmd = std::process::Command::new(&config.command);
+        let mut cmd = sandbox::sandboxed_std_command(&config.command, effective_root)
+            .map_err(|e| LspError::SpawnFailed(format!("sandbox '{}': {e}", config.command)))?;
         cmd.args(&config.args)
+            .current_dir(effective_root)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());

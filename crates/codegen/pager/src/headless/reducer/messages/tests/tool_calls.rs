@@ -31,15 +31,15 @@ fn messages_tool_use_grouped_then_user_results() {
 #[test]
 fn live_skill_pending_call_and_terminal_update_keep_one_structured_result() {
     let mut r = messages(false);
-    let mut meta = acp::Meta::new();
+    let mut meta = event_model::Meta::new();
     meta.insert(
         "grow/tool".into(),
         json!({"name": "load_skill", "kind": "skill"}),
     );
-    let pending = acp::SessionUpdate::ToolCall(
-        acp::ToolCall::new("skill-1", "load_skill")
-            .kind(acp::ToolKind::Other)
-            .status(acp::ToolCallStatus::Pending)
+    let pending = event_model::SessionUpdate::ToolCall(
+        event_model::ToolCall::new("skill-1", "load_skill")
+            .kind(event_model::ToolKind::Other)
+            .status(event_model::ToolCallStatus::Pending)
             .raw_input(Some(json!({"name": "review", "args": ""})))
             .meta(Some(meta)),
     );
@@ -53,10 +53,10 @@ fn live_skill_pending_call_and_terminal_update_keep_one_structured_result() {
         },
     ))
     .unwrap();
-    let terminal = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+    let terminal = event_model::SessionUpdate::ToolCallUpdate(event_model::ToolCallUpdate::new(
         "skill-1",
-        acp::ToolCallUpdateFields::new()
-            .status(Some(acp::ToolCallStatus::Completed))
+        event_model::ToolCallUpdateFields::new()
+            .status(Some(event_model::ToolCallStatus::Completed))
             .raw_output(Some(skill_output.clone())),
     ));
     out.extend(r.reduce(crate::headless::reducer::map_session_update(&terminal).unwrap()));

@@ -8,9 +8,9 @@ use crate::views::session_picker::{
     restore_picker_selection,
 };
 
-use shell::session::unified_list::ListScope;
+use crate::app::actions::ListScope;
 
-type SearchHit = shell::extensions::session_search::SearchSessionHit;
+type SearchHit = grow_runtime::types::SearchSessionHit;
 
 struct PickerSurface<'a> {
     entries: &'a mut Option<Vec<SessionPickerEntry>>,

@@ -2,7 +2,7 @@
 //! Chained autocomplete: pick a reasoning-supported model → trailing space
 //! re-opens the dropdown into a `low|medium|high|xhigh` sub-menu.
 
-use crate::acp::model_state::ModelState;
+use crate::stream::model_state::ModelState;
 use crate::app::actions::Action;
 use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
 use crate::slash::commands::effort_levels::build_effort_arg_items;
@@ -98,12 +98,12 @@ impl SlashCommand for ModelCommand {
 }
 
 /// Look up a model by case-insensitive catalog id only.
-fn resolve_model(models: &ModelState, id: &str) -> Option<shell::agent::models::ModelId> {
+fn resolve_model(models: &ModelState, id: &str) -> Option<grow_runtime::types::ModelId> {
     models.resolve_by_id(id)
 }
 
-fn supports_reasoning_effort(info: &shell::agent::models::ModelInfo) -> bool {
-    shell::sampling::types::parse_reasoning_efforts_meta(info.meta.as_ref()).is_some()
+fn supports_reasoning_effort(info: &grow_runtime::types::ModelInfo) -> bool {
+    crate::stream::model_state::model_reasoning_efforts(info).is_some()
 }
 
 /// Split `args` into `(prefix, last_token)` on the final whitespace run.
@@ -124,8 +124,8 @@ fn split_trailing_token(args: &str) -> Option<(&str, &str)> {
 fn detect_effort_phase(
     models: &ModelState,
     args_query: &str,
-) -> Option<shell::agent::models::ModelId> {
-    let mut candidates: Vec<(&shell::agent::models::ModelId, &str)> = models
+) -> Option<grow_runtime::types::ModelId> {
+    let mut candidates: Vec<(&grow_runtime::types::ModelId, &str)> = models
         .available
         .iter()
         .filter(|(_, info)| supports_reasoning_effort(info))
@@ -187,7 +187,7 @@ fn build_model_items(models: &ModelState) -> Vec<ArgItem> {
 /// `insert_text` is `"<catalog-id> high"` so selecting a row completes both tokens.
 fn build_effort_items(
     models: &ModelState,
-    model_id: &shell::agent::models::ModelId,
+    model_id: &grow_runtime::types::ModelId,
 ) -> Vec<ArgItem> {
     if models.available.get(model_id).is_none() {
         return Vec::new();
@@ -206,36 +206,25 @@ fn build_effort_items(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell::sampling::types::ReasoningEffort;
+    use grow_runtime::ReasoningEffort;
+    use grow_runtime::types::{ModelId, ModelInfo};
     use std::sync::Arc;
 
-    fn model_with_reasoning(
-        id: &str,
-        name: &str,
-    ) -> (
-        shell::agent::models::ModelId,
-        shell::agent::models::ModelInfo,
-    ) {
-        let id = shell::agent::models::ModelId::new(Arc::from(id));
+    fn model_with_reasoning(id: &str, name: &str) -> (ModelId, ModelInfo) {
+        let id = ModelId::new(Arc::from(id));
         let mut meta = serde_json::Map::new();
         meta.insert(
             "reasoningEfforts".into(),
             serde_json::json!(["xhigh", "high", "medium", "low"]),
         );
-        let info = shell::agent::models::ModelInfo::new(id.clone(), name.to_string())
-            .meta(serde_json::Value::Object(meta).as_object().cloned());
+        let mut info = ModelInfo::new(id.clone(), name.to_string());
+        info.meta = Some(meta);
         (id, info)
     }
 
-    fn plain_model(
-        id: &str,
-        name: &str,
-    ) -> (
-        shell::agent::models::ModelId,
-        shell::agent::models::ModelInfo,
-    ) {
-        let id = shell::agent::models::ModelId::new(Arc::from(id));
-        let info = shell::agent::models::ModelInfo::new(id.clone(), name.to_string());
+    fn plain_model(id: &str, name: &str) -> (ModelId, ModelInfo) {
+        let id = ModelId::new(Arc::from(id));
+        let info = ModelInfo::new(id.clone(), name.to_string());
         (id, info)
     }
 
@@ -254,7 +243,7 @@ mod tests {
             screen_mode: crate::app::ScreenMode::Inline,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: false,
-                permission_mode: shell::util::config::PermissionMode::Ask,
+                permission_mode: grow_runtime::PermissionMode::Ask,
                 ..crate::settings::PagerLocalSnapshot::default()
             },
         }
@@ -293,8 +282,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         let items = cmd.suggest_args(&ctx, "").unwrap();
@@ -335,8 +322,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         // Args query has a trailing space after catalog id -> effort phase.
@@ -377,8 +362,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         // Still in effort phase; matcher upstream narrows to high / xhigh.
@@ -403,8 +386,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         };
         // No trailing space, user is still typing the catalog id.

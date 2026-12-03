@@ -133,9 +133,9 @@ pub struct WorktreeDb {
 }
 
 impl WorktreeDb {
-    /// Open (or create) the DB at `grow_home/worktrees.db`.
+    /// Open (or create) the DB at `<grow_home>/state/worktrees.db`.
     pub fn open(grow_home: &Path) -> Result<Self> {
-        Self::open_at(&grow_home.join("worktrees.db"))
+        Self::open_at(&config::GrowPaths::from_root(grow_home).worktrees_db_file())
     }
 
     /// Open with an explicit path.
@@ -386,15 +386,9 @@ pub fn now_epoch_secs() -> i64 {
 }
 
 pub fn resolve_grow_home() -> Result<PathBuf> {
-    if let Ok(v) = std::env::var("GROW_HOME") {
-        return Ok(PathBuf::from(v));
-    }
-    let home = PathBuf::from(std::env::var("HOME").context("neither $GROW_HOME nor $HOME is set")?);
-    // Canonicalize the home dir so worktree paths share the same physical .grow
-    // tree as trust/hooks even when it is symlinked. The dunce canonicalization
-    // must stay in sync with config::default_grow_home();
-    // home resolution deliberately differs ($HOME here vs std::env::home_dir()).
-    Ok(dunce::canonicalize(&home).unwrap_or(home).join(".grow"))
+    config::GrowPaths::resolve()
+        .map(|p| p.root().to_path_buf())
+        .context("neither $GROW_HOME nor $HOME is set")
 }
 
 /// Serializes tests that mutate the process-global `GROW_HOME` env var so they
@@ -428,6 +422,7 @@ impl GrowHomeFixture {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("grow-home");
         std::fs::create_dir_all(&home).unwrap();
+        let home = config::canonicalize_grow_path(&home);
         // Warm up the DB (journal-mode conversion + schema) before exposing it
         // via GROW_HOME, sparing the test hot loop set_journal_mode's retry
         // sleeps. This open has exclusive access (nothing reaches the path

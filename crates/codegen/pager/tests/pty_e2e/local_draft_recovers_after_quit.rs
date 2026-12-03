@@ -45,7 +45,7 @@ async fn local_draft_recovers_after_quit() {
             .expect("first pager exits after checkpoint"),
         0
     );
-    let draft_dir = content.home().join(".grow/pager-drafts-v1");
+    let draft_dir = content.home().join(".grow/state/drafts");
     let saved = std::fs::read_dir(&draft_dir)
         .expect("draft directory after checkpoint")
         .filter_map(Result::ok)

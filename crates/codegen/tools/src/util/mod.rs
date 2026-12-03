@@ -22,7 +22,7 @@ pub use command_display::strip_redundant_session_cd;
 pub use env::substitute_plugin_tokens;
 pub use env::{GROW_AGENT_ENV, GROW_AGENT_ENV_VALUE, apply_agent_marker};
 pub use fs::{UnicodePathMatch, canonicalize_with_timeout, try_resolve_unicode_filename};
-pub use grow_home::{grow_application, grow_home};
+pub use grow_home::{GrowPaths, grow_application, grow_home, grow_paths};
 pub use path_suggestions::format_not_found_error;
 pub use remap::{remap_json_keys, remap_schema_properties, reverse_map};
 pub use shell_env_policy::{

@@ -214,7 +214,7 @@ fn glob_tail_to_regex(tail: &str) -> String {
 /// glob's root (workspace for relative, literal prefix for absolute) so the broad
 /// read-allow cannot be bypassed via the `/private` firmlink alias.
 #[cfg(all(feature = "enforce", target_os = "macos"))]
-fn glob_to_seatbelt_regexes(workspace: &Path, glob: &str) -> Vec<String> {
+pub(crate) fn glob_to_seatbelt_regexes(workspace: &Path, glob: &str) -> Vec<String> {
     let (root, tail) = split_glob_root(workspace, glob);
     let tail_regex = glob_tail_to_regex(&tail);
     let canonical_root = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
@@ -236,7 +236,7 @@ fn glob_to_seatbelt_regexes(workspace: &Path, glob: &str) -> Vec<String> {
 /// `None` for an inexpressible pattern so the caller errors rather than emitting
 /// a rule that silently targets the wrong path.
 #[cfg(all(feature = "enforce", target_os = "macos"))]
-fn seatbelt_regex_filter(regex: &str) -> Option<String> {
+pub(crate) fn seatbelt_regex_filter(regex: &str) -> Option<String> {
     if regex.chars().any(|c| c.is_control()) {
         return None;
     }

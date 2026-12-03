@@ -1,6 +1,6 @@
 //! Usage / Context / Session-info modal — three read-only tabs.
 //!
-//! `/usage`, `/context`, and `/session-info` open this modal in fullscreen and
+//! `/usage`, `/usage context`, and `/info` open this modal in fullscreen and
 //! inline screen modes. All three tabs are fed by the existing local data
 //! channels (ACP ext requests to the shell), and nothing is ever written into
 //! the transcript: the modal closes with Esc and its contents are gone.
@@ -18,8 +18,19 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 #[cfg(test)]
-use shell::extensions::notification::PromptUsage;
-use shell::session::{ContextInfo, SessionInfoResponse};
+use grow_runtime::types::PromptUsage;
+use grow_runtime::types::{
+    ContextInfo, SessionInfoData, SessionUsageResponse, model_display_name,
+    should_show_model_fingerprint,
+};
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoResponse {
+    pub session_id: String,
+    pub cwd: String,
+    pub data: SessionInfoData,
+}
 
 use crate::util::group_thousands;
 use crate::views::modal_window::{self as mw, ModalSizing, ModalWindowState};
@@ -114,7 +125,7 @@ pub struct UsageModalState {
     pub active_tab: UsageModalTab,
     /// Epoch stamped at open; TaskResults carry it and are dropped on mismatch.
     pub fetch_nonce: u64,
-    pub usage: UsageTabData<Box<shell::extensions::usage::SessionUsageResponse>>,
+    pub usage: UsageTabData<Box<SessionUsageResponse>>,
     pub context: UsageTabData<ContextSnapshot>,
     pub session_info: UsageTabData<Vec<SessionInfoRow>>,
     /// Vertical scroll offset in content lines.
@@ -300,7 +311,7 @@ pub fn session_info_rows(
         value: info.cwd.clone(),
     });
     let model = info.data.model.as_deref().unwrap_or("unknown");
-    let model_display = shell::session::model_display_name(
+    let model_display = model_display_name(
         info.data.model_display_name.as_deref(),
         model,
         info.data.resolved_model_id.as_deref(),
@@ -310,7 +321,7 @@ pub fn session_info_rows(
         label: "Model".to_string(),
         value: model_display,
     });
-    if shell::session::should_show_model_fingerprint(info.data.show_model_fingerprint, model)
+    if should_show_model_fingerprint(info.data.show_model_fingerprint, model)
         && let Some(fp) = info.data.model_fingerprint.as_deref()
     {
         rows.push(SessionInfoRow {
@@ -565,7 +576,7 @@ mod tests {
         SessionInfoResponse {
             session_id: "sess-1".to_string(),
             cwd: "/repo".to_string(),
-            data: shell::session::SessionInfoData {
+            data: SessionInfoData {
                 agent_name: Some("grow-build".into()),
                 model: Some("grow-build".into()),
                 model_display_name: None,
@@ -589,7 +600,7 @@ mod tests {
                     free_tokens: 950_000,
                     usage_pct: 5,
                     auto_compact_threshold_percent: 85,
-                    usage_categories: vec![shell::session::TokenUsageCategory {
+                    usage_categories: vec![grow_runtime::types::TokenUsageCategory {
                         label: "Skills".into(),
                         tokens: 2_400,
                         detail: Some("21 skills".into()),
@@ -783,9 +794,9 @@ mod tests {
         let mut state = UsageModalState::open(UsageModalTab::Usage, 1);
         let usage = PromptUsage::default();
         state.usage =
-            UsageTabData::Loaded(Box::new(shell::extensions::usage::SessionUsageResponse {
+            UsageTabData::Loaded(Box::new(SessionUsageResponse {
                 usage,
-                segments: Vec::new(),
+                ..Default::default()
             }));
         let area = Rect {
             x: 0,

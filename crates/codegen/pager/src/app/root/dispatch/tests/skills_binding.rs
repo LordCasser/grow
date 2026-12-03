@@ -14,7 +14,7 @@ fn catalog(name: &str) -> Vec<SkillInfo> {
 
 fn completion(
     toggle: bool,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     binding_epoch: u32,
     success: bool,
 ) -> TaskResult {
@@ -48,13 +48,14 @@ fn skills_binding_stale_success_and_error_leave_catalog_and_pending_untouched() 
                 let mut app = test_app_with_agent();
                 let id = AgentId(0);
                 let agent = app.agents.get_mut(&id).unwrap();
-                agent.bind_session_id(acp::SessionId::new("A"));
+                agent.bind_session_id(event_model::SessionId::new("A"));
                 agent.session_binding_epoch = 10;
                 // Capture through the actual action producer before rebinding.
                 let action = if toggle {
                     Action::ToggleSkill {
                         skill_name: "deploy".into(),
                         enabled: false,
+                        scope: grow_runtime::OverrideScopeKind::GlobalDisk,
                     }
                 } else {
                     Action::ReloadSkills
@@ -77,9 +78,9 @@ fn skills_binding_stale_success_and_error_leave_catalog_and_pending_untouched() 
                     })
                     .unwrap();
                 let agent = app.agents.get_mut(&id).unwrap();
-                agent.bind_session_id(acp::SessionId::new("B"));
+                agent.bind_session_id(event_model::SessionId::new("B"));
                 if return_to_a {
-                    agent.bind_session_id(acp::SessionId::new("A"));
+                    agent.bind_session_id(event_model::SessionId::new("A"));
                 }
                 let mut modal = ExtensionsModalState::new(ExtensionsTab::Skills);
                 modal.skills_data = TabDataState::Loaded(catalog("current-directory"));
@@ -171,7 +172,7 @@ fn skills_binding_wrong_session_at_current_epoch_cannot_settle_pending() {
             dispatch(
                 Action::TaskComplete(completion(
                     toggle,
-                    acp::SessionId::new("another-session"),
+                    event_model::SessionId::new("another-session"),
                     epoch,
                     success,
                 )),
@@ -213,9 +214,10 @@ fn skills_binding_no_session_modal_creates_before_fetching() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionCreated {
             agent_id: AgentId(0),
-            session_id: acp::SessionId::new("created-owner"),
+            session_id: event_model::SessionId::new("created-owner"),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -252,6 +254,7 @@ fn skills_binding_open_reload_toggle_and_session_ready_producers_capture_epoch()
         Action::ToggleSkill {
             skill_name: "deploy".into(),
             enabled: false,
+            scope: grow_runtime::OverrideScopeKind::GlobalDisk,
         },
         &mut app,
     );
@@ -270,22 +273,20 @@ fn skills_binding_open_reload_toggle_and_session_ready_producers_capture_epoch()
         let result = if load {
             TaskResult::SessionLoaded {
                 agent_id: AgentId(0),
-                session_id: acp::SessionId::new("ready"),
+                session_id: event_model::SessionId::new("ready"),
                 models: None,
                 code_restored: false,
                 restore_summary: None,
-                foreground: None,
-                descendant_ownership: None,
-                history_cut: None,
                 behavior: None,
-                scheduler_snapshot: None,
+                snapshot: None,
             }
         } else {
             TaskResult::SessionCreated {
                 agent_id: AgentId(0),
-                session_id: acp::SessionId::new("ready"),
+                session_id: event_model::SessionId::new("ready"),
                 models: None,
                 behavior: None,
+                snapshot: None,
             }
         };
         let effects = dispatch(Action::TaskComplete(result), &mut app);

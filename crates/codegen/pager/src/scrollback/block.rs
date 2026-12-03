@@ -17,7 +17,7 @@ use super::blocks::{
     ExecuteToolCallBlock, ImageRecoveryBlock, LineRange, ListDirToolCallBlock, NoticeBlock,
     NoticeCategory, NoticeTone, OtherToolCallBlock, ReadToolCallBlock, SearchFileMatch,
     SearchToolCallBlock, SessionEvent, SessionEventBlock, SubagentBlock, SubagentBlockKind,
-    SubagentPermissionBlock, ThinkingBlock, ToolCallBlock, UserPromptBlock, WorkflowBlock,
+    SubagentPermissionBlock, ThinkingBlock, ToolCallBlock, UserPromptBlock,
 };
 use super::render::inline_image_reserved_rows;
 use super::types::{
@@ -261,8 +261,17 @@ pub trait BlockContent {
 /// - `Some(AccentStyle)` → use that color (dimming handled later by EntryRenderer)
 /// - `None` → default: gray when collapsed, primary when expanded
 pub fn prepend_bullet(output: &mut BlockOutput, ctx: &BlockContext, bullet: Option<AccentStyle>) {
+    prepend_bullet_with_fold(output, ctx, bullet, false);
+}
+
+fn prepend_bullet_with_fold(
+    output: &mut BlockOutput,
+    ctx: &BlockContext,
+    bullet: Option<AccentStyle>,
+    foldable_collapsed_idle: bool,
+) {
     let tool_cfg = &ctx.appearance.scrollback.blocks.tool;
-    let Some(bullet_str) = tool_cfg.bullet.char() else {
+    let Some(default_bullet) = tool_cfg.bullet.char() else {
         return;
     };
     let Some(first_line) = output.lines.first_mut() else {
@@ -270,11 +279,20 @@ pub fn prepend_bullet(output: &mut BlockOutput, ctx: &BlockContext, bullet: Opti
     };
 
     let theme = crate::theme::Theme::current();
+    let use_fold_triangle =
+        foldable_collapsed_idle && ctx.appearance.scrollback.display.expandable_indicator;
+    let bullet_str = if use_fold_triangle {
+        crate::glyphs::right_triangle()
+    } else {
+        default_bullet
+    };
 
     let color = match bullet {
         Some(style) => style.color,
         None => {
-            if ctx.mode == DisplayMode::Collapsed {
+            if use_fold_triangle {
+                theme.gray_dim
+            } else if ctx.mode == DisplayMode::Collapsed {
                 theme.gray
             } else {
                 theme.gray_bright
@@ -386,7 +404,6 @@ pub enum RenderBlock {
     Subagent(SubagentBlock),
     /// Durable UI-only audit record for one subagent permission decision.
     SubagentPermission(SubagentPermissionBlock),
-    Workflow(WorkflowBlock),
     /// /btw side-question response (golden accent).
     Btw(BtwBlock),
     /// `/context` snapshot with categorical bar + breakdown.
@@ -408,7 +425,6 @@ macro_rules! delegate_block {
             RenderBlock::BgTask(b) => b.$method($($arg),*),
             RenderBlock::Subagent(b) => b.$method($($arg),*),
             RenderBlock::SubagentPermission(b) => b.$method($($arg),*),
-            RenderBlock::Workflow(b) => b.$method($($arg),*),
             RenderBlock::Btw(b) => b.$method($($arg),*),
             RenderBlock::ContextInfo(b) => b.$method($($arg),*),
         }
@@ -543,9 +559,6 @@ impl RenderBlock {
             (Self::SubagentPermission(left), Self::SubagentPermission(right)) => {
                 left.searchable_text() == right.searchable_text()
             }
-            (Self::Workflow(left), Self::Workflow(right)) => {
-                format!("{left:?}") == format!("{right:?}")
-            }
             (Self::Btw(left), Self::Btw(right)) => {
                 left.question == right.question && left.content().text() == right.content().text()
             }
@@ -562,7 +575,14 @@ impl RenderBlock {
         };
         let mut rendered = edit.rendered_output(ctx);
         if self.has_bullet(ctx) {
-            prepend_bullet(&mut rendered.output, ctx, self.bullet(ctx));
+            let foldable_collapsed =
+                self.is_foldable() && ctx.mode == DisplayMode::Collapsed && !ctx.is_running;
+            prepend_bullet_with_fold(
+                &mut rendered.output,
+                ctx,
+                self.bullet(ctx),
+                foldable_collapsed,
+            );
         }
         rendered
     }
@@ -578,7 +598,6 @@ fn tool_replay_kind(block: &ToolCallBlock) -> &'static str {
         ToolCallBlock::WebFetch(_) => "web_fetch",
         ToolCallBlock::IntegrationSearch(_) => "integration_search",
         ToolCallBlock::UseTool(_) => "use_tool",
-        ToolCallBlock::MemorySearch(_) => "memory_search",
         ToolCallBlock::Skill(_) => "skill",
         ToolCallBlock::Other(_) => "other",
         ToolCallBlock::Lifecycle(_) => "lifecycle",
@@ -590,7 +609,10 @@ impl BlockContent for RenderBlock {
         let mut output = delegate_block!(self, output(ctx));
         if delegate_block!(self, has_bullet(ctx)) {
             let bullet = delegate_block!(self, bullet(ctx));
-            prepend_bullet(&mut output, ctx, bullet);
+            let foldable_collapsed = delegate_block!(self, is_foldable())
+                && ctx.mode == DisplayMode::Collapsed
+                && !ctx.is_running;
+            prepend_bullet_with_fold(&mut output, ctx, bullet, foldable_collapsed);
         }
         output
     }
@@ -727,6 +749,11 @@ impl RenderBlock {
     /// rendering, excluded from shell prompt-index bookkeeping).
     pub fn interjection_prompt(text: impl Into<String>) -> Self {
         RenderBlock::UserPrompt(UserPromptBlock::interjection(text))
+    }
+
+    /// Create a parent-delegated task prompt block for a child conversation.
+    pub fn delegated_prompt(text: impl Into<String>, source: impl Into<String>) -> Self {
+        RenderBlock::UserPrompt(UserPromptBlock::delegated(text, source))
     }
 
     /// Create an agent message block.
@@ -911,7 +938,7 @@ impl RenderBlock {
     /// The block stores the raw `ContextInfo` snapshot + model name and
     /// rebuilds its styled output on every redraw, so theme switches take
     /// effect without re-running `/context`.
-    pub fn context_info(snapshot: shell::session::ContextInfo, model: impl Into<String>) -> Self {
+    pub fn context_info(snapshot: grow_runtime::types::ContextInfo, model: impl Into<String>) -> Self {
         RenderBlock::ContextInfo(ContextInfoBlock::new(snapshot, model))
     }
 
@@ -923,6 +950,21 @@ impl RenderBlock {
     pub fn session_event_with_id(event: SessionEvent, event_id: Option<String>) -> Self {
         let mut block = SessionEventBlock::new(event);
         block.event_id = event_id;
+        RenderBlock::SessionEvent(block)
+    }
+
+    pub fn child_turn_completed(
+        elapsed: Option<std::time::Duration>,
+        delivered_to: String,
+        delivered_to_id: Option<String>,
+        event_id: Option<String>,
+    ) -> Self {
+        let mut block = SessionEventBlock::new(SessionEvent::TurnCompleted {
+            elapsed,
+            delivered_to: Some(delivered_to),
+        });
+        block.event_id = event_id;
+        block.delivered_to_id = delivered_to_id;
         RenderBlock::SessionEvent(block)
     }
 
@@ -1082,6 +1124,7 @@ impl RenderBlock {
             self,
             RenderBlock::ToolCall(ToolCallBlock::Other(b))
                 if PLAN_CONTROL_TOOL_NAMES.iter().any(|n| b.name == *n)
+                    || b.name.starts_with("Plan: ")
         )
     }
 
@@ -1120,9 +1163,12 @@ impl RenderBlock {
         let theme = Theme::current();
 
         match self {
-            RenderBlock::UserPrompt(_) => Some(theme.text_primary),
+            RenderBlock::UserPrompt(b) => Some(if b.delegated_from.is_some() {
+                theme.accent_assistant
+            } else {
+                theme.text_primary
+            }),
             RenderBlock::AgentMessage(_) => None, // No accent for agent messages
-            RenderBlock::Workflow(_) => None,
             RenderBlock::ToolCall(block) => {
                 // Execute: Green for success, red for failure
                 // Read/Edit/ListDir/Search: No accent
@@ -1263,6 +1309,9 @@ impl RenderBlock {
                     b.communication_body().unwrap().rendered_text()
                 })
             }
+            RenderBlock::ToolCall(ToolCallBlock::Other(b) | ToolCallBlock::Skill(b)) => {
+                b.copy_text()
+            }
             RenderBlock::Notice(notice) if notice.communication_body().is_some() => {
                 let body = notice.communication_body().expect("checked above");
                 Some(if raw {
@@ -1286,6 +1335,7 @@ impl RenderBlock {
             RenderBlock::ToolCall(ToolCallBlock::Edit(b)) => Some(b.path.clone()),
             RenderBlock::ToolCall(ToolCallBlock::WebFetch(b)) => Some(b.url.clone()),
             RenderBlock::ToolCall(ToolCallBlock::Search(b)) => Some(b.pattern.clone()),
+            RenderBlock::ToolCall(ToolCallBlock::UseTool(b)) => Some(b.tool_name.clone()),
             RenderBlock::BgTask(b) => Some(b.command.clone()),
             _ => None,
         }
@@ -1319,9 +1369,6 @@ impl RenderBlock {
             RenderBlock::ImageRecovery(b) => join_searchable([Some(b.message.clone())]),
             RenderBlock::BgTask(b) => {
                 join_searchable([Some(b.command.clone()), b.description.clone()])
-            }
-            RenderBlock::Workflow(b) => {
-                join_searchable([Some(b.name.clone()), Some(b.objective.clone())])
             }
             RenderBlock::Subagent(b) => {
                 // Only the failed variant carries an error string worth indexing.
@@ -1358,6 +1405,7 @@ impl RenderBlock {
             RenderBlock::ToolCall(ToolCallBlock::Edit(_)) => Some("copy path"),
             RenderBlock::ToolCall(ToolCallBlock::WebFetch(_)) => Some("copy url"),
             RenderBlock::ToolCall(ToolCallBlock::Search(_)) => Some("copy pattern"),
+            RenderBlock::ToolCall(ToolCallBlock::UseTool(_)) => Some("copy tool"),
             _ => None,
         }
     }
@@ -1662,8 +1710,7 @@ mod searchable_text_tests {
     use super::*;
     use crate::scrollback::blocks::SearchLineMatch;
     use crate::scrollback::blocks::tool::LifecycleEventBlock;
-    use crate::scrollback::blocks::tool::memory_search::{MemoryResult, MemorySearchToolCallBlock};
-    use shell::session::ContextInfo;
+    use grow_runtime::types::ContextInfo;
     use std::time::Duration;
 
     #[test]
@@ -1788,25 +1835,6 @@ mod searchable_text_tests {
         let text = block.searchable_text().expect("list dir text");
         assert!(text.contains("/tmp/proj"), "got: {text:?}");
         assert!(text.contains("a.txt"), "got: {text:?}");
-    }
-
-    #[test]
-    fn memory_search_indexes_query_and_results() {
-        let mut mem = MemorySearchToolCallBlock::new("deployment process");
-        mem.results = vec![MemoryResult {
-            score: 0.9,
-            source: "global".into(),
-            path: "MEMORY.md".into(),
-            start_line: 1,
-            end_line: 5,
-            snippet: "use graphite for PRs".into(),
-        }];
-        let block = RenderBlock::ToolCall(ToolCallBlock::MemorySearch(mem));
-        let text = block.searchable_text().expect("memory search text");
-        assert!(text.contains("deployment process"), "got: {text:?}");
-        assert!(text.contains("global"), "got: {text:?}");
-        assert!(text.contains("MEMORY.md"), "got: {text:?}");
-        assert!(text.contains("use graphite for PRs"), "got: {text:?}");
     }
 
     #[test]

@@ -220,8 +220,7 @@ impl Write for TermWriter {
         }
         let sequence = self.sync.reserve_sequence();
         let data = std::mem::take(&mut self.buf);
-        let queued_at = (diagnostics::instrumentation::current_mode()
-            != diagnostics::instrumentation::InstrumentationMode::Disabled)
+        let queued_at = tracing::enabled!(target: "pager.instrumentation", tracing::Level::TRACE)
             .then(Instant::now);
         if self
             .tx
@@ -311,15 +310,12 @@ fn write_payload(
     sync: &WriterSync,
 ) -> std::io::Result<()> {
     if let Some(queued_at) = payload.queued_at {
-        // Includes queue residence, injected delay and stderr-lock acquisition.
-        tracing::info!(target: diagnostics::instrumentation::TARGET,
+        tracing::trace!(target: "pager.instrumentation",
             event = "timing", name = "pager.frame.wait",
             elapsed_us = queued_at.elapsed().as_micros() as u64,
             sequence = payload.sequence, bytes = payload.data.len() as u64);
     }
-    let mut timer = diagnostics::instrumentation::timer("pager.frame.write");
-    timer.with_field("bytes", payload.data.len() as u64);
-    timer.with_field("sequence", payload.sequence);
+    let write_started = payload.queued_at.map(|_| Instant::now());
     let result = match writer
         .write_all(&payload.data)
         .and_then(|()| writer.flush())
@@ -333,9 +329,14 @@ fn write_payload(
             Err(error)
         }
     };
-    drop(timer);
+    if let Some(started) = write_started {
+        tracing::trace!(target: "pager.instrumentation",
+            event = "timing", name = "pager.frame.write",
+            elapsed_us = started.elapsed().as_micros() as u64,
+            sequence = payload.sequence, bytes = payload.data.len() as u64);
+    }
     if let Some(queued_at) = payload.queued_at {
-        tracing::info!(target: diagnostics::instrumentation::TARGET,
+        tracing::trace!(target: "pager.instrumentation",
             event = "timing", name = "pager.frame.delivery",
             elapsed_us = queued_at.elapsed().as_micros() as u64,
             sequence = payload.sequence, bytes = payload.data.len() as u64,
@@ -511,15 +512,11 @@ pub fn draw_frame(
     let _ = terminal.autoresize();
     let mut link_spans: Vec<LinkSpan> = Vec::new();
     let (cursor_pos, post_flush_escapes) = {
-        let _timer = diagnostics::instrumentation::timer("pager.frame.render");
         let mut frame = terminal.get_frame();
         render_fn(&mut frame, &mut link_spans)
     };
     terminal.set_frame_links(&link_spans);
-    let has_changes = {
-        let _timer = diagnostics::instrumentation::timer("pager.frame.diff");
-        terminal.flush_with_links().unwrap_or(false)
-    };
+    let has_changes = terminal.flush_with_links().unwrap_or(false);
     terminal.swap_buffers();
     let post_flush_wrote_cursor = post_flush_escapes.is_some();
     let action = cursor.action(cursor_pos, has_changes || post_flush_wrote_cursor);
@@ -532,10 +529,7 @@ pub fn draw_frame(
     }
     cursor.apply(action, terminal.backend_mut());
     let _ = terminal.backend_mut().queue(EndSynchronizedUpdate);
-    {
-        let _timer = diagnostics::instrumentation::timer("pager.frame.queue");
-        let _ = terminal.backend_mut().flush();
-    }
+    let _ = terminal.backend_mut().flush();
 }
 #[cfg(test)]
 mod tests {

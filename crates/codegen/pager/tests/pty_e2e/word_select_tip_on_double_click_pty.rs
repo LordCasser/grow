@@ -208,16 +208,14 @@ async fn word_select_tip_skipped_when_contextual_hint_disabled() {
     let content = ContentController::start().await.expect("start content");
     // flash mode + tip explicitly disabled. GROW_CONTEXTUAL_HINTS is NOT set —
     // that env master would force all tips on and defeat the config opt-out.
-    let grow_home = content.home().join(".grow");
-    std::fs::create_dir_all(&grow_home).expect("create .grow");
-    std::fs::write(
-        grow_home.join("config.toml"),
-        "[ui]\n\
-         keep_text_selection = \"flash\"\n\
-         [ui.contextual_hints]\n\
-         word_select = false\n",
-    )
-    .expect("write config.toml");
+    content
+        .append_config(
+            "[ui]\n\
+             keep_text_selection = \"flash\"\n\
+             [ui.contextual_hints]\n\
+             word_select = false\n",
+        )
+        .expect("append config.toml");
     content.set_response(format!(
         "{MOCK_RESPONSE_SENTINEL} {BODY_SENTINEL} unique payload for tip e2e."
     ));

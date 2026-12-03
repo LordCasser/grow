@@ -182,19 +182,13 @@ fn merge_subagents(
 
 /// Discover all agent definitions from the filesystem.
 ///
-/// Search order (highest priority first):
-/// 1. `.grow/agents/` walking from `cwd` up to repo root
-/// 2. `~/.grow/agents/` (user-level)
-///
-/// Deduplicates by name — higher-priority definitions win.
-/// User-level Agent directories. `grow_home` is intentionally ignored:
-/// Agent/Skill resources share stable user roots independent of the
-/// runtime/config home.
+/// User-level Agent directories rooted at `$GROW_HOME/agents/` (falling back to
+/// `$HOME/.grow/agents/` when no explicit `grow_home` is provided).
 pub(crate) fn user_agent_dirs(
     home: Option<&Path>,
-    _grow_home: Option<&Path>,
+    grow_home: Option<&Path>,
 ) -> Vec<(std::path::PathBuf, AgentScope)> {
-    crate::resource_roots::user_subdirs(home, "agents")
+    crate::resource_roots::user_subdirs_with_grow_home(home, grow_home, "agents")
         .into_iter()
         .map(|path| (path, AgentScope::User))
         .collect()
@@ -361,109 +355,19 @@ fn source_from_agent_def(def: &AgentDefinition) -> ConfigSource {
     }
 }
 
-// ── Plugin-aware variants ─────────────────────────────────────────────
-
-/// Build the complete list of enabled subagents, including plugin agents.
-pub fn all_subagents_with_plugins(
+/// Build the enabled subagent catalog from native and CLI sources.
+/// Native entries take precedence; CLI definitions fill only names absent from that catalog.
+pub fn all_subagents_with_cli(
     cwd: &Path,
     toggle: &HashMap<String, bool>,
-    plugins: Option<&crate::plugins::PluginRegistry>,
-) -> Vec<SubagentEntry> {
-    let grow = config::user_grow_home();
-    all_subagents_with_plugins_and_home(
-        cwd,
-        toggle,
-        plugins,
-        dirs::home_dir().as_deref(),
-        grow.as_deref(),
-    )
-}
-
-fn all_subagents_with_plugins_and_home(
-    cwd: &Path,
-    toggle: &HashMap<String, bool>,
-    plugins: Option<&crate::plugins::PluginRegistry>,
-    home: Option<&Path>,
-    grow_home: Option<&Path>,
-) -> Vec<SubagentEntry> {
-    let discovered = discover_with_home(cwd, home, grow_home);
-    let mut entries = merge_subagents(discovered, toggle);
-
-    // Append plugin agents under qualified names
-    if let Some(registry) = plugins {
-        for plugin in registry.enabled_plugins() {
-            for agent_dir in &plugin.agent_dirs {
-                if !agent_dir.is_dir() {
-                    continue;
-                }
-                let agent_entries = match std::fs::read_dir(agent_dir) {
-                    Ok(entries) => entries,
-                    Err(_) => continue,
-                };
-                for entry in agent_entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                        continue;
-                    }
-                    let Some(def) = load_plugin_agent_definition(plugin, &path) else {
-                        continue;
-                    };
-
-                    let qualified_name = format!("{}:{}", plugin.name, def.name);
-
-                    // Skip if a native entry already has this qualified name
-                    if entries.iter().any(|e| e.name == qualified_name) {
-                        continue;
-                    }
-
-                    // Map plugin scope to agent scope
-                    let agent_scope = match plugin.scope {
-                        crate::plugins::PluginScope::Project => AgentScope::Project,
-                        crate::plugins::PluginScope::User => AgentScope::User,
-                        _ => AgentScope::User,
-                    };
-
-                    let config_source = ConfigSource::Plugin {
-                        plugin_name: plugin.name.clone(),
-                        path: path.clone(),
-                    };
-                    entries.push(SubagentEntry {
-                        name: qualified_name,
-                        description: def.description,
-                        source: SubagentSource::UserDefined { scope: agent_scope },
-                        shadows_builtin: None,
-                        config_source,
-                    });
-                }
-            }
-        }
-    }
-
-    // Plugin entries are appended after native entries so a colliding native
-    // selector retains precedence. Toggles apply to every source uniformly.
-    entries
-        .into_iter()
-        .filter(|entry| toggle.get(&entry.name).copied().unwrap_or(true))
-        .collect()
-}
-
-/// Build the enabled subagent catalog from native, plugin, and CLI sources.
-/// Native and plugin entries take precedence; CLI definitions fill only names
-/// absent from that catalog.
-pub fn all_subagents_with_plugins_and_cli(
-    cwd: &Path,
-    toggle: &HashMap<String, bool>,
-    plugins: Option<&crate::plugins::PluginRegistry>,
     cli_agents: &[AgentDefinition],
 ) -> Vec<SubagentEntry> {
-    let mut entries = all_subagents_with_plugins(cwd, toggle, plugins);
+    let mut entries = all_subagents(cwd, toggle);
     for definition in cli_agents {
-        // Resolve before enablement: a disabled higher-priority source must
-        // not reveal a CLI fallback that execution would never select.
         if !is_canonical_agent_selector(&definition.name)
             || !toggle.get(&definition.name).copied().unwrap_or(true)
             || entries.iter().any(|entry| entry.name == definition.name)
-            || by_name_in_cwd_with_plugins(&definition.name, cwd, plugins).is_some()
+            || by_name_in_cwd(&definition.name, cwd).is_some()
         {
             continue;
         }
@@ -478,154 +382,6 @@ pub fn all_subagents_with_plugins_and_cli(
         });
     }
     entries
-}
-
-/// Find an agent definition by name, with plugin support.
-///
-/// Checks project-level, built-ins, user-level, bundled, then plugin agents.
-/// For plugin agents, the name can be qualified (e.g. `my-plugin:reviewer`).
-pub fn by_name_in_cwd_with_plugins(
-    name: &str,
-    cwd: &Path,
-    plugins: Option<&crate::plugins::PluginRegistry>,
-) -> Option<AgentDefinition> {
-    let grow = config::user_grow_home();
-    by_name_in_cwd_with_plugins_and_home(
-        name,
-        cwd,
-        plugins,
-        dirs::home_dir().as_deref(),
-        grow.as_deref(),
-    )
-}
-
-fn by_name_in_cwd_with_plugins_and_home(
-    name: &str,
-    cwd: &Path,
-    plugins: Option<&crate::plugins::PluginRegistry>,
-    home: Option<&Path>,
-    grow_home: Option<&Path>,
-) -> Option<AgentDefinition> {
-    if !is_canonical_agent_selector(name) {
-        return None;
-    }
-
-    let qualified_plugin_name = name.split_once(':');
-
-    // `plugin:agent` is a reserved, reconstructable namespace. A native file
-    // whose stem contains `:` must never shadow a persisted plugin identity.
-    // Bare selectors retain native precedence (project > built-in > user >
-    // bundled) before the unambiguous single-plugin fallback below.
-    if qualified_plugin_name.is_none()
-        && let Some(def) = by_name_in_cwd_with_home(name, cwd, home, grow_home)
-    {
-        return Some(def);
-    }
-
-    // Try plugin agents
-    if let Some(registry) = plugins {
-        // Check if name is qualified (plugin-name:agent-name)
-        if let Some((plugin_name, agent_name)) = qualified_plugin_name
-            && let Some(plugin) = registry.get(plugin_name)
-            && plugin.enabled
-        {
-            for agent_dir in &plugin.agent_dirs {
-                let Some(agent_file) = registered_agent_path(agent_dir, agent_name) else {
-                    continue;
-                };
-                if agent_file.is_file()
-                    && let Some(mut def) = load_plugin_agent_definition(plugin, &agent_file)
-                {
-                    substitute_plugin_vars(&mut def, plugin);
-                    return Some(def);
-                }
-            }
-            return None;
-        }
-
-        if qualified_plugin_name.is_some() {
-            return None;
-        }
-
-        // Bare name lookup: only resolve if exactly one plugin has this agent.
-        // Ambiguous matches (multiple plugins with same agent name) are rejected.
-        let mut matches: Vec<(&crate::plugins::registry::LoadedPlugin, std::path::PathBuf)> =
-            Vec::new();
-        for plugin in registry.enabled_plugins() {
-            for agent_dir in &plugin.agent_dirs {
-                let Some(agent_file) = registered_agent_path(agent_dir, name) else {
-                    continue;
-                };
-                if agent_file.is_file() {
-                    matches.push((plugin, agent_file));
-                }
-            }
-        }
-        if matches.len() == 1 {
-            let (plugin, agent_file) = &matches[0];
-            if let Some(mut def) = load_plugin_agent_definition(plugin, agent_file) {
-                substitute_plugin_vars(&mut def, plugin);
-                return Some(def);
-            }
-        } else if matches.len() > 1 {
-            let plugin_names: Vec<&str> = matches.iter().map(|(p, _)| p.name.as_str()).collect();
-            tracing::warn!(
-                agent_name = name,
-                plugins = ?plugin_names,
-                "ambiguous bare agent name matches multiple plugins; use qualified name (plugin:agent)"
-            );
-        }
-    }
-
-    None
-}
-
-/// Load one plugin-provided agent file, tagged with its owning plugin.
-///
-/// Untrusted plugins are parsed frontmatter-only so their prompt body never
-/// reaches the model before the plugin is trusted. A parse failure drops the
-/// agent from discovery entirely, so it is logged rather than swallowed.
-fn load_plugin_agent_definition(
-    plugin: &crate::plugins::LoadedPlugin,
-    path: &Path,
-) -> Option<AgentDefinition> {
-    let loaded = if plugin.trusted {
-        AgentDefinition::from_file(path)
-    } else {
-        AgentDefinition::from_file_frontmatter_only(path)
-    };
-    match loaded {
-        Ok(mut def) => {
-            def.plugin_name = Some(plugin.name.clone());
-            Some(def)
-        }
-        Err(e) => {
-            tracing::warn!(
-                plugin = %plugin.name,
-                path = %path.display(),
-                error = %e,
-                "Failed to parse plugin agent definition, skipping"
-            );
-            None
-        }
-    }
-}
-
-/// Expand `${GROW_PLUGIN_ROOT}` / `${GROW_PLUGIN_DATA}` in a plugin agent's
-/// body so the model receives absolute paths,
-/// matching the expected load-time resolution for these variables.
-fn substitute_plugin_vars(def: &mut AgentDefinition, plugin: &crate::plugins::LoadedPlugin) {
-    // Untrusted plugins are loaded frontmatter-only (body is None). Skip
-    // computing root/data paths when there is no Agent role to expand.
-    if def.prompt_body.is_none() {
-        return;
-    }
-    let (root, data) = (plugin.root_str(), plugin.data_dir_str());
-    if let Some(body) = def.prompt_body.take() {
-        def.prompt_body = Some(crate::plugins::manifest::substitute_env_vars(
-            &body, &root, &data,
-        ));
-    }
 }
 
 /// Load project Agent definitions from every `.grow/agents` directory along
@@ -796,21 +552,7 @@ fn agent_id_from_path(root: &Path, path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::discovery::{PluginId, PluginScope};
-    use crate::plugins::manifest::PluginManifest;
-    use crate::plugins::{LoadedPlugin, PluginRegistry};
     use std::fs;
-    use std::path::PathBuf;
-
-    fn test_origin_for_scope(scope: PluginScope) -> crate::plugins::PluginOrigin {
-        use crate::plugins::PluginOrigin;
-        match scope {
-            PluginScope::CliOverride => PluginOrigin::CliOverride,
-            PluginScope::Project => PluginOrigin::ProjectGrow,
-            PluginScope::User => PluginOrigin::UserGrow,
-            PluginScope::ConfigPath => PluginOrigin::ConfigPath,
-        }
-    }
 
     /// Helper: create a valid agent .md file
     fn write_agent_file(dir: &std::path::Path, filename: &str, name: &str, desc: &str) {
@@ -818,90 +560,21 @@ mod tests {
         fs::write(dir.join(filename), content).unwrap();
     }
 
-    fn make_plugin_registry(
-        plugin_name: &str,
-        scope: PluginScope,
-        agent_dirs: Vec<PathBuf>,
-    ) -> PluginRegistry {
-        let root = PathBuf::from(format!("/tmp/{plugin_name}"));
-        let loaded = LoadedPlugin {
-            name: plugin_name.to_string(),
-            id: PluginId::new(scope, &root, plugin_name),
-            root: root.clone(),
-            canonical_root: root.clone(),
-            scope,
-            origin: test_origin_for_scope(scope),
-            trusted: true,
-            enabled: true,
-            version: Some("1.0.0".to_string()),
-            description: Some(format!("Plugin {plugin_name}")),
-            skill_dirs: vec![],
-            command_dirs: vec![],
-            agent_dirs,
-            hooks_path: None,
-            mcp_config_path: None,
-            skill_count: 0,
-            agent_count: 0,
-            skill_names: vec![],
-            agent_names: vec![],
-            has_hooks: false,
-            hook_count: 0,
-            has_inline_hooks_only: false,
-            lsp_config_path: None,
-            mcp_server_count: 0,
-            has_inline_mcp_only: false,
-            lsp_server_count: 0,
-            has_inline_lsp_only: false,
-            inline_hooks: None,
-            inline_mcp_servers: None,
-            inline_lsp_servers: None,
-            conflict: None,
-        };
-
-        let LoadedPlugin { agent_dirs, .. } = loaded;
-        let discovered = crate::plugins::DiscoveredPlugin {
-            manifest: PluginManifest {
-                name: plugin_name.to_string(),
-                version: Some("1.0.0".to_string()),
-                description: Some(format!("Plugin {plugin_name}")),
-                author: None,
-                homepage: None,
-                repository: None,
-                license: None,
-                keywords: vec![],
-                skills: None,
-                commands: None,
-                agents: None,
-                hooks: None,
-                mcp_servers: None,
-                lsp_servers: None,
-            },
-            id: PluginId::new(scope, &root, plugin_name),
-            root: root.clone(),
-            canonical_root: root,
-            scope,
-            origin: test_origin_for_scope(scope),
-            trusted: true,
-            skill_dirs: vec![],
-            command_dirs: vec![],
-            agent_dirs,
-            hooks_path: None,
-            mcp_config_path: None,
-            lsp_config_path: None,
-            conflict: None,
-        };
-        PluginRegistry::from_discovered(vec![discovered], &[], &[plugin_name.to_string()])
-    }
-
     #[test]
-    fn user_agent_dirs_use_grow_only() {
+    fn user_agent_dirs_honor_grow_home_override() {
         let home = Path::new("/home/u");
         let grow = Path::new("/custom/growhome");
         let paths: Vec<_> = user_agent_dirs(Some(home), Some(grow))
             .into_iter()
             .map(|(p, _)| p)
             .collect();
-        assert_eq!(paths, vec![home.join(".grow/agents")]);
+        assert_eq!(paths, vec![grow.join("agents")]);
+
+        let fallback: Vec<_> = user_agent_dirs(Some(home), None)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(fallback, vec![home.join(".grow/agents")]);
     }
 
     #[test]
@@ -1365,69 +1038,6 @@ mod tests {
     }
 
     #[test]
-    fn test_all_subagents_with_plugins_preserves_native_visibility() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path().join("workspace");
-        let home = tmp.path().join("home");
-        let user_dir = home.join(".grow/agents");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&user_dir).unwrap();
-
-        write_agent_file(&user_dir, "reviewer.md", "reviewer", "User reviewer");
-
-        let plugin_root = tempfile::tempdir().unwrap();
-        let plugin_agents = plugin_root.path().join("agents");
-        fs::create_dir_all(&plugin_agents).unwrap();
-        write_agent_file(&plugin_agents, "reviewer.md", "reviewer", "Plugin reviewer");
-
-        let registry = make_plugin_registry("plugin-one", PluginScope::User, vec![plugin_agents]);
-        let entries = all_subagents_with_plugins_and_home(
-            &cwd,
-            &HashMap::new(),
-            Some(&registry),
-            Some(&home),
-            Some(&home.join(".grow")),
-        );
-
-        let native = entries.iter().find(|e| e.name == "reviewer").unwrap();
-        assert_eq!(native.description, "User reviewer");
-        assert_eq!(
-            native.source,
-            SubagentSource::UserDefined {
-                scope: AgentScope::User
-            }
-        );
-        assert!(entries.iter().any(|e| e.name == "plugin-one:reviewer"));
-    }
-
-    #[test]
-    fn plugin_subagent_toggle_filters_catalog_entries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path().join("workspace");
-        let home = tmp.path().join("home");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&home).unwrap();
-        let plugin_root = tempfile::tempdir().unwrap();
-        let plugin_agents = plugin_root.path().join("agents");
-        fs::create_dir_all(&plugin_agents).unwrap();
-        write_agent_file(&plugin_agents, "reviewer.md", "reviewer", "Plugin reviewer");
-        let registry = make_plugin_registry("plugin-one", PluginScope::User, vec![plugin_agents]);
-
-        let entries = all_subagents_with_plugins_and_home(
-            &cwd,
-            &HashMap::from([("plugin-one:reviewer".to_string(), false)]),
-            Some(&registry),
-            Some(&home),
-            None,
-        );
-        assert!(
-            !entries
-                .iter()
-                .any(|entry| entry.name == "plugin-one:reviewer")
-        );
-    }
-
-    #[test]
     fn cli_catalog_fallback_obeys_toggles_and_native_precedence() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("workspace");
@@ -1446,15 +1056,14 @@ mod tests {
             synthetic_agent("cli-only", "CLI definition", AgentScope::BuiltIn),
             synthetic_agent("collision", "CLI collision", AgentScope::BuiltIn),
         ];
-        let disabled = all_subagents_with_plugins_and_cli(
+        let disabled = all_subagents_with_cli(
             &cwd,
             &HashMap::from([("cli-only".to_string(), false)]),
-            None,
             &cli_agents,
         );
         assert!(!disabled.iter().any(|entry| entry.name == "cli-only"));
 
-        let enabled = all_subagents_with_plugins_and_cli(&cwd, &HashMap::new(), None, &cli_agents);
+        let enabled = all_subagents_with_cli(&cwd, &HashMap::new(), &cli_agents);
         let cli = enabled
             .iter()
             .find(|entry| entry.name == "cli-only")
@@ -1472,175 +1081,12 @@ mod tests {
             SubagentSource::UserDefined { .. }
         ));
 
-        let reenabled = all_subagents_with_plugins_and_cli(
+        let reenabled = all_subagents_with_cli(
             &cwd,
             &HashMap::from([("cli-only".to_string(), true)]),
-            None,
             &cli_agents,
         );
         assert!(reenabled.iter().any(|entry| entry.name == "cli-only"));
-    }
-
-    #[test]
-    fn plugin_agent_with_unknown_color_keeps_the_agent_without_an_accent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path().join("workspace");
-        let home = tmp.path().join("home");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&home).unwrap();
-
-        let plugin_root = tempfile::tempdir().unwrap();
-        let plugin_agents = plugin_root.path().join("agents");
-        fs::create_dir_all(&plugin_agents).unwrap();
-        fs::write(
-            plugin_agents.join("painter.md"),
-            "---\nname: painter\ndescription: Plugin painter\ncolor: chartreuse\n---\nBody.\n",
-        )
-        .unwrap();
-
-        let registry = make_plugin_registry("plugin-one", PluginScope::User, vec![plugin_agents]);
-        let entries = all_subagents_with_plugins_and_home(
-            &cwd,
-            &HashMap::new(),
-            Some(&registry),
-            Some(&home),
-            Some(&home.join(".grow")),
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.name == "plugin-one:painter")
-        );
-
-        let definition = by_name_in_cwd_with_plugins_and_home(
-            "plugin-one:painter",
-            &cwd,
-            Some(&registry),
-            Some(&home),
-            Some(&home.join(".grow")),
-        )
-        .expect("Agent lookup should ignore an unknown presentation color");
-        assert_eq!(definition.color, None);
-    }
-
-    #[test]
-    fn test_by_name_in_cwd_with_plugins_prefers_native_over_plugin_bare_name() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path().join("workspace");
-        let home = tmp.path().join("home");
-        let user_dir = home.join(".grow/agents");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&user_dir).unwrap();
-        write_agent_file(&user_dir, "reviewer.md", "reviewer", "User reviewer");
-
-        let plugin_root = tempfile::tempdir().unwrap();
-        let plugin_agents = plugin_root.path().join("agents");
-        fs::create_dir_all(&plugin_agents).unwrap();
-        write_agent_file(&plugin_agents, "reviewer.md", "reviewer", "Plugin reviewer");
-
-        let registry = make_plugin_registry("plugin-one", PluginScope::User, vec![plugin_agents]);
-        let def = by_name_in_cwd_with_plugins_and_home(
-            "reviewer",
-            &cwd,
-            Some(&registry),
-            Some(&home),
-            Some(&home.join(".grow")),
-        )
-        .unwrap();
-
-        assert_eq!(def.scope, AgentScope::User);
-        assert_eq!(def.description, "User reviewer");
-        assert!(def.plugin_name.is_none());
-    }
-
-    #[test]
-    fn qualified_plugin_identity_cannot_be_shadowed_by_native_colon_name() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path().join("workspace");
-        let project_agents = cwd.join(".grow/agents");
-        let home = tmp.path().join("home");
-        fs::create_dir_all(&project_agents).unwrap();
-        fs::create_dir_all(&home).unwrap();
-        write_agent_file(
-            &project_agents,
-            "plugin-one:reviewer.md",
-            "ignored",
-            "Native colon shadow",
-        );
-
-        let plugin_root = tempfile::tempdir().unwrap();
-        let plugin_agents = plugin_root.path().join("agents");
-        fs::create_dir_all(&plugin_agents).unwrap();
-        write_agent_file(&plugin_agents, "reviewer.md", "reviewer", "Plugin reviewer");
-        let registry = make_plugin_registry("plugin-one", PluginScope::User, vec![plugin_agents]);
-
-        let definition = by_name_in_cwd_with_plugins_and_home(
-            "plugin-one:reviewer",
-            &cwd,
-            Some(&registry),
-            Some(&home),
-            Some(&home.join(".grow")),
-        )
-        .unwrap();
-        assert_eq!(definition.description, "Plugin reviewer");
-        assert_eq!(definition.selector_identity(), "plugin-one:reviewer");
-    }
-
-    #[test]
-    fn test_plugin_agent_body_resolves_plugin_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path().join("workspace");
-        let home = tmp.path().join("home");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&home).unwrap();
-
-        let plugin_dir = tempfile::tempdir().unwrap();
-        let plugin_agents = plugin_dir.path().join("agents");
-        fs::create_dir_all(&plugin_agents).unwrap();
-        // Mirrors how enterprise plugin-dev agents reference the plugin root.
-        let content = "---\nname: runner\ndescription: Runs a tool\n---\n\
-            Run python3 \"${GROW_PLUGIN_ROOT}/tools/x.py\"\n";
-        fs::write(plugin_agents.join("runner.md"), content).unwrap();
-
-        let registry = make_plugin_registry("plugin-one", PluginScope::User, vec![plugin_agents]);
-        let expected_root = registry.get("plugin-one").unwrap().root_str();
-        let resolved = format!("{expected_root}/tools/x.py");
-
-        // Bare-name resolution path.
-        let bare = by_name_in_cwd_with_plugins_and_home(
-            "runner",
-            &cwd,
-            Some(&registry),
-            Some(&home),
-            Some(&home.join(".grow")),
-        )
-        .unwrap();
-        let bare_body = bare.prompt_body.as_deref().unwrap();
-        assert!(
-            bare_body.contains(&resolved),
-            "expected resolved root in: {bare_body}"
-        );
-        assert!(
-            !bare_body.contains("${GROW_PLUGIN_ROOT}"),
-            "literal token must be gone: {bare_body}"
-        );
-
-        // Qualified-name resolution path.
-        let qualified = by_name_in_cwd_with_plugins_and_home(
-            "plugin-one:runner",
-            &cwd,
-            Some(&registry),
-            Some(&home),
-            Some(&home.join(".grow")),
-        )
-        .unwrap();
-        let qualified_body = qualified.prompt_body.as_deref().unwrap();
-        assert_eq!(qualified.selector_identity(), "plugin-one:runner");
-        assert!(
-            qualified_body.contains(&resolved),
-            "expected resolved root in: {qualified_body}"
-        );
-        assert!(!qualified_body.contains("${GROW_PLUGIN_ROOT}"));
     }
 
     #[test]

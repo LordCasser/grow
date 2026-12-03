@@ -31,7 +31,6 @@ async fn update_notice_child() {
     });
     let args = pager::app::PagerArgs::parse_from([
         "grow",
-        "--no-leader",
         "--trust",
         if minimal { "--minimal" } else { "--fullscreen" },
     ]);

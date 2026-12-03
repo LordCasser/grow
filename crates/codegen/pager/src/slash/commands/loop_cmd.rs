@@ -1,4 +1,4 @@
-use acp_transport::protocol as acp;
+use crate::event_model;
 use tools::implementations::grow_build::{
     SCHEDULER_CREATE_TOOL_NAME, loop_schedule_instruction, loop_usage_message,
     scheduler::interval::{interval_to_human as scheduler_interval_to_human, parse_interval},
@@ -90,7 +90,7 @@ impl SlashCommand for LoopCommand {
 
         CommandResult::InjectSkill {
             display_text: format!("/loop {args}"),
-            prompt_blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
+            prompt_blocks: vec![event_model::ContentBlock::Text(event_model::TextContent::new(
                 loop_schedule_instruction(args),
             ))],
             display_as_skill: false,
@@ -107,7 +107,7 @@ impl SlashCommand for LoopCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
     use crate::slash::command::CommandExecCtx;
 
@@ -285,7 +285,7 @@ mod tests {
     fn run_instruction_drops_host_default_and_explains_parsing() {
         match run_loop("every 30 minutes do x") {
             CommandResult::InjectSkill { prompt_blocks, .. } => {
-                let acp::ContentBlock::Text(text) = &prompt_blocks[0] else {
+                let event_model::ContentBlock::Text(text) = &prompt_blocks[0] else {
                     panic!("expected a text prompt block");
                 };
                 let instruction = &text.text;
@@ -323,7 +323,7 @@ mod tests {
         let args = "2h run tests";
         match run_loop(args) {
             CommandResult::InjectSkill { prompt_blocks, .. } => {
-                let acp::ContentBlock::Text(text) = &prompt_blocks[0] else {
+                let event_model::ContentBlock::Text(text) = &prompt_blocks[0] else {
                     panic!("expected a text prompt block");
                 };
                 assert_eq!(text.text, loop_schedule_instruction(args));

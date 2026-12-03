@@ -19,7 +19,11 @@ impl AgentView {
     /// is replaced; [`Self::sticky_toast`] is preserved and returns after this
     /// expires or is dismissed.
     pub fn show_toast(&mut self, msg: &str) {
-        self.show_toast_with_tone_for(NoticeTone::Info, msg, DEFAULT_TOAST_DURATION);
+        self.show_toast_with_tone_for(
+            NoticeTone::infer_from_message(msg),
+            msg,
+            DEFAULT_TOAST_DURATION,
+        );
     }
 
     pub fn show_toast_with_tone(&mut self, tone: NoticeTone, msg: &str) {
@@ -175,7 +179,6 @@ impl AgentView {
             // modals and line_viewer) since a tip during goal reading is
             // unwanted regardless.
             || (self.show_goal_detail && self.session.goal_state.is_some())
-            || self.show_workflows
             // Prompt dropdowns (@/slash/completion/history) render in the
             // row directly above the prompt — the banner row — clearing it.
             || self.prompt.any_dropdown_open()
@@ -229,7 +232,7 @@ impl AgentView {
 
     /// Show a toast for an explicit duration.
     pub fn show_toast_for(&mut self, msg: &str, duration: Duration) {
-        self.show_toast_with_tone_for(NoticeTone::Info, msg, duration);
+        self.show_toast_with_tone_for(NoticeTone::infer_from_message(msg), msg, duration);
     }
 
     pub fn show_toast_with_tone_for(&mut self, tone: NoticeTone, msg: &str, duration: Duration) {
@@ -253,6 +256,7 @@ impl AgentView {
 
     /// Message currently drawn in the toast slot: transient wins while active,
     /// otherwise sticky status (if any).
+    #[cfg(test)]
     pub(super) fn active_toast_message(&self) -> Option<&str> {
         self.active_toast().map(|(_, message)| message)
     }
@@ -365,7 +369,7 @@ impl AgentView {
             Some("tmux") => "Inline images disabled within tmux.",
             _ => "Image rendering not supported in this terminal",
         };
-        self.show_toast_for(msg, Duration::from_secs(2));
+        self.show_toast_with_tone_for(NoticeTone::Warning, msg, Duration::from_secs(2));
         false
     }
 
@@ -409,7 +413,10 @@ impl AgentView {
                 // Best-effort clipboard so SSH/VM users can paste into a
                 // browser on another machine without selecting TUI text.
                 let _ = crate::clipboard::SystemClipboard::try_set(url);
-                self.show_toast("Browser unavailable - URL shown above");
+                self.show_toast_with_tone(
+                    NoticeTone::Warning,
+                    "Browser unavailable - URL shown above",
+                );
             }
         }
     }

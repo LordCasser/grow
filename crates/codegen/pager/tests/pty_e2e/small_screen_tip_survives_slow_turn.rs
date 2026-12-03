@@ -12,7 +12,7 @@ use super::common::*;
 // (`set_chunk_delay`) so the turn genuinely outlives the ~3s TTL.
 
 /// Exact tip copy (also asserted char-for-char in the unit tests).
-const TIP_TEXT: &str = "Tight on space? Try /compact-mode";
+const TIP_TEXT: &str = "Tight on space? Try compact mode in /settings";
 
 /// In the 21..=28 tip band (above the 20-row auto-compact threshold).
 const BAND_ROWS: u16 = 24;
@@ -40,11 +40,11 @@ async fn small_screen_tip_survives_slow_turn() {
     )
     .expect("spawn");
 
-    // The prompt marker paints at every height; the first char promotes the
-    // welcome prompt to the agent view, where the tip fires.
+    // The welcome screen paints at every height; the first char promotes to
+    // the agent view, where the tip fires.
     harness
-        .wait_for_text("\u{276f}", WELCOME_TIMEOUT)
-        .expect("prompt marker");
+        .wait_for_text(WELCOME_SCREEN_SENTINEL, WELCOME_TIMEOUT)
+        .expect("welcome screen");
     harness.inject_keys(b"hi").expect("promote to agent view");
     harness
         .wait_for_text(TIP_TEXT, Duration::from_secs(15))

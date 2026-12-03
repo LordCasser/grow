@@ -190,10 +190,7 @@ fn failed_image_submission(app: &mut AppView) -> Vec<Effect> {
 #[test]
 fn failed_image_admission_restores_structured_draft_for_explicit_retry() {
     let mut app = test_app_with_agent();
-    assert!(matches!(
-        failed_image_submission(&mut app).as_slice(),
-        [Effect::QueryInputAdmissionStatus { prompt_id, .. }] if prompt_id == "failed-image"
-    ));
+    assert!(failed_image_submission(&mut app).is_empty());
     let agent = &app.agents[&AgentId(0)];
     assert!(agent.prompt.text().starts_with("describe [Image #1]"));
     assert_eq!(agent.prompt.images.len(), 1);
@@ -218,10 +215,7 @@ fn failed_image_admission_preserves_newer_draft_and_holds_retry() {
         .unwrap()
         .prompt
         .set_text("new draft");
-    assert!(matches!(
-        failed_image_submission(&mut app).as_slice(),
-        [Effect::QueryInputAdmissionStatus { .. }]
-    ));
+    assert!(failed_image_submission(&mut app).is_empty());
     let agent = &app.agents[&AgentId(0)];
     assert_eq!(agent.prompt.text(), "new draft");
     let queued = agent.session.pending_prompts.front().unwrap();
@@ -232,46 +226,6 @@ fn failed_image_admission_preserves_newer_draft_and_holds_retry() {
         dispatch(Action::DrainQueue, &mut app).is_empty(),
         "failed input must not loop automatically"
     );
-}
-
-#[test]
-fn confirmed_admission_keeps_draft_and_prevents_duplicate_send() {
-    let mut app = test_app_with_agent();
-    let effects = failed_image_submission(&mut app);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryInputAdmissionStatus { .. }]
-    ));
-    let session_id = app.agents[&AgentId(0)].session.session_id.clone().unwrap();
-    dispatch(
-        Action::TaskComplete(TaskResult::InputAdmissionStatusResolved {
-            agent_id: AgentId(0),
-            session_id: session_id.clone(),
-            binding_epoch: app.agents[&AgentId(0)].session_binding_epoch,
-            prompt_id: "failed-image".into(),
-            response_session_id: Some(session_id.0.to_string()),
-            response_prompt_id: Some("failed-image".into()),
-            response_source: Some("durable".into()),
-            status: Ok(crate::app::actions::InputAdmissionStatusWire::Allowed {
-                route: chat_state::InputRoute::Fifo,
-            }),
-        }),
-        &mut app,
-    );
-    let text = app.agents[&AgentId(0)].prompt.text().to_owned();
-    assert!(dispatch(Action::SendPrompt(text), &mut app).is_empty());
-    assert!(
-        app.agents[&AgentId(0)]
-            .prompt
-            .text()
-            .starts_with("describe [Image #1]")
-    );
-    let edited = format!("{} please", app.agents[&AgentId(0)].prompt.text());
-    let effects = dispatch(Action::SendPrompt(edited), &mut app);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::SendPromptBlocks { prompt_id, .. }] if prompt_id != "failed-image"
-    ));
 }
 
 #[test]
@@ -305,11 +259,7 @@ fn failed_image_interjection_keeps_attachments_and_requires_review() {
         }),
         &mut app,
     );
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryInputAdmissionStatus { prompt_id, .. }]
-            if prompt_id == "interjection-1"
-    ));
+    assert!(effects.is_empty());
     let draft = app.agents[&AgentId(0)]
         .session
         .pending_prompts

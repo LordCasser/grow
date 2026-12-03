@@ -262,7 +262,7 @@ pub(crate) struct LocalDraftStore {
 
 impl Default for LocalDraftStore {
     fn default() -> Self {
-        Self::new(tools::util::grow_home::grow_home().join("pager-drafts-v1"))
+        Self::new(config::grow_paths().drafts_dir())
     }
 }
 
@@ -1897,10 +1897,10 @@ fn normal_stash(agent: &AgentView) -> Option<&StashedPrompt> {
 }
 
 fn frozen_skill_selection_from_blocks(
-    blocks: &[acp_transport::protocol::ContentBlock],
+    blocks: &[crate::event_model::ContentBlock],
 ) -> Option<crate::app::session::FrozenSkillSelection> {
     blocks.iter().find_map(|block| {
-        let acp_transport::protocol::ContentBlock::Text(text) = block else {
+        let crate::event_model::ContentBlock::Text(text) = block else {
             return None;
         };
         text.meta
@@ -2111,7 +2111,7 @@ mod tests {
                 });
                 (
                     LocalDraftKey::cwd(&agent.session.cwd).unwrap(),
-                    acp_transport::protocol::SessionId::new("invalidation-bind"),
+                    crate::event_model::SessionId::new("invalidation-bind"),
                 )
             };
             let now = Instant::now();
@@ -2188,7 +2188,7 @@ mod tests {
         };
         let id = *app.agents.keys().next().unwrap();
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("capture-delete"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("capture-delete"));
         agent.prompt.set_text("old");
         let now = Instant::now();
         app.sync_local_drafts(now);
@@ -2239,7 +2239,7 @@ mod tests {
             ..Default::default()
         };
         let id = *app.agents.keys().next().unwrap();
-        let sid = acp_transport::protocol::SessionId::new("reopen-draft");
+        let sid = crate::event_model::SessionId::new("reopen-draft");
         let agent = app.agents.get_mut(&id).unwrap();
         agent.session.session_id = Some(sid.clone());
         agent.prompt.set_text("saved draft");
@@ -2286,7 +2286,7 @@ mod tests {
         app.local_drafts =
             LocalDraftRuntime::direct(LocalDraftStore::new(directory.path().to_path_buf()));
         let id = *app.agents.keys().next().unwrap();
-        let sid = acp_transport::protocol::SessionId::new("ack-close-draft");
+        let sid = crate::event_model::SessionId::new("ack-close-draft");
         let agent = app.agents.get_mut(&id).unwrap();
         agent.bind_session_id(sid.clone());
         let epoch = agent.session_binding_epoch;
@@ -2322,7 +2322,7 @@ mod tests {
             app.local_drafts =
                 LocalDraftRuntime::direct(LocalDraftStore::new(directory.path().to_path_buf()));
             let id = *app.agents.keys().next().unwrap();
-            let sid = acp_transport::protocol::SessionId::new("failed-delete-draft");
+            let sid = crate::event_model::SessionId::new("failed-delete-draft");
             let agent = app.agents.get_mut(&id).unwrap();
             agent.bind_session_id(sid.clone());
             agent.prompt.set_text("latest undeleted draft");
@@ -2357,7 +2357,7 @@ mod tests {
             ..Default::default()
         };
         let id = *app.agents.keys().next().unwrap();
-        let sid = acp_transport::protocol::SessionId::new("failed-close");
+        let sid = crate::event_model::SessionId::new("failed-close");
         let key = LocalDraftKey::session(&sid.0).unwrap();
         let agent = app.agents.get_mut(&id).unwrap();
         agent.session.session_id = Some(sid);
@@ -2428,7 +2428,7 @@ mod tests {
         };
         let id = *app.agents.keys().next().unwrap();
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("shared-draft"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("shared-draft"));
         agent.prompt.set_text("shared");
         let now = Instant::now();
         app.sync_local_drafts(now);
@@ -2474,7 +2474,7 @@ mod tests {
         let agent = app.agents.values_mut().next().unwrap();
         agent.prompt.set_text("");
         agent.session.deferred_session_mode = None;
-        let sid = acp_transport::protocol::SessionId::new("conflicting-draft");
+        let sid = crate::event_model::SessionId::new("conflicting-draft");
         agent.session.session_id = Some(sid.clone());
         let key = LocalDraftKey::session(&sid.0).unwrap();
         let mut invalid = record("composer", Some(tools::types::BehaviorId::Plan));
@@ -2857,7 +2857,7 @@ mod tests {
     fn uncertain_skill_submission_restores_frozen_source_with_original_identity() {
         let mut first = crate::app::root::tests::test_app_with_agent();
         let agent = first.agents.values_mut().next().unwrap();
-        agent.session.session_id = Some(acp_transport::protocol::SessionId::new("skill-source"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("skill-source"));
         let selection = crate::app::session::FrozenSkillSelection {
             name: "local:review".into(),
             path: "/repo/.grow/skills/review/SKILL.md".into(),
@@ -2907,7 +2907,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("drafts");
         let agent_id = AgentId(0);
-        let session_id = acp_transport::protocol::SessionId::new("joined-input-retry");
+        let session_id = crate::event_model::SessionId::new("joined-input-retry");
         let prompt_id = "original-fifo-prompt";
         let original_text = "the frozen request";
 
@@ -3008,25 +3008,6 @@ mod tests {
             .expect("restored test agent")
             .prompt
             .set_text("newer user edit");
-        let binding_epoch = restored.agents[&agent_id].session_binding_epoch;
-        let late_admission = crate::app::root::dispatch::dispatch(
-            crate::app::actions::Action::TaskComplete(
-                crate::app::actions::TaskResult::InputAdmissionStatusResolved {
-                    agent_id,
-                    session_id: session_id.clone(),
-                    binding_epoch,
-                    prompt_id: prompt_id.into(),
-                    response_session_id: Some(session_id.0.to_string()),
-                    response_prompt_id: Some(prompt_id.into()),
-                    response_source: Some("durable".into()),
-                    status: Ok(crate::app::actions::InputAdmissionStatusWire::Allowed {
-                        route: chat_state::InputRoute::Fifo,
-                    }),
-                },
-            ),
-            &mut restored,
-        );
-        assert!(late_admission.is_empty());
         let agent = &restored.agents[&agent_id];
         assert_eq!(agent.prompt.text(), "newer user edit");
         assert!(agent.session.pending_prompts.is_empty());
@@ -3036,16 +3017,6 @@ mod tests {
             .as_ref()
             .expect("original input identity remains observable");
         assert_eq!(original.prompt_id.as_deref(), Some(prompt_id));
-        assert_eq!(original.admission_resolved, Some(true));
-
-        assert!(
-            crate::app::root::dispatch::dispatch(
-                crate::app::actions::Action::SendPrompt(original_text.into()),
-                &mut restored,
-            )
-            .is_empty()
-        );
-        assert_eq!(restored.agents[&agent_id].prompt.text(), "newer user edit");
     }
 
     #[tokio::test]
@@ -3053,7 +3024,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::root::tests::test_app_with_agent();
         let agent_id = *app.agents.keys().next().unwrap();
-        let session_id = acp_transport::protocol::SessionId::new("checkpoint-session");
+        let session_id = crate::event_model::SessionId::new("checkpoint-session");
         let agent = app.agents.get_mut(&agent_id).unwrap();
         agent.session.session_id = Some(session_id.clone());
         agent.session.in_flight_prompt = Some(crate::app::session::InFlightPrompt {
@@ -3298,7 +3269,7 @@ mod tests {
 
         // Binding has happened in AgentSession, but LocalDraftRuntime has not
         // observed it yet and still routes this agent through `cwd_key`.
-        let session_id = acp_transport::protocol::SessionId::new("bound-before-draft-sync");
+        let session_id = crate::event_model::SessionId::new("bound-before-draft-sync");
         app.agents.get_mut(&agent_id).unwrap().session.session_id = Some(session_id.clone());
         let effect = crate::app::actions::Effect::SendPrompt {
             agent_id,
@@ -3342,7 +3313,7 @@ mod tests {
             ..Default::default()
         };
         let id = *app.agents.keys().next().unwrap();
-        let session_id = acp_transport::protocol::SessionId::new("slow-write");
+        let session_id = crate::event_model::SessionId::new("slow-write");
         app.agents.get_mut(&id).unwrap().session.session_id = Some(session_id.clone());
         app.agents
             .get_mut(&id)
@@ -3384,7 +3355,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_draft_load_cannot_replace_new_edit() {
         let directory = tempfile::tempdir().unwrap();
-        let session_id = acp_transport::protocol::SessionId::new("slow-load");
+        let session_id = crate::event_model::SessionId::new("slow-load");
         let key = LocalDraftKey::session(&session_id.0).unwrap();
         LocalDraftStore::new(directory.path().to_path_buf())
             .write(&key, &record("saved old draft", None))
@@ -3427,7 +3398,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn quit_before_recovery_ack_keeps_saved_draft() {
         let directory = tempfile::tempdir().unwrap();
-        let session_id = acp_transport::protocol::SessionId::new("quit-pending-load");
+        let session_id = crate::event_model::SessionId::new("quit-pending-load");
         let key = LocalDraftKey::session(&session_id.0).unwrap();
         LocalDraftStore::new(directory.path().to_path_buf())
             .write(&key, &record("recoverable", None))
@@ -3471,7 +3442,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_applies_saved_draft_when_binding_is_unchanged() {
         let directory = tempfile::tempdir().unwrap();
-        let session_id = acp_transport::protocol::SessionId::new("async-restore");
+        let session_id = crate::event_model::SessionId::new("async-restore");
         let key = LocalDraftKey::session(&session_id.0).unwrap();
         LocalDraftStore::new(directory.path().to_path_buf())
             .write(&key, &record("saved input", None))
@@ -3501,7 +3472,7 @@ mod tests {
     async fn worker_restores_pending_skill_as_unsent_draft_with_frozen_source() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("drafts");
-        let session_id = acp_transport::protocol::SessionId::new("staged-skill-restore");
+        let session_id = crate::event_model::SessionId::new("staged-skill-restore");
         let selection = crate::app::session::FrozenSkillSelection {
             name: "local:review".into(),
             path: "/repo/.grow/skills/review/SKILL.md".into(),
@@ -3518,7 +3489,7 @@ mod tests {
         let agent = first.agents.get_mut(&agent_id).unwrap();
         agent.session.session_id = Some(session_id.clone());
         let mut block =
-            acp_transport::protocol::TextContent::new("/local:review inspect".to_owned());
+            crate::event_model::TextContent::new("/local:review inspect".to_owned());
         block.meta = Some(
             [(
                 "grow/skillSelection".into(),
@@ -3531,7 +3502,7 @@ mod tests {
             .session
             .pending_prompts
             .push_back(crate::app::session::QueuedPrompt {
-                wire_blocks: Some(vec![acp_transport::protocol::ContentBlock::Text(block)]),
+                wire_blocks: Some(vec![crate::event_model::ContentBlock::Text(block)]),
                 display_as_skill: true,
                 ..crate::app::session::QueuedPrompt::plain(
                     1,
@@ -3644,7 +3615,7 @@ mod tests {
         // SessionCreated drains the queued row into in_flight_prompt. The
         // worker then rekeys the cwd draft to the new session key while
         // validating this exact send identity.
-        let session_id = acp_transport::protocol::SessionId::new("first-send-session");
+        let session_id = crate::event_model::SessionId::new("first-send-session");
         let effects = crate::app::root::dispatch::dispatch(
             crate::app::actions::Action::TaskComplete(
                 crate::app::actions::TaskResult::SessionCreated {
@@ -3652,6 +3623,7 @@ mod tests {
                     session_id: session_id.clone(),
                     models: None,
                     behavior: None,
+                    snapshot: None,
                 },
             ),
             &mut app,
@@ -3707,7 +3679,7 @@ mod tests {
             ..Default::default()
         };
         let id = *app.agents.keys().next().unwrap();
-        let session_id = acp_transport::protocol::SessionId::new("ordered-invalidation");
+        let session_id = crate::event_model::SessionId::new("ordered-invalidation");
         let key = LocalDraftKey::session(&session_id.0).unwrap();
         let agent = app.agents.get_mut(&id).unwrap();
         agent.session.session_id = Some(session_id.clone());
@@ -3770,7 +3742,7 @@ mod tests {
             ..Default::default()
         };
         let id = *app.agents.keys().next().unwrap();
-        let session_id = acp_transport::protocol::SessionId::new("close-behind-slow-write");
+        let session_id = crate::event_model::SessionId::new("close-behind-slow-write");
         let key = LocalDraftKey::session(&session_id.0).unwrap();
         app.agents.get_mut(&id).unwrap().session.session_id = Some(session_id);
         app.agents.get_mut(&id).unwrap().prompt.set_text("first");
@@ -3820,7 +3792,7 @@ mod tests {
             .prompt
             .set_text("last cwd edit");
         app.sync_local_drafts(Instant::now());
-        let session_id = acp_transport::protocol::SessionId::new("bound-after-slow-write");
+        let session_id = crate::event_model::SessionId::new("bound-after-slow-write");
         let session_key = LocalDraftKey::session(&session_id.0).unwrap();
         app.agents.get_mut(&id).unwrap().session.session_id = Some(session_id);
         app.sync_local_drafts(Instant::now());
@@ -3852,7 +3824,7 @@ mod tests {
             ..Default::default()
         };
         let id = *app.agents.keys().next().unwrap();
-        let session_id = acp_transport::protocol::SessionId::new("retry-after-filesystem-recovers");
+        let session_id = crate::event_model::SessionId::new("retry-after-filesystem-recovers");
         let key = LocalDraftKey::session(&session_id.0).unwrap();
         app.agents.get_mut(&id).unwrap().session.session_id = Some(session_id);
         app.agents

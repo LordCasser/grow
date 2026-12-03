@@ -15,7 +15,37 @@
 
 use std::cell::Cell;
 
-use agent_client_protocol::schema::v1 as acp;
+/// Canonical kind of an interactive permission option presented in TUI approval menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+/// Typed permission option row presented to the TUI approval menu.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: PermissionOptionKind,
+}
+
+impl PermissionOption {
+    pub fn new(
+        option_id: impl Into<String>,
+        name: impl Into<String>,
+        kind: PermissionOptionKind,
+    ) -> Self {
+        Self {
+            option_id: option_id.into(),
+            name: name.into(),
+            kind,
+        }
+    }
+}
 
 /// Which row the approval-menu cursor preselects (the highlighted row).
 ///
@@ -96,37 +126,28 @@ impl DefaultSelectedPermission {
     /// nothing else matches. [`Reject`](Self::Reject) matches **both** reject
     /// kinds so a sticky reject lands on whichever reject row a given prompt
     /// offers (some prompts carry only `RejectAlways`).
-    pub fn matches_kind(self, kind: &acp::PermissionOptionKind) -> bool {
+    pub fn matches_kind(self, kind: &PermissionOptionKind) -> bool {
         matches!(
             (self, kind),
-            (Self::AllowOnce, acp::PermissionOptionKind::AllowOnce)
+            (Self::AllowOnce, PermissionOptionKind::AllowOnce)
                 | (
                     Self::AllowCommandAlways,
-                    acp::PermissionOptionKind::AllowAlways
+                    PermissionOptionKind::AllowAlways
                 )
                 | (
                     Self::Reject,
-                    acp::PermissionOptionKind::RejectOnce | acp::PermissionOptionKind::RejectAlways
+                    PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
                 )
         )
     }
 
-    /// Map a confirmed ACP option kind onto the sticky "last used" target.
-    /// Both reject kinds collapse to [`Reject`](Self::Reject). Total over every
-    /// ACP kind, so it never yields
-    /// [`AlwaysAllowAllSessions`](Self::AlwaysAllowAllSessions) — that row is
-    /// the enable-always-approve option, which callers exclude from sticky
-    /// recording.
-    pub fn from_kind(kind: &acp::PermissionOptionKind) -> Self {
+    /// Map a confirmed option kind onto the sticky "last used" target.
+    /// Both reject kinds collapse to [`Reject`](Self::Reject).
+    pub fn from_kind(kind: &PermissionOptionKind) -> Self {
         match kind {
-            acp::PermissionOptionKind::AllowOnce => Self::AllowOnce,
-            acp::PermissionOptionKind::AllowAlways => Self::AllowCommandAlways,
-            acp::PermissionOptionKind::RejectOnce | acp::PermissionOptionKind::RejectAlways => {
-                Self::Reject
-            }
-            // TODO(acp-0.10): `PermissionOptionKind` is #[non_exhaustive];
-            // treat unknown kinds as reject (never auto-allow).
-            _ => Self::Reject,
+            PermissionOptionKind::AllowOnce => Self::AllowOnce,
+            PermissionOptionKind::AllowAlways => Self::AllowCommandAlways,
+            PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => Self::Reject,
         }
     }
 }
@@ -187,6 +208,23 @@ pub fn prime() {
     let _ = load_default_selected_permission();
 }
 
+/// Seed the configured-value cache from an already-parsed effective config
+/// without hitting disk (still honoring `GROW_DEFAULT_SELECTED_PERMISSION`).
+pub fn prime_from_toml(root: &toml::Value) {
+    let resolved = std::env::var("GROW_DEFAULT_SELECTED_PERMISSION")
+        .ok()
+        .map(|s| DefaultSelectedPermission::from_config_value(&s))
+        .filter(|p| *p != DefaultSelectedPermission::AlwaysAllowAllSessions)
+        .or_else(|| {
+            root.get("ui")
+                .and_then(|u| u.get("default_selected_permission"))
+                .and_then(|v| v.as_str())
+                .map(DefaultSelectedPermission::from_config_value)
+        })
+        .unwrap_or(DefaultSelectedPermission::AlwaysAllowAllSessions);
+    set_default_selected_permission(resolved);
+}
+
 // ── Sticky "last used" cursor target ────────────────────────────────────────
 //
 // Process-wide ephemeral state: the kind the user most recently confirmed.
@@ -229,7 +267,7 @@ pub fn set_last_used_permission(kind: DefaultSelectedPermission) {
 /// The always-approve row is skipped while a concrete target kind is in play, so a
 /// configured / sticky preselection never lands on it.
 pub fn resolve_initial_cursor(
-    options: &[acp::PermissionOption],
+    options: &[PermissionOption],
     enable_always_approve_index: Option<usize>,
 ) -> usize {
     let target = match last_used_permission() {
@@ -262,8 +300,8 @@ fn load_string_from_effective_config(key: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn opt(id: &str, kind: acp::PermissionOptionKind) -> acp::PermissionOption {
-        acp::PermissionOption::new(acp::PermissionOptionId::new(id), id.to_owned(), kind)
+    fn opt(id: &str, kind: PermissionOptionKind) -> PermissionOption {
+        PermissionOption::new(id, id.to_owned(), kind)
     }
 
     #[test]
@@ -317,20 +355,20 @@ mod tests {
     #[test]
     fn matches_kind_targets_the_right_rows() {
         use DefaultSelectedPermission as P;
-        assert!(P::AllowOnce.matches_kind(&acp::PermissionOptionKind::AllowOnce));
-        assert!(P::AllowCommandAlways.matches_kind(&acp::PermissionOptionKind::AllowAlways));
-        assert!(!P::AllowCommandAlways.matches_kind(&acp::PermissionOptionKind::AllowOnce));
+        assert!(P::AllowOnce.matches_kind(&PermissionOptionKind::AllowOnce));
+        assert!(P::AllowCommandAlways.matches_kind(&PermissionOptionKind::AllowAlways));
+        assert!(!P::AllowCommandAlways.matches_kind(&PermissionOptionKind::AllowOnce));
         // A sticky reject must land on EITHER reject row, since some prompts
         // only offer `RejectAlways`.
-        assert!(P::Reject.matches_kind(&acp::PermissionOptionKind::RejectOnce));
-        assert!(P::Reject.matches_kind(&acp::PermissionOptionKind::RejectAlways));
+        assert!(P::Reject.matches_kind(&PermissionOptionKind::RejectOnce));
+        assert!(P::Reject.matches_kind(&PermissionOptionKind::RejectAlways));
         // The always-allow-on-all-sessions sentinel targets no specific kind
         // (its row is matched by identity; the cursor falls to it).
         for kind in [
-            acp::PermissionOptionKind::AllowOnce,
-            acp::PermissionOptionKind::AllowAlways,
-            acp::PermissionOptionKind::RejectOnce,
-            acp::PermissionOptionKind::RejectAlways,
+            PermissionOptionKind::AllowOnce,
+            PermissionOptionKind::AllowAlways,
+            PermissionOptionKind::RejectOnce,
+            PermissionOptionKind::RejectAlways,
         ] {
             assert!(!P::AlwaysAllowAllSessions.matches_kind(&kind));
         }
@@ -339,21 +377,21 @@ mod tests {
     #[test]
     fn from_kind_is_total_and_collapses_reject() {
         assert_eq!(
-            DefaultSelectedPermission::from_kind(&acp::PermissionOptionKind::AllowOnce),
+            DefaultSelectedPermission::from_kind(&PermissionOptionKind::AllowOnce),
             DefaultSelectedPermission::AllowOnce
         );
         assert_eq!(
-            DefaultSelectedPermission::from_kind(&acp::PermissionOptionKind::AllowAlways),
+            DefaultSelectedPermission::from_kind(&PermissionOptionKind::AllowAlways),
             DefaultSelectedPermission::AllowCommandAlways
         );
         assert_eq!(
-            DefaultSelectedPermission::from_kind(&acp::PermissionOptionKind::RejectOnce),
+            DefaultSelectedPermission::from_kind(&PermissionOptionKind::RejectOnce),
             DefaultSelectedPermission::Reject
         );
         // `RejectAlways` ("No, and don't run X") collapses to Reject so the
         // next prompt still lands on its reject row.
         assert_eq!(
-            DefaultSelectedPermission::from_kind(&acp::PermissionOptionKind::RejectAlways),
+            DefaultSelectedPermission::from_kind(&PermissionOptionKind::RejectAlways),
             DefaultSelectedPermission::Reject
         );
     }
@@ -384,9 +422,9 @@ mod tests {
             // Force the config cache to the default without touching disk/env.
             set_default_selected_permission(DefaultSelectedPermission::AlwaysAllowAllSessions);
             let options = [
-                opt("allow-once", acp::PermissionOptionKind::AllowOnce),
-                opt("always-row", acp::PermissionOptionKind::AllowOnce),
-                opt("reject-once", acp::PermissionOptionKind::RejectOnce),
+                opt("allow-once", PermissionOptionKind::AllowOnce),
+                opt("always-row", PermissionOptionKind::AllowOnce),
+                opt("reject-once", PermissionOptionKind::RejectOnce),
             ];
             // No sticky + default config → the enable-always-approve row,
             // matched by identity (index 1), not the first AllowOnce (index 0).
@@ -402,9 +440,9 @@ mod tests {
             set_default_selected_permission(DefaultSelectedPermission::AlwaysAllowAllSessions);
             set_last_used_permission(DefaultSelectedPermission::AllowOnce);
             let options = [
-                opt("always-row", acp::PermissionOptionKind::AllowOnce),
-                opt("allow-once", acp::PermissionOptionKind::AllowOnce),
-                opt("reject-once", acp::PermissionOptionKind::RejectOnce),
+                opt("always-row", PermissionOptionKind::AllowOnce),
+                opt("allow-once", PermissionOptionKind::AllowOnce),
+                opt("reject-once", PermissionOptionKind::RejectOnce),
             ];
             // Sticky AllowOnce must skip the always-approve row (also AllowOnce kind) and
             // land on the plain allow-once row (index 1).
@@ -420,9 +458,9 @@ mod tests {
             set_default_selected_permission(DefaultSelectedPermission::AlwaysAllowAllSessions);
             set_last_used_permission(DefaultSelectedPermission::Reject);
             let options = [
-                opt("always-row", acp::PermissionOptionKind::AllowOnce),
-                opt("allow-once", acp::PermissionOptionKind::AllowOnce),
-                opt("reject-always", acp::PermissionOptionKind::RejectAlways),
+                opt("always-row", PermissionOptionKind::AllowOnce),
+                opt("allow-once", PermissionOptionKind::AllowOnce),
+                opt("reject-always", PermissionOptionKind::RejectAlways),
             ];
             // The prompt offers only `RejectAlways`; a sticky reject must still
             // find it (index 2) rather than falling back to the always-approve row.
@@ -437,8 +475,8 @@ mod tests {
         std::thread::spawn(|| {
             set_default_selected_permission(DefaultSelectedPermission::AlwaysAllowAllSessions);
             let options = [
-                opt("allow-once", acp::PermissionOptionKind::AllowOnce),
-                opt("reject-once", acp::PermissionOptionKind::RejectOnce),
+                opt("allow-once", PermissionOptionKind::AllowOnce),
+                opt("reject-once", PermissionOptionKind::RejectOnce),
             ];
             // No sticky, default config, no always-approve row (non-TUI client) → index 0.
             assert_eq!(resolve_initial_cursor(&options, None), 0);

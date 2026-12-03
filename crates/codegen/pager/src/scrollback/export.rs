@@ -33,7 +33,15 @@ pub fn render_blocks_to_markdown<'a>(blocks: impl IntoIterator<Item = &'a Render
                     out.push('\n');
                     in_tools_section = false;
                 }
-                out.push_str("## User\n\n");
+                if let Some(ref source) = u.delegated_from {
+                    if let Some(ref agent) = u.delegated_agent {
+                        out.push_str(&format!("## Delegated Prompt ({source} -> {agent})\n\n"));
+                    } else {
+                        out.push_str(&format!("## Delegated Prompt ({source})\n\n"));
+                    }
+                } else {
+                    out.push_str("## User\n\n");
+                }
                 out.push_str(&u.copy_text());
                 out.push_str("\n\n");
                 last_was_agent = false;
@@ -95,7 +103,6 @@ fn tool_summary(tc: &ToolCallBlock) -> String {
         ToolCallBlock::WebFetch(w) => format!("WebFetch: {}", w.url),
         ToolCallBlock::UseTool(u) => format!("UseTool: {}", u.tool_name),
         ToolCallBlock::IntegrationSearch(_) => "IntegrationSearch (MCP tool discovery)".into(),
-        ToolCallBlock::MemorySearch(_) => "MemorySearch".into(),
         ToolCallBlock::Skill(o) | ToolCallBlock::Other(o) => format!("Tool: {}", o.name),
         ToolCallBlock::Lifecycle(_) => "Lifecycle event".into(),
     }
@@ -113,7 +120,17 @@ pub fn render_blocks_to_full_markdown<'a>(
     for block in blocks {
         match block {
             RenderBlock::Stub(_) => continue,
-            RenderBlock::UserPrompt(prompt) => section(&mut out, "User", &prompt.copy_text()),
+            RenderBlock::UserPrompt(prompt) => {
+                if let Some(ref source) = prompt.delegated_from {
+                    let heading = match prompt.delegated_agent.as_deref() {
+                        Some(agent) => format!("Delegated Prompt ({source} -> {agent})"),
+                        None => format!("Delegated Prompt ({source})"),
+                    };
+                    section(&mut out, &heading, &prompt.copy_text());
+                } else {
+                    section(&mut out, "User", &prompt.copy_text());
+                }
+            }
             RenderBlock::AgentMessage(message) => {
                 section(&mut out, "Assistant", &message.copy_text(true));
             }
@@ -199,24 +216,6 @@ pub fn render_blocks_to_full_markdown<'a>(
                 if let Some(content) = permission.searchable_text() {
                     section(&mut out, "Subagent permission", &content);
                 }
-            }
-            RenderBlock::Workflow(workflow) => {
-                let mut body = format!(
-                    "{} · {}\n\n{}",
-                    workflow.name, workflow.run_id, workflow.objective
-                );
-                body.push_str("\n\nStatus: ");
-                body.push_str(match workflow.status {
-                    super::blocks::WorkflowBlockStatus::Running => "running at snapshot",
-                    super::blocks::WorkflowBlockStatus::Done { .. } => "complete",
-                    super::blocks::WorkflowBlockStatus::Failed { .. } => "failed",
-                    super::blocks::WorkflowBlockStatus::Cancelled { .. } => "cancelled",
-                    super::blocks::WorkflowBlockStatus::Paused { .. } => "paused",
-                });
-                for phase in &workflow.phases {
-                    body.push_str(&format!("\n- {}: {}", phase.title, phase.state));
-                }
-                section(&mut out, "Workflow", &body);
             }
             RenderBlock::Btw(btw) => {
                 section(

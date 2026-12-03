@@ -33,6 +33,7 @@ mod logging;
 mod network_policy;
 mod paths;
 mod profiles;
+pub mod subprocess;
 mod types;
 pub use hook_write_deny::{profile_enforces_hook_write_deny, verify_hook_write_deny_enforced};
 pub use logging::SandboxLogger;
@@ -42,6 +43,11 @@ pub use network_policy::{
 };
 pub use profiles::{
     ProfileName, SandboxConfig, SandboxProfile, load_sandbox_config, sandbox_profile_conflicts,
+};
+pub use subprocess::{
+    ChildCommandPlan, ChildSandboxSpec, build_child_sandbox_spec, install_subprocess_policy,
+    is_managed_worktree_checkout, plan_child_command, plan_child_command_with_profile,
+    resolve_git_common_dirs, sandboxed_std_command,
 };
 pub use types::{SandboxEvent, SandboxEventType, SandboxMetrics};
 /// Whether this profile requires direct-hook write protection (non-devbox
@@ -76,9 +82,37 @@ pub fn trust_bwrap_marker_for_devbox() -> bool {
 }
 struct GlobalSandboxState {
     profile: String,
+    active_profile: Option<ProfileName>,
     logger: SandboxLogger,
     applied: bool,
     restrict_network_at_known_linux_launches: bool,
+}
+
+pub(crate) fn install_global_subprocess_state(
+    profile: ProfileName,
+    logger: SandboxLogger,
+    applied: bool,
+    restrict_network: bool,
+) {
+    let _ = SANDBOX.set(GlobalSandboxState {
+        profile: profile.to_string(),
+        active_profile: if applied && profile != ProfileName::Off {
+            Some(profile)
+        } else {
+            None
+        },
+        logger,
+        applied,
+        restrict_network_at_known_linux_launches: restrict_network_at_known_linux_launches(
+            applied,
+            restrict_network,
+        ),
+    });
+}
+
+/// Active subprocess sandbox profile, or `None` when sandboxing is disabled or unapplied.
+pub fn active_subprocess_profile() -> Option<ProfileName> {
+    SANDBOX.get().and_then(|s| s.active_profile.clone())
 }
 fn restrict_network_at_known_linux_launches(applied: bool, configured: bool) -> bool {
     applied && configured && cfg!(target_os = "linux")
@@ -247,6 +281,7 @@ impl SandboxManager {
         let _ = self.logger.flush_to_disk();
         let _ = SANDBOX.set(GlobalSandboxState {
             profile: self.profile.to_string(),
+            active_profile: None,
             logger: self.logger,
             applied: self.applied,
             restrict_network_at_known_linux_launches: restrict_network_at_known_linux_launches(
@@ -363,38 +398,48 @@ fn chmod_000(path: &Path) -> Option<()> {
     std::fs::set_permissions(path, perms).ok()?;
     Some(())
 }
-/// Zero-permission placeholder (file or dir) under `grow_home` used by bwrap bind-over.
+/// Fixed-name zero-permission placeholder (file or dir) under `$GROW_HOME/cache/`
+/// used by Linux bwrap bind-over.
 ///
-/// The placeholder name is suffixed with the current PID so concurrent grow
-/// processes don't race each other's create/remove/chmod on a shared path (which
-/// could yield `None` and the silent dropped-bind fail-open this avoids).
+/// Using two fixed idempotent paths (`cache/bwrap-deny-file` and `cache/bwrap-deny-dir`)
+/// avoids leaking `<name>.<pid>` files into `$GROW_HOME` on every run while remaining
+/// safe under concurrent startup (the placeholder is always empty and mode `000`).
 #[cfg(all(feature = "enforce", target_os = "linux"))]
-fn bwrap_blocked_placeholder(name: &str, want_dir: bool) -> Option<PathBuf> {
+fn bwrap_blocked_placeholder(_name: &str, want_dir: bool) -> Option<PathBuf> {
     use std::fs::OpenOptions;
-    let path = paths::grow_home().join(format!("{name}.{}", std::process::id()));
+    let paths = config::grow_paths();
+    let path = if want_dir {
+        paths.bwrap_deny_dir()
+    } else {
+        paths.bwrap_deny_file()
+    };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
-    if path.exists() {
-        if path.is_dir() == want_dir {
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(&path).ok()?;
+        } else if meta.is_dir() == want_dir {
             chmod_000(&path)?;
             return Some(path);
-        }
-        if path.is_dir() {
+        } else if meta.is_dir() {
             std::fs::remove_dir_all(&path).ok()?;
         } else {
             std::fs::remove_file(&path).ok()?;
         }
     }
     if want_dir {
-        std::fs::create_dir(&path).ok()?;
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(_) => return None,
+        }
     } else {
-        OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .ok()?;
+        match OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {}
+            Err(_) => return None,
+        }
     }
     chmod_000(&path)?;
     Some(path)
@@ -802,7 +847,7 @@ mod tests {
         assert!(!restrict_network_at_known_linux_launches(false, true));
         assert!(!restrict_network_at_known_linux_launches(true, false));
     }
-    /// Create a temp workspace whose `.grow/sandbox.toml` contains `toml_body`.
+    /// Create a temp workspace whose `.grow/config.toml` contains `toml_body`.
     /// Returns the workspace path (caller removes it).
     #[cfg(all(feature = "enforce", unix))]
     fn temp_workspace_with_sandbox_toml(tag: &str, toml_body: &str) -> PathBuf {
@@ -813,7 +858,7 @@ mod tests {
         let ws = std::env::temp_dir().join(format!("grow-{tag}-{}-{nanos}", std::process::id()));
         let grow = ws.join(".grow");
         std::fs::create_dir_all(&grow).unwrap();
-        std::fs::write(grow.join("sandbox.toml"), toml_body).unwrap();
+        std::fs::write(grow.join("config.toml"), toml_body).unwrap();
         ws
     }
     /// Create a temp workspace defining a `denytest` profile (extends `workspace`)
@@ -823,7 +868,7 @@ mod tests {
     fn temp_workspace_with_deny(tag: &str, deny_toml: &str) -> PathBuf {
         temp_workspace_with_sandbox_toml(
             tag,
-            &format!("[profiles.denytest]\nextends = \"workspace\"\ndeny = [{deny_toml}]\n"),
+            &format!("[sandbox.profiles.denytest]\nextends = \"workspace\"\ndeny = [{deny_toml}]\n"),
         )
     }
     #[test]

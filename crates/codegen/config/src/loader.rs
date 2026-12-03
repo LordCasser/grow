@@ -82,7 +82,6 @@ pub fn load_from_disk() -> std::io::Result<toml::Value> {
 pub enum HookProvenance {
     User,
     File,
-    Plugin,
 }
 
 impl HookProvenance {
@@ -90,7 +89,6 @@ impl HookProvenance {
         match self {
             Self::User => "user",
             Self::File => "file",
-            Self::Plugin => "plugin",
         }
     }
 }

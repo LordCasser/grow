@@ -37,9 +37,10 @@ ratatui-inline = { workspace = true }
 # Misc used by the commit/live/full-view paths.
 chrono = { workspace = true }
 similar = { workspace = true }
-shell = { workspace = true }
+client-support = { workspace = true }
+grow-runtime = { workspace = true }
+tools = { workspace = true }
 version = { workspace = true }
-token-estimation = { workspace = true }
 
 [dev-dependencies]
 # The unit tests reuse the pager's test-only view-model constructors

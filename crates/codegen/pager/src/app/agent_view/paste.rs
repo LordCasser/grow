@@ -48,9 +48,6 @@ impl AgentView {
                 if let Some(eff) = self.notify_suggestion_text_changed() {
                     effects.push(eff);
                 }
-                if let Some(eff) = self.notify_plugin_cta_text_changed() {
-                    effects.push(eff);
-                }
                 (InputOutcome::Changed, ClipboardTextInsertion::Inserted)
             }
             PromptEvent::Ignored => (InputOutcome::Changed, ClipboardTextInsertion::Failed),
@@ -70,7 +67,10 @@ impl AgentView {
             return false;
         }
         crate::prompt_images::cleanup_temp_file(pasted);
-        self.show_toast("Images can't be attached when editing a shared queued prompt");
+        self.show_toast_with_tone(
+            crate::scrollback::blocks::NoticeTone::Warning,
+            "Images can't be attached when editing a shared queued prompt",
+        );
         true
     }
     /// Enqueue attachment probing off-thread so paste-then-send remains ordered.
@@ -81,7 +81,7 @@ impl AgentView {
         effects: &mut Vec<super::actions::Effect>,
     ) {
         let images_dir = crate::prompt_images::session_images_dir(
-            self.session.session_id.as_ref(),
+            self.session.session_id.as_ref().map(|s| s.as_str()),
             &self.session.cwd,
         );
         self.paste_probe_in_flight += 1;
@@ -178,7 +178,10 @@ impl AgentView {
                 }
             }
             ProbedAttachment::PersistFailed(_) => {
-                self.show_toast("Couldn't save pasted image");
+                self.show_toast_with_tone(
+                crate::scrollback::blocks::NoticeTone::Error,
+                "Couldn't save pasted image",
+            );
                 ClipboardPasteCompletion::Failed(ClipboardPasteFailure::AlreadyReported)
             }
             ProbedAttachment::NoRaster => ClipboardPasteCompletion::FullMiss,
@@ -429,9 +432,6 @@ impl AgentView {
         if inserted_non_image && let Some(eff) = self.notify_suggestion_text_changed() {
             effects.push(eff);
         }
-        if inserted_non_image && let Some(eff) = self.notify_plugin_cta_text_changed() {
-            effects.push(eff);
-        }
         let completion = if inserted_image || inserted_non_image {
             crate::app::actions::ClipboardPasteCompletion::Handled
         } else {
@@ -466,12 +466,15 @@ impl AgentView {
         }
         let preparation = pasted.preview_preparation();
         if let Some(images_dir) = crate::prompt_images::session_images_dir(
-            self.session.session_id.as_ref(),
+            self.session.session_id.as_ref().map(|s| s.as_str()),
             &self.session.cwd,
         ) && let Err(e) = crate::prompt_images::persist_to_session(&mut pasted, &images_dir)
         {
             tracing::warn!("failed to persist pasted image: {e}");
-            self.show_toast("Couldn't save pasted image");
+            self.show_toast_with_tone(
+                crate::scrollback::blocks::NoticeTone::Error,
+                "Couldn't save pasted image",
+            );
             return false;
         }
         if let Err(msg) = self.prompt.insert_image(pasted) {
@@ -487,23 +490,21 @@ impl AgentView {
 #[cfg(test)]
 pub(super) mod paste_key_tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::root::InputOutcome;
     use crate::app::session::{AgentId, AgentSession, AgentState};
     use crate::clipboard::ImageData;
     use crate::scrollback::state::ScrollbackState;
     use crate::views::prompt_widget::KIND_PASTE;
     fn make_agent() -> AgentView {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AgentView::new(
             {
                 AgentSession::new(
                     AgentId(0),
-                    tx,
                     None,
                     ModelState::default(),
                     std::path::PathBuf::from("/tmp"),
-                    shell::util::config::PermissionMode::Ask,
+                    grow_runtime::PermissionMode::Ask,
                 )
             },
             ScrollbackState::new(),
@@ -1217,15 +1218,15 @@ pub(super) mod paste_key_tests {
     pub(in crate::app::agent_view) fn make_followup_permission_state()
     -> crate::views::permission_view::PermissionViewState {
         let (response_tx, _rx) = tokio::sync::oneshot::channel();
-        let request = agent_client_protocol::schema::v1::RequestPermissionRequest::new(
-            agent_client_protocol::schema::v1::SessionId::new(std::sync::Arc::from("test")),
-            agent_client_protocol::schema::v1::ToolCallUpdate::new(
-                agent_client_protocol::schema::v1::ToolCallId::new(std::sync::Arc::from("call-1")),
-                agent_client_protocol::schema::v1::ToolCallUpdateFields::default(),
+        let request = crate::event_model::RequestPermissionRequest::new(
+            crate::event_model::SessionId::new(std::sync::Arc::from("test")),
+            crate::event_model::ToolCallUpdate::new(
+                crate::event_model::ToolCallId::new(std::sync::Arc::from("call-1")),
+                crate::event_model::ToolCallUpdateFields::default(),
             ),
             vec![],
         );
-        let perm = acp_transport::AcpArgs {
+        let perm = crate::views::permission_view::PermissionRequestArgs {
             request,
             response_tx,
         };

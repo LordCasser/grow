@@ -1,8 +1,10 @@
 use anyhow::Result;
 use clap::Subcommand;
-use shell::agent::config::Config as AgentConfig;
-use shell::session::listing::SessionListing;
-use shell::util::grow_home::grow_home;
+use grow_runtime::storage::{
+    SessionListEntry, StorageError, delete_session_in, list_sessions_in, search_sessions_in,
+};
+use grow_runtime::worktree::lookup_worktree_label;
+
 #[derive(Debug, clap::Args, Clone)]
 pub struct SessionsArgs {
     #[command(subcommand)]
@@ -11,7 +13,7 @@ pub struct SessionsArgs {
 
 #[derive(Debug, Subcommand, Clone)]
 enum SessionsCommand {
-    /// List recent sessions (same as search with no query)
+    /// List recent sessions
     List {
         /// Maximum number of sessions to show
         #[arg(short = 'n', long, default_value = "20")]
@@ -19,7 +21,7 @@ enum SessionsCommand {
     },
     /// Search sessions by keyword
     Search {
-        /// Search query (searches summaries and first prompts).
+        /// Search query (searches titles, prompts, and journal content).
         query: String,
         /// Maximum number of sessions to show
         #[arg(short = 'n', long, default_value = "20")]
@@ -32,83 +34,76 @@ enum SessionsCommand {
     },
 }
 
-pub async fn run(args: SessionsArgs, _agent_config: &AgentConfig) -> Result<()> {
+pub async fn run(args: SessionsArgs) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    let home = config::grow_home();
 
     match args.command {
         SessionsCommand::List { limit } => {
-            let sessions = shell::session::listing::fetch_sessions(cwd.to_str(), None, limit).await;
+            let mut sessions = list_sessions_in(&home, Some(&cwd))?;
+            sessions.truncate(limit);
             print_sessions_grouped(&sessions);
         }
         SessionsCommand::Search { query, limit } => {
-            use shell::session::storage::search::{SessionSearchRequest, execute_search};
-
-            let req = SessionSearchRequest {
-                query,
-                cwd: Some(cwd.to_string_lossy().to_string()),
-                limit,
-                offset: 0,
-                include_content: true,
-            };
-            let root = grow_home();
-
-            let resp = execute_search(&root, &req).await?;
-
-            for hit in &resp.results {
-                let title = if hit.title.is_empty() {
-                    "(untitled)"
-                } else {
-                    &hit.title
-                };
-                let time = chrono::DateTime::from_timestamp(hit.updated_at_unix, 0)
+            let mut hits = search_sessions_in(&home, &query)?;
+            hits.truncate(limit);
+            for hit in &hits {
+                let title = hit
+                    .meta
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("(untitled)");
+                let time = chrono::DateTime::from_timestamp_millis(hit.meta.updated_at_ms)
                     .map(|dt| {
                         dt.with_timezone(&chrono::Local)
                             .format("%b %d, %l:%M%P")
                             .to_string()
                     })
                     .unwrap_or_default();
-                println!(
-                    "{} (score: {:.2})  {}\n  {}\n  {}",
-                    hit.session_id,
-                    hit.score,
-                    time,
-                    title,
-                    hit.snippet.as_deref().unwrap_or("")
-                );
+                let snippet = hit.meta.last_prompt.as_deref().unwrap_or("");
+                println!("{}\t{}\n  {}\n  {}", hit.meta.id, time, title, snippet);
             }
-
-            println!("\nTotal: {}", resp.results.len());
+            println!("\nTotal: {}", hits.len());
         }
-        SessionsCommand::Delete { id } => {
-            let deletion = shell::session::persistence::delete_session_history(&id, None).await?;
-
-            if deletion.any_removed() {
-                println!("Deleted session {id}");
-            } else {
-                println!("No session found with id {id}.");
-            }
-        }
+        SessionsCommand::Delete { id } => match delete_session_in(&home, &id) {
+            Ok(()) => println!("Deleted session {id}"),
+            Err(StorageError::NotFound(_)) => println!("No session found with id {id}."),
+            Err(err) => return Err(err.into()),
+        },
     }
 
     Ok(())
 }
 
-/// Print sessions grouped by worktree label, preserving the original table
-/// format with a `Label: <label>` header before each group.
-fn print_sessions_grouped(sessions: &[SessionListing]) {
+fn format_date_short(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn print_sessions_grouped(sessions: &[SessionListEntry]) {
     if sessions.is_empty() {
         println!("No sessions found.");
         return;
     }
 
-    // Group by worktree_label, sort alphabetically, None last.
-    let mut groups: std::collections::BTreeMap<Option<&str>, Vec<&SessionListing>> =
+    let labeled: Vec<(Option<String>, &SessionListEntry)> = sessions
+        .iter()
+        .map(|s| {
+            let lbl = s
+                .meta
+                .worktree_branch
+                .clone()
+                .or_else(|| lookup_worktree_label(&s.meta.cwd));
+            (lbl, s)
+        })
+        .collect();
+
+    let mut groups: std::collections::BTreeMap<Option<&str>, Vec<&SessionListEntry>> =
         std::collections::BTreeMap::new();
-    for s in sessions {
-        groups
-            .entry(s.worktree_label.as_deref())
-            .or_default()
-            .push(s);
+    for (lbl, s) in &labeled {
+        groups.entry(lbl.as_deref()).or_default().push(*s);
     }
 
     let header = format!(
@@ -116,16 +111,24 @@ fn print_sessions_grouped(sessions: &[SessionListing]) {
         "SESSION ID", "CREATED", "UPDATED", "SUMMARY"
     );
 
-    // Labeled groups first (alphabetical), then unlabeled last.
     let none_group = groups.remove(&None);
-    let print_group = |label_line: &str, members: &[&SessionListing]| {
+    let print_group = |label_line: &str, members: &[&SessionListEntry]| {
         println!("\n{label_line}");
         println!("{header}");
         for s in members {
-            let truncated: String = s.title.chars().take(50).collect();
-            let created = &s.created_at[..s.created_at.len().min(10)];
-            let updated = &s.updated_at[..s.updated_at.len().min(10)];
-            println!("{}  {}  {}  {}", s.session_id, created, updated, truncated);
+            let summary = s
+                .meta
+                .title
+                .as_deref()
+                .or(s.meta.last_prompt.as_deref())
+                .unwrap_or("(untitled)");
+            let truncated: String = summary.chars().take(50).collect();
+            let created = format_date_short(s.meta.created_at_ms);
+            let updated = format_date_short(s.meta.updated_at_ms);
+            println!(
+                "{:<36}  {:<10}  {:<10}  {}",
+                s.meta.id, created, updated, truncated
+            );
         }
     };
 

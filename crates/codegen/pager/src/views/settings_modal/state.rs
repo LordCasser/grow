@@ -13,7 +13,7 @@ use crate::settings::{
 };
 use crate::views::modal_window::ModalWindowState;
 
-use shell::agent::config::UiConfig;
+use client_support::ui_config::UiConfig;
 
 // ---------------------------------------------------------------------------
 // Public constants
@@ -863,6 +863,7 @@ pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
         "group_tool_verbs" => Some(Action::SetGroupToolVerbs(new)),
         "prompt_suggestions" => Some(Action::SetPromptSuggestions(new)),
         "respect_manual_folds" => Some(Action::SetRespectManualFolds(new)),
+        "edit_expanded_by_default" => Some(Action::SetEditExpandedByDefault(new)),
         "page_flip_on_send" => Some(Action::SetPageFlipOnSend(new)),
         "combine_queued_prompts" => Some(Action::SetCombineQueuedPrompts(new)),
         "invert_scroll" => Some(Action::SetInvertScroll(new)),
@@ -984,7 +985,7 @@ pub(super) fn action_for_int(key: SettingKey, value: i64) -> Option<Action> {
 pub(super) fn validate_string(
     validator: StringValidator,
     buffer: &str,
-    available_models: &[(String, shell::agent::models::ModelId)],
+    available_models: &[(String, grow_runtime::types::ModelId)],
 ) -> Option<String> {
     match validator {
         StringValidator::Any => None,

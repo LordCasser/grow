@@ -238,7 +238,7 @@ fn every_writable_setting_dispatch_failure_retry_reset_and_rollback_lifecycle() 
         let registry = SettingsRegistry::defaults();
         assert_eq!(
             registry.all().len(),
-            43,
+            44,
             "settings catalog coverage changed"
         );
         for meta in registry.all() {
@@ -740,46 +740,6 @@ fn toggle_vim_mode_works_on_dashboard_and_focuses_overview() {
     crate::appearance::cache::set_vim_mode(false);
 }
 #[test]
-fn plugin_cta_catalog_reload_empty_candidates_resets_matched_phase() {
-    use crate::app::agent_view::CtaPhase;
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let cta = &mut app.agents.get_mut(&id).unwrap().plugin_cta;
-        cta.featured_source_present = true;
-        cta.candidates = vec![cta_entry("figma", "not_installed")];
-        cta.phase = CtaPhase::Matched {
-            plugin_relative_path: "plugins/figma".into(),
-            name: "figma".into(),
-        };
-        cta.hit_connect.rect = Some(ratatui::layout::Rect::new(0, 0, 9, 1));
-        cta.hit_dismiss.rect = Some(ratatui::layout::Rect::new(10, 0, 3, 1));
-    }
-    let response = extension_types::MarketplaceListResponse {
-        sources: vec![extension_types::MarketplaceScanResult {
-            source_name: "Featured".into(),
-            featured: true,
-            source_kind: "git".into(),
-            source_url_or_path: "https://example.com/plugins.git".into(),
-            plugins: vec![cta_entry("figma", "installed")],
-            error: None,
-        }],
-    };
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::PluginCtaCatalogLoaded {
-            agent_id: id,
-            result: Ok(response),
-        }),
-        &mut app,
-    );
-    assert!(effects.is_empty());
-    let cta = &app.agents[&id].plugin_cta;
-    assert!(cta.candidates.is_empty());
-    assert_eq!(cta.phase, CtaPhase::Hidden);
-    assert!(cta.hit_connect.rect.is_none());
-    assert!(cta.hit_dismiss.rect.is_none());
-}
-#[test]
 fn cancel_before_first_activity_resets_state_and_discards_orphan_response() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
@@ -803,7 +763,7 @@ fn cancel_before_first_activity_resets_state_and_discards_orphan_response() {
     dispatch(
         Action::TaskComplete(TaskResult::PromptResponse {
             agent_id: id,
-            result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled).meta(
+            result: Ok(event_model::PromptResponse::new(event_model::StopReason::Cancelled).meta(
                 serde_json::json!({ "promptId": cancelled_pid })
                     .as_object()
                     .cloned(),
@@ -821,7 +781,7 @@ fn cancel_before_first_activity_resets_state_and_discards_orphan_response() {
 fn slash_model_valid_switches_session_without_persisting_default() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
     app.agents
         .get_mut(&id)
         .unwrap()
@@ -830,7 +790,7 @@ fn slash_model_valid_switches_session_without_persisting_default() {
         .available
         .insert(
             model_id.clone(),
-            shell::agent::models::ModelInfo::new(model_id.clone(), "Grow 4.5".to_string()),
+            grow_runtime::types::ModelInfo::new(model_id.clone(), "Grow 4.5".to_string()),
         );
     let effects = dispatch(Action::SendPrompt("/model grow-4.5".into()), &mut app);
     assert_eq!(
@@ -852,8 +812,8 @@ fn slash_model_valid_switches_session_without_persisting_default() {
 fn model_switch_pending_resets_correctly_across_success_and_failure() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_a = shell::agent::models::ModelId::new(std::sync::Arc::from("model-a"));
-    let model_b = shell::agent::models::ModelId::new(std::sync::Arc::from("model-b"));
+    let model_a = grow_runtime::types::ModelId::new(std::sync::Arc::from("model-a"));
+    let model_b = grow_runtime::types::ModelId::new(std::sync::Arc::from("model-b"));
     dispatch(
         Action::SwitchModel {
             model_id: model_a.clone(),
@@ -866,7 +826,7 @@ fn model_switch_pending_resets_correctly_across_success_and_failure() {
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token,
             model_id: model_a,
             effort: None,
@@ -890,7 +850,7 @@ fn model_switch_pending_resets_correctly_across_success_and_failure() {
     dispatch(
         Action::TaskComplete(TaskResult::SwitchModelComplete {
             agent_id: id,
-            session_id: acp::SessionId::new("test-session"),
+            session_id: event_model::SessionId::new("test-session"),
             control_token,
             model_id: model_b,
             effort: None,
@@ -1706,8 +1666,8 @@ fn every_persisting_setting_has_rollback_arm() {
 fn clear_default_model_persists_but_keeps_live_current() {
     use std::sync::Arc;
     let mut app = test_app_with_agent();
-    let id = shell::agent::models::ModelId::new(Arc::from("grow-test"));
-    let info = shell::agent::models::ModelInfo::new(id.clone(), "Grow Test".to_string());
+    let id = grow_runtime::types::ModelId::new(Arc::from("grow-test"));
+    let info = grow_runtime::types::ModelInfo::new(id.clone(), "Grow Test".to_string());
     let agent_id = AgentId(0);
     app.agents
         .get_mut(&agent_id)
@@ -1751,8 +1711,8 @@ fn clear_default_model_persists_but_keeps_live_current() {
 fn set_default_model_resolves_known_name() {
     use std::sync::Arc;
     let mut app = test_app_with_agent();
-    let id = shell::agent::models::ModelId::new(Arc::from("grow-4.5"));
-    let info = shell::agent::models::ModelInfo::new(id.clone(), "Grow 4.5".to_string());
+    let id = grow_runtime::types::ModelId::new(Arc::from("grow-4.5"));
+    let info = grow_runtime::types::ModelInfo::new(id.clone(), "Grow 4.5".to_string());
     let agent_id = AgentId(0);
     app.models.available.insert(id.clone(), info);
     let active_before = app.agents[&agent_id].session.models.current.clone();
@@ -1775,8 +1735,8 @@ fn set_default_model_resolves_known_name() {
 fn set_default_model_idempotent_when_already_current() {
     use std::sync::Arc;
     let mut app = test_app_with_agent();
-    let id = shell::agent::models::ModelId::new(Arc::from("grow-already"));
-    let info = shell::agent::models::ModelInfo::new(id.clone(), "Grow Already".to_string());
+    let id = grow_runtime::types::ModelId::new(Arc::from("grow-already"));
+    let info = grow_runtime::types::ModelInfo::new(id.clone(), "Grow Already".to_string());
     app.models.available.insert(id.clone(), info);
     app.models.set_current(id.clone(), None);
     let effects = dispatch(Action::SetDefaultModel(id), &mut app);
@@ -1968,7 +1928,7 @@ fn move_setting_away_from_default(
         "multiline_mode" => dispatch(Action::SetMultilineMode(true), app),
         "subagents.permission_mode" => dispatch(
             Action::SetSubagentPermissionMode(
-                workspace::permission::types::RequestPermissionMode::Ask,
+                grow_runtime::permission::RequestPermissionMode::Ask,
             ),
             app,
         ),
@@ -1993,9 +1953,9 @@ fn move_setting_away_from_default(
         ),
         "default_model" => {
             use std::sync::Arc;
-            let id = shell::agent::models::ModelId::new(Arc::from("test-model-move"));
+            let id = grow_runtime::types::ModelId::new(Arc::from("test-model-move"));
             let info =
-                shell::agent::models::ModelInfo::new(id.clone(), "Test Model Move".to_string());
+                grow_runtime::types::ModelInfo::new(id.clone(), "Test Model Move".to_string());
             app.models.available.insert(id.clone(), info);
             dispatch(Action::SetDefaultModel(id), app)
         }
@@ -2079,6 +2039,12 @@ fn move_setting_away_from_default(
             ),
             app,
         ),
+        "edit_expanded_by_default" => dispatch(
+            Action::SetEditExpandedByDefault(
+                !crate::appearance::EditBlockConfig::default().expanded_by_default,
+            ),
+            app,
+        ),
         "hunk_tracker_mode" => dispatch(Action::SetHunkTrackerMode("all_dirty".to_string()), app),
         "screen_mode" => dispatch(Action::SetScreenMode("minimal".to_string()), app),
         "fork_secondary_model" => {
@@ -2086,9 +2052,9 @@ fn move_setting_away_from_default(
             if let ActiveView::Agent(aid) = app.active_view
                 && let Some(agent) = app.agents.get_mut(&aid)
             {
-                let id = shell::agent::models::ModelId::new(Arc::from("test-fork-move"));
+                let id = grow_runtime::types::ModelId::new(Arc::from("test-fork-move"));
                 let info =
-                    shell::agent::models::ModelInfo::new(id.clone(), "Test Fork Move".to_string());
+                    grow_runtime::types::ModelInfo::new(id.clone(), "Test Fork Move".to_string());
                 agent.session.models.available.insert(id.clone(), info);
                 return dispatch(Action::SetForkSecondaryModel(id), app);
             }
@@ -2149,7 +2115,7 @@ fn simple_mode_rollback_preserves_queue_release_effect() {
     let mut app = test_app_with_agent();
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
     agent.input_mode = crate::views::agent::InputMode::Simple;
-    agent.session.session_id = Some(agent_client_protocol::schema::v1::SessionId::new("s1"));
+    agent.session.session_id = Some(crate::event_model::SessionId::new("s1"));
     agent.prompt_mode = PromptMode::EditingQueued {
         id: 7,
         original: String::new(),
@@ -2177,7 +2143,7 @@ fn simple_mode_rollback_preserves_queue_release_effect() {
     assert!(matches!(
         effects.as_slice(),
         [Effect::QueueReleaseEdit { session_id, id, edit_id, .. }]
-            if session_id == &agent_client_protocol::schema::v1::SessionId::new("s1") && id == "q1" && edit_id == "edit-1"
+            if session_id == &crate::event_model::SessionId::new("s1") && id == "q1" && edit_id == "edit-1"
     ));
 }
 
@@ -2204,16 +2170,13 @@ fn set_simple_mode_propagates_to_every_agent() {
     let mut app = test_app_with_agent();
     let id_b = AgentId(1);
     let mut agent_b = AgentView::new(
-        {
-            AgentSession::new(
-                id_b,
-                app.acp_tx.clone(),
-                Some("test-session-b".into()),
-                ModelState::default(),
-                PathBuf::from("/tmp"),
-                shell::util::config::PermissionMode::Ask,
-            )
-        },
+        AgentSession::new(
+            id_b,
+            Some("test-session-b".into()),
+            ModelState::default(),
+            PathBuf::from("/tmp"),
+            grow_runtime::PermissionMode::Ask,
+        ),
         ScrollbackState::new(),
     );
     agent_b.input_mode = crate::views::agent::InputMode::Vim;
@@ -3022,6 +2985,90 @@ fn set_respect_manual_folds_applies_persists_and_rolls_back() {
         "rollback must restore agent scrollback appearance",
     );
 }
+/// `Action::SetEditExpandedByDefault` updates `app.appearance`, live-updates
+/// unpinned `Edit` blocks while preserving pinned folds, persists once, and rolls back.
+#[test]
+fn set_edit_expanded_by_default_applies_live_to_unpinned_edits_and_rolls_back() {
+    use crate::scrollback::block::RenderBlock;
+    use crate::scrollback::blocks::tool::{EditToolCallBlock, ToolCallBlock};
+    use crate::scrollback::types::DisplayMode;
+
+    let mut app = test_app_with_agent();
+    assert!(!app.appearance.scrollback.blocks.edit.expanded_by_default);
+
+    let (unpinned_id, pinned_id) = {
+        use crate::scrollback::entry::ScrollbackEntry;
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        let make_edit = |path: &str| {
+            let edit = EditToolCallBlock::new(path, vec![]);
+            ScrollbackEntry::new(RenderBlock::ToolCall(ToolCallBlock::Edit(edit)))
+        };
+        let u = agent.scrollback.push(make_edit("src/unpinned.rs"));
+        let p = agent.scrollback.push(make_edit("src/pinned.rs"));
+        agent.scrollback.get_by_id_mut(p).unwrap().display_mode_pinned = true;
+        (u, p)
+    };
+
+    assert_eq!(
+        app.agents[&AgentId(0)]
+            .scrollback
+            .get_by_id(unpinned_id)
+            .unwrap()
+            .display_mode,
+        DisplayMode::Collapsed
+    );
+
+    let effects = dispatch(Action::SetEditExpandedByDefault(true), &mut app);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::PersistSetting {
+                key: "edit_expanded_by_default",
+                value: crate::settings::SettingValue::Bool(true),
+                rollback_value: crate::settings::SettingValue::Bool(false),
+            }]
+        ),
+        "expected exactly one PersistSetting effect, got {effects:?}",
+    );
+    assert!(app.appearance.scrollback.blocks.edit.expanded_by_default);
+    assert_eq!(
+        app.agents[&AgentId(0)]
+            .scrollback
+            .get_by_id(unpinned_id)
+            .unwrap()
+            .display_mode,
+        DisplayMode::Expanded,
+        "unpinned Edit block must expand live"
+    );
+    assert_eq!(
+        app.agents[&AgentId(0)]
+            .scrollback
+            .get_by_id(pinned_id)
+            .unwrap()
+            .display_mode,
+        DisplayMode::Collapsed,
+        "manually pinned Edit block must preserve its user fold"
+    );
+
+    let effects = dispatch(Action::SetEditExpandedByDefault(true), &mut app);
+    assert!(effects.is_empty(), "redundant set must be a no-op");
+
+    let _ = apply_setting_rollback(
+        &mut app,
+        "edit_expanded_by_default",
+        &crate::settings::SettingValue::Bool(false),
+    );
+    assert!(!app.appearance.scrollback.blocks.edit.expanded_by_default);
+    assert_eq!(
+        app.agents[&AgentId(0)]
+            .scrollback
+            .get_by_id(unpinned_id)
+            .unwrap()
+            .display_mode,
+        DisplayMode::Collapsed,
+        "rollback must collapse unpinned Edit block back to default"
+    );
+}
 /// `Action::SetRenderMermaid` updates the process-wide cache, emits exactly
 /// one `Effect::PersistSetting`, toasts on change, and is idempotent.
 #[test]
@@ -3284,7 +3331,7 @@ fn non_permission_rollback_preserves_session_auto_mode() {
         .get_mut(&AgentId(0))
         .unwrap()
         .session
-        .permission_mode = shell::util::config::PermissionMode::Auto;
+        .permission_mode = grow_runtime::PermissionMode::Auto;
     app.current_ui.permission_mode = Some("ask".into());
     apply_setting_rollback(&mut app, "show_tips", &SettingValue::Bool(true));
     assert!(
@@ -3855,14 +3902,14 @@ fn settings_registry_excludes_session_behavior_and_multiline() {
 }
 #[test]
 fn new_session_inherits_switched_default_model_for_welcome() {
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use std::sync::Arc;
     let mut app = test_app_with_agent();
     let mk = |slug: &str, name: &str| {
-        let id = shell::agent::models::ModelId::new(Arc::from(slug));
+        let id = grow_runtime::types::ModelId::new(Arc::from(slug));
         (
             id.clone(),
-            shell::agent::models::ModelInfo::new(id, name.to_string()),
+            grow_runtime::types::ModelInfo::new(id, name.to_string()),
         )
     };
     let (id_a, info_a) = mk("model-a", "Model A");
@@ -3945,7 +3992,7 @@ fn mouse_reporting_toggle_off_sticky_persists_after_transient_toast() {
 #[test]
 fn subagent_permission_setting_queued_failure_restores_confirmed_policy() {
     use crate::settings::SettingValue;
-    use workspace::permission::types::RequestPermissionMode as Mode;
+    use grow_runtime::permission::RequestPermissionMode as Mode;
     for first_succeeds in [false, true] {
         let mut app = test_app_with_agent();
         app.current_ui.permission_mode = Some("always-approve".into());
@@ -4018,7 +4065,7 @@ fn subagent_permission_setting_queued_failure_restores_confirmed_policy() {
 #[test]
 fn subagent_permission_setting_reset_persists_auto_and_refreshes_modal() {
     use crate::settings::SettingValue;
-    use workspace::permission::types::RequestPermissionMode as Mode;
+    use grow_runtime::permission::RequestPermissionMode as Mode;
     let mut app = test_app_with_agent();
     app.auto_mode_gate = false;
     app.subagent_permission_mode = Mode::Ask;

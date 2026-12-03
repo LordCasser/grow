@@ -75,72 +75,6 @@ impl AgentView {
         let pos = ratatui::layout::Position { x, y };
         self.frame_occluder_rects.iter().any(|r| r.contains(pos))
     }
-    /// Rect form of [`Self::pos_occluded`]: any overlay intersecting `rect`
-    /// counts as covering it — the conservative drop-whole rule shared by the
-    /// CTA OSC 8 spans and the impression funnel (overlap ⇒ not counted).
-    pub(in crate::app) fn rect_occluded(&self, rect: ratatui::layout::Rect) -> bool {
-        self.frame_occluder_rects
-            .iter()
-            .any(|r| rect.intersects(*r))
-    }
-    /// Append the promo banner [label] button's OSC 8 span when one should be
-    /// emitted this frame: an armed CTA rect (draw already suppressed it under
-    /// prompt dropdowns), no frame occluder covering it (same drop-whole rule
-    /// as the scrollback spans — e.g. the goal-detail overlay can reach the
-    /// banner row on short terminals), and a usable CTA target. Split from
-    /// `draw`'s emit-gated block so the guard set is unit-testable; the caller
-    /// owns the `hyperlink_route().emit_osc8` check.
-    pub(super) fn push_promo_cta_link_span(
-        &self,
-        link_spans_out: &mut Vec<ratatui_inline::LinkSpan>,
-        banner_announcements: &[announcements::Announcement],
-        hidden_announcement_ids: &std::collections::BTreeSet<String>,
-    ) {
-        if let Some((_, url)) = crate::views::announcements::promo_cta_target(
-            banner_announcements,
-            hidden_announcement_ids,
-        ) {
-            self.push_cta_link_span(link_spans_out, self.hit_announcement_cta.rect, url);
-        }
-    }
-    /// OSC 8 twin for the in-session header promo CTA (`hit_promo_cta`),
-    /// sharing the same slot-gated url + occluder drop-whole rule as the banner
-    /// CTA so hyperlink-capable terminals can open the promo from the header.
-    pub(super) fn push_header_promo_cta_link_span(
-        &self,
-        link_spans_out: &mut Vec<ratatui_inline::LinkSpan>,
-        banner_announcements: &[announcements::Announcement],
-        hidden_announcement_ids: &std::collections::BTreeSet<String>,
-    ) {
-        if let Some((_, url)) = crate::views::announcements::promo_cta_target(
-            banner_announcements,
-            hidden_announcement_ids,
-        ) {
-            self.push_cta_link_span(link_spans_out, self.hit_promo_cta.rect, url);
-        }
-    }
-    /// Emit an OSC 8 hyperlink span over a CTA button `rect` when armed (draw
-    /// already suppressed it under prompt dropdowns) and no frame occluder
-    /// covers it (same drop-whole rule as the scrollback spans — e.g. the
-    /// goal-detail overlay can reach the top/bottom rows on short terminals).
-    fn push_cta_link_span(
-        &self,
-        link_spans_out: &mut Vec<ratatui_inline::LinkSpan>,
-        rect: Option<ratatui::layout::Rect>,
-        url: &str,
-    ) {
-        if let Some(rect) = rect
-            && !self.rect_occluded(rect)
-        {
-            link_spans_out.push(ratatui_inline::LinkSpan {
-                row: rect.y,
-                col_start: rect.x,
-                col_end: rect.x.saturating_add(rect.width),
-                url: url.into(),
-                id: None,
-            });
-        }
-    }
     /// Re-evaluate which link (if any) is under the cursor for the given
     /// modifier state.  Returns `true` when `hovered_link_idx` changed.
     pub(in crate::app) fn update_hovered_link(&mut self, modifier_held: bool) -> bool {
@@ -283,7 +217,7 @@ impl AgentView {
 mod link_click_tests {
     use super::test_fixtures::make_agent;
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::root::InputOutcome;
     use crate::app::session::{AgentId, AgentState};
     use crate::render::osc8::{LinkOverlay, OverlayLink};
@@ -445,74 +379,12 @@ mod link_click_tests {
         assert!(agent.block_drag_selection.is_none());
         assert!(!agent.scrollbar_dragging);
     }
-    /// Clicking the banner's [hide] button dispatches the same action as
-    /// `/announcements hide`; clicks outside the cached rect do not.
-    #[test]
-    fn click_on_announcement_hide_button_dispatches_hide_action() {
-        let mut agent = make_agent();
-        let reg = ActionRegistry::defaults();
-        let mut effects = Vec::new();
-        agent
-            .hit_announcement_hide
-            .set(Some(Rect::new(70, 1, 6, 1)));
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(72, 1)), &reg, &mut effects);
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::AnnouncementsHide)),
-            "[hide] click must dispatch AnnouncementsHide"
-        );
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(72, 2)), &reg, &mut effects);
-        assert!(!matches!(
-            outcome,
-            InputOutcome::Action(Action::AnnouncementsHide)
-        ));
-        agent.hit_announcement_hide.set(None);
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(72, 1)), &reg, &mut effects);
-        assert!(!matches!(
-            outcome,
-            InputOutcome::Action(Action::AnnouncementsHide)
-        ));
-    }
-    /// Clicking the promo banner's [label] CTA button dispatches the open
-    /// action (URL resolved at dispatch time); clicks outside the cached
-    /// rect (or on a collapsed banner) do not.
-    #[test]
-    fn click_on_announcement_cta_button_dispatches_open_action() {
-        let mut agent = make_agent();
-        let reg = ActionRegistry::defaults();
-        let mut effects = Vec::new();
-        agent.hit_announcement_cta.set(Some(Rect::new(0, 1, 15, 1)));
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(3, 1)), &reg, &mut effects);
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::AnnouncementsOpenCta)),
-            "[label] click must dispatch AnnouncementsOpenCta"
-        );
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(3, 2)), &reg, &mut effects);
-        assert!(!matches!(
-            outcome,
-            InputOutcome::Action(Action::AnnouncementsOpenCta)
-        ));
-        agent.hit_announcement_cta.set(None);
-        let outcome = agent.handle_input(&Event::Mouse(mouse_down(3, 1)), &reg, &mut effects);
-        assert!(!matches!(
-            outcome,
-            InputOutcome::Action(Action::AnnouncementsOpenCta)
-        ));
-    }
-    /// Draw one 80x30 frame with `announcements` in the banner slot — shared
-    /// fixture for the banner dropdown-suppression tests so `draw`'s long
-    /// positional signature is spelled once.
-    fn draw_banner_frame(
-        agent: &mut AgentView,
-        reg: &ActionRegistry,
-        announcements: &[announcements::Announcement],
-        banner_height: u16,
-    ) {
-        draw_frame_sized(agent, reg, announcements, banner_height, 80);
+    fn draw_banner_frame(agent: &mut AgentView, reg: &ActionRegistry, banner_height: u16) {
+        draw_frame_sized(agent, reg, banner_height, 80);
     }
     fn draw_frame_sized(
         agent: &mut AgentView,
         reg: &ActionRegistry,
-        announcements: &[announcements::Announcement],
         banner_height: u16,
         cols: u16,
     ) -> Buffer {
@@ -530,8 +402,6 @@ mod link_click_tests {
             false,
             crate::app::agent_view::BannerSlotParams {
                 height: banner_height,
-                announcements,
-                hidden_ids: &std::collections::BTreeSet::new(),
                 tip: None,
             },
             &bundle,
@@ -541,119 +411,9 @@ mod link_click_tests {
         );
         buf
     }
-    /// Draw-path: prompt dropdowns Clear-and-paint over the banner rows after
-    /// `render_banner` runs, so the same frame's rect refresh must suppress the
-    /// [hide] click target — otherwise a click on a dropdown row would silently
-    /// hide + persist a critical from a button that is no longer on screen.
-    #[test]
-    fn open_prompt_dropdown_suppresses_announcement_hide_click_target() {
-        let reg = ActionRegistry::defaults();
-        let mut agent = make_agent();
-        let mut effects = Vec::new();
-        agent.last_terminal_size = (80, 30);
-        let critical = [announcements::Announcement {
-            severity: Some("critical".into()),
-            title: Some("ZZCRIT".into()),
-            message: Some("outage".into()),
-            ..Default::default()
-        }];
-        draw_banner_frame(&mut agent, &reg, &critical, 2);
-        let rect = agent
-            .hit_announcement_hide
-            .rect
-            .expect("critical banner must arm the [hide] rect");
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(rect.x + 1, rect.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::AnnouncementsHide)),
-            "sanity: visible [hide] must dispatch"
-        );
-        let _ = agent.prompt.handle_paste("/");
-        agent.prompt.refresh_slash(&agent.session.models);
-        assert!(
-            agent.prompt.any_dropdown_open(),
-            "setup: slash dropdown must be open"
-        );
-        draw_banner_frame(&mut agent, &reg, &critical, 2);
-        assert!(
-            agent.hit_announcement_hide.rect.is_none(),
-            "open dropdown must suppress the [hide] rect"
-        );
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(rect.x + 1, rect.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            !matches!(outcome, InputOutcome::Action(Action::AnnouncementsHide)),
-            "click where [hide] used to be must not hide-and-persist under a dropdown"
-        );
-    }
-    /// Promo twin of the [hide] suppression test: the [label] CTA rect must
-    /// also drop under an open dropdown so a dropdown click cannot open a URL
-    /// from a button that is no longer on screen.
-    #[test]
-    fn open_prompt_dropdown_suppresses_announcement_cta_click_target() {
-        let reg = ActionRegistry::defaults();
-        let mut agent = make_agent();
-        let mut effects = Vec::new();
-        agent.last_terminal_size = (80, 30);
-        let promo = [announcements::Announcement {
-            id: Some("promo-1".into()),
-            severity: Some("promo".into()),
-            message: Some("ZZPROMO".into()),
-            cta: Some(announcements::AnnouncementCta {
-                label: Some("Go".into()),
-                url: Some("https://example.com/promo".into()),
-                caption: None,
-            }),
-            ..Default::default()
-        }];
-        draw_banner_frame(&mut agent, &reg, &promo, 1);
-        let rect = agent
-            .hit_announcement_cta
-            .rect
-            .expect("promo row must arm the [label] rect");
-        assert!(
-            agent.hit_announcement_hide.rect.is_some(),
-            "promo row must arm the [hide] rect too"
-        );
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(rect.x + 1, rect.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::AnnouncementsOpenCta)),
-            "sanity: visible [label] must dispatch"
-        );
-        let _ = agent.prompt.handle_paste("/");
-        agent.prompt.refresh_slash(&agent.session.models);
-        assert!(
-            agent.prompt.any_dropdown_open(),
-            "setup: slash dropdown must be open"
-        );
-        draw_banner_frame(&mut agent, &reg, &promo, 1);
-        assert!(
-            agent.hit_announcement_cta.rect.is_none(),
-            "open dropdown must suppress the [label] rect"
-        );
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(rect.x + 1, rect.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            !matches!(outcome, InputOutcome::Action(Action::AnnouncementsOpenCta)),
-            "click where [label] used to be must not open a URL under a dropdown"
-        );
-    }
-    /// Turn-status twin of the banner suppression tests: dropdowns paint over
-    /// the stop button's row, so its rect must drop while one is open — a
-    /// click on dropdown chrome must never cancel the running turn.
+    /// Turn-status suppression test: dropdowns paint over the stop button's row,
+    /// so its rect must drop while one is open — a click on dropdown chrome
+    /// must never cancel the running turn.
     #[test]
     fn open_prompt_dropdown_suppresses_stop_button_click_target() {
         let reg = ActionRegistry::defaults();
@@ -661,7 +421,7 @@ mod link_click_tests {
         let mut effects = Vec::new();
         agent.last_terminal_size = (80, 30);
         agent.session.state = AgentState::TurnRunning;
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         let rect = agent
             .hit_cancel_button
             .rect
@@ -681,7 +441,7 @@ mod link_click_tests {
             agent.prompt.any_dropdown_open(),
             "setup: slash dropdown must be open"
         );
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         assert!(
             agent.hit_cancel_button.rect.is_none(),
             "open dropdown must suppress the stop rect"
@@ -706,7 +466,7 @@ mod link_click_tests {
         let mut effects = Vec::new();
         agent.last_terminal_size = (80, 30);
         super::test_fixtures::add_running_bg_task(&mut agent);
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         let rect = agent.hit_watching_cue.rect.expect("cue rect must be armed");
         let click = Event::Mouse(mouse_down(rect.x + 1, rect.y));
         let _ = agent.handle_input(&click, &reg, &mut effects);
@@ -714,17 +474,17 @@ mod link_click_tests {
         assert!(agent.toast.is_none(), "focus-only click must not toast");
         agent.tasks.overlay.hide();
         agent.tasks.on_state_change();
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         let _ = agent.handle_input(&click, &reg, &mut effects);
         assert!(agent.tasks.overlay.visible && agent.tasks.overlay.focused);
         assert_eq!(agent.active_pane, AgentPane::Tasks);
         let toast = agent.toast.clone().map(|(msg, _)| msg);
         assert_eq!(toast.as_deref(), Some("Tip: Ctrl+G toggles the tasks pane"));
         agent.toast = None;
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         let _ = agent.handle_input(&click, &reg, &mut effects);
         assert!(!agent.tasks.overlay.visible);
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         let _ = agent.handle_input(&click, &reg, &mut effects);
         assert!(agent.tasks.overlay.visible);
         assert!(agent.toast.is_none(), "toast fires only once per session");
@@ -734,25 +494,25 @@ mod link_click_tests {
     /// background the running execute tool.
     #[test]
     fn open_prompt_dropdown_suppresses_bg_button_click_target() {
-        use crate::acp::meta::NotificationMeta;
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::stream::meta::NotificationMeta;
+        use crate::event_model;
         let reg = ActionRegistry::defaults();
         let mut agent = make_agent();
         let mut effects = Vec::new();
         agent.last_terminal_size = (80, 30);
         agent.session.state = AgentState::TurnRunning;
         agent.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(acp::ToolCallId::new(Arc::from("exec-1")), "sleep 5")
-                    .kind(acp::ToolKind::Execute)
-                    .status(acp::ToolCallStatus::InProgress)
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(event_model::ToolCallId::new(Arc::from("exec-1")), "sleep 5")
+                    .kind(event_model::ToolKind::Execute)
+                    .status(event_model::ToolCallStatus::InProgress)
                     .content(vec![])
                     .locations(vec![]),
             ),
             &NotificationMeta::default(),
             &mut agent.scrollback,
         );
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         let rect = agent
             .hit_bg_button
             .rect
@@ -772,7 +532,7 @@ mod link_click_tests {
             agent.prompt.any_dropdown_open(),
             "setup: slash dropdown must be open"
         );
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         assert!(
             agent.hit_bg_button.rect.is_none(),
             "open dropdown must suppress the bg rect"
@@ -799,66 +559,10 @@ mod link_click_tests {
         assert!(!parent.subagent_views["child-sid"].is_subagent_view);
         parent.open_subagent_fullscreen("child-sid".into());
         let child = parent.subagent_views.get_mut("child-sid").unwrap();
-        draw_banner_frame(child, &reg, &[], 0);
+        draw_banner_frame(child, &reg, 0);
         assert!(
             child.hit_bg_button.rect.is_none(),
             "read-only child view must not advertise a background button"
-        );
-    }
-    /// Header twin: the top-header announcement CTA rect must drop under an open
-    /// dropdown too — the only suppression consumer previously without a
-    /// dropdown pin (its occluder-class twin lives below).
-    #[test]
-    fn open_prompt_dropdown_suppresses_header_promo_cta_click_target() {
-        let reg = ActionRegistry::defaults();
-        let mut agent = make_agent();
-        let mut effects: Vec<crate::app::actions::Effect> = Vec::new();
-        agent.last_terminal_size = (120, 30);
-        let promo = [announcements::Announcement {
-            id: Some("promo-pin".into()),
-            severity: Some("promo".into()),
-            message: Some("ZZPROMO".into()),
-            dismissible: Some(false),
-            cta: Some(announcements::AnnouncementCta {
-                label: Some("Open Docs".into()),
-                url: Some("https://example.com/promo".into()),
-                caption: None,
-            }),
-            ..Default::default()
-        }];
-        let _ = draw_frame_sized(&mut agent, &reg, &promo, 1, 120);
-        let rect = agent
-            .hit_promo_cta
-            .rect
-            .expect("promo must arm the header CTA rect");
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(rect.x + 1, rect.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::AnnouncementsOpenCta)),
-            "sanity: visible header CTA must dispatch"
-        );
-        let _ = agent.prompt.handle_paste("/");
-        agent.prompt.refresh_slash(&agent.session.models);
-        assert!(
-            agent.prompt.any_dropdown_open(),
-            "setup: slash dropdown must be open"
-        );
-        let _ = draw_frame_sized(&mut agent, &reg, &promo, 1, 120);
-        assert!(
-            agent.hit_promo_cta.rect.is_none(),
-            "open dropdown must suppress the header CTA rect"
-        );
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(rect.x + 1, rect.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            !matches!(outcome, InputOutcome::Action(Action::AnnouncementsOpenCta)),
-            "click where the header CTA used to be must not open under a dropdown"
         );
     }
     /// Second suppression layer for the turn-status row: a frame occluder
@@ -867,25 +571,25 @@ mod link_click_tests {
     /// time — a click on overlay text must never cancel or demote the turn.
     #[test]
     fn frame_occluder_over_stop_and_bg_buttons_swallows_clicks() {
-        use crate::acp::meta::NotificationMeta;
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::stream::meta::NotificationMeta;
+        use crate::event_model;
         let reg = ActionRegistry::defaults();
         let mut agent = make_agent();
         let mut effects = Vec::new();
         agent.last_terminal_size = (80, 30);
         agent.session.state = AgentState::TurnRunning;
         agent.session.handle_update(
-            acp::SessionUpdate::ToolCall(
-                acp::ToolCall::new(acp::ToolCallId::new(Arc::from("exec-1")), "sleep 5")
-                    .kind(acp::ToolKind::Execute)
-                    .status(acp::ToolCallStatus::InProgress)
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(event_model::ToolCallId::new(Arc::from("exec-1")), "sleep 5")
+                    .kind(event_model::ToolKind::Execute)
+                    .status(event_model::ToolCallStatus::InProgress)
                     .content(vec![])
                     .locations(vec![]),
             ),
             &NotificationMeta::default(),
             &mut agent.scrollback,
         );
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         let stop = agent
             .hit_cancel_button
             .rect
@@ -917,7 +621,7 @@ mod link_click_tests {
             agent.hit_cancel_button.rect.is_some() && agent.hit_bg_button.rect.is_some(),
             "occluder guard is click-time: the rects stay armed"
         );
-        draw_banner_frame(&mut agent, &reg, &[], 0);
+        draw_banner_frame(&mut agent, &reg, 0);
         let outcome = agent.handle_input(&Event::Mouse(mouse_down(bg.x, bg.y)), &reg, &mut effects);
         assert!(
             matches!(outcome, InputOutcome::Action(Action::DemoteToBackground)),
@@ -933,38 +637,6 @@ mod link_click_tests {
             "overlay-free [stop] click must dispatch again"
         );
     }
-    /// Subagent fullscreen takeover: the parent's banner/header chrome is not
-    /// painted, so the takeover draw must drop the armed [hide]/[label]/header
-    /// CTA rects — a stale rect would fake post-draw impressions and clicks.
-    #[test]
-    fn subagent_fullscreen_clears_announcement_and_header_cta_rects() {
-        let reg = ActionRegistry::defaults();
-        let mut agent = make_agent();
-        agent.last_terminal_size = (120, 30);
-        let promo = [announcements::Announcement {
-            id: Some("promo-1".into()),
-            severity: Some("promo".into()),
-            message: Some("ZZPROMO".into()),
-            cta: Some(announcements::AnnouncementCta {
-                label: Some("Go".into()),
-                url: Some("https://example.com/promo".into()),
-                caption: None,
-            }),
-            ..Default::default()
-        }];
-        let _ = draw_frame_sized(&mut agent, &reg, &promo, 1, 120);
-        assert!(
-            agent.hit_announcement_cta.rect.is_some(),
-            "banner CTA armed"
-        );
-        assert!(agent.hit_announcement_hide.rect.is_some(), "[hide] armed");
-        assert!(agent.hit_promo_cta.rect.is_some(), "header CTA armed");
-        agent.active_subagent = Some("child-sid".into());
-        let _ = draw_frame_sized(&mut agent, &reg, &promo, 1, 120);
-        assert!(agent.hit_announcement_cta.rect.is_none());
-        assert!(agent.hit_announcement_hide.rect.is_none());
-        assert!(agent.hit_promo_cta.rect.is_none());
-    }
     /// A child Ask is queued on the owning primary interaction layer. A
     /// pending request therefore takes precedence over fullscreen child
     /// rendering and exposes the ordinary permission modal immediately.
@@ -976,7 +648,7 @@ mod link_click_tests {
         agent.active_subagent = Some("child-sid".into());
 
         // No pending permissions → the child remains fullscreen.
-        let buf = draw_frame_sized(&mut agent, &reg, &[], 0, 120);
+        let buf = draw_frame_sized(&mut agent, &reg, 0, 120);
         let rows: Vec<String> = (0..30)
             .map(|y| {
                 (0..120)
@@ -993,15 +665,13 @@ mod link_click_tests {
         let mut permission = paste_key_tests::make_followup_permission_state();
         permission.focus = crate::views::permission_view::PermissionFocus::Options;
         permission.title = "Permission required".to_string();
-        permission.options = vec![agent_client_protocol::schema::v1::PermissionOption::new(
-            agent_client_protocol::schema::v1::PermissionOptionId::new(std::sync::Arc::from(
-                "allow-once",
-            )),
+        permission.options = vec![crate::event_model::PermissionOption::new(
+            crate::event_model::PermissionOptionId::new(std::sync::Arc::from("allow-once")),
             "Allow once".to_string(),
-            agent_client_protocol::schema::v1::PermissionOptionKind::AllowOnce,
+            crate::event_model::PermissionOptionKind::AllowOnce,
         )];
         agent.push_permission(permission);
-        let buf = draw_frame_sized(&mut agent, &reg, &[], 0, 120);
+        let buf = draw_frame_sized(&mut agent, &reg, 0, 120);
         let rows: Vec<String> = (0..30)
             .map(|y| {
                 (0..120)
@@ -1012,194 +682,6 @@ mod link_click_tests {
         assert!(
             rows.iter().any(|r| r.contains("Permission required")),
             "pending child permission must render on the primary interaction layer; rows={rows:?}"
-        );
-    }
-    /// In-session header promo CTA: a promo owning the slot arms
-    /// `hit_promo_cta` (clickable → `AnnouncementsOpenCta`).
-    #[test]
-    fn header_promo_cta_rect_is_clickable() {
-        let reg = ActionRegistry::defaults();
-        let cta = || {
-            Some(announcements::AnnouncementCta {
-                label: Some("Open Docs".into()),
-                url: Some("https://example.com/promo".into()),
-                caption: None,
-            })
-        };
-        let mut agent = make_agent();
-        let mut effects = Vec::new();
-        agent.last_terminal_size = (120, 30);
-        let pinned = [announcements::Announcement {
-            id: Some("promo-pin".into()),
-            severity: Some("promo".into()),
-            message: Some("ZZPROMO".into()),
-            dismissible: Some(false),
-            cta: cta(),
-            ..Default::default()
-        }];
-        let buf = draw_frame_sized(&mut agent, &reg, &pinned, 1, 120);
-        assert!(
-            agent.pinned_promo_cta_live,
-            "pinned promo lights the Ctrl+O override"
-        );
-        let rect = agent
-            .hit_promo_cta
-            .rect
-            .expect("pinned promo must arm the header CTA rect");
-        let header_row: String = (0..120)
-            .filter_map(|x| buf.cell((x, rect.y)).map(|c| c.symbol().to_string()))
-            .collect();
-        assert!(header_row.contains("[Open Docs]"), "row={header_row:?}");
-        assert!(
-            !header_row.contains("Ctrl+O"),
-            "top-header button must stay bare; row={header_row:?}"
-        );
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(rect.x + 1, rect.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::AnnouncementsOpenCta)),
-            "header CTA click opens with the Header surface"
-        );
-        let mut agent = make_agent();
-        agent.last_terminal_size = (120, 30);
-        let dismissible = [announcements::Announcement {
-            id: Some("promo-dis".into()),
-            severity: Some("promo".into()),
-            message: Some("ZZPROMO".into()),
-            cta: cta(),
-            ..Default::default()
-        }];
-        draw_frame_sized(&mut agent, &reg, &dismissible, 1, 120);
-        assert!(
-            !agent.pinned_promo_cta_live,
-            "dismissible promo must not steal Ctrl+O"
-        );
-        assert!(
-            agent.hit_promo_cta.rect.is_some(),
-            "dismissible promo still shows the clickable header CTA"
-        );
-        let mut agent = make_agent();
-        agent.last_terminal_size = (120, 30);
-        draw_frame_sized(&mut agent, &reg, &[], 0, 120);
-        assert!(
-            agent.hit_promo_cta.rect.is_none(),
-            "no promo → no header CTA"
-        );
-        assert!(!agent.pinned_promo_cta_live);
-    }
-    /// A non-dismissible promo draws with the CTA armed but NO [hide] click
-    /// target (`BannerHits.hide` is None, so the mouse hide path is dead).
-    #[test]
-    fn non_dismissible_promo_arms_cta_but_no_hide_rect() {
-        let reg = ActionRegistry::defaults();
-        let mut agent = make_agent();
-        agent.last_terminal_size = (80, 30);
-        let promo = [announcements::Announcement {
-            id: Some("promo-pin".into()),
-            severity: Some("promo".into()),
-            message: Some("ZZPROMO".into()),
-            dismissible: Some(false),
-            cta: Some(announcements::AnnouncementCta {
-                label: Some("Go".into()),
-                url: Some("https://example.com/promo".into()),
-                caption: None,
-            }),
-            ..Default::default()
-        }];
-        draw_banner_frame(&mut agent, &reg, &promo, 1);
-        assert!(
-            agent.hit_announcement_cta.rect.is_some(),
-            "pinned promo keeps its CTA clickable"
-        );
-        assert!(
-            agent.hit_announcement_hide.rect.is_none(),
-            "pinned promo must arm no [hide] target"
-        );
-    }
-    /// Second suppression layer: a frame occluder (the goal-detail overlay
-    /// class — registered in `frame_occluder_rects`, NOT a dropdown, so the
-    /// banner rects stay armed) covering the banner row must swallow both
-    /// button clicks (`pos_occluded` guard) AND drop the promo OSC 8 span
-    /// whole; the next overlay-free frame re-enables all three. The span half
-    /// pins `push_promo_cta_link_span` directly — `draw` only calls it behind
-    /// the process-global `hyperlink_route().emit_osc8` gate, which is
-    /// brand-dependent and unforceable per-test.
-    #[test]
-    fn frame_occluder_over_banner_swallows_clicks_and_drops_cta_link_span() {
-        let reg = ActionRegistry::defaults();
-        let mut agent = make_agent();
-        let mut effects = Vec::new();
-        agent.last_terminal_size = (80, 30);
-        let promo = [announcements::Announcement {
-            id: Some("promo-1".into()),
-            severity: Some("promo".into()),
-            message: Some("ZZPROMO".into()),
-            cta: Some(announcements::AnnouncementCta {
-                label: Some("Go".into()),
-                url: Some("https://example.com/promo".into()),
-                caption: None,
-            }),
-            ..Default::default()
-        }];
-        let no_hidden = std::collections::BTreeSet::new();
-        draw_banner_frame(&mut agent, &reg, &promo, 1);
-        let cta = agent.hit_announcement_cta.rect.expect("cta rect armed");
-        let hide = agent.hit_announcement_hide.rect.expect("hide rect armed");
-        assert!(
-            agent.frame_occluder_rects.is_empty(),
-            "setup: overlay-free frame must accumulate no occluders"
-        );
-        agent.frame_occluder_rects.push(Rect::new(0, cta.y, 80, 1));
-        let mut spans = Vec::new();
-        agent.push_promo_cta_link_span(&mut spans, &promo, &no_hidden);
-        assert!(spans.is_empty(), "occluded [label] must emit no OSC 8 span");
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(cta.x + 1, cta.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            !matches!(outcome, InputOutcome::Action(Action::AnnouncementsOpenCta)),
-            "occluded [label] click must not open a URL"
-        );
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(hide.x + 1, hide.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            !matches!(outcome, InputOutcome::Action(Action::AnnouncementsHide)),
-            "occluded [hide] click must not hide-and-persist"
-        );
-        draw_banner_frame(&mut agent, &reg, &promo, 1);
-        agent.push_promo_cta_link_span(&mut spans, &promo, &no_hidden);
-        assert_eq!(spans.len(), 1, "overlay-free frame must emit the span");
-        assert_eq!(
-            (spans[0].row, spans[0].col_start, spans[0].col_end),
-            (cta.y, cta.x, cta.x + cta.width),
-            "span must cover exactly the [label] button cells"
-        );
-        assert_eq!(&*spans[0].url, "https://example.com/promo");
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(cta.x + 1, cta.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::AnnouncementsOpenCta)),
-            "overlay-free [label] click must dispatch"
-        );
-        let outcome = agent.handle_input(
-            &Event::Mouse(mouse_down(hide.x + 1, hide.y)),
-            &reg,
-            &mut effects,
-        );
-        assert!(
-            matches!(outcome, InputOutcome::Action(Action::AnnouncementsHide)),
-            "overlay-free [hide] click must dispatch"
         );
     }
     #[test]
@@ -1806,7 +1288,6 @@ mod link_click_tests {
                     "child-sid",
                     "general-purpose",
                     None,
-                    false,
                 ),
             ));
         for i in 0..5 {
@@ -2424,24 +1905,20 @@ mod link_click_tests {
             "only the Enter chord may be bold, got row {row:?}"
         );
     }
-    /// Critical banner yields over an active ephemeral tip and occludes new shows.
+    /// Session-banner occluder flag yields over an active ephemeral tip and occludes new shows.
     #[test]
-    fn critical_banner_draw_path_yields_and_occludes_ephemeral_tip() {
+    fn session_banner_occluder_yields_and_occludes_ephemeral_tip() {
         use std::collections::HashMap;
         let reg = ActionRegistry::defaults();
         let tall = Rect::new(0, 0, 80, 30);
         let mut agent = make_agent();
         agent.last_terminal_size = (80, 30);
+        agent.session_banner_active = true;
         let _ = agent.ephemeral_tip.show(
             crate::tips::EphemeralTip::new("t", ratatui::text::Line::from("ZZTIPZZ")),
             &mut HashMap::new(),
         );
         assert!(agent.ephemeral_tip.is_active());
-        let critical = [announcements::Announcement {
-            severity: Some("critical".into()),
-            message: Some("ZZCRITZZ outage".into()),
-            ..Default::default()
-        }];
         let long_tip = format!("LONGTIPWRAP {}", "word ".repeat(40).trim_end());
         assert!(
             crate::tips::render::tip_height(80, &long_tip) > 2,
@@ -2465,8 +1942,6 @@ mod link_click_tests {
             false,
             crate::app::agent_view::BannerSlotParams {
                 height: 2,
-                announcements: &critical,
-                hidden_ids: &std::collections::BTreeSet::new(),
                 tip: Some(long_tip.as_str()),
             },
             &bundle,
@@ -2478,31 +1953,23 @@ mod link_click_tests {
             .map(|y| buffer_row(&buf, tall.width, y))
             .collect();
         assert!(
-            frame.contains("ZZCRITZZ"),
-            "critical announcement must paint into the banner row"
-        );
-        assert!(
             !frame.contains("ZZTIPZZ"),
-            "ephemeral tip must yield while critical owns the slot"
+            "ephemeral tip must yield while session banner occludes"
         );
         assert!(
             !frame.contains("LONGTIPWRAP"),
-            "session tip must not paint under critical"
+            "session tip must not paint under active session banner"
         );
         assert!(
             agent.ephemeral_tip.is_active(),
             "pre-existing tip stays active (yield, not clear)"
         );
         assert!(
-            agent.session_banner_active,
-            "draw must set the session-banner occluder flag"
-        );
-        assert!(
             !agent.show_ephemeral_tip(
                 crate::tips::EphemeralTip::new("t2", ratatui::text::Line::from("NEWTIP")),
                 &mut HashMap::new(),
             ),
-            "show_ephemeral_tip must refuse while critical banner occludes"
+            "show_ephemeral_tip must refuse while session banner occludes"
         );
     }
     #[test]
@@ -2773,8 +2240,13 @@ mod link_click_tests {
         use crate::app::actions::Action;
         use crate::app::root::AppView;
         use crate::app::root::dispatch::{SwitchCause, dispatch, switch_to_agent};
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = AppView::new(tx.clone(), ModelState::default(), Vec::new());
+        let runtime = grow_runtime::RuntimeController::new(
+            std::path::PathBuf::from("/tmp"),
+            Some(std::env::temp_dir()),
+            grow_runtime::RuntimeConfig::default(),
+            None,
+        );
+        let mut app = AppView::new(runtime, ModelState::default(), Vec::new());
         let id = AgentId(0);
         let mut agent = make_agent();
         add_multiple_links(&mut agent);

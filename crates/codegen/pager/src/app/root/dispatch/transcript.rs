@@ -6,8 +6,8 @@ use crate::app::actions::{CompleteTranscriptOutput, CompleteTranscriptPurpose, E
 use crate::app::root::{ActiveView, AppView};
 use crate::app::session::AgentId;
 use crate::app::transcript_file_writes::{FileWriteKind, TranscriptFileWrite};
+use crate::event_model;
 use crate::scrollback::block::{BlockContent, RenderBlock};
-use acp_transport::protocol as acp;
 use diagnostics::session_ctx::log_event;
 
 /// Copy the selected block's content to the system clipboard.
@@ -271,7 +271,7 @@ pub(super) fn handle_complete_transcript_built(
     agent_id: AgentId,
     root_agent_id: AgentId,
     root_binding_epoch: u32,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     binding_epoch: u32,
     purpose: CompleteTranscriptPurpose,
     result: Result<CompleteTranscriptOutput, String>,
@@ -494,23 +494,25 @@ pub(super) fn dispatch_open_block_viewer(app: &mut AppView) {
         // construction is shared with read-only transcript surfaces.
         let viewer = match &entry.block {
             RenderBlock::BgTask(block) => {
-                let stdout = agent
+                if let Some(task) = agent.session.bg_tasks.get_mut(&block.task_id) {
+                    task.refresh_stdout_from_file();
+                }
+                let (stdout, is_running, output_file) = agent
                     .session
                     .bg_tasks
                     .get(&block.task_id)
-                    .map(|t| t.stdout.as_str())
-                    .unwrap_or("");
-                let is_running = agent
-                    .session
-                    .bg_tasks
-                    .get(&block.task_id)
-                    .is_some_and(|t| t.status == crate::app::session::BgTaskStatus::Running);
-                Some(BlockViewerPane::for_bg_task(
-                    entry.id,
-                    &block.task_id,
-                    stdout,
-                    is_running,
-                ))
+                    .map(|t| {
+                        (
+                            t.stdout.as_str(),
+                            t.status == crate::app::session::BgTaskStatus::Running,
+                            t.output_file.as_str(),
+                        )
+                    })
+                    .unwrap_or(("", false, ""));
+                let mut pane =
+                    BlockViewerPane::for_bg_task(entry.id, &block.task_id, stdout, is_running);
+                let _ = pane.should_poll_bg_task_file(output_file, true);
+                Some(pane)
             }
             _ => BlockViewerPane::for_entry(entry),
         };
@@ -533,17 +535,13 @@ pub(super) fn dispatch_open_block_viewer(app: &mut AppView) {
 /// session-ready handlers so they can't drift and leave a tab stuck on its
 /// initial `Loading` state.
 pub(super) fn extensions_modal_tab_fetches(
-    modal: &mut crate::views::extensions_modal::ExtensionsModalState,
+    _modal: &mut crate::views::extensions_modal::ExtensionsModalState,
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     binding_epoch: u32,
 ) -> Vec<Effect> {
-    let mut effects = vec![
+    vec![
         Effect::FetchHooksList {
-            agent_id,
-            session_id: session_id.clone(),
-        },
-        Effect::FetchPluginsList {
             agent_id,
             session_id: session_id.clone(),
         },
@@ -553,38 +551,10 @@ pub(super) fn extensions_modal_tab_fetches(
         },
         Effect::FetchSkillsList {
             agent_id,
-            session_id: session_id.clone(),
+            session_id,
             binding_epoch,
         },
-        Effect::FetchWorkflowsList {
-            agent_id,
-            session_id: session_id.clone(),
-        },
-    ];
-    push_marketplace_fetch(modal, &mut effects, agent_id, session_id);
-    effects
-}
-
-/// Push a marketplace list fetch, coalescing overlapping requests: while one
-/// is in flight, further requests fold into a single queued refetch that
-/// fires when the current response lands (see the field docs on
-/// `ExtensionsModalState`). The other tab fetches are cheap local reads and
-/// don't need this.
-pub(super) fn push_marketplace_fetch(
-    modal: &mut crate::views::extensions_modal::ExtensionsModalState,
-    effects: &mut Vec<Effect>,
-    agent_id: AgentId,
-    session_id: acp::SessionId,
-) {
-    if modal.marketplace_fetch_inflight {
-        modal.marketplace_refetch_queued = true;
-        return;
-    }
-    modal.marketplace_fetch_inflight = true;
-    effects.push(Effect::FetchMarketplaceList {
-        agent_id,
-        session_id,
-    });
+    ]
 }
 
 /// Open the hooks/plugins modal on the active agent view and fetch list data.
@@ -718,7 +688,9 @@ fn build_input_dump(
     let time_span_ms = agent.input_log.time_span_ms();
     let entries = agent.input_log.snapshot_entries();
     let entry_count = entries.len();
-    let terminal = crate::terminal::terminal_context().diagnostics_snapshot();
+    let terminal = crate::diagnostics::to_diagnostics_terminal(
+        crate::terminal::terminal_context().diagnostics_snapshot(),
+    );
     let session_id = agent.session.session_id.as_ref().map(|s| s.0.to_string());
     let pager_version = crate::client_identity::PAGER_CLIENT_VERSION;
 
@@ -758,7 +730,7 @@ pub(super) fn dispatch_dump_input_log(app: &mut AppView) -> Vec<Effect> {
         }
     };
 
-    let grow_home = tools::util::grow_home::grow_home();
+    let grow_home = config::grow_home();
     let logs_dir = grow_home.join("logs");
     match crate::input_log::write_input_dump(&logs_dir, now, &json) {
         Ok(path) => {
@@ -784,7 +756,7 @@ pub(super) fn dispatch_dump_input_log(app: &mut AppView) -> Vec<Effect> {
 pub(super) fn handle_hooks_list_loaded(
     app: &mut AppView,
     agent_id: AgentId,
-    result: Result<extension_types::HooksListResponse, String>,
+    result: Result<grow_runtime::types::HooksListResponse, String>,
 ) -> Vec<Effect> {
     use crate::views::extensions_modal::TabDataState;
     if let Some(agent) = app.agents.get_mut(&agent_id)
@@ -802,31 +774,6 @@ pub(super) fn handle_hooks_list_loaded(
             }
             Err(e) => TabDataState::Error(e),
         };
-    }
-    vec![]
-}
-
-pub(super) fn handle_plugins_list_loaded(
-    app: &mut AppView,
-    agent_id: AgentId,
-    result: Result<extension_types::PluginsListResponse, String>,
-) -> Vec<Effect> {
-    use crate::views::extensions_modal::TabDataState;
-    if let Some(agent) = app.agents.get_mut(&agent_id)
-        && let Some(ref mut modal) = agent.extensions_modal
-    {
-        modal.plugins_data = match result {
-            Ok(response) => {
-                modal.seed_plugin_groups_once(&response.plugins);
-                TabDataState::Loaded(response)
-            }
-            Err(e) => TabDataState::Error(e),
-        };
-        // Clear pending_action so the UI unblocks as soon as the
-        // plugins list arrives. Marketplace can continue loading
-        // independently via its own TabDataState::Loading.
-        modal.pending_action = None;
-        modal.pending_entry_index = None;
     }
     vec![]
 }
@@ -856,91 +803,10 @@ pub(super) fn handle_mcp_toggle_done(
     }]
 }
 
-pub(super) fn handle_marketplace_updates_available(
-    app: &mut AppView,
-    agent_id: AgentId,
-    // (name, installed_ver, latest_ver)
-    updates: Vec<(String, String, String)>,
-) -> Vec<Effect> {
-    if !updates.is_empty()
-        && let Some(agent) = app.agents.get_mut(&agent_id)
-    {
-        let names: Vec<String> = updates
-            .iter()
-            .map(|(name, old, new)| format!("{name} (v{old} \u{2192} v{new})"))
-            .collect();
-        let summary = if names.len() <= 2 {
-            names.join(", ")
-        } else {
-            format!("{} and {} more", names[..2].join(", "), names.len() - 2)
-        };
-        agent
-            .scrollback
-            .push_block(crate::scrollback::block::RenderBlock::notice(format!(
-                "{} Plugins auto-updated: {summary}.",
-                crate::glyphs::diamond_filled()
-            )));
-    }
-    vec![]
-}
-
-pub(super) fn handle_marketplace_list_loaded(
-    app: &mut AppView,
-    agent_id: AgentId,
-    result: Result<extension_types::MarketplaceListResponse, String>,
-) -> Vec<Effect> {
-    use crate::views::extensions_modal::TabDataState;
-    let mut effects = Vec::new();
-    if let Some(agent) = app.agents.get_mut(&agent_id) {
-        let session_id = agent.session.session_id.clone();
-        let Some(ref mut modal) = agent.extensions_modal else {
-            return effects;
-        };
-        modal.marketplace_fetch_inflight = false;
-        if std::mem::take(&mut modal.marketplace_refetch_queued)
-            && let Some(session_id) = session_id
-        {
-            push_marketplace_fetch(modal, &mut effects, agent_id, session_id);
-        }
-        modal.marketplace_data = match result {
-            Ok(mut response) => {
-                response.sanitize();
-                // Only default to collapsed on first load (when state is Loading).
-                // On reloads (after install/uninstall/refresh), preserve the user's
-                // expand/collapse choices.
-                let is_first_load = matches!(modal.marketplace_data, TabDataState::Loading);
-                if is_first_load {
-                    // All sources start collapsed, so mark every plugin
-                    // index as collapsed using the same index math as
-                    // the renderer / navigation helpers.
-                    let mut idx = 0usize;
-                    for source in &response.sources {
-                        idx += 1; // header
-                        for _ in &source.plugins {
-                            modal.marketplace_collapsed.insert(idx);
-                            idx += 1;
-                        }
-                        // Empty / error sources still occupy at least 1 slot.
-                        if source.plugins.is_empty() {
-                            idx += 1;
-                        }
-                    }
-                    modal.marketplace_collapsed_sources = (0..response.sources.len()).collect();
-                }
-                TabDataState::Loaded(response)
-            }
-            Err(e) => TabDataState::Error(e),
-        };
-        modal.pending_action = None;
-        modal.pending_entry_index = None;
-    }
-    effects
-}
-
 pub(super) fn handle_skills_toggle_done(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     binding_epoch: u32,
     result: Result<Vec<tools::implementations::skills::types::SkillInfo>, String>,
 ) -> Vec<Effect> {
@@ -981,12 +847,12 @@ mod input_diagnostic_tests {
         let mut app = crate::app::root::tests::test_app_with_agent();
         let mut child_app = crate::app::root::tests::test_app_with_agent();
         let mut child = child_app.agents.shift_remove(&AgentId(0)).unwrap();
-        child.session.session_id = Some(acp::SessionId::new("diagnostic-child"));
+        child.session.session_id = Some(event_model::SessionId::new("diagnostic-child"));
         child.force_active_pane(AgentPane::Prompt);
         child.prompt.set_text("child text");
         child.prompt.set_cursor(2);
         let parent = app.agents.get_mut(&AgentId(0)).unwrap();
-        parent.session.session_id = Some(acp::SessionId::new("diagnostic-parent"));
+        parent.session.session_id = Some(event_model::SessionId::new("diagnostic-parent"));
         parent.force_active_pane(AgentPane::Prompt);
         parent.prompt.set_text("parent with different length");
         parent.prompt.set_cursor(5);

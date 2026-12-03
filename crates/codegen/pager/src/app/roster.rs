@@ -101,67 +101,39 @@ pub fn parse_roster_list_response(body: &str) -> Option<RosterListResponse> {
 mod tests {
     use super::*;
 
-    /// Build a representative agent-side roster entry with every field set to
-    /// a non-default value so the round-trip exercises name/case mapping.
-    fn agent_entry() -> shell::agent::roster::RosterEntry {
-        use shell::agent::roster as agent;
-        agent::RosterEntry {
-            session_id: "sess-abc".to_string(),
-            title: Some("Fix the roster".to_string()),
-            cwd: "/repo/worktree".to_string(),
-            is_worktree: true,
-            model_id: Some("grow-4".to_string()),
-            reasoning_effort: None,
-            permission_mode: diagnostics::enums::PermissionMode::AlwaysApprove,
-            activity: agent::RosterActivity::Working,
-            resident: true,
-            last_change_unix_ms: 1_725_000_000_123,
-            origin: agent::RosterOrigin::Local,
-        }
+    fn sample_entry_json() -> serde_json::Value {
+        serde_json::json!({
+            "sessionId": "sess-abc",
+            "title": "Fix the roster",
+            "cwd": "/repo/worktree",
+            "isWorktree": true,
+            "modelId": "grow-4",
+            "reasoningEffort": null,
+            "permissionMode": "always_approve",
+            "activity": "working",
+            "resident": true,
+            "lastChangeUnixMs": 1_725_000_000_123_i64,
+            "origin": { "kind": "local" }
+        })
     }
 
-    /// Serialize the agent's `RosterListResponse` EXACTLY as
-    /// `handle_roster_list` does — through
-    /// `ExtMethodResult::success(..).to_ext_response()` — and confirm the
-    /// pager recovers the session.
-    ///
-    /// This reproduces the production bug: the agent wraps the payload in a
-    /// `{ "result": { "sessions": [...] } }` envelope, and the pager's first
-    /// parse attempt used to be a direct `from_str::<RosterListResponse>` that
-    /// silently succeeded with an EMPTY roster (the `naive` assertion below).
-    /// Before the fix `parse_roster_list_response` used that same direct parse
-    /// first, so this test FAILED (0 sessions); after the fix it unwraps
-    /// `result` first and PASSES.
     #[test]
     fn roster_list_response_survives_result_envelope() {
-        use shell::agent::roster as agent;
-        use shell::session::ExtMethodResult;
+        let envelope = serde_json::json!({
+            "result": {
+                "sessions": [sample_entry_json()]
+            }
+        });
+        let body = serde_json::to_string(&envelope).expect("serialize envelope");
 
-        let agent_resp = agent::RosterListResponse {
-            sessions: vec![agent_entry()],
-        };
-
-        // Exact wire bytes the agent emits for `grow/sessions/list`.
-        let ext_response = ExtMethodResult::success(agent_resp)
-            .to_ext_response()
-            .expect("agent serializes the roster response");
-        let body: &str = ext_response.0.get();
-        assert!(
-            body.contains("\"result\""),
-            "agent wraps the payload in a `result` envelope: {body}"
-        );
-
-        // Repro of the original bug mechanism: a naive direct deserialize of
-        // the wrapped body succeeds but drops every session.
         let naive: RosterListResponse =
-            serde_json::from_str(body).expect("naive parse succeeds (that is the trap)");
+            serde_json::from_str(&body).expect("naive parse succeeds (that is the trap)");
         assert!(
             naive.sessions.is_empty(),
             "naive direct parse silently drops sessions from the envelope"
         );
 
-        // The fixed parser unwraps `result` first and recovers the session.
-        let parsed = parse_roster_list_response(body).expect("fixed parser must parse");
+        let parsed = parse_roster_list_response(&body).expect("fixed parser must parse");
         assert_eq!(
             parsed.sessions.len(),
             1,
@@ -183,8 +155,6 @@ mod tests {
         assert_eq!(e.origin.kind, "local");
     }
 
-    /// A bare `{ "sessions": [...] }` body (no `result` envelope) must still
-    /// parse — the parser tolerates both shapes.
     #[test]
     fn roster_list_response_parses_bare_body() {
         let body = r#"{"sessions":[{"sessionId":"s1","cwd":"/x","isWorktree":false,"permissionMode":"ask","activity":"idle","resident":true,"lastChangeUnixMs":7,"origin":{"kind":"local"}}]}"#;
@@ -193,21 +163,13 @@ mod tests {
         assert_eq!(parsed.sessions[0].session_id, "s1");
     }
 
-    /// `grow/sessions/changed` round-trip: serialize the agent's `RosterChanged`
-    /// exactly as `emit_roster_changed` does (bare params, no `result`
-    /// envelope) and confirm the pager's `RosterChanged` recovers `upserted` /
-    /// `removed` and the nested entry fields (camelCase). Regression guard for
-    /// the broadcast path's wire shape.
     #[test]
     fn roster_changed_round_trips() {
-        use shell::agent::roster as agent;
-
-        let agent_changed = agent::RosterChanged {
-            upserted: vec![agent_entry()],
-            removed: vec!["sess-gone".to_string()],
-        };
-        // `emit_roster_changed` serializes the bare payload (no envelope).
-        let params = serde_json::to_string(&agent_changed).expect("serialize RosterChanged");
+        let payload = serde_json::json!({
+            "upserted": [sample_entry_json()],
+            "removed": ["sess-gone"]
+        });
+        let params = serde_json::to_string(&payload).expect("serialize RosterChanged");
 
         let parsed: RosterChanged =
             serde_json::from_str(&params).expect("pager parses the broadcast params");

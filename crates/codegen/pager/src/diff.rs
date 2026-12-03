@@ -308,15 +308,15 @@ fn stitch_hunk_pair(a: &DiffHunk, b: &DiffHunk) -> Option<DiffHunk> {
 ///    using line numbers from `meta` when available (pre-execution previews).
 ///
 /// Returns `(hunks, edit_count)`.
-pub fn extract_edit_hunks(
-    tc: &agent_client_protocol::schema::v1::ToolCall,
-) -> (Vec<DiffHunk>, usize) {
+pub fn extract_edit_hunks(tc: &crate::event_model::ToolCall) -> (Vec<DiffHunk>, usize) {
     use tools::types::output::{
         SearchReplaceEditContextInformation, SearchReplaceOutput, ToolOutput,
     };
 
     // Strategy 1: structured edit details from raw_output (via ToolOutput wrapper)
-    if let Some(raw) = &tc.raw_output {
+    if let Some(raw) = &tc.raw_output
+        && raw.is_object()
+    {
         match serde_json::from_value::<ToolOutput>(raw.clone()) {
             Ok(ToolOutput::SearchReplace(SearchReplaceOutput::EditsApplied(edits))) => {
                 let hunks = build_diff_hunks(&edits.edits.details);
@@ -339,7 +339,7 @@ pub fn extract_edit_hunks(
 
     // Strategy 2 & 3: ACP Diff content
     for content in &tc.content {
-        if let agent_client_protocol::schema::v1::ToolCallContent::Diff(diff) = content {
+        if let crate::event_model::ToolCallContent::Diff(diff) = content {
             // Strategy 2: structured edit details from Diff.meta
             // acp_conversion embeds SearchReplaceEditContextInformation here.
             if let Some(meta) = &diff.meta
@@ -1022,7 +1022,7 @@ mod tests {
 
     #[test]
     fn extract_edit_hunks_from_raw_output() {
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
         use tools::types::output::{
             SearchReplaceEditContextInformation, SearchReplaceEditsApplied, SearchReplaceOutput,
@@ -1056,12 +1056,12 @@ mod tests {
         ))
         .unwrap();
 
-        let tc = acp::ToolCall::new(
-            acp::ToolCallId::new(Arc::from("tc1")),
+        let tc = event_model::ToolCall::new(
+            event_model::ToolCallId::new(Arc::from("tc1")),
             "Edit test.rs".to_string(),
         )
-        .kind(acp::ToolKind::Edit)
-        .status(acp::ToolCallStatus::Completed)
+        .kind(event_model::ToolKind::Edit)
+        .status(event_model::ToolCallStatus::Completed)
         .content(vec![])
         .raw_output(Some(raw_output))
         .locations(vec![]);
@@ -1081,17 +1081,17 @@ mod tests {
 
     #[test]
     fn extract_edit_hunks_fallback_to_content_diff() {
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
 
-        let tc = acp::ToolCall::new(
-            acp::ToolCallId::new(Arc::from("tc1")),
+        let tc = event_model::ToolCall::new(
+            event_model::ToolCallId::new(Arc::from("tc1")),
             "Edit test.rs".to_string(),
         )
-        .kind(acp::ToolKind::Edit)
-        .status(acp::ToolCallStatus::Completed)
-        .content(vec![acp::ToolCallContent::Diff(
-            acp::Diff::new("test.rs", "hello\nearth\n".to_string())
+        .kind(event_model::ToolKind::Edit)
+        .status(event_model::ToolCallStatus::Completed)
+        .content(vec![event_model::ToolCallContent::Diff(
+            event_model::Diff::new("test.rs", "hello\nearth\n".to_string())
                 .old_text(Some("hello\nworld\n".to_string())),
         )])
         .locations(vec![]);
@@ -1103,15 +1103,15 @@ mod tests {
 
     #[test]
     fn extract_edit_hunks_empty_when_no_data() {
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
 
-        let tc = acp::ToolCall::new(
-            acp::ToolCallId::new(Arc::from("tc1")),
+        let tc = event_model::ToolCall::new(
+            event_model::ToolCallId::new(Arc::from("tc1")),
             "Edit test.rs".to_string(),
         )
-        .kind(acp::ToolKind::Edit)
-        .status(acp::ToolCallStatus::Completed)
+        .kind(event_model::ToolKind::Edit)
+        .status(event_model::ToolCallStatus::Completed)
         .content(vec![])
         .locations(vec![]);
 
@@ -1124,7 +1124,7 @@ mod tests {
     fn extract_edit_hunks_from_diff_meta_structured() {
         // Strategy 2: structured edit details from Diff.meta
         // (acp_conversion embeds SearchReplaceEditContextInformation).
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
         use tools::types::output::SearchReplaceEditContextInformation;
 
@@ -1141,14 +1141,14 @@ mod tests {
         };
 
         // No raw_output — Strategy 1 skipped
-        let tc = acp::ToolCall::new(
-            acp::ToolCallId::new(Arc::from("tc1")),
+        let tc = event_model::ToolCall::new(
+            event_model::ToolCallId::new(Arc::from("tc1")),
             "Edit test.rs".to_string(),
         )
-        .kind(acp::ToolKind::Edit)
-        .status(acp::ToolCallStatus::Completed)
-        .content(vec![acp::ToolCallContent::Diff(
-            acp::Diff::new("test.rs", "let x = 2;".to_string())
+        .kind(event_model::ToolKind::Edit)
+        .status(event_model::ToolCallStatus::Completed)
+        .content(vec![event_model::ToolCallContent::Diff(
+            event_model::Diff::new("test.rs", "let x = 2;".to_string())
                 .old_text(Some("let x = 1;".to_string()))
                 .meta(
                     serde_json::to_value(&edits)
@@ -1177,17 +1177,17 @@ mod tests {
     #[test]
     fn extract_edit_hunks_from_diff_meta_start_line() {
         // Strategy 3: pre-execution preview with simple {old_line, new_line} meta.
-        use agent_client_protocol::schema::v1 as acp;
+        use crate::event_model;
         use std::sync::Arc;
 
-        let tc = acp::ToolCall::new(
-            acp::ToolCallId::new(Arc::from("tc1")),
+        let tc = event_model::ToolCall::new(
+            event_model::ToolCallId::new(Arc::from("tc1")),
             "Edit test.rs".to_string(),
         )
-        .kind(acp::ToolKind::Edit)
-        .status(acp::ToolCallStatus::InProgress)
-        .content(vec![acp::ToolCallContent::Diff(
-            acp::Diff::new("test.rs", "new_val".to_string())
+        .kind(event_model::ToolKind::Edit)
+        .status(event_model::ToolCallStatus::InProgress)
+        .content(vec![event_model::ToolCallContent::Diff(
+            event_model::Diff::new("test.rs", "new_val".to_string())
                 .old_text(Some("old_val".to_string()))
                 .meta(
                     serde_json::json!({"old_line": 50, "new_line": 50})

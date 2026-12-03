@@ -15,16 +15,16 @@
 //!
 //! No rendering or input handling here — this is pure data and helpers.
 
-use acp_transport::protocol as acp;
+use crate::event_model;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use workspace::permission::bash_command_splitting::{
+use grow_runtime::bash_splitting::{
     BashCommandHighlights, heredoc_payload_byte_ranges, range_fully_inside,
     soft_break_offsets_after_operators, split_physical_line_at_soft_breaks,
 };
-use workspace::permission::{
+use grow_runtime::permission::{
     BashCommandPermission, McpToolPermission, mcp_titleize_segment, mcp_tool_action,
     mcp_tool_display_name,
 };
@@ -98,17 +98,24 @@ impl McpScopeState {
 
 // ── State ──────────────────────────────────────────────────────────────
 
+/// Paired permission request and oneshot response sender.
+pub struct PermissionRequestArgs {
+    pub request: event_model::RequestPermissionRequest,
+    pub response_tx:
+        tokio::sync::oneshot::Sender<Result<event_model::RequestPermissionResponse, event_model::Error>>,
+}
+
 /// A queued permission request awaiting user response.
 ///
 /// The pager maintains a `VecDeque` of these on `AgentView`. Only the front
 /// request is rendered and interactive — subsequent requests wait in the queue.
 ///
 /// Not `Clone` because it owns the `response_tx` oneshot sender via
-/// `acp_transport::AcpArgs`.
+/// [`PermissionRequestArgs`].
 pub struct PermissionViewState {
-    /// The ACP permission request args (holds `response_tx` for sending
-    /// the response back to the shell).
-    pub request: acp_transport::AcpArgs<acp::RequestPermissionRequest>,
+    /// The permission request args (holds `response_tx` for sending
+    /// the response back to the runtime).
+    pub request: PermissionRequestArgs,
 
     /// Unique ID for this request (monotonic counter, same as TUI's
     /// `perm_req_id`). Used to guard against stale resolution attempts.
@@ -121,7 +128,7 @@ pub struct PermissionViewState {
     // -- Options --
     /// All permission options from the request (cloned from
     /// `request.options` so the request can be moved into the struct).
-    pub options: Vec<acp::PermissionOption>,
+    pub options: Vec<event_model::PermissionOption>,
 
     /// Currently focused option index (only meaningful for the front request).
     pub active_idx: usize,
@@ -417,6 +424,7 @@ pub fn render_permission_view(
     hovered_item: Option<usize>,
     theme: &Theme,
     focused: bool,
+    queue_len: usize,
 ) -> PermissionRenderResult {
     if area.height == 0 || area.width == 0 {
         return PermissionRenderResult {
@@ -474,12 +482,18 @@ pub fn render_permission_view(
         let title_style = Style::default()
             .fg(theme.text_primary)
             .add_modifier(Modifier::BOLD);
-        buf.set_line(
-            content_x,
-            y,
-            &Line::from(Span::styled(state.title.clone(), title_style)),
-            content_width,
-        );
+        let title_line = if queue_len > 1 {
+            Line::from(vec![
+                Span::styled(state.title.clone(), title_style),
+                Span::styled(
+                    format!(" [1/{queue_len} pending]"),
+                    Style::default().fg(theme.warning),
+                ),
+            ])
+        } else {
+            Line::from(Span::styled(state.title.clone(), title_style))
+        };
+        buf.set_line(content_x, y, &title_line, content_width);
     }
     y += 1;
 
@@ -549,9 +563,12 @@ pub fn render_permission_view(
         let hint_style = Style::default()
             .fg(theme.text_secondary)
             .add_modifier(Modifier::DIM);
+        let arrow_style = Style::default()
+            .fg(theme.text_primary)
+            .add_modifier(Modifier::BOLD);
         let hint_line = Line::from(vec![
             Span::styled("Use ", hint_style),
-            Span::styled("\u{2190} \u{2192}", hint_style),
+            Span::styled("\u{2190} \u{2192}", arrow_style),
             Span::styled(" to choose permission scope", hint_style),
         ]);
         buf.set_line(content_x, y, &hint_line, content_width);
@@ -580,7 +597,7 @@ pub fn render_permission_view(
 
         // In FollowupInput mode, skip the RejectOnce static row —
         // the caller will render the inline prompt widget at this position.
-        if is_followup && option.kind == acp::PermissionOptionKind::RejectOnce {
+        if is_followup && option.kind == event_model::PermissionOptionKind::RejectOnce {
             let row_bg = theme.bg_visual; // always focused bg for the input row
 
             // Fill the FULL row width including padding between accent ┃ and content.
@@ -1618,7 +1635,7 @@ fn char_wrap(s: &str, width: usize) -> Vec<String> {
 /// as `"{prompt_prefix} {selected_words}"`.
 #[allow(clippy::too_many_arguments)]
 fn build_permission_option_line<'a>(
-    option: &acp::PermissionOption,
+    option: &event_model::PermissionOption,
     index: usize,
     is_cursor: bool,
     row_bg: ratatui::style::Color,
@@ -1632,7 +1649,7 @@ fn build_permission_option_line<'a>(
 
     let sc = shortcut_char(index);
 
-    if option.kind == acp::PermissionOptionKind::RejectOnce {
+    if option.kind == event_model::PermissionOptionKind::RejectOnce {
         return build_reject_once_line(sc, is_cursor, row_bg, followup_text, theme);
     }
 
@@ -1766,13 +1783,13 @@ fn build_reject_once_line<'a>(
 /// renders the pretty tool name (`"(Server) Action"`); server-scope
 /// renders `"all tools from <Server>"`.
 fn dynamic_option_label(
-    option: &acp::PermissionOption,
+    option: &event_model::PermissionOption,
     selected_words: Option<&str>,
     mcp_scope: Option<&McpScopeState>,
 ) -> (String, Option<String>) {
     if matches!(
         option.kind,
-        acp::PermissionOptionKind::AllowAlways | acp::PermissionOptionKind::RejectAlways
+        event_model::PermissionOptionKind::AllowAlways | event_model::PermissionOptionKind::RejectAlways
     ) && let Some(ref meta) = option.meta
     {
         if let Some(scope) = mcp_scope
@@ -1807,7 +1824,7 @@ fn dynamic_option_label(
 /// styling (dashboard peek). Keeps every render surface on the one label
 /// source so what is shown always equals the scope the dispatch persists.
 pub(crate) fn option_label_for_selection(
-    option: &acp::PermissionOption,
+    option: &event_model::PermissionOption,
     selected_words: Option<&str>,
     mcp_scope: Option<&McpScopeState>,
 ) -> String {
@@ -1831,16 +1848,16 @@ mod tests {
         }
     }
 
-    fn allow_always_mcp_option(tool: &str, server: Option<&str>) -> acp::PermissionOption {
+    fn allow_always_mcp_option(tool: &str, server: Option<&str>) -> event_model::PermissionOption {
         let perm = McpToolPermission {
             prompt_prefix: "Always allow:".to_owned(),
             tool_name: tool.to_owned(),
             server_prefix: server.map(|s| s.to_owned()),
         };
-        acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from("allow-always-mcp")),
+        event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from("allow-always-mcp")),
             format!("Always allow: {}", tool),
-            acp::PermissionOptionKind::AllowAlways,
+            event_model::PermissionOptionKind::AllowAlways,
         )
         .meta(
             serde_json::to_value(perm)
@@ -1851,25 +1868,25 @@ mod tests {
 
     fn permission_state_with_title(title: &str, n_options: usize) -> PermissionViewState {
         let (response_tx, _rx) = tokio::sync::oneshot::channel();
-        let request = acp::RequestPermissionRequest::new(
-            acp::SessionId::new(Arc::from("test")),
-            acp::ToolCallUpdate::new(
-                acp::ToolCallId::new(Arc::from("call-1")),
-                acp::ToolCallUpdateFields::default(),
+        let request = event_model::RequestPermissionRequest::new(
+            event_model::SessionId::new(Arc::from("test")),
+            event_model::ToolCallUpdate::new(
+                event_model::ToolCallId::new(Arc::from("call-1")),
+                event_model::ToolCallUpdateFields::default(),
             ),
             vec![],
         );
-        let options: Vec<acp::PermissionOption> = (0..n_options)
+        let options: Vec<event_model::PermissionOption> = (0..n_options)
             .map(|i| {
-                acp::PermissionOption::new(
-                    acp::PermissionOptionId::new(Arc::from(format!("opt-{i}"))),
+                event_model::PermissionOption::new(
+                    event_model::PermissionOptionId::new(Arc::from(format!("opt-{i}"))),
                     format!("Option {i}"),
-                    acp::PermissionOptionKind::AllowOnce,
+                    event_model::PermissionOptionKind::AllowOnce,
                 )
             })
             .collect();
         PermissionViewState {
-            request: acp_transport::AcpArgs {
+            request: PermissionRequestArgs {
                 request,
                 response_tx,
             },
@@ -1907,7 +1924,8 @@ mod tests {
                     let state = permission_state_with_title("Allow command?", 3);
                     let area = Rect::new(2, area_y, 145, area_h);
                     let mut buf = Buffer::empty(Rect::new(0, 0, 147, buf_h));
-                    let _ = render_permission_view(&mut buf, area, &state, "", None, &theme, true);
+                    let _ =
+                        render_permission_view(&mut buf, area, &state, "", None, &theme, true, 1);
                 }
             }
         }
@@ -1931,7 +1949,7 @@ mod tests {
                         let area = Rect::new(0, area_y, buf_w, area_h);
                         let mut buf = Buffer::empty(Rect::new(0, 0, buf_w.max(1), 10));
                         let _ = render_permission_view(
-                            &mut buf, area, &state, "follow", None, &theme, true,
+                            &mut buf, area, &state, "follow", None, &theme, true, 1,
                         );
                     }
                 }
@@ -2012,15 +2030,15 @@ mod tests {
 
     fn empty_view_state(mcp_scope: Option<McpScopeState>) -> PermissionViewState {
         let (response_tx, _rx) = tokio::sync::oneshot::channel();
-        let request = acp::RequestPermissionRequest::new(
-            acp::SessionId::new(Arc::from("test")),
-            acp::ToolCallUpdate::new(
-                acp::ToolCallId::new(Arc::from("call-1")),
-                acp::ToolCallUpdateFields::default(),
+        let request = event_model::RequestPermissionRequest::new(
+            event_model::SessionId::new(Arc::from("test")),
+            event_model::ToolCallUpdate::new(
+                event_model::ToolCallId::new(Arc::from("call-1")),
+                event_model::ToolCallUpdateFields::default(),
             ),
             vec![],
         );
-        let perm = acp_transport::AcpArgs {
+        let perm = PermissionRequestArgs {
             request,
             response_tx,
         };
@@ -2214,15 +2232,15 @@ mod tests {
             "  \"body\": \"hello from grow\"".to_string(),
             "}".to_string(),
         ];
-        state.options = vec![acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from("allow-once")),
+        state.options = vec![event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from("allow-once")),
             "Yes".to_owned(),
-            acp::PermissionOptionKind::AllowOnce,
+            event_model::PermissionOptionKind::AllowOnce,
         )];
         let theme = Theme::current();
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
-        let _ = render_permission_view(&mut buf, area, &state, "", None, &theme, true);
+        let _ = render_permission_view(&mut buf, area, &state, "", None, &theme, true, 1);
 
         let text: String = (0..area.height)
             .map(|row| {
@@ -2252,10 +2270,10 @@ mod tests {
         )));
         state.title = "Allow Jira: Addjira Comment?".to_string();
         state.description = (0..50).map(|i| format!("\"line{i}\": {i},")).collect();
-        state.options = vec![acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from("allow-once")),
+        state.options = vec![event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from("allow-once")),
             "Yes".to_owned(),
-            acp::PermissionOptionKind::AllowOnce,
+            event_model::PermissionOptionKind::AllowOnce,
         )];
         state
     }
@@ -2263,7 +2281,7 @@ mod tests {
     fn render_to_text(state: &PermissionViewState, area: Rect) -> String {
         let theme = Theme::current();
         let mut buf = Buffer::empty(area);
-        let _ = render_permission_view(&mut buf, area, state, "", None, &theme, true);
+        let _ = render_permission_view(&mut buf, area, state, "", None, &theme, true, 1);
         (0..area.height)
             .map(|row| {
                 (area.x..area.x + area.width)
@@ -2391,10 +2409,10 @@ mod tests {
         let bash_perm = BashCommandPermission {
             prompt_prefix: "Always allow:".to_owned(),
         };
-        let opt = acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from("allow-always-command")),
+        let opt = event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from("allow-always-command")),
             "Always allow: cargo test".to_owned(),
-            acp::PermissionOptionKind::AllowAlways,
+            event_model::PermissionOptionKind::AllowAlways,
         )
         .meta(
             serde_json::to_value(bash_perm)
@@ -2413,10 +2431,10 @@ mod tests {
         let bash_perm = BashCommandPermission {
             prompt_prefix: "Never allow:".to_owned(),
         };
-        let opt = acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from("reject-always-command")),
+        let opt = event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from("reject-always-command")),
             "Never allow: cargo test --workspace".to_owned(),
-            acp::PermissionOptionKind::RejectAlways,
+            event_model::PermissionOptionKind::RejectAlways,
         )
         .meta(
             serde_json::to_value(bash_perm)
@@ -2432,10 +2450,10 @@ mod tests {
     fn option_label_for_selection_matches_persisted_scope() {
         // Peek surface contract: the composed label must show exactly the
         // words the dispatch meta will persist, not the static full name.
-        let opt = acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from("reject-always-command")),
+        let opt = event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from("reject-always-command")),
             "Never allow: cargo test --workspace".to_owned(),
-            acp::PermissionOptionKind::RejectAlways,
+            event_model::PermissionOptionKind::RejectAlways,
         )
         .meta(
             serde_json::to_value(BashCommandPermission {
@@ -2449,10 +2467,10 @@ mod tests {
             "Never allow: cargo"
         );
         // Options without scope meta keep their static name.
-        let plain = acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from("allow-once")),
+        let plain = event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from("allow-once")),
             "Yes, proceed".to_owned(),
-            acp::PermissionOptionKind::AllowOnce,
+            event_model::PermissionOptionKind::AllowOnce,
         );
         assert_eq!(
             option_label_for_selection(&plain, Some("cargo"), None),
@@ -3062,5 +3080,26 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn permission_view_shows_pending_queue_badge_when_multiple_queued() {
+        let state = permission_state_with_title("Allow Edit?", 2);
+        let theme = Theme::current();
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+        let _ = render_permission_view(&mut buf, area, &state, "", None, &theme, true, 3);
+        let rendered: String = (0..area.height)
+            .map(|row| {
+                (0..area.width)
+                    .map(|col| buf[(col, row)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("[1/3 pending]"),
+            "multi-item queue badge must be rendered:\n{rendered}"
+        );
     }
 }

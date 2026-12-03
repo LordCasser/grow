@@ -26,7 +26,6 @@ pub mod content;
 pub mod env;
 pub mod flows;
 pub mod host_clipboard;
-pub mod leader;
 pub mod pty;
 pub mod results;
 pub mod scenarios;
@@ -44,7 +43,6 @@ pub use flows::{
     inference_request_count, submit_turn, wait_for_labels_absent, wait_for_model_via_new_sessions,
 };
 pub use host_clipboard::HostClipboardTextGuard;
-pub use leader::LeaderCluster;
 use pty::PtyRead;
 pub use pty::{EnvOp, PtyController, PtyExitPoll, keys};
 pub use results::{BenchResults, compare_baseline};

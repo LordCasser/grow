@@ -1,5 +1,4 @@
 //! Tests for the dispatch module tree: shared fixtures and per-domain test modules.
-mod cta_e2e;
 mod dashboard;
 mod jump;
 mod modes;
@@ -15,10 +14,6 @@ mod task_result;
 mod transcript;
 mod turn;
 mod turn_pipeline;
-use super::cta::{
-    CTA_MCP_ABSENT_MAX_ATTEMPTS, CTA_MCP_POLL_MAX_ATTEMPTS, cta_impression_plugin_name,
-    cta_install_error_category, cta_install_relative_path, plugin_cta_phase_for,
-};
 use super::ctx::{find_agent_by_session_id, get_active_agent, get_active_agent_mut};
 use super::dashboard::{
     dispatch_close_current_session, dispatch_dashboard_attach, dispatch_dashboard_begin_rename,
@@ -41,20 +36,18 @@ use super::settings::setters::set_default_model_inner;
 use super::settings::ui::{action_for_reset, apply_setting_rollback};
 use super::task_result::dispatch_task_result;
 use super::*;
-use crate::acp::model_state::ModelState;
+use crate::stream::model_state::ModelState;
 use crate::app::actions::{
     Action, ControlRequestFailure, ControlRpcOutcome, Effect, PermissionModeKind,
     SubagentKillOutcome, TaskResult,
 };
 use crate::app::agent_view::{ActivePane, AgentView, PromptMode};
-use crate::app::root::{
-    ActiveView, AppView, PasteProvenance, TrustState, WelcomeAnnouncementState,
-};
+use crate::app::root::{ActiveView, AppView, PasteProvenance, TrustState};
 use crate::app::session::{AgentId, AgentSession, AgentState};
+use crate::event_model;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{SessionEvent, ToolCallBlock};
 use crate::scrollback::state::ScrollbackState;
-use acp_transport::protocol as acp;
 use indexmap::IndexMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,7 +65,12 @@ fn local_control_failure(message: impl Into<String>) -> ControlRequestFailure {
     }
 }
 fn test_app() -> AppView {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = grow_runtime::RuntimeController::new(
+        PathBuf::from("/tmp"),
+        Some(std::env::temp_dir()),
+        grow_runtime::RuntimeConfig::default(),
+        None,
+    );
     AppView {
         motion_origin: Instant::now(),
         active_view: ActiveView::Welcome,
@@ -82,14 +80,14 @@ fn test_app() -> AppView {
         models: ModelState::default(),
         registry: crate::actions::ActionRegistry::defaults(),
         settings_registry: std::sync::Arc::new(crate::settings::SettingsRegistry::defaults()),
-        current_ui: shell::agent::config::UiConfig::default(),
+        current_ui: client_support::ui_config::UiConfig::default(),
         setting_persistence: Default::default(),
         transcript_file_writes: Default::default(),
         cwd: PathBuf::from("/tmp"),
         project_picker_shown: true,
         project_picker_disabled: false,
         cwd_has_git_ancestor: false,
-        acp_tx: tx,
+        runtime,
         scratch: crate::scrollback::render::ScratchBuffer::new(),
         cursor: crate::render::draw::CursorState::new(),
         pending_action: None,
@@ -102,18 +100,11 @@ fn test_app() -> AppView {
         notification_service: crate::notifications::NotificationService::new(Default::default()),
         pending_notification_escapes: None,
         deferred_notification: None,
-        active_announcements: vec![],
-        hidden_announcement_ids: Default::default(),
-        announcement_write_in_flight: false,
-        announcement_write_pending: false,
-        announcement: None,
-        changelog_markdown: None,
-        changelog_bullets: Vec::new(),
         tips: Vec::new(),
         tip: None,
         cli_model_override: None,
         cli_effort_token: None,
-        default_permission_mode: shell::util::config::PermissionMode::Ask,
+        default_permission_mode: grow_runtime::PermissionMode::Ask,
         permission_mode_from_soft_default: true,
         auto_mode_gate: true,
         screen_mode_switch_hint: None,
@@ -125,7 +116,6 @@ fn test_app() -> AppView {
         mouse_captured: true,
         new_worktree_dialog: None,
         contextual_hints: Default::default(),
-        remote_contextual_hints: None,
         tip_seen_counts: Default::default(),
         last_known_terminal_rows: 0,
         small_screen_tip_evaluated: false,
@@ -136,7 +126,7 @@ fn test_app() -> AppView {
         restore_code: None,
         resume_local_miss: None,
         agent_override: None,
-        bootstrap_acp_commands: Vec::new(),
+        bootstrap_host_commands: Vec::new(),
         trust_state: TrustState::Done,
         deferred_startup: Default::default(),
         show_tips: None,
@@ -155,10 +145,7 @@ fn test_app() -> AppView {
         last_mouse_pos: None,
         last_scroll_pos: None,
         last_cache_evict_at: None,
-        welcome_announcement: WelcomeAnnouncementState::default(),
         welcome_toast: None,
-        welcome_on_promo_cta: false,
-        welcome_promo_cta_rect: None,
         session_picker_entries: None,
         session_picker_loading: false,
         session_picker_state: crate::views::picker::PickerState::with_mode(
@@ -185,8 +172,7 @@ fn test_app() -> AppView {
         minimal_state: crate::minimal_api::MinimalState::default(),
         reconnect_pending: false,
         show_resolved_model: true,
-        plugin_cta_enabled: false,
-        leader_mode: true,
+        leader_mode: false,
         leader_roster: Vec::new(),
         dashboard_local_sessions: Vec::new(),
         dashboard_sessions_loading: false,
@@ -202,27 +188,18 @@ fn test_app() -> AppView {
         keyboard_normalizer: crate::input::KeyboardNormalizer::from_terminal_context(),
     }
 }
-/// Build a default `AgentSession` for
-/// tests. Centralises the fixture so new fields on `AgentSession`
-/// don't break every test that constructs one by hand. The
-/// `acp_tx` is cloned from the test `AppView`; the
-/// `deferred_model_switch` is pulled from the `AppView`'s CLI
-/// overrides for parity with `dispatch_new_session_inner`.
 fn make_test_agent_session(app: &AppView, id: AgentId, sid: &str) -> AgentSession {
-    {
-        let mut session = AgentSession::new(
-            id,
-            app.acp_tx.clone(),
-            Some(sid.to_string().into()),
-            ModelState::default(),
-            PathBuf::from("/tmp"),
-            shell::util::config::PermissionMode::Ask,
-        );
-        session.deferred_model_switch = app.deferred_model_switch_from_cli();
-        session
-    }
+    let mut session = AgentSession::new(
+        id,
+        Some(sid.to_string().into()),
+        ModelState::default(),
+        PathBuf::from("/tmp"),
+        grow_runtime::PermissionMode::Ask,
+    );
+    session.deferred_model_switch = app.deferred_model_switch_from_cli();
+    session
 }
-pub(super) fn test_app_with_agent() -> AppView {
+pub(crate) fn test_app_with_agent() -> AppView {
     let mut app = test_app();
     let id = AgentId(0);
     let session = make_test_agent_session(&app, id, "test-session");
@@ -247,6 +224,7 @@ fn make_test_subagent(child_sid: &str, sa_id: &str) -> crate::app::subagent::Sub
     crate::app::subagent::SubagentInfo {
         subagent_id: Arc::from(sa_id),
         child_session_id: Arc::from(child_sid),
+        parent_id: None,
         description: Arc::from("test subagent"),
         subagent_type: Arc::from("general-purpose"),
         model: None,
@@ -256,7 +234,6 @@ fn make_test_subagent(child_sid: &str, sa_id: &str) -> crate::app::subagent::Sub
         capability_mode: None,
         permission_mode: None,
         effective_permission_mode: None,
-        workflow_run_id: None,
         context_normalized: false,
         parent_prompt_id: None,
         started_at: std::time::Instant::now(),
@@ -284,59 +261,7 @@ fn make_test_subagent(child_sid: &str, sa_id: &str) -> crate::app::subagent::Sub
         worktree_path: None,
         child_updates_replayed: false,
         history_unavailable: false,
-    }
-}
-fn cta_entry(name: &str, status: &str) -> extension_types::MarketplacePluginEntry {
-    extension_types::MarketplacePluginEntry {
-        name: name.into(),
-        version: None,
-        description: None,
-        category: None,
-        author: None,
-        tags: Vec::new(),
-        keywords: Vec::new(),
-        domains: Vec::new(),
-        homepage: None,
-        relative_path: format!("plugins/{name}"),
-        install_status: status.into(),
-        installed_version: None,
-        components: None,
-        remote_url: None,
-        remote_ref: None,
-        remote_sha: None,
-        remote_subdir: None,
-    }
-}
-fn cta_outcome(
-    status: extension_types::OutcomeStatus,
-    message: &str,
-) -> extension_types::ActionOutcome {
-    extension_types::ActionOutcome {
-        status,
-        message: message.into(),
-        requires_reload: false,
-        requires_restart: false,
-    }
-}
-fn cta_mcp_server(
-    name: &str,
-    plugin: Option<&str>,
-    status: crate::views::mcps_modal::McpServerDisplayStatus,
-) -> crate::views::mcps_modal::McpServerInfo {
-    crate::views::mcps_modal::McpServerInfo {
-        name: name.into(),
-        display_name: None,
-        status,
-        tool_count: 0,
-        setup_required: false,
-        setup: None,
-        setup_values: std::collections::HashMap::new(),
-        tools: vec![],
-        enabled: true,
-        source: plugin
-            .map(|p| format!("plugin: {p}"))
-            .unwrap_or_else(|| "local".into()),
-        plugin_name: plugin.map(str::to_string),
+        last_finalized_turn_id: None,
     }
 }
 /// Extract text from the last system message in an agent's scrollback.
@@ -354,23 +279,15 @@ fn system_text_from_end(app: &AppView, id: AgentId, offset: usize) -> String {
         other => panic!("expected System block at index {idx}, got {other:?}"),
     }
 }
-/// Insert a placeholder agent at `id` so `switch_to_agent` recognises
-/// it (the helper's defensive check uses `app.agents.contains_key`).
-/// `session_id` and `active_pane` are populated to mirror the
-/// existing `test_app_with_agent` setup; these tests do not read
-/// either field.
 fn insert_placeholder_agent(app: &mut AppView, id: AgentId) {
     let mut agent = AgentView::new(
-        {
-            AgentSession::new(
-                id,
-                app.acp_tx.clone(),
-                Some("placeholder".into()),
-                ModelState::default(),
-                PathBuf::from("/tmp"),
-                shell::util::config::PermissionMode::Ask,
-            )
-        },
+        AgentSession::new(
+            id,
+            Some("placeholder".into()),
+            ModelState::default(),
+            PathBuf::from("/tmp"),
+            grow_runtime::PermissionMode::Ask,
+        ),
         ScrollbackState::new(),
     );
     agent.active_pane = ActivePane::Scrollback;
@@ -425,52 +342,6 @@ fn fork_test_app() -> AppView {
     app.agents.get_mut(&AgentId(0)).unwrap().current_branch = Some("main".into());
     app
 }
-/// Build a minimal `AcpArgs<acp::ExtRequest>` for an
-/// `grow/ask_user_question` ext-method request. Returns the args
-/// plus the receiver half of the response oneshot so the test can
-/// assert the handler completes the ACP roundtrip.
-fn make_ask_user_question_args(
-    tool_call_id: &str,
-) -> (
-    acp_transport::AcpArgs<acp::ExtRequest>,
-    tokio::sync::oneshot::Receiver<acp_transport::AcpResult<acp::ExtResponse>>,
-) {
-    use tools::implementations::grow_build::ask_user_question::{
-        AskUserQuestionExtRequest, Question, QuestionOption,
-    };
-    let req = AskUserQuestionExtRequest {
-        session_id: "test-session".into(),
-        tool_call_id: tool_call_id.into(),
-        mode: tools::implementations::grow_build::ask_user_question::AskUserQuestionMode::Default,
-        blocking: true,
-        questions: vec![Question {
-            question: "ACP-driven question".into(),
-            options: vec![QuestionOption {
-                label: "ok".into(),
-                description: "ok".into(),
-                preview: None,
-                id: None,
-            }],
-            multi_select: Some(false),
-            recommended_option: None,
-            id: None,
-        }],
-    };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let ext = acp::ExtRequest::new(
-        "grow/ask_user_question",
-        serde_json::value::to_raw_value(&req)
-            .expect("serialize AskUserQuestionExtRequest")
-            .into(),
-    );
-    (
-        acp_transport::AcpArgs {
-            request: ext,
-            response_tx: tx,
-        },
-        rx,
-    )
-}
 fn set_forked_from(app: &mut AppView, child: AgentId, parent: AgentId) {
     if let Some(agent) = app.agents.get_mut(&child) {
         agent.session.forked_from = Some(parent);
@@ -503,19 +374,16 @@ fn make_bg_task(task_id: &str) -> crate::app::session::BgTaskState {
 /// agent 1 is inactive with "sess-B" and a bg task.
 fn two_agent_app_with_bg_task() -> AppView {
     let mut app = test_app_with_agent();
-    app.agents[&AgentId(0)].session.session_id = Some(acp::SessionId::new("sess-A"));
+    app.agents[&AgentId(0)].session.session_id = Some(event_model::SessionId::new("sess-A"));
     let id1 = AgentId(1);
     let mut agent1 = AgentView::new(
-        {
-            AgentSession::new(
-                id1,
-                app.acp_tx.clone(),
-                Some(acp::SessionId::new("sess-B")),
-                ModelState::default(),
-                PathBuf::from("/tmp"),
-                shell::util::config::PermissionMode::Ask,
-            )
-        },
+        AgentSession::new(
+            id1,
+            Some(event_model::SessionId::new("sess-B")),
+            ModelState::default(),
+            PathBuf::from("/tmp"),
+            grow_runtime::PermissionMode::Ask,
+        ),
         ScrollbackState::new(),
     );
     let mut task = make_bg_task("task-B-1");
@@ -602,40 +470,42 @@ fn read_toast(app: &AppView) -> String {
 /// Returns the response receiver for the injected permission.
 fn enqueue_permission_with_enable_always_approve(
     app: &mut AppView,
-) -> tokio::sync::oneshot::Receiver<acp::Result<acp::RequestPermissionResponse>> {
-    use crate::views::permission_view::{PermissionFocus, PermissionViewState};
+) -> tokio::sync::oneshot::Receiver<Result<event_model::RequestPermissionResponse, event_model::Error>> {
+    use crate::views::permission_view::{
+        PermissionFocus, PermissionRequestArgs, PermissionViewState,
+    };
     use std::sync::Arc;
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-    let request = acp::RequestPermissionRequest::new(
-        acp::SessionId::new(Arc::from("test-session")),
-        acp::ToolCallUpdate::new(
-            acp::ToolCallId::new(Arc::from("tc-enable-aa-1")),
-            acp::ToolCallUpdateFields::default(),
+    let request = event_model::RequestPermissionRequest::new(
+        event_model::SessionId::new(Arc::from("test-session")),
+        event_model::ToolCallUpdate::new(
+            event_model::ToolCallId::new(Arc::from("tc-enable-aa-1")),
+            event_model::ToolCallUpdateFields::default(),
         ),
         vec![
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new(Arc::from(
-                    workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
+            event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(Arc::from(
+                    grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID,
                 )),
                 "Yes, and don't ask again for anything",
-                acp::PermissionOptionKind::AllowOnce,
+                event_model::PermissionOptionKind::AllowOnce,
             ),
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new(Arc::from("opt-allow-once")),
+            event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(Arc::from("opt-allow-once")),
                 "Yes, proceed",
-                acp::PermissionOptionKind::AllowOnce,
+                event_model::PermissionOptionKind::AllowOnce,
             ),
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new(Arc::from("opt-reject-once")),
+            event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(Arc::from("opt-reject-once")),
                 "No",
-                acp::PermissionOptionKind::RejectOnce,
+                event_model::PermissionOptionKind::RejectOnce,
             ),
         ],
     );
     let options = request.options.clone();
     agent.push_permission(PermissionViewState {
-        request: acp_transport::AcpArgs {
+        request: PermissionRequestArgs {
             request,
             response_tx,
         },
@@ -752,32 +622,34 @@ fn push_synthetic_permission(
     agent: &mut crate::app::agent_view::AgentView,
     id: usize,
     options: Vec<(&str, &str)>,
-) -> tokio::sync::oneshot::Receiver<Result<acp::RequestPermissionResponse, acp::Error>> {
-    use crate::views::permission_view::{PermissionFocus, PermissionViewState};
+) -> tokio::sync::oneshot::Receiver<Result<event_model::RequestPermissionResponse, event_model::Error>> {
+    use crate::views::permission_view::{
+        PermissionFocus, PermissionRequestArgs, PermissionViewState,
+    };
     let (tx, rx) =
-        tokio::sync::oneshot::channel::<Result<acp::RequestPermissionResponse, acp::Error>>();
+        tokio::sync::oneshot::channel::<Result<event_model::RequestPermissionResponse, event_model::Error>>();
     let session_id = agent
         .session
         .session_id
         .clone()
         .expect("synthetic permission requires a session id");
-    let request = acp_transport::AcpArgs {
-        request: acp::RequestPermissionRequest::new(
+    let request = PermissionRequestArgs {
+        request: event_model::RequestPermissionRequest::new(
             session_id,
-            acp::ToolCallUpdate::new(
-                acp::ToolCallId::new(std::sync::Arc::from("tc-1")),
-                acp::ToolCallUpdateFields::default(),
+            event_model::ToolCallUpdate::new(
+                event_model::ToolCallId::new(std::sync::Arc::from("tc-1")),
+                event_model::ToolCallUpdateFields::default(),
             ),
             options
                 .iter()
                 .map(|(oid, name)| {
-                    acp::PermissionOption::new(
-                        acp::PermissionOptionId::new(std::sync::Arc::from(*oid)),
+                    event_model::PermissionOption::new(
+                        event_model::PermissionOptionId::new(std::sync::Arc::from(*oid)),
                         name.to_string(),
                         if *oid == "reject" {
-                            acp::PermissionOptionKind::RejectOnce
+                            event_model::PermissionOptionKind::RejectOnce
                         } else {
-                            acp::PermissionOptionKind::AllowOnce
+                            event_model::PermissionOptionKind::AllowOnce
                         },
                     )
                 })

@@ -37,13 +37,13 @@ To block specific files (e.g. `.env` or credential paths) on top of a profile, d
 
 ### Profile Details
 
-**workspace** -- The recommended profile for everyday development. The agent can read any file on the system (for understanding dependencies, system libraries, etc.) but can only write to the current working directory, `~/.grow/`, and temp directories (`/tmp`, `/var/tmp`, plus the macOS temp dirs). Network access is allowed for tools like `web_fetch` and MCP servers.
+**workspace** -- The recommended profile for everyday development. Subprocesses (`bash`, hooks, MCP, LSP) can read files on the system, can write only to the active session workspace (or assigned worktree and its linked `git-common-dir`) and temp directories, and receive `$GROW_HOME` strictly **kernel read-only**. Network access is allowed for tools like `web_fetch` and MCP servers. Approved edits to `$GROW_HOME/config.toml` or extensions via Grow's built-in file tools always require explicit Diff approval (and `$GROW_HOME/trust.toml`, `bin/`, `state/` are unconditionally denied).
 
-**devbox** -- A reserved built-in profile for disposable development VMs. The agent can read everywhere and write to every top-level directory except `/data` and the virtual filesystems (`/proc`, `/sys`, `/dev`), including the home directory. Network access is allowed. `--sandbox devbox` runs the built-in profile, which shadows any `[profiles.devbox]` you define in `sandbox.toml`.
+**devbox** -- A reserved built-in profile for disposable development VMs. Subprocesses can read everywhere and write to every top-level directory except `/data`, `$GROW_HOME`, and virtual filesystems (`/proc`, `/sys`, `/dev`). Network access is allowed. `--sandbox devbox` runs the built-in profile, which shadows any `[sandbox.profiles.devbox]` you define in `config.toml`.
 
-**read-only** -- Use when you want the agent to analyze code without modifying your project files. The agent can read everything but can only write to `~/.grow/` (needed for session persistence) and temp directories. Child-process network access is blocked on Linux (no-op on macOS).
+**read-only** -- Use when you want the agent to analyze code without modifying your project files. Subprocesses can read files, cannot write to the workspace or `$GROW_HOME`, and have child-process network access blocked on both macOS and Linux.
 
-**strict** -- The most restrictive profile, for reviewing untrusted code. The agent can only read files within the current working directory and essential system paths. Writes are limited to CWD, `~/.grow/`, and temp directories. Child-process network access is blocked on Linux (no-op on macOS).
+**strict** -- The most restrictive profile, for reviewing untrusted code. Subprocesses can only read files within the workspace, `$GROW_HOME`, and essential system paths, can write only to the workspace (or assigned worktree) and temp directories, and have child-process network access blocked on both macOS and Linux.
 
 ### Direct global hook write protection
 
@@ -61,10 +61,10 @@ A symlinked `$GROW_HOME` or a `hooks-paths` entry with a symlink component is re
 
 ## Custom Profiles
 
-Create custom sandbox profiles in `~/.grow/sandbox.toml` (global) or `.grow/sandbox.toml` (per-project):
+Create custom sandbox profiles under `[sandbox.profiles.<name>]` in `~/.grow/config.toml` (global) or `.grow/config.toml` (per-project, additive-only):
 
 ```toml
-[profiles.project]
+[sandbox.profiles.project]
 # Start from a built-in profile, then add overrides
 extends = "workspace"
 restrict_network = true

@@ -625,6 +625,98 @@ pub fn prime(ui: &UiConfig) {
     crate::appearance::permission_cursor::prime();
 }
 
+/// Seed all appearance caches from an already-parsed effective config (`root`)
+/// and `UiConfig` without re-reading `config.toml` from disk.
+///
+/// Field-tolerant: reads single keys directly from `root["ui"]` (matching
+/// `load_*` behavior even when an unrelated `[ui]` field fails to deserialize
+/// into `UiConfig`), and honors env-var overrides (`GROW_SCROLL_*`).
+pub fn prime_from_toml(ui: &UiConfig, root: &toml::Value) {
+    let ui_tbl = root.get("ui");
+    let bool_key = |key: &str, default: bool| -> bool {
+        ui_tbl
+            .and_then(|t| t.get(key))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default)
+    };
+    let u8_key = |key: &str, default: u8| -> u8 {
+        ui_tbl
+            .and_then(|t| t.get(key))
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(default)
+    };
+    let str_key = |key: &str| -> Option<&str> { ui_tbl.and_then(|t| t.get(key))?.as_str() };
+
+    set(bool_key("compact_mode", ui.compact_mode));
+    set_timestamps(bool_key(
+        "show_timestamps",
+        ui.show_timestamps.unwrap_or(TIMESTAMPS_DEFAULT),
+    ));
+    set_show_timeline(bool_key("show_timeline", ui.show_timeline_enabled()));
+    set_page_flip_on_send(bool_key("page_flip_on_send", ui.page_flip_on_send_enabled()));
+    set_combine_queued_prompts(
+        ui.combine_queued_prompts
+            .unwrap_or(COMBINE_QUEUED_PROMPTS_DEFAULT),
+    );
+    set_simple_mode(ui.simple_mode.unwrap_or(SIMPLE_MODE_DEFAULT));
+    set_show_model_provider(bool_key(
+        "show_model_provider",
+        ui.show_model_provider
+            .unwrap_or(SHOW_MODEL_PROVIDER_DEFAULT),
+    ));
+    set_keep_text_selection(text_selection_from_ui(ui));
+
+    set_vim_mode(bool_key("vim_mode", VIM_MODE_DEFAULT));
+    set_show_thinking_blocks(bool_key(
+        "show_thinking_blocks",
+        SHOW_THINKING_BLOCKS_DEFAULT,
+    ));
+    set_group_tool_verbs(bool_key("group_tool_verbs", GROUP_TOOL_VERBS_DEFAULT));
+    set_prompt_suggestions(bool_key("prompt_suggestions", PROMPT_SUGGESTIONS_DEFAULT));
+
+    let scroll_speed = std::env::var("GROW_SCROLL_SPEED")
+        .ok()
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or_else(|| u8_key("scroll_speed", SCROLL_SPEED_DEFAULT));
+    set_scroll_speed(scroll_speed);
+
+    let scroll_mode = std::env::var("GROW_SCROLL_MODE")
+        .ok()
+        .and_then(|v| ScrollMode::from_canonical(v.trim()))
+        .unwrap_or_else(|| {
+            str_key("scroll_mode")
+                .and_then(ScrollMode::from_canonical)
+                .unwrap_or(SCROLL_MODE_DEFAULT)
+        });
+    set_scroll_mode(scroll_mode);
+
+    let invert_scroll = std::env::var("GROW_INVERT_SCROLL")
+        .ok()
+        .and_then(|v| match v.trim() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        })
+        .unwrap_or_else(|| bool_key("invert_scroll", INVERT_SCROLL_DEFAULT));
+    set_invert_scroll(invert_scroll);
+
+    let scroll_lines_raw = std::env::var("GROW_SCROLL_LINES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or_else(|| u8_key("scroll_lines", SCROLL_LINES_UNSET));
+    let scroll_lines_val = if scroll_lines_raw == SCROLL_LINES_UNSET {
+        SCROLL_LINES_UNSET
+    } else {
+        scroll_lines_raw.clamp(SCROLL_LINES_MIN, SCROLL_LINES_MAX)
+    };
+    SCROLL_LINES_CURRENT.with(|c| c.set(scroll_lines_val));
+    SCROLL_LINES_LOADED.with(|l| l.set(true));
+
+    set_render_mermaid(render_mermaid_from_config_str(str_key("render_mermaid")));
+    crate::appearance::permission_cursor::prime_from_toml(root);
+}
+
 /// Read a `[ui].<key>` boolean from the shell's layered effective config
 /// (managed → user → defaults). Falls back to `default` on any error.
 fn load_bool_from_effective_config(key: &str, default: bool) -> bool {

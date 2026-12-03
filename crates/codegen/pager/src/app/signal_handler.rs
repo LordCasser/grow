@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use acp_transport::protocol as acp;
+use crate::event_model;
 
 use super::ScreenMode;
 
@@ -31,14 +31,14 @@ static SCREEN_MODE_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
 /// Most recently active session ID for signal-handler cleanup.
 /// `parking_lot::Mutex` avoids poisoning in the `-> !` exit path.
-static CURRENT_SESSION_ID: parking_lot::Mutex<Option<acp::SessionId>> =
+static CURRENT_SESSION_ID: parking_lot::Mutex<Option<event_model::SessionId>> =
     parking_lot::Mutex::new(None);
 
-pub(crate) fn set_current_session_id(id: Option<acp::SessionId>) {
+pub(crate) fn set_current_session_id(id: Option<event_model::SessionId>) {
     *CURRENT_SESSION_ID.lock() = id;
 }
 
-pub(crate) fn clear_current_session_id(session_id: &acp::SessionId) {
+pub(crate) fn clear_current_session_id(session_id: &event_model::SessionId) {
     let mut current = CURRENT_SESSION_ID.lock();
     if current.as_ref() == Some(session_id) {
         *current = None;
@@ -238,10 +238,6 @@ fn shutdown_with_terminal_restore(exit_code: i32) -> ! {
     // Mark after teardown so concurrent paths see TERMINAL_OWNED == true
     // until all escape sequences and tcsetattr have been written.
     TERMINAL_OWNED.store(false, Ordering::Release);
-    // Best-effort unregister (non-blocking flock to avoid hanging).
-    if let Some(ref sid) = *CURRENT_SESSION_ID.lock() {
-        let _ = shell::active_sessions::try_unregister(sid);
-    }
     flush_diagnostics_and_exit(exit_code);
 }
 

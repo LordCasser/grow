@@ -15,10 +15,12 @@ shellexpand = "3.1"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "rt", "macros", "time"] }
 toml = { workspace = true }
+toml_edit = { workspace = true }
 tracing = { workspace = true }
 tty-utils = { workspace = true }
 url = { workspace = true }
 config = { workspace = true }
+sandbox = { path = "../sandbox", default-features = false }
 
 [dev-dependencies]
 tempfile = { workspace = true }

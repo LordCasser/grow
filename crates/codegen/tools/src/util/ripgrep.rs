@@ -28,7 +28,7 @@ fn resolve_bundled_rg() -> std::io::Result<PathBuf> {
     } else {
         binary_name.to_string()
     };
-    let path = crate::util::grow_home().join("vendor").join(binary_name);
+    let path = crate::util::grow_paths().vendor_dir().join(binary_name);
     if !path.exists() {
         fs::create_dir_all(path.parent().expect("vendor path has a parent"))?;
         fs::write(&path, RG_BYTES)?;

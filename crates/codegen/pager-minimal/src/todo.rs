@@ -14,7 +14,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use pager::theme::Theme;
-use shell::tools::TodoStatus;
+use tools::implementations::grow_build::todo::TodoStatus;
 
 /// Default cap on visible todo rows (the last becomes a `+N more` overflow row);
 /// `Ctrl+T` expands past it.
@@ -151,7 +151,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use pager::minimal_api;
-    use shell::tools::{TodoItem, TodoPriority};
+    use tools::implementations::grow_build::todo::{TodoItem, TodoPriority};
 
     fn agent() -> pager::app::agent_view::AgentView {
         minimal_api::test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"))

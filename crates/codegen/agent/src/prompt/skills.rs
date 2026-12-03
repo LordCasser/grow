@@ -7,13 +7,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::plugins::discovery::PluginScope;
-use tools::implementations::skills::types::skill_name_from_path;
 pub use tools::implementations::skills::types::{SkillInfo, SkillScope};
+use tools::implementations::skills::types::skill_name_from_path;
 
 use tools::implementations::skills::discovery::{
-    find_command_paths, find_skill_md_paths, find_skill_paths, is_valid_skill_name,
-    normalize_skill_name, parse_skill_files, scan_md_files,
+    find_skill_md_paths, find_skill_paths, is_valid_skill_name,
+    normalize_skill_name, parse_skill_files,
 };
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -59,21 +58,6 @@ pub struct SkillsConfig {
 /// When `working_directory` is `None`, only User-scoped skills are returned.
 ///
 pub async fn list_skills(working_directory: Option<&str>, config: &SkillsConfig) -> Vec<SkillInfo> {
-    list_skills_with_plugins(working_directory, config, None).await
-}
-
-/// List all discovered skills including plugin-provided skills.
-///
-/// When `plugins` is `Some`, skills from enabled plugins are appended with
-/// `plugin_name: Some(...)` and `scope` set to the plugin's origin
-/// (e.g. `Repo` for `.grow/plugins/`). Native skills always win bare-name
-/// resolution, but qualified plugin entries (`my-plugin:hello`) are
-/// preserved even on collision.
-pub async fn list_skills_with_plugins(
-    working_directory: Option<&str>,
-    config: &SkillsConfig,
-    plugins: Option<&crate::plugins::PluginRegistry>,
-) -> Vec<SkillInfo> {
     let _skill_discovery_timer = crate::timing::timer("skill_discovery");
     let workspace_user_dir = crate::prompt::workspace_user::optional_workspace_user_dir();
 
@@ -101,13 +85,7 @@ pub async fn list_skills_with_plugins(
     let mut skills = filter_skills(skills, &config.ignore);
     skills.sort_by_key(|s| s.scope);
 
-    let plugin_skills = if let Some(registry) = plugins {
-        filter_skills(collect_plugin_skills(registry), &config.ignore)
-    } else {
-        vec![]
-    };
-
-    let mut merged = merge_skills_with_plugins(skills, plugin_skills);
+    let mut merged = dedupe_skills(skills);
 
     // Mark disabled skills. Disabled skills remain in the list (unlike
     // `ignore` which hides them) but are excluded from the system prompt
@@ -391,7 +369,6 @@ async fn list_skills_with_roots(
         let scope =
             scope_for_config_dir(config_dir, cwd.as_deref(), git_root.as_deref(), user_roots);
 
-        // Skills before commands: skills win name collisions.
         collect_scoped_skill_paths(
             find_skill_paths(config_dir),
             config_dir,
@@ -399,12 +376,6 @@ async fn list_skills_with_roots(
             cwd.as_deref(),
             git_root.as_deref(),
             user_roots,
-            &mut seen_canonical_paths,
-            &mut skill_files,
-        );
-        collect_discovered_paths(
-            find_command_paths(config_dir),
-            scope,
             &mut seen_canonical_paths,
             &mut skill_files,
         );
@@ -422,9 +393,9 @@ async fn list_skills_with_roots(
     parse_skill_files(skill_files)
 }
 
-/// Ordered roots used by user-level Skill discovery and file watching.
+/// Ordered roots used by user-level Skill discovery and file watching (honors `$GROW_HOME`).
 pub fn user_skill_roots() -> Vec<PathBuf> {
-    crate::resource_roots::user_roots(dirs::home_dir().as_deref())
+    crate::resource_roots::active_user_roots()
 }
 
 /// Expand a `~`-prefixed path string to an absolute `PathBuf`.
@@ -639,97 +610,6 @@ fn rekey_to_dir_basename(
     true
 }
 
-/// Stamp plugin metadata onto skills parsed by `parse_skill_files`.
-fn stamp_plugin_fields(skills: &mut [SkillInfo], plugin: &crate::plugins::LoadedPlugin) {
-    let scope = match plugin.scope {
-        PluginScope::CliOverride => SkillScope::Local,
-        PluginScope::Project => SkillScope::Repo,
-        PluginScope::User => SkillScope::User,
-        PluginScope::ConfigPath => SkillScope::Plugin,
-    };
-    for skill in skills.iter_mut() {
-        skill.scope = scope;
-        skill.plugin_name = Some(plugin.name.clone());
-        skill.plugin_version = plugin.version.clone();
-        skill.plugin_root = Some(plugin.root_str());
-        skill.plugin_data = Some(plugin.data_dir_str());
-        // Identity is the directory basename (`plugin:<dir>`), keeping sibling
-        // skills collision-free; frontmatter `name` becomes the display label.
-        // Normalize the basename so the slash name is a valid slug, matching how
-        // frontmatter/fallback names are slugged at parse time.
-        if let Some(dir) = skill_name_from_path(&skill.path) {
-            let dir = normalize_skill_name(dir);
-            if !dir.is_empty() && dir != skill.name {
-                skill.display_name = Some(std::mem::replace(&mut skill.name, dir));
-            }
-        }
-        skill.config_source = Some(tools::types::config_source::ConfigSource::Plugin {
-            plugin_name: plugin.name.clone(),
-            path: PathBuf::from(&skill.path),
-        });
-    }
-}
-
-fn collect_plugin_skills(registry: &crate::plugins::PluginRegistry) -> Vec<SkillInfo> {
-    let mut skills = Vec::new();
-
-    for plugin in registry.enabled_plugins() {
-        let mut paths: Vec<(PathBuf, SkillScope)> = Vec::new();
-
-        // Skills: shared discovery primitive (see `find_skill_md_paths`).
-        for skill_dir in &plugin.skill_dirs {
-            if !skill_dir.is_dir() {
-                continue;
-            }
-            paths.extend(
-                find_skill_md_paths(skill_dir)
-                    .into_iter()
-                    .map(|p| (p, SkillScope::Repo)),
-            );
-        }
-
-        // Commands (.md files in command directories)
-        for cmd_dir in &plugin.command_dirs {
-            paths.extend(
-                scan_md_files(cmd_dir)
-                    .into_iter()
-                    .map(|p| (p, SkillScope::Repo)),
-            );
-        }
-
-        let mut parsed = parse_skill_files(paths);
-        stamp_plugin_fields(&mut parsed, plugin);
-        skills.extend(parsed);
-    }
-
-    skills
-}
-
-/// Plugin-aware skill merge (native first, then plugin skills appended with qualified-name dedup).
-fn merge_skills_with_plugins(
-    native_skills: Vec<SkillInfo>,
-    plugin_skills: Vec<SkillInfo>,
-) -> Vec<SkillInfo> {
-    let mut deduped = dedupe_skills(native_skills);
-    let native_names: HashSet<String> = deduped.iter().map(|s| s.name.clone()).collect();
-
-    let mut seen_plugin_qualified: HashSet<String> = HashSet::new();
-    for skill in plugin_skills {
-        if !seen_plugin_qualified.insert(skill.dedup_key()) {
-            continue;
-        }
-        if native_names.contains(&skill.name) {
-            tracing::debug!(
-                skill_name = %skill.name,
-                plugin = ?skill.plugin_name,
-                "plugin skill bare name collides with native; qualified form still available"
-            );
-        }
-        deduped.push(skill);
-    }
-
-    deduped
-}
 /// Filter a list of skills, removing any whose canonical path matches or is within the ignore paths
 pub fn filter_skills(skills: Vec<SkillInfo>, ignore_paths: &[String]) -> Vec<SkillInfo> {
     if ignore_paths.is_empty() {
@@ -765,7 +645,7 @@ pub(crate) fn format_skill_for_injection(skill: &SkillInfo) -> Option<String> {
 
 /// Format multiple skills for prompt injection.
 /// Returns plain markdown skill bodies, no XML wrapper.
-pub(crate) fn format_skills_for_injection(skills: &[SkillInfo]) -> String {
+pub fn format_skills_for_injection(skills: &[SkillInfo]) -> String {
     let parts: Vec<String> = skills
         .iter()
         .filter_map(format_skill_for_injection)
@@ -779,7 +659,7 @@ pub(crate) fn format_skills_for_injection(skills: &[SkillInfo]) -> String {
 }
 
 /// Resolve agent definition `skills:` names to SkillInfo with body populated.
-pub(crate) async fn resolve_preloaded_skills(
+pub async fn resolve_preloaded_skills(
     names: &[String],
     discovered: &[SkillInfo],
 ) -> Result<Vec<SkillInfo>, String> {
@@ -918,8 +798,7 @@ mod tests {
             server_skill_dirs: vec![server.path().to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let skills =
-            list_skills_with_plugins(Some(&cwd.path().to_string_lossy()), &config, None).await;
+        let skills = list_skills(Some(&cwd.path().to_string_lossy()), &config).await;
 
         let server_only = skills
             .iter()
@@ -949,8 +828,7 @@ mod tests {
             bundled_skill_dirs: vec![bundled.path().to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let skills =
-            list_skills_with_plugins(Some(&cwd.path().to_string_lossy()), &config, None).await;
+        let skills = list_skills(Some(&cwd.path().to_string_lossy()), &config).await;
 
         let helper = skills
             .iter()
@@ -976,8 +854,7 @@ mod tests {
             bundled_skill_dirs: vec![bundled.path().to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let skills =
-            list_skills_with_plugins(Some(&cwd.path().to_string_lossy()), &config, None).await;
+        let skills = list_skills(Some(&cwd.path().to_string_lossy()), &config).await;
 
         let shared: Vec<_> = skills.iter().filter(|s| s.name == "shared").collect();
         assert_eq!(shared.len(), 1, "shared should appear once");
@@ -1733,153 +1610,6 @@ mod tests {
     }
 
     #[test]
-    fn stamp_plugin_fields_sets_root_and_data() {
-        use crate::plugins::discovery::PluginId;
-        use crate::plugins::registry::LoadedPlugin;
-
-        let root = PathBuf::from("/tmp/plugin-dev");
-        let plugin = LoadedPlugin {
-            name: "plugin-dev".to_string(),
-            id: PluginId::new(PluginScope::User, &root, "plugin-dev"),
-            root: root.clone(),
-            canonical_root: root.clone(),
-            scope: PluginScope::User,
-            origin: crate::plugins::PluginOrigin::UserGrow,
-            trusted: true,
-            enabled: true,
-            version: Some("1.0.0".to_string()),
-            description: None,
-            skill_dirs: vec![],
-            command_dirs: vec![],
-            agent_dirs: vec![],
-            hooks_path: None,
-            mcp_config_path: None,
-            lsp_config_path: None,
-            skill_count: 0,
-            agent_count: 0,
-            skill_names: vec![],
-            agent_names: vec![],
-            has_hooks: false,
-            hook_count: 0,
-            has_inline_hooks_only: false,
-            mcp_server_count: 0,
-            has_inline_mcp_only: false,
-            lsp_server_count: 0,
-            has_inline_lsp_only: false,
-            inline_hooks: None,
-            inline_mcp_servers: None,
-            inline_lsp_servers: None,
-            conflict: None,
-        };
-
-        let mut skills = vec![make_skill(
-            "indexer",
-            "/tmp/plugin-dev/skills/indexer/SKILL.md",
-        )];
-        stamp_plugin_fields(&mut skills, &plugin);
-
-        let expected_root = plugin.root_str();
-        let expected_data = plugin.data_dir_str();
-        assert_eq!(
-            skills[0].plugin_root.as_deref(),
-            Some(expected_root.as_str())
-        );
-        assert_eq!(
-            skills[0].plugin_data.as_deref(),
-            Some(expected_data.as_str())
-        );
-        assert_eq!(skills[0].plugin_name.as_deref(), Some("plugin-dev"));
-    }
-
-    // ── Manifest `skills` entries pointing directly at skill dirs ──
-
-    fn make_registry_with_skill_dirs(
-        name: &str,
-        root: &Path,
-        skill_dirs: Vec<PathBuf>,
-    ) -> crate::plugins::PluginRegistry {
-        use crate::plugins::discovery::{DiscoveredPlugin, PluginId};
-        use crate::plugins::manifest::PluginManifest;
-
-        let dp = DiscoveredPlugin {
-            manifest: PluginManifest {
-                name: name.to_string(),
-                version: Some("0.1.0".to_string()),
-                description: None,
-                author: None,
-                homepage: None,
-                repository: None,
-                license: None,
-                keywords: vec![],
-                skills: None,
-                commands: None,
-                agents: None,
-                hooks: None,
-                mcp_servers: None,
-                lsp_servers: None,
-            },
-            id: PluginId::new(PluginScope::User, root, name),
-            root: root.to_path_buf(),
-            canonical_root: root.to_path_buf(),
-            scope: PluginScope::User,
-            origin: crate::plugins::PluginOrigin::UserGrow,
-            trusted: true,
-            skill_dirs,
-            command_dirs: vec![],
-            agent_dirs: vec![],
-            hooks_path: None,
-            mcp_config_path: None,
-            lsp_config_path: None,
-            conflict: None,
-        };
-        crate::plugins::PluginRegistry::from_discovered(vec![dp], &[], &[name.to_string()])
-    }
-
-    #[test]
-    fn collect_plugin_skills_finds_root_level_skill_md() {
-        // Manifest style: "skills": ["skills/one", "skills/two"] — each entry
-        // IS a skill directory with SKILL.md at its root.
-        let tmp = tempfile::tempdir().unwrap();
-        let one = tmp.path().join("skills").join("one");
-        let two = tmp.path().join("skills").join("two");
-        write_skill_md(&one, "one");
-        write_skill_md(&two, "two");
-
-        let registry =
-            make_registry_with_skill_dirs("listed", tmp.path(), vec![one.clone(), two.clone()]);
-        let skills = collect_plugin_skills(&registry);
-
-        assert_eq!(skills.len(), 2, "root-level SKILL.md dirs must load");
-        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-        assert!(
-            names.contains(&"one") && names.contains(&"two"),
-            "{names:?}"
-        );
-        assert!(
-            skills
-                .iter()
-                .all(|s| s.plugin_name.as_deref() == Some("listed"))
-        );
-    }
-
-    #[test]
-    fn collect_plugin_skills_parent_dir_unchanged_and_no_double_count() {
-        // Convention style (parent dir) still works, and listing both the
-        // parent and a child dir does not yield duplicates after merge.
-        let tmp = tempfile::tempdir().unwrap();
-        let parent = tmp.path().join("skills");
-        let child = parent.join("one");
-        write_skill_md(&child, "one");
-
-        let registry =
-            make_registry_with_skill_dirs("mixed", tmp.path(), vec![parent.clone(), child.clone()]);
-        let merged = merge_skills_with_plugins(vec![], collect_plugin_skills(&registry));
-
-        let ones: Vec<_> = merged.iter().filter(|s| s.name == "one").collect();
-        assert_eq!(ones.len(), 1, "skill must appear exactly once: {merged:?}");
-    }
-
-    #[test]
     fn filter_skills_empty_ignore_returns_all() {
         let skills = vec![
             make_skill("a", "/some/path/a/SKILL.md"),
@@ -2106,44 +1836,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ignore_paths_apply_to_plugin_skills_before_merge() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        init_git_repo(&repo);
-        write_skill_md(&repo.join(".grow/skills/shared"), "shared");
-        let plugin_root = tmp.path().join("plugin");
-        let shared = plugin_root.join("skills/shared");
-        let sibling = plugin_root.join("skills/sibling");
-        write_skill_md(&shared, "shared");
-        write_skill_md(&sibling, "sibling");
-        let registry =
-            make_registry_with_skill_dirs("demo", &plugin_root, vec![shared.clone(), sibling]);
-        for (ignore, expected) in [
-            (vec![], vec!["demo:shared", "demo:sibling"]),
-            (vec![plugin_root.to_string_lossy().into_owned()], vec![]),
-            (
-                vec![shared.join("SKILL.md").to_string_lossy().into_owned()],
-                vec!["demo:sibling"],
-            ),
-        ] {
-            let config = SkillsConfig {
-                ignore,
-                ..Default::default()
-            };
-            let skills = list_skills_with_plugins(repo.to_str(), &config, Some(&registry)).await;
-            assert!(skills.iter().any(|s| s.dedup_key() == "shared"));
-            let mut plugin_keys: Vec<_> = skills
-                .iter()
-                .filter(|s| s.plugin_name.as_deref() == Some("demo"))
-                .map(|s| s.dedup_key())
-                .collect();
-            plugin_keys.sort();
-            assert_eq!(plugin_keys, expected, "ignore: {:?}", config.ignore);
-        }
-    }
-
-    #[tokio::test]
     async fn list_skills_ignore_allows_lower_priority_same_name_fallback() {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = tmp.path().join("repo");
@@ -2192,36 +1884,6 @@ mod tests {
     // and tools::types::skill_discovery_tracker, tested there.
 
     // ── Disabled skills marking ─────────────────────────────────────
-
-    #[tokio::test]
-    async fn disabled_config_distinguishes_plugin_and_native_identity() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        init_git_repo(&repo);
-        write_skill_md(&repo.join(".grow/skills/shared"), "shared");
-        let plugin_root = tmp.path().join("plugin");
-        let plugin_skill = plugin_root.join("skills/shared");
-        write_skill_md(&plugin_skill, "shared");
-        let registry = make_registry_with_skill_dirs("demo", &plugin_root, vec![plugin_skill]);
-        for disabled in ["demo:shared", "shared"] {
-            let config = SkillsConfig {
-                disabled: vec![disabled.into()],
-                ..Default::default()
-            };
-            let skills = list_skills_with_plugins(repo.to_str(), &config, Some(&registry)).await;
-            let matching: Vec<_> = skills.iter().filter(|s| s.name == "shared").collect();
-            assert_eq!(matching.len(), 2);
-            for skill in matching {
-                assert_eq!(
-                    skill.enabled,
-                    skill.dedup_key() != disabled,
-                    "{disabled}: {}",
-                    skill.dedup_key()
-                );
-            }
-        }
-    }
 
     #[tokio::test]
     async fn disabled_config_marks_skill_enabled_false() {
@@ -2400,23 +2062,14 @@ mod tests {
         let skills = list_skills_with_options(Some(repo_str), None, tmp.path()).await;
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
 
+        // Legacy `.grow/commands/` directory alias is retired; only `.grow/skills/` loads.
         assert!(
-            names.contains(&"frontend"),
-            "gitignored project .grow/commands/frontend.md must load as a slash skill, got: {names:?}"
+            !names.contains(&"frontend"),
+            "retired .grow/commands/ directory must not load as skills, got: {names:?}"
         );
         assert!(
             names.contains(&"bp-deltas"),
-            "project .grow/skills still loads, got: {names:?}"
-        );
-
-        let frontend = skills
-            .iter()
-            .find(|s| s.name == "frontend")
-            .expect("frontend skill");
-        assert!(
-            frontend.path.contains("commands"),
-            "frontend should come from commands/, path={}",
-            frontend.path
+            "project .grow/skills still loads even when gitignored, got: {names:?}"
         );
     }
 
@@ -2475,108 +2128,12 @@ mod tests {
         let raw = list_skills_with_options(Some(repo_str), None, tmp.path()).await;
 
         let deploy_entries: Vec<_> = raw.iter().filter(|s| s.name == "deploy").collect();
-        assert_eq!(deploy_entries.len(), 2);
+        // Only `.grow/skills/deploy/SKILL.md` is discovered; retired `.grow/commands/` is ignored.
+        assert_eq!(deploy_entries.len(), 1);
         assert!(
             deploy_entries[0].path.contains("SKILL.md"),
-            "skill should appear before command"
+            "skill must come from skills/SKILL.md"
         );
-
-        let deduped = dedupe_skills(raw);
-        let deploy = deduped
-            .iter()
-            .filter(|s| s.name == "deploy")
-            .collect::<Vec<_>>();
-        assert_eq!(deploy.len(), 1);
-        assert!(deploy[0].path.contains("SKILL.md"));
-    }
-
-    // ── Plugin skill identity ─────────────────────────────
-
-    fn min_plugin(name: &str) -> crate::plugins::LoadedPlugin {
-        use crate::plugins::discovery::PluginId;
-        let root = PathBuf::from(format!("/tmp/{name}"));
-        crate::plugins::LoadedPlugin {
-            name: name.to_string(),
-            id: PluginId::new(PluginScope::Project, &root, name),
-            root: root.clone(),
-            canonical_root: root,
-            scope: PluginScope::Project,
-            origin: crate::plugins::PluginOrigin::ProjectGrow,
-            trusted: true,
-            enabled: true,
-            version: Some("1.0.0".to_string()),
-            description: None,
-            skill_dirs: vec![],
-            command_dirs: vec![],
-            agent_dirs: vec![],
-            hooks_path: None,
-            mcp_config_path: None,
-            lsp_config_path: None,
-            skill_count: 0,
-            agent_count: 0,
-            skill_names: vec![],
-            agent_names: vec![],
-            has_hooks: false,
-            hook_count: 0,
-            has_inline_hooks_only: false,
-            mcp_server_count: 0,
-            has_inline_mcp_only: false,
-            lsp_server_count: 0,
-            has_inline_lsp_only: false,
-            inline_hooks: None,
-            inline_mcp_servers: None,
-            inline_lsp_servers: None,
-            conflict: None,
-        }
-    }
-
-    #[test]
-    fn stamp_plugin_fields_uses_dir_basename_as_identity() {
-        // Siblings sharing the frontmatter name `deploy` must not collide.
-        let mut skills = vec![
-            SkillInfo {
-                name: "deploy".to_owned(),
-                path: "/p/skills/deploy-prod/SKILL.md".to_owned(),
-                ..SkillInfo::default()
-            },
-            SkillInfo {
-                name: "deploy".to_owned(),
-                path: "/p/skills/deploy-staging/SKILL.md".to_owned(),
-                ..SkillInfo::default()
-            },
-        ];
-        stamp_plugin_fields(&mut skills, &min_plugin("infra"));
-
-        assert_eq!(skills[0].name, "deploy-prod");
-        assert_eq!(skills[0].display_name.as_deref(), Some("deploy"));
-        assert_eq!(skills[0].dedup_key(), "infra:deploy-prod");
-        assert_ne!(skills[0].dedup_key(), skills[1].dedup_key());
-    }
-
-    #[test]
-    fn stamp_plugin_fields_normalizes_dir_basename() {
-        let mut skills = vec![SkillInfo {
-            name: "deploy".to_owned(),
-            path: "/p/skills/Deploy_Prod/SKILL.md".to_owned(),
-            ..SkillInfo::default()
-        }];
-        stamp_plugin_fields(&mut skills, &min_plugin("infra"));
-        assert_eq!(skills[0].name, "deploy-prod");
-        assert_eq!(skills[0].display_name.as_deref(), Some("deploy"));
-    }
-
-    #[test]
-    fn stamp_plugin_fields_keeps_name_when_dir_matches() {
-        let mut skills = vec![SkillInfo {
-            name: "deploy".to_owned(),
-            path: "/p/skills/deploy/SKILL.md".to_owned(),
-            ..SkillInfo::default()
-        }];
-        stamp_plugin_fields(&mut skills, &min_plugin("infra"));
-
-        assert_eq!(skills[0].name, "deploy");
-        assert_eq!(skills[0].display_name, None);
-        assert_eq!(skills[0].label(), "deploy");
     }
 
     #[tokio::test]

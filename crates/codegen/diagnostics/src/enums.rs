@@ -44,6 +44,7 @@ pub enum PermissionMode {
     #[default]
     Ask,
     /// Approve everything without prompting.
+    #[serde(alias = "always_approve")]
     AlwaysApprove,
     /// LLM transcript classifier reviews non-fast-path tool calls.
     Auto,

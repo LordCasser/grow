@@ -9,7 +9,7 @@ pub(crate) struct PendingPager {
     pub ansi: bool,
     root: AgentId,
     agent: AgentId,
-    session: Option<acp_transport::protocol::SessionId>,
+    session: Option<crate::event_model::SessionId>,
 }
 
 impl PendingPager {

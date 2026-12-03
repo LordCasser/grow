@@ -1,25 +1,30 @@
 //! Unified log forwarding for the pager.
 //!
-//! Buffers log entries in memory and flushes them to the shell via
-//! `grow/log` ACP notifications. Call [`init`] once at startup with
-//! the ACP sender, then use [`info`], [`warn`], [`error`], [`debug`]
-//! from anywhere.
+//! Buffers log entries in memory with bounded byte/entry budgets and flushes
+//! batches asynchronously to the local log sink (`$GROW_HOME/logs/pager.jsonl`
+//! by default). Call [`init`] once at startup, then use [`info`], [`warn`],
+//! [`error`], [`debug`] from anywhere.
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use acp_transport::AcpAgentTx;
-use acp_transport::protocol as acp;
-use diagnostics::unified_log::{
-    ClientLogEntry, LOG_METHOD, LogLevel, LogNotificationParams, LogSource,
-};
+use diagnostics::unified_log::{ClientLogEntry, LogLevel, LogNotificationParams, LogSource};
+
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_ENTRIES: usize = 256;
 const MAX_BATCH_BYTES: usize = 256 * 1024;
 const MAX_BATCH_ENTRIES: usize = 16;
+
+pub struct LogBatchRequest {
+    pub params: LogNotificationParams,
+    pub response_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+pub type LogSinkTx = tokio::sync::mpsc::UnboundedSender<LogBatchRequest>;
+pub type LogSinkRx = tokio::sync::mpsc::UnboundedReceiver<LogBatchRequest>;
 
 struct QueuedEntry {
     seq: u64,
@@ -45,13 +50,47 @@ struct Forwarder {
 static FORWARDER: LazyLock<Arc<Forwarder>> = LazyLock::new(|| Arc::new(Forwarder::new()));
 const FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Initialize the unified log forwarder with the ACP sender.
-///
-/// Must be called once after the ACP connection is established.
-/// Spawns the one background sender. Entries buffered before this call
-/// are picked up by that sender without creating detached batch tasks.
-pub fn init(tx: AcpAgentTx) {
-    FORWARDER.initialize(tx);
+/// Initialize the unified log forwarder writing NDJSON entries under `$GROW_HOME/logs/pager.jsonl`.
+pub fn init() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LogBatchRequest>();
+    if !FORWARDER.initialize(tx) {
+        return;
+    }
+    tokio::runtime::Handle::current().spawn(async move {
+        while let Some(batch) = rx.recv().await {
+            let entries = batch.params.entries;
+            let res = tokio::task::spawn_blocking(move || append_entries_to_disk(&entries))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = batch.response_tx.send(res);
+        }
+    });
+}
+
+/// Initialize the unified log forwarder with a custom batch sink channel.
+pub fn init_with_sink(tx: LogSinkTx) {
+    let _ = FORWARDER.initialize(tx);
+}
+
+fn append_entries_to_disk(entries: &[ClientLogEntry]) -> io::Result<()> {
+    let dir = config::grow_home().join("logs");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("pager.jsonl");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    for entry in entries {
+        if let Ok(line) = serde_json::to_string(entry) {
+            writeln!(file, "{line}")?;
+        }
+    }
+    Ok(())
 }
 
 fn now_ts() -> String {
@@ -71,16 +110,22 @@ fn push_entry(lvl: LogLevel, msg: &str, sid: Option<&str>, ctx: Option<serde_jso
     FORWARDER.push(entry);
 }
 
-fn build_notification(entries: Vec<ClientLogEntry>) -> Option<acp::ExtNotification> {
+fn build_params(entries: Vec<ClientLogEntry>) -> Option<LogNotificationParams> {
     if entries.is_empty() {
         return None;
     }
-    let params = LogNotificationParams {
+    Some(LogNotificationParams {
         src: LogSource::GrowPager,
         entries,
-    };
-    let raw = serde_json::value::to_raw_value(&params).ok()?;
-    Some(acp::ExtNotification::new(LOG_METHOD, raw.into()))
+    })
+}
+
+async fn send_batch(params: LogNotificationParams, tx: &LogSinkTx) {
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    if tx.send(LogBatchRequest { params, response_tx }).is_err() {
+        return;
+    }
+    let _ = response_rx.await;
 }
 
 impl Forwarder {
@@ -96,7 +141,7 @@ impl Forwarder {
     }
 
     /// Only the successful installer may start the sender.
-    fn initialize(self: &Arc<Self>, tx: AcpAgentTx) -> bool {
+    fn initialize(self: &Arc<Self>, tx: LogSinkTx) -> bool {
         if self.started.set(()).is_err() {
             return false;
         }
@@ -156,7 +201,7 @@ impl Forwarder {
         (!entries.is_empty()).then_some((entries, last_seq))
     }
 
-    async fn run(self: Arc<Self>, tx: AcpAgentTx) {
+    async fn run(self: Arc<Self>, tx: LogSinkTx) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -165,12 +210,8 @@ impl Forwarder {
                 _ = interval.tick() => {},
             }
             while let Some((entries, last_seq)) = self.take_batch() {
-                if let Some(notification) = build_notification(entries) {
-                    let _ = tokio::time::timeout(
-                        FLUSH_WAIT,
-                        acp_transport::acp_send(notification, &tx),
-                    )
-                    .await;
+                if let Some(params) = build_params(entries) {
+                    let _ = tokio::time::timeout(FLUSH_WAIT, send_batch(params, &tx)).await;
                 }
                 self.settled.send_replace(last_seq);
             }
@@ -230,13 +271,12 @@ fn bounded_entry_size(entry: &ClientLogEntry) -> Option<usize> {
     Some(counter.0)
 }
 
-/// Wake the single sender to flush buffered entries to the shell.
+/// Wake the single sender to flush buffered entries to the sink.
 pub fn flush() {
     FORWARDER.flush();
 }
 
 /// Wait at most two seconds for all entries accepted before this call to settle.
-/// Settlement is not a guarantee of remote persistence.
 pub async fn flush_blocking() {
     FORWARDER.flush_blocking().await;
 }
@@ -278,18 +318,13 @@ mod tests {
         }
     }
 
-    async fn receive(rx: &mut acp_transport::AcpAgentRx) -> LogNotificationParams {
-        let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+    async fn receive(rx: &mut LogSinkRx) -> LogNotificationParams {
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
             .await
             .expect("forwarding timeout")
             .expect("channel closed");
-        let acp_transport::AcpAgentMessage::ExtNotification(args) = message else {
-            panic!("expected log notification");
-        };
-        assert_eq!(args.request.method.as_ref(), LOG_METHOD);
-        let params = serde_json::from_str(args.request.params.get()).unwrap();
-        let _ = args.response_tx.send(Ok(()));
-        params
+        let _ = batch.response_tx.send(Ok(()));
+        batch.params
     }
 
     #[tokio::test]
@@ -339,28 +374,23 @@ mod tests {
         let task_forwarder = Arc::clone(&forwarder);
         let started = tokio::time::Instant::now();
         let flushing = tokio::spawn(async move { task_forwarder.flush_blocking().await });
-        let message = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .unwrap()
             .unwrap();
-        let acp_transport::AcpAgentMessage::ExtNotification(args) = message else {
-            panic!("expected log notification");
-        };
-        // Keep the response sender alive: only the production deadline can
-        // release this wait, not channel closure or a fake acknowledgement.
         tokio::time::timeout(FLUSH_WAIT + std::time::Duration::from_secs(2), flushing)
             .await
             .expect("flush exceeded watchdog")
             .unwrap();
         assert!(started.elapsed() >= FLUSH_WAIT);
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while !args.response_tx.is_closed() {
+            while !batch.response_tx.is_closed() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("worker did not release timed-out acknowledgement");
-        assert!(args.response_tx.send(Ok(())).is_err());
+        assert!(batch.response_tx.send(Ok(())).is_err());
         assert!(forwarder.queue.lock().unwrap().entries.is_empty());
         assert!(rx.try_recv().is_err(), "timeout must not retry");
     }
@@ -430,9 +460,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let acp_transport::AcpAgentMessage::ExtNotification(first) = first else {
-            panic!("expected first batch");
-        };
         forwarder.push(entry("after first batch"));
         assert!(
             rx.try_recv().is_err(),
@@ -466,13 +493,10 @@ mod tests {
         let b = Arc::clone(&forwarder);
         let mut first = tokio::spawn(async move { a.flush_blocking().await });
         let mut second = tokio::spawn(async move { b.flush_blocking().await });
-        let message = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .unwrap()
             .unwrap();
-        let acp_transport::AcpAgentMessage::ExtNotification(args) = message else {
-            panic!("expected log batch");
-        };
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut first)
                 .await
@@ -483,7 +507,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let _ = args.response_tx.send(Ok(()));
+        let _ = batch.response_tx.send(Ok(()));
         tokio::time::timeout(std::time::Duration::from_secs(1), first)
             .await
             .unwrap()

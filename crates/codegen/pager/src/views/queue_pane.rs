@@ -8,7 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::prompt_queue::QueueEntryWire;
+use grow_runtime::queue::DraftQueueItem;
 use crate::app::session::{QueueEntryKind, QueuedPrompt};
 use crate::render::line_utils::truncate_str;
 use crate::theme::{Theme, ThemeKind};
@@ -128,10 +128,8 @@ impl QueuedPromptEntry {
         }
     }
 
-    /// Create an entry from a server-authoritative shared-queue wire entry.
-    /// The wire `kind` selects the display style: plain prompts, bash
-    /// (`! ` prefix), and the agent-driven cron kind.
-    pub fn from_server(wire: &QueueEntryWire, position: usize) -> Self {
+    /// Create an entry from a host-owned draft queue entry.
+    pub fn from_server(wire: &DraftQueueItem, position: usize) -> Self {
         let first_line = wire
             .text
             .lines()
@@ -140,7 +138,7 @@ impl QueuedPromptEntry {
             .unwrap_or("")
             .to_string();
         let line_count = wire.text.lines().count();
-        let kind = kind_from_wire(&wire.kind);
+        let kind = QueueEntryKind::Prompt;
         let styled = Self::build_styled(&first_line, line_count, kind, None);
         Self {
             id: synth_server_id(&wire.id),
@@ -512,7 +510,7 @@ impl QueuePane {
     pub fn sync_from_merged(
         &mut self,
         local: &std::collections::VecDeque<QueuedPrompt>,
-        server: &[QueueEntryWire],
+        server: &[DraftQueueItem],
         running_id: Option<&str>,
     ) {
         // Rebuild entries; positions are recomputed 1-based across the union.

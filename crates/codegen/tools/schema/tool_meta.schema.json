@@ -59,8 +59,6 @@
         "kill_task_action",
         "list",
         "skill",
-        "memory_search",
-        "memory_get",
         "context_recall",
         "task",
         "plan_control",
@@ -71,7 +69,6 @@
         "monitor",
         "goal_read",
         "goal_lifecycle_update",
-        "workflow",
         "other"
       ]
     },

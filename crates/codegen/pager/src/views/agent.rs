@@ -202,6 +202,99 @@ impl AgentViewLayout {
         shortcuts_height: u16,
         compact: bool,
     ) -> Self {
+        Self::compute_inner(
+            area,
+            layout_cfg,
+            scrollbar_cfg,
+            timeline_width,
+            prompt_height,
+            tasks_height,
+            catalog_height,
+            todo_height,
+            queue_height,
+            btw_height,
+            turn_status_height,
+            banner_height,
+            cta_height,
+            follow_ups_height,
+            startup_warning_height,
+            prompt_gap,
+            shortcuts_height,
+            compact,
+            false,
+        )
+    }
+
+    /// Compute layout with optional suppression of the top outer vertical
+    /// padding (used when embedded inside the dashboard session overlay, which
+    /// already draws its own padded top header bar).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_overlay(
+        area: Rect,
+        layout_cfg: &LayoutConfig,
+        scrollbar_cfg: &ScrollbarConfig,
+        timeline_width: u16,
+        prompt_height: u16,
+        tasks_height: u16,
+        catalog_height: u16,
+        todo_height: u16,
+        queue_height: u16,
+        btw_height: u16,
+        turn_status_height: u16,
+        banner_height: u16,
+        cta_height: u16,
+        follow_ups_height: u16,
+        startup_warning_height: u16,
+        prompt_gap: u16,
+        shortcuts_height: u16,
+        compact: bool,
+        in_dashboard_overlay: bool,
+    ) -> Self {
+        Self::compute_inner(
+            area,
+            layout_cfg,
+            scrollbar_cfg,
+            timeline_width,
+            prompt_height,
+            tasks_height,
+            catalog_height,
+            todo_height,
+            queue_height,
+            btw_height,
+            turn_status_height,
+            banner_height,
+            cta_height,
+            follow_ups_height,
+            startup_warning_height,
+            prompt_gap,
+            shortcuts_height,
+            compact,
+            in_dashboard_overlay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_inner(
+        area: Rect,
+        layout_cfg: &LayoutConfig,
+        scrollbar_cfg: &ScrollbarConfig,
+        timeline_width: u16,
+        prompt_height: u16,
+        tasks_height: u16,
+        catalog_height: u16,
+        todo_height: u16,
+        queue_height: u16,
+        btw_height: u16,
+        turn_status_height: u16,
+        banner_height: u16,
+        cta_height: u16,
+        follow_ups_height: u16,
+        startup_warning_height: u16,
+        prompt_gap: u16,
+        shortcuts_height: u16,
+        compact: bool,
+        suppress_top_vpad: bool,
+    ) -> Self {
         let outer_vpad = layout_cfg.eff_outer_vpad(compact);
         let bottom_vpad = if area.height <= SHORT_TERMINAL_ROWS {
             0
@@ -218,7 +311,7 @@ impl AgentViewLayout {
         } else {
             follow_ups_height
         };
-        let top_vpad = outer_vpad;
+        let top_vpad = if suppress_top_vpad { 0 } else { outer_vpad };
         let outer_block = Block::default().padding(Padding::new(
             layout_cfg.eff_hpad_left(compact),
             layout_cfg.eff_hpad_right(compact),
@@ -232,7 +325,7 @@ impl AgentViewLayout {
         if startup_warning_height > 0 {
             constraints.push(Constraint::Length(startup_warning_height));
         }
-        let pane_gap = if top_vpad == 0 { 0u16 } else { 1 };
+        let pane_gap = if outer_vpad == 0 { 0u16 } else { 1 };
         if tasks_height > 0 {
             constraints.push(Constraint::Length(pane_gap));
             constraints.push(Constraint::Length(tasks_height));
@@ -245,7 +338,7 @@ impl AgentViewLayout {
             constraints.push(Constraint::Length(pane_gap));
             constraints.push(Constraint::Length(todo_height));
         }
-        let status_gap = if top_vpad == 0 { 0u16 } else { 1 };
+        let status_gap = if outer_vpad == 0 { 0u16 } else { 1 };
         constraints.push(Constraint::Length(status_gap));
         constraints.push(Constraint::Min(5));
         if btw_height > 0 {
@@ -1039,6 +1132,15 @@ pub fn build_hints(
                     HintItem::paired(crate::key!(Tab), crate::key!(Right), "accept suggestion")
                         .pinned(),
                 );
+            }
+            if let Some(def) = registry.find(ActionId::CommandPalette) {
+                hints.push(HintItem::new(def.default_key, "palette"));
+            }
+            if let Some(key) = registry.key_for(ActionId::FocusScrollback) {
+                hints.push(HintItem::new(key, "scroll"));
+            }
+            if let Some(key) = registry.key_for(ActionId::OpenSettings) {
+                hints.push(HintItem::new(key, "settings"));
             }
             for def in registry.hints(&[When::PromptFocused, When::AgentScreen, When::Always]) {
                 if def.id == ActionId::SendPrompt

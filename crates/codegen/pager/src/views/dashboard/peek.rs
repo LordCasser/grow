@@ -133,7 +133,7 @@ fn pending_interaction_peek(
             })
             .collect::<Vec<_>>();
         let reject = p.options.iter().position(|option| {
-            option.kind == agent_client_protocol::schema::v1::PermissionOptionKind::RejectOnce
+            option.kind == crate::event_model::PermissionOptionKind::RejectOnce
         });
         return (Some(q), options, Some(p.id), None, reject);
     }
@@ -251,7 +251,7 @@ pub fn compute_peek_fields(
             let child = parent_agent.subagent_views.get(child_session_id);
             let response_type = child
                 .map(|c| extract_last_response_type(c))
-                .unwrap_or_else(|| "Subagent".to_string());
+                .unwrap_or_else(|| "Conversation".to_string());
             let last_user_message = child.and_then(|c| extract_last_user_message(c));
             let time_ago =
                 crate::util::format_time_ago(now.saturating_duration_since(info.last_progress_at));
@@ -350,7 +350,7 @@ pub fn extract_last_response_type(agent: &AgentView) -> String {
     use crate::scrollback::block::RenderBlock;
     use crate::scrollback::blocks::ToolCallBlock;
 
-    use crate::acp::tracker::TurnActivity;
+    use crate::stream::tracker::TurnActivity;
 
     let running = !agent.session.state.is_idle();
     // While the turn is running, the live activity is the ground truth for
@@ -398,6 +398,9 @@ pub fn extract_last_response_type(agent: &AgentView) -> String {
                 return if running { "Thinking" } else { "Thought" }.to_string();
             }
             RenderBlock::ToolCall(tc) => {
+                if let ToolCallBlock::UseTool(b) = tc {
+                    return b.peek_label();
+                }
                 let label = match tc {
                     ToolCallBlock::Execute(_) => Some("Bash"),
                     ToolCallBlock::Read(_) => Some("Read"),
@@ -406,10 +409,30 @@ pub fn extract_last_response_type(agent: &AgentView) -> String {
                     ToolCallBlock::Search(_) => Some("Search"),
                     ToolCallBlock::WebFetch(_) => Some("Fetch"),
                     ToolCallBlock::IntegrationSearch(_) => Some("Tool search"),
-                    ToolCallBlock::UseTool(_) => Some("Tool"),
-                    ToolCallBlock::MemorySearch(_) => Some("Memory"),
+                    ToolCallBlock::UseTool(_) => unreachable!("handled above"),
                     ToolCallBlock::Skill(_) => Some("Skill"),
-                    ToolCallBlock::Other(_) => Some("Tool"),
+                    ToolCallBlock::Other(b) => {
+                        if b.name.starts_with("LSP:") {
+                            Some("LSP")
+                        } else if b.name.starts_with("Ask conversation")
+                            || b.name.starts_with("Send to conversation")
+                            || b.name.starts_with("Consulted by")
+                            || b.name.starts_with("Cancel conversation")
+                            || b.name.starts_with("Worktree ")
+                        {
+                            Some("Conversation")
+                        } else if b.name.starts_with("Plan:") {
+                            Some("Plan")
+                        } else if b.name.starts_with("Create goal") || b.name == "Get goal" {
+                            Some("Goal")
+                        } else if b.name.starts_with("Ask user") {
+                            Some("Ask")
+                        } else if b.is_system_action() {
+                            Some("System")
+                        } else {
+                            Some("Tool")
+                        }
+                    }
                     // Lifecycle events aren't real tool calls — keep scanning.
                     ToolCallBlock::Lifecycle(_) => None,
                 };
@@ -417,8 +440,7 @@ pub fn extract_last_response_type(agent: &AgentView) -> String {
                     return label.to_string();
                 }
             }
-            RenderBlock::Subagent(_) => return "Subagent".to_string(),
-            RenderBlock::Workflow(_) => return "Workflow".to_string(),
+            RenderBlock::Subagent(_) => return "Conversation".to_string(),
             RenderBlock::BgTask(_) => return "Task".to_string(),
             RenderBlock::Btw(_) => return "Btw".to_string(),
             RenderBlock::ContextInfo(_) => return "Context".to_string(),
@@ -550,9 +572,8 @@ fn block_short_text(block: &crate::scrollback::block::RenderBlock) -> Option<Str
         RenderBlock::SessionEvent(_) => Some("(session event)".to_string()),
         RenderBlock::ToolCall(_) => Some("(tool call)".to_string()),
         RenderBlock::BgTask(_) => Some("(background task)".to_string()),
-        RenderBlock::Subagent(_) => Some("(subagent)".to_string()),
-        RenderBlock::SubagentPermission(_) => Some("(subagent permission)".to_string()),
-        RenderBlock::Workflow(_) => Some("(workflow)".to_string()),
+        RenderBlock::Subagent(_) => Some("(conversation)".to_string()),
+        RenderBlock::SubagentPermission(_) => Some("(conversation permission)".to_string()),
         RenderBlock::Btw(_) => Some("(btw)".to_string()),
         RenderBlock::ContextInfo(_) => Some("(context info)".to_string()),
         RenderBlock::ImageRecovery(_) => Some("(image recovery)".to_string()),

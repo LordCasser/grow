@@ -4,9 +4,8 @@ pub mod info;
 
 pub use info::Info;
 
-// Re-export shared feedback wire types used by downstream crates
-// (e.g. pager-render).
-
+/// Return the per-session Grow host/tool artifact directory
+/// (`$GROW_HOME/state/session-files/<id>/`), strictly separated from the pure engine volume.
 pub fn session_dir(info: &Info) -> PathBuf {
-    tools::util::grow_home::sessions_cwd_dir(&info.cwd).join(info.id.to_string())
+    config::grow_paths().session_files_dir(&info.id)
 }

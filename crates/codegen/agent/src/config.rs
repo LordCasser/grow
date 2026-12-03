@@ -7,9 +7,6 @@ use std::sync::{Mutex, OnceLock};
 use strum::{AsRefStr, Display, EnumIter, EnumString, IntoStaticStr};
 use tools::implementations::grow_build;
 use tools::implementations::grow_build_concise;
-use tools::implementations::memory;
-use tools::implementations::search_tool;
-use tools::implementations::use_tool;
 use tools::registry::types::{ToolConfig, ToolServerConfig};
 /// Process-global registry of externally-provided toolset presets.
 ///
@@ -94,57 +91,36 @@ fn bash_tool_config() -> ToolConfig {
         .with_name("run_terminal_command")
         .with_param_rename("is_background", "background")
 }
-/// Task/subagent tool with clearer model-facing names:
-/// `task` → `spawn_subagent`, `run_in_background` → `background`.
-fn task_tool_config() -> ToolConfig {
-    ToolConfig::from(&grow_build::TaskTool)
-        .with_name("spawn_subagent")
-        .with_param_rename("run_in_background", "background")
-}
 /// Background command output.
 fn command_output_tool_config() -> ToolConfig {
     ToolConfig::from(&grow_build::GetCommandOutputTool)
 }
-fn subagent_tools() -> [ToolConfig; 4] {
-    [
-        (&grow_build::ListSubagentTool).into(),
-        (&grow_build::GetSubagentStatusTool).into(),
-        (&grow_build::GetSubagentResultTool).into(),
-        (&grow_build::WaitSubagentTool).into(),
-    ]
-}
-/// `kill_task` → `kill_command_or_subagent`.
+/// Terminal-only task cancellation tool exposed canonically as `kill_task`.
 fn kill_task_tool_config() -> ToolConfig {
-    ToolConfig::from(&grow_build::KillTaskTool).with_name("kill_command_or_subagent")
+    ToolConfig::from(&grow_build::KillTerminalCommandTool).with_name("kill_task")
 }
 /// Complete toolset executed by the local workspace.
 ///
 /// Extends `default_grow_build_toolset()` with tools that are dynamically
 /// injected by `AgentBuilder::build()` or only available in specific modes.
-/// This includes tools dynamically injected by the agent builder.
 pub fn workspace_grow_build_toolset() -> ToolServerConfig {
     let mut tools = default_grow_build_toolset().tools;
     tools.push((&grow_build::WriteTool).into());
     tools.push((&grow_build::PlanControlTool).into());
-    tools.push((&grow_build::AskUserQuestionTool).into());
     tools.push((&grow_build::WebFetchTool).into());
-    tools.push((&memory::search_tool::MemorySearchImpl).into());
-    tools.push((&memory::get_tool::MemoryGetImpl).into());
     tools.push((&grow_build::LspTool).into());
     ToolServerConfig { tools }
 }
 /// Toolset for the `grow-computer` (workspace/sandbox) preset.
 fn grow_computer_toolset() -> ToolServerConfig {
-    #[allow(unused_mut)]
-    let mut tools = vec![
+    let tools = vec![
         bash_tool_config(),
         (&grow_build::ReadFileTool).into(),
         (&grow_build::SearchReplaceTool).into(),
         (&grow_build::WriteTool).into(),
-        (&grow_build::LoadSkillTool).into(),
         (&grow_build::ListDirTool).into(),
         (&grow_build::GrepTool).into(),
-        (&grow_build::KillTerminalCommandTool).into(),
+        kill_task_tool_config(),
         (&grow_build::GetCommandOutputTool).into(),
     ];
     ToolServerConfig { tools }
@@ -201,62 +177,41 @@ pub fn toolset_for_preset(preset: &str) -> Option<ToolServerConfig> {
         .or_else(|| registered_toolset_preset(&normalized))
 }
 fn default_grow_build_toolset() -> ToolServerConfig {
-    let mut tools = vec![
+    let tools = vec![
         bash_tool_config(),
         (&grow_build::ReadFileTool).into(),
         (&grow_build::SearchReplaceTool).into(),
         (&grow_build::ListDirTool).into(),
         (&grow_build::GrepTool).into(),
         kill_task_tool_config(),
-        (&grow_build::TodoWriteTool).into(),
-        (&grow_build::TodoReadTool).into(),
-        (&grow_build::set_subagent_model::SetSubagentModelTool).into(),
-        (&grow_build::LoadSkillTool).into(),
         command_output_tool_config(),
-        task_tool_config(),
         (&grow_build::SchedulerCreateTool).into(),
         (&grow_build::SchedulerDeleteTool).into(),
         (&grow_build::SchedulerListTool).into(),
         (&grow_build::MonitorTool).into(),
-        (&tools::implementations::context_recall::ContextRecallImpl).into(),
-        (&search_tool::SearchTool).into(),
-        (&use_tool::UseTool).into(),
         (&grow_build::CreateGoalTool).into(),
         (&grow_build::GetGoalTool).into(),
         (&grow_build::UpdateGoalTool).into(),
-        (&grow_build::WorkflowTool).into(),
-        (&grow_build::ListActiveSessionsTool).into(),
-        (&grow_build::AskSessionTool).into(),
     ];
-    tools.extend(subagent_tools());
     ToolServerConfig { tools }
 }
 fn grow_build_concise_toolset() -> ToolServerConfig {
-    let mut tools = vec![
+    let tools = vec![
         (&grow_build_concise::BashConciseTool).into(),
         (&grow_build_concise::ReadFileConciseTool).into(),
         (&grow_build_concise::SearchReplaceConciseTool).into(),
         (&grow_build::ListDirTool).into(),
         (&grow_build::GrepTool).into(),
         kill_task_tool_config(),
-        (&grow_build::TodoWriteTool).into(),
-        (&grow_build::TodoReadTool).into(),
-        (&grow_build::set_subagent_model::SetSubagentModelTool).into(),
-        (&grow_build::LoadSkillTool).into(),
         command_output_tool_config(),
         (&grow_build::SchedulerCreateTool).into(),
         (&grow_build::SchedulerDeleteTool).into(),
         (&grow_build::SchedulerListTool).into(),
         (&grow_build::MonitorTool).into(),
-        (&tools::implementations::context_recall::ContextRecallImpl).into(),
         (&grow_build::CreateGoalTool).into(),
         (&grow_build::GetGoalTool).into(),
         (&grow_build::UpdateGoalTool).into(),
-        (&grow_build::WorkflowTool).into(),
-        (&grow_build::ListActiveSessionsTool).into(),
-        (&grow_build::AskSessionTool).into(),
     ];
-    tools.extend(subagent_tools());
     ToolServerConfig { tools }
 }
 /// Hashline toolset: anchor-based read/edit/search + standard utilities.
@@ -272,45 +227,29 @@ pub fn grow_build_hashline_toolset(
     tools.extend([
         (&grow_build::ListDirTool).into(),
         kill_task_tool_config(),
-        (&grow_build::TodoWriteTool).into(),
-        (&grow_build::TodoReadTool).into(),
-        (&grow_build::set_subagent_model::SetSubagentModelTool).into(),
-        (&grow_build::LoadSkillTool).into(),
         command_output_tool_config(),
-        task_tool_config(),
         (&grow_build::SchedulerCreateTool).into(),
         (&grow_build::SchedulerDeleteTool).into(),
         (&grow_build::SchedulerListTool).into(),
         (&grow_build::MonitorTool).into(),
-        (&tools::implementations::context_recall::ContextRecallImpl).into(),
-        (&search_tool::SearchTool).into(),
-        (&use_tool::UseTool).into(),
         (&grow_build::CreateGoalTool).into(),
         (&grow_build::GetGoalTool).into(),
         (&grow_build::UpdateGoalTool).into(),
-        (&grow_build::WorkflowTool).into(),
     ]);
-    tools.extend(subagent_tools());
     ToolServerConfig { tools }
 }
 /// Tool eligibility ceiling for the **explore** subagent.
 ///
-/// Its initial capability mode is read-only, so execution and mutating MCP
+/// Its initial capability mode is read-only, so execution and mutating
 /// dispatch are locked behind a per-call Ask/Auto decision. Keeping them
 /// authored here establishes hard eligibility without weakening initial RWX.
 fn explore_toolset() -> ToolServerConfig {
     ToolServerConfig {
         tools: vec![
-            // Execution and MCP dispatch remain visible latent capabilities;
-            // exact calls outside initial RWX enter the call-bound Gate.
             bash_tool_config(),
             (&grow_build::ReadFileTool).into(),
             (&grow_build::ListDirTool).into(),
             (&grow_build::GrepTool).into(),
-            (&tools::implementations::context_recall::ContextRecallImpl).into(),
-            (&grow_build::LoadSkillTool).into(),
-            (&search_tool::SearchTool).into(),
-            (&use_tool::UseTool).into(),
         ],
     }
 }
@@ -530,8 +469,6 @@ pub struct AgentDefinition {
     pub mcp_inheritance: McpInheritance,
     #[serde(default, deserialize_with = "deserialize_hooks_map")]
     pub hooks: Option<HooksConfig>,
-    #[serde(default)]
-    pub memory: Option<MemoryScope>,
     /// Completion requirement — declares that this agent must call a
     /// specific tool before the turn ends.
     #[serde(default)]
@@ -880,58 +817,6 @@ impl IsolationMode {
 }
 const _: () =
     assert!(IsolationMode::VALID_VALUES.len() == <IsolationMode as strum::EnumCount>::COUNT);
-/// Agent memory scope. Distinct from `storage::MemoryScope` (global-vs-workspace write target).
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Deserialize,
-    serde::Serialize,
-    IntoStaticStr,
-    strum::EnumCount,
-)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum MemoryScope {
-    /// `~/.grow/agent-memory/<name>/`
-    User,
-    /// `<project>/.grow/agent-memory/<name>/`
-    Project,
-    /// `<project>/.grow/agent-memory-local/<name>/`
-    Local,
-}
-impl MemoryScope {
-    pub const VALID_VALUES: &[&str] = &["user", "project", "local"];
-}
-const _: () = assert!(MemoryScope::VALID_VALUES.len() == <MemoryScope as strum::EnumCount>::COUNT);
-#[derive(Debug)]
-pub struct ResolvedMemoryDir {
-    pub path: std::path::PathBuf,
-    /// No workspace hash needed (already project-scoped).
-    pub is_project_scoped: bool,
-}
-impl MemoryScope {
-    pub fn resolve_dir(self, agent_name: &str, project_cwd: &std::path::Path) -> ResolvedMemoryDir {
-        match self {
-            Self::User => ResolvedMemoryDir {
-                path: config::grow_home().join("agent-memory").join(agent_name),
-                is_project_scoped: false,
-            },
-            Self::Project => ResolvedMemoryDir {
-                path: project_cwd.join(".grow/agent-memory").join(agent_name),
-                is_project_scoped: true,
-            },
-            Self::Local => ResolvedMemoryDir {
-                path: project_cwd
-                    .join(".grow/agent-memory-local")
-                    .join(agent_name),
-                is_project_scoped: true,
-            },
-        }
-    }
-}
 /// Hooks config validated as an object at parse time. Semantic parsing deferred to spawn.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HooksConfig(pub serde_json::Map<String, serde_json::Value>);
@@ -1265,16 +1150,7 @@ impl AgentDefinition {
         tools.retain(|tool| !tool_config_matches(&self.disallowed_tools, tool));
 
         if !self.tools.is_empty() {
-            tools.retain(|tool| {
-                tool_config_matches(&self.tools, tool)
-                    || matches!(
-                        tool.kind,
-                        Some(
-                            tools::types::tool::ToolKind::SearchTool
-                                | tools::types::tool::ToolKind::UseTool
-                        )
-                    )
-            });
+            tools.retain(|tool| tool_config_matches(&self.tools, tool));
         }
 
         tools.into_iter().filter_map(|tool| tool.kind).collect()
@@ -1352,7 +1228,6 @@ impl AgentDefinition {
             mcp_servers: vec![],
             mcp_inheritance: McpInheritance::All,
             hooks: None,
-            memory: None,
             session_tools_allowlist: None,
             session_tools_denylist: None,
             completion_requirement: None,
@@ -1462,26 +1337,18 @@ mod tests {
         assert!(toolset_for_preset("does-not-exist").is_none());
     }
     #[test]
-    fn standard_toolsets_author_native_todo_read_as_its_own_kind() {
-        use tools::types::tool::ToolKind;
+    fn standard_toolsets_exclude_superseded_todo_tools() {
         for config in [
             default_grow_build_toolset(),
             grow_build_concise_toolset(),
             grow_build_hashline_toolset(Vec::new()),
             workspace_grow_build_toolset(),
         ] {
-            let reads: Vec<_> = config
-                .tools
-                .iter()
-                .filter(|tool| tool.id == "Grow:todo_read")
-                .collect();
-            assert_eq!(reads.len(), 1);
-            assert_eq!(reads[0].kind, Some(ToolKind::PlanRead));
             assert!(
-                config
+                !config
                     .tools
                     .iter()
-                    .any(|tool| tool.id == "Grow:todo_write" && tool.kind == Some(ToolKind::Plan))
+                    .any(|tool| matches!(tool.id.as_str(), "Grow:todo_read" | "Grow:todo_write"))
             );
         }
     }
@@ -1541,51 +1408,43 @@ mod tests {
                     .as_str()
             )
         );
-        assert!(!ids.contains(ToolConfig::from(&grow_build::ListSubagentTool).id.as_str()));
-        assert!(
-            !ids.contains(
-                ToolConfig::from(&grow_build::GetSubagentStatusTool)
-                    .id
-                    .as_str()
-            )
-        );
-        assert!(!ids.contains(ToolConfig::from(&grow_build::WaitSubagentTool).id.as_str()));
-        assert!(
-            !ids.contains(
-                ToolConfig::from(&grow_build::GetSubagentResultTool)
-                    .id
-                    .as_str()
-            )
-        );
-        assert!(!ids.contains(ToolConfig::from(&grow_build::KillTaskTool).id.as_str()));
-        assert!(!ids.contains(ToolConfig::from(&grow_build::TaskTool).id.as_str()));
         for t in &gc.tools {
-            if t.id == ToolConfig::from(&grow_build::GetCommandOutputTool).id
-                || t.id == ToolConfig::from(&grow_build::KillTerminalCommandTool).id
-            {
+            if t.id == ToolConfig::from(&grow_build::GetCommandOutputTool).id {
                 assert!(t.name_override.is_none(), "tool `{}` must not rename", t.id);
+            }
+            if t.id == ToolConfig::from(&grow_build::KillTerminalCommandTool).id {
+                assert_eq!(t.name_override.as_deref(), Some("kill_task"));
             }
         }
     }
     #[test]
-    fn grow_build_presets_split_command_and_subagent_observation() {
+    fn grow_build_presets_use_terminal_only_command_lifecycle_without_v2_husks() {
         let terminal = ToolConfig::from(&grow_build::GetCommandOutputTool).id;
-        let subagent_tools = [
-            ToolConfig::from(&grow_build::ListSubagentTool).id,
-            ToolConfig::from(&grow_build::GetSubagentStatusTool).id,
-            ToolConfig::from(&grow_build::GetSubagentResultTool).id,
-            ToolConfig::from(&grow_build::WaitSubagentTool).id,
-        ];
+        let kill = ToolConfig::from(&grow_build::KillTerminalCommandTool).id;
         for preset in ["grow-build", "grow-build-concise"] {
-            let ids: std::collections::HashSet<String> = toolset_for_preset(preset)
-                .unwrap()
-                .tools
-                .into_iter()
-                .map(|tool| tool.id)
-                .collect();
+            let tools = toolset_for_preset(preset).unwrap().tools;
+            let ids: std::collections::HashSet<String> =
+                tools.iter().map(|tool| tool.id.clone()).collect();
             assert!(ids.contains(&terminal), "{preset} must observe commands");
-            for tool in &subagent_tools {
-                assert!(ids.contains(tool), "{preset} must include {tool}");
+            assert!(ids.contains(&kill), "{preset} must expose kill_task");
+            assert!(
+                tools
+                    .iter()
+                    .any(|t| t.id == kill && t.name_override.as_deref() == Some("kill_task")),
+                "{preset} must expose KillTerminalCommandTool as kill_task"
+            );
+            for legacy in [
+                "Grow:todo_write",
+                "Grow:todo_read",
+                "Grow:load_skill",
+                "Grow:ask_user_question",
+                "Grow:task",
+                "Grow:kill_task",
+                "Grow:use_tool",
+                "Grow:search_tool",
+                "Grow:context_recall",
+            ] {
+                assert!(!ids.contains(legacy), "{preset} must not include {legacy}");
             }
         }
     }
@@ -1740,7 +1599,6 @@ You are a test agent.
             "invalid example hooks: {hook_errors:?}"
         );
         assert_eq!(hook_specs.len(), 2);
-        assert_eq!(def.memory, Some(MemoryScope::Project));
         assert!(def.completion_requirement.is_some());
     }
     #[test]
@@ -1925,7 +1783,6 @@ Agent.
         assert!(def.max_turns.is_none());
         assert!(def.isolation.is_none());
         assert!(def.background.is_none());
-        assert!(def.memory.is_none());
         assert!(def.hooks.is_none());
     }
     #[test]
@@ -1978,25 +1835,6 @@ description: Minimal agent
         assert!(serde_json::from_value::<McpServerRef>(serde_json::json!({"s": "bad"})).is_err());
     }
     #[test]
-    fn memory_scope_resolve_dir() {
-        let cwd = std::path::Path::new("/project");
-        let user = MemoryScope::User.resolve_dir("a", cwd);
-        assert!(user.path.ends_with("agent-memory/a"));
-        assert!(!user.is_project_scoped);
-        let proj = MemoryScope::Project.resolve_dir("a", cwd);
-        assert_eq!(
-            proj.path,
-            std::path::PathBuf::from("/project/.grow/agent-memory/a")
-        );
-        assert!(proj.is_project_scoped);
-        let local = MemoryScope::Local.resolve_dir("a", cwd);
-        assert_eq!(
-            local.path,
-            std::path::PathBuf::from("/project/.grow/agent-memory-local/a")
-        );
-        assert!(local.is_project_scoped);
-    }
-    #[test]
     fn all_new_enum_variants_parse() {
         for effort in Effort::VALID_VALUES {
             let c = format!("---\nname: t\ndescription: t\neffort: {effort}\n---\n");
@@ -2010,13 +1848,6 @@ description: Minimal agent
             assert!(
                 AgentDefinition::parse(&c).unwrap().isolation.is_some(),
                 "isolation: {iso}"
-            );
-        }
-        for memory in MemoryScope::VALID_VALUES {
-            let c = format!("---\nname: t\ndescription: t\nmemory: {memory}\n---\n");
-            assert!(
-                AgentDefinition::parse(&c).unwrap().memory.is_some(),
-                "memory: {memory}"
             );
         }
     }
@@ -2061,7 +1892,6 @@ hooks:
       hooks:
         - type: command
           command: echo hi
-memory: user
 unknownField: value
 ---
 "#;
@@ -2193,7 +2023,7 @@ description: Test default tool config
         assert_eq!(def.scope, AgentScope::BuiltIn);
     }
     #[test]
-    fn test_from_json_has_default_toolset_with_task_tool() {
+    fn test_from_json_has_default_v3_toolset() {
         let json = serde_json::json!({
             "name": "grow-build",
             "description": "Multi-surface coding agent.",
@@ -2202,10 +2032,12 @@ description: Test default tool config
             "promptBody": "You are a coding assistant."
         });
         let def = AgentDefinition::from_json(&json).unwrap();
-        let task_tool_id = "Grow:task";
         assert!(
-            def.tool_config.tools.iter().any(|tc| tc.id == task_tool_id),
-            "from_json() without toolConfig should include TaskTool in default toolset, \
+            def.tool_config
+                .tools
+                .iter()
+                .any(|tc| tc.id == "Grow:kill_terminal_command" && tc.name_override.as_deref() == Some("kill_task")),
+            "from_json() without toolConfig should include canonical kill_task in default toolset, \
              got tool IDs: {:?}",
             def.tool_config
                 .tools

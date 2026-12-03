@@ -15,7 +15,7 @@ use crate::render::wrapping::word_wrap_lines;
 use crate::scrollback::block::BlockContent;
 use crate::scrollback::types::{AccentStyle, BlockContext, BlockLine, BlockOutput};
 use crate::theme::{Theme, quantize};
-use shell::session::{ContextInfo, count_detail};
+use grow_runtime::types::{ContextInfo, count_detail};
 
 /// Block that renders a `/context` snapshot in scrollback.
 ///
@@ -658,7 +658,7 @@ impl BlockContent for ContextInfoBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell::session::TokenUsageCategory;
+    use grow_runtime::types::TokenUsageCategory;
 
     fn snapshot() -> ContextInfo {
         ContextInfo {

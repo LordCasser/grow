@@ -34,9 +34,9 @@ Use `l` in the approval preview to keep the plan for later without approving;
 reopen it with `/view-plan` and press `r` to request review. Closing the preview
 with `Esc` only collapses it and leaves the approval pending.
 
-A good habit: Plan for "agree on the whole approach first", Clarify when
-missing details should stay with you, and Workflow for autonomous dynamic
-sub-planning.
+A good habit: Plan for "agree on the whole approach first", Orchestrator when
+coordinating parallel subagents across isolated worktrees, and Workflow for
+autonomous scripted pipelines.
 
 ## Long-running commands
 

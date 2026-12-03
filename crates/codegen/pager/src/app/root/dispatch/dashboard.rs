@@ -46,17 +46,15 @@ pub(super) fn ensure_dashboard_state(app: &mut AppView) {
     state.adopt_slash_mru(app.slash_mru.clone());
     state.adopt_command_tags(app.command_tags.clone());
     state.set_screen_mode(app.screen_mode);
-    state.set_recap_visible(app.session_recap_available);
     app.dashboard = Some(state);
 }
 
 /// Configure the dashboard for display: snapshot app-wide state (cwd, models,
-/// plugins, and persistent defaults) and reset per-session staging. Shared by
+/// and persistent defaults) and reset per-session staging. Shared by
 /// `dispatch_open_dashboard` and the overlay-cycle path; no-op if unallocated.
 fn configure_dashboard_state(app: &mut AppView) {
-    let bootstrap_commands = app.bootstrap_acp_commands.clone();
+    let bootstrap_commands = app.bootstrap_host_commands.clone();
     let models = app.models.clone();
-    let disable_plugins = app.appearance.disable_plugins;
     let pending_permission = crate::app::actions::PermissionModeKind::from_runtime(
         super::modes::inherit_permission_mode(app),
     );
@@ -77,15 +75,7 @@ fn configure_dashboard_state(app: &mut AppView) {
         d.dispatch.file_search.retarget(&cwd);
         // Tool gating disabled (None): the dashboard has no agent toolset.
         d.dispatch
-            .slash_controller
-            .registry_mut()
-            .set_plugins_visible(!disable_plugins);
-        d.dispatch
-            .sync_acp_commands(&bootstrap_commands, None, &models);
-        // There is no session tool snapshot on the dashboard. Keep Workflow
-        // visible during this unknown interval; the session is the authority
-        // that validates the runtime gate once it is created.
-        d.dispatch.slash_controller.set_workflows_available(true);
+            .sync_host_commands(&bootstrap_commands, None, &models);
         d.models = models;
         d.pending_model = None;
         d.pending_behavior = tools::types::BehaviorId::Normal;
@@ -144,7 +134,6 @@ pub(super) fn dispatch_open_dashboard(app: &mut AppView) -> Vec<Effect> {
     } else if let Some(d) = app.dashboard.as_mut() {
         // Subsequent reopen — just gc dead ids; in-memory state stays.
         d.gc_stale_refs(&dashboard_alive_fn(&app.agents));
-        d.set_recap_visible(app.session_recap_available);
     }
     // Refresh each local agent's git context (branch / worktree / label)
     // from disk so the row subtitles show the LATEST branch and worktree
@@ -1158,6 +1147,8 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
     let show_tips_from_app = app.show_tips;
     let auto_update_from_app = app.auto_update;
     let respect_manual_folds_from_app = app.appearance.scrollback.scroll.respect_manual_folds;
+    let edit_expanded_by_default_from_app =
+        app.appearance.scrollback.blocks.edit.expanded_by_default;
     let auto_mode_gate_from_app = app.auto_mode_gate;
     let ask_user_question_timeout_enabled_from_app = app.ask_user_question_timeout_enabled;
     let ask_user_question_allow_non_blocking_from_app = app.ask_user_question_allow_non_blocking;
@@ -1173,7 +1164,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
 
         // Get the slash registry from the dashboard's prompt widget.
         // The dashboard owns its own registry (populated at open time
-        // with builtins + ACP commands from `bootstrap_acp_commands`).
+        // with builtins + ACP commands from `bootstrap_host_commands`).
         let Some(dashboard) = app.dashboard.as_ref() else {
             return vec![];
         };
@@ -1252,15 +1243,13 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                     .map(|(id, _info)| (id.0.to_string(), id.clone()))
                     .collect(),
                 behavior_mode: pending_behavior,
-                // Sessionless dashboard state has no authoritative tool
-                // snapshot yet; keep Workflow optimistically visible.
-                workflows_available: true,
                 goal_available: false,
                 show_tips: show_tips_from_app,
                 auto_update: auto_update_from_app,
                 vim_mode: crate::appearance::cache::load_vim_mode(),
                 scroll_speed: crate::appearance::cache::load_scroll_speed(),
                 respect_manual_folds: respect_manual_folds_from_app,
+                edit_expanded_by_default: edit_expanded_by_default_from_app,
                 auto_mode_gate: auto_mode_gate_from_app,
                 ask_user_question_timeout_enabled: ask_user_question_timeout_enabled_from_app,
                 ask_user_question_allow_non_blocking: ask_user_question_allow_non_blocking_from_app,
@@ -1427,8 +1416,8 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
 /// dispatch input + any error toast.
 fn stage_dashboard_model(
     app: &mut AppView,
-    model_id: shell::agent::models::ModelId,
-    effort: Option<shell::sampling::types::ReasoningEffort>,
+    model_id: grow_runtime::types::ModelId,
+    effort: Option<grow_runtime::ReasoningEffort>,
 ) {
     let display = model_id.0.to_string();
     if let Some(d) = app.dashboard.as_mut() {
@@ -1478,11 +1467,11 @@ pub(super) fn apply_pending_dispatch_config(
         (pending_behavior != tools::types::BehaviorId::Normal).then_some(pending_behavior);
 
     agent.session.permission_mode = match pending_permission {
-        crate::app::actions::PermissionModeKind::Auto => shell::util::config::PermissionMode::Auto,
+        crate::app::actions::PermissionModeKind::Auto => grow_runtime::PermissionMode::Auto,
         crate::app::actions::PermissionModeKind::AlwaysApprove => {
-            shell::util::config::PermissionMode::AlwaysApprove
+            grow_runtime::PermissionMode::AlwaysApprove
         }
-        crate::app::actions::PermissionModeKind::Ask => shell::util::config::PermissionMode::Ask,
+        crate::app::actions::PermissionModeKind::Ask => grow_runtime::PermissionMode::Ask,
     };
 }
 
@@ -1679,7 +1668,7 @@ fn dispatch_stop_row(
 }
 
 /// Stop everything keeping a busy top-level row out of Idle: a running
-/// turn, ordinary children, Goal, manageable Workflows, background commands,
+/// turn, ordinary children, Goal, background commands,
 /// scheduled `/loop`s and queued prompts. Keep the selected root's plan and
 /// existing local task markers together; runtime activity still awaits ACK.
 /// Returns `Some(effects)` when control was requested — empty if only the
@@ -1719,21 +1708,6 @@ fn stop_top_level_activity(agent: &mut crate::app::agent_view::AgentView) -> Opt
                 request: crate::slash::HostCommandRequest::new(
                     "/goal pause",
                     "Pause the active Goal",
-                ),
-            });
-        }
-        for run in agent
-            .session
-            .workflow_runs
-            .iter()
-            .filter(|run| run.is_active() && run.can_stop())
-        {
-            effects.push(Effect::ExecuteSlashCommand {
-                agent_id: agent.session.id,
-                session_id: session_id.clone(),
-                request: crate::slash::HostCommandRequest::new(
-                    format!("/workflow-run stop {}", run.run_id),
-                    "Stop the active Workflow",
                 ),
             });
         }

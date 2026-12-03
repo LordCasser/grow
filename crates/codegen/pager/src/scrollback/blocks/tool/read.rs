@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span, Text};
 
 use super::{LineRange, TOOL_HEADER_RANGE};
@@ -174,13 +174,28 @@ impl ReadToolCallBlock {
                 }
             })
             .unwrap_or_default();
-        // Extra suffix for errors or empty content
+        // Extra suffix for errors, media, empty content, or collapsed line count
         let extra_suffix = if self.content.as_ref().is_some_and(|c| c.is_empty()) {
             " (empty)".to_string()
         } else if let Some(media) = &self.media_kind {
             match media {
                 ReadMediaKind::Image => " (image)".to_string(),
                 ReadMediaKind::Pdf { pages } => format!(" ({pages} pages)"),
+            }
+        } else if surface == crate::render::tool_paths::ToolPathSurface::Collapsed
+            && self.line_range.is_none()
+        {
+            let count = self
+                .content
+                .as_deref()
+                .map(|c| c.lines().count())
+                .or(self.total_lines)
+                .unwrap_or(0);
+            if count > 0 {
+                let unit = if count == 1 { "line" } else { "lines" };
+                format!(" (+{count} {unit})")
+            } else {
+                String::new()
             }
         } else {
             String::new()
@@ -366,13 +381,12 @@ impl BlockContent for ReadToolCallBlock {
                     lines.extend(self.render_content_lines(&theme, ctx.width as usize, truncate));
                 } else if let Some(err) = &self.error {
                     lines.push(BlockLine::separator(Line::from("")));
-                    let error_style = Style::default().fg(theme.accent_error);
-                    for line in err.lines() {
-                        lines.push(BlockLine::separator(Line::from(Span::styled(
-                            line.to_string(),
-                            error_style,
-                        ))));
-                    }
+                    lines.extend(super::structured::render_structured_error_lines(
+                        err,
+                        usize::MAX,
+                        ctx.content_width(),
+                        &theme,
+                    ));
                 }
                 BlockOutput { lines }
             }
@@ -405,7 +419,7 @@ impl BlockContent for ReadToolCallBlock {
     }
 
     fn is_foldable(&self) -> bool {
-        self.has_content()
+        self.has_content() || self.error.is_some()
     }
 
     fn default_display_mode(&self) -> DisplayMode {
@@ -739,5 +753,30 @@ mod tests {
             .join("\n");
         assert!(all_text.contains("50"), "should show line 50");
         assert!(all_text.contains("52"), "should show line 52");
+    }
+
+    #[test]
+    fn collapsed_whole_file_read_shows_hidden_line_count() {
+        let block = ReadToolCallBlock::new("src/main.rs")
+            .with_content("line 1\nline 2\nline 3\nline 4".into(), 4);
+        let collapsed = block.output(&make_ctx());
+        let text: String = collapsed.lines[0]
+            .content
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(text, "Read main.rs (+4 lines)");
+
+        let mut expanded_ctx = make_ctx();
+        expanded_ctx.mode = DisplayMode::Expanded;
+        let expanded = block.output(&expanded_ctx);
+        let expanded_header: String = expanded.lines[0]
+            .content
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(expanded_header, "Read src/main.rs");
     }
 }

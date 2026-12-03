@@ -18,12 +18,16 @@ pub(crate) use glob::{
     DENY_GLOB_MAX_DEPTH, DENY_GLOB_MAX_ENTRIES, DENY_GLOB_MAX_MATCHES, expand_deny_globs,
 };
 #[cfg(all(feature = "enforce", unix))]
-pub(crate) use glob::{apply_deny_globs_to_capability_set, partition_deny_entries};
+pub(crate) use glob::{
+    apply_deny_globs_to_capability_set, partition_deny_entries, validate_deny_glob,
+};
+#[cfg(all(feature = "enforce", target_os = "macos"))]
+pub(crate) use glob::{glob_to_seatbelt_regexes, seatbelt_regex_filter};
 
 /// Escape a path for use inside a Seatbelt `(literal "...")` / `(subpath "...")`
 /// filter (used for both forms, hence the generic name).
 #[cfg(all(feature = "enforce", target_os = "macos"))]
-fn escape_seatbelt_path(path: &Path) -> Option<String> {
+pub(crate) fn escape_seatbelt_path(path: &Path) -> Option<String> {
     let s = path.to_str()?;
     // Reject all control chars (matching nono's escape_path); silently passing
     // one through would target a different path than intended.
@@ -37,7 +41,7 @@ fn escape_seatbelt_path(path: &Path) -> Option<String> {
 /// canonical form, and the `/private` firmlink alias of each (e.g. `/tmp/x` <->
 /// `/private/tmp/x`) so a deny cannot be bypassed via an alias.
 #[cfg(all(feature = "enforce", target_os = "macos"))]
-fn macos_deny_aliases(path: &Path, canonical: &Path) -> Vec<PathBuf> {
+pub(crate) fn macos_deny_aliases(path: &Path, canonical: &Path) -> Vec<PathBuf> {
     let mut forms: Vec<PathBuf> = vec![path.to_path_buf()];
     if canonical != path {
         forms.push(canonical.to_path_buf());
@@ -84,7 +88,7 @@ fn toggle_private_prefix(path: &Path) -> Option<PathBuf> {
 /// (rename/unlink). This is observed per-operation rule-list behavior, not a
 /// guaranteed action-specificity rule — the macOS e2e is the contract.
 #[cfg(all(feature = "enforce", target_os = "macos"))]
-const SEATBELT_WRITE_DENY_ACTIONS: &[&str] = &[
+pub(crate) const SEATBELT_WRITE_DENY_ACTIONS: &[&str] = &[
     "file-write-data",
     "file-write-create",
     "file-write-unlink",

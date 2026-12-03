@@ -1,7 +1,7 @@
 //! Ordered, application-owned explicit transcript file writes.
 use crate::app::actions::{Effect, TaskResult};
 use crate::app::session::AgentId;
-use acp_transport::protocol as acp;
+use crate::event_model;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -16,7 +16,7 @@ pub enum FileWriteKind {
 #[derive(Debug)]
 pub struct TranscriptFileWrite {
     pub agent_id: AgentId,
-    pub session_id: Option<acp::SessionId>,
+    pub session_id: Option<event_model::SessionId>,
     pub path: PathBuf,
     pub content: String,
     pub kind: FileWriteKind,
@@ -88,7 +88,7 @@ pub(crate) async fn execute(id: u64, request: TranscriptFileWrite) -> TaskResult
 async fn execute_write(
     id: u64,
     agent_id: AgentId,
-    session_id: Option<acp::SessionId>,
+    session_id: Option<event_model::SessionId>,
     write: impl FnOnce() -> std::io::Result<String> + Send + 'static,
 ) -> TaskResult {
     let result = match tokio::task::spawn_blocking(write).await {

@@ -1295,6 +1295,7 @@ pub fn render_line_viewer(
     cwd: &Path,
     theme: &Theme,
     comment_count: usize,
+    focused: bool,
 ) {
     // Compute popup area. In enlarge (fullscreen) mode the popup
     // nearly fills the overlay, but leaves 1 row of top padding and
@@ -1705,6 +1706,14 @@ pub fn render_line_viewer(
             }
         }
     }
+    if !focused {
+        crate::render::color::blend_area(
+            buf,
+            popup_area,
+            Some((theme.bg_base, 0.58)),
+            Some((theme.bg_base, 0.72)),
+        );
+    }
 }
 
 pub use crate::render::color::dim_area;
@@ -1927,6 +1936,7 @@ mod tests {
             Path::new("/tmp"),
             &Theme::current(),
             1,
+            true,
         );
 
         let plan = viewer.plan_ref().unwrap();
@@ -1990,6 +2000,7 @@ mod tests {
             Path::new("/tmp"),
             &Theme::current(),
             0,
+            true,
         );
 
         let plan = viewer.plan_ref().unwrap();

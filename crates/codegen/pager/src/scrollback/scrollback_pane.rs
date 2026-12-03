@@ -618,14 +618,15 @@ impl ScrollbackPane {
 
         let layout = HorizontalLayout::new(area, &appearance.scrollback.layout);
 
-        // Compute content lines from render_height
-        // The block adds vpad (2 rows) if has_vpad is true
+        // Compute content lines from render_height.
+        // Matches `render_entry_with_ctx_static`: vpad (2 rows) is only used
+        // when `render_height >= 3` so tiny sticky budgets keep content visible.
         let cwd = state.cwd();
         let has_vpad = entry
             .block
             .has_vpad(&entry.context(area.width, appearance, cwd));
-        let vpad_rows = if has_vpad { 2 } else { 0 };
-        let content_lines = render_height.saturating_sub(vpad_rows);
+        let vpad_rows = if has_vpad && render_height >= 3 { 2 } else { 0 };
+        let content_lines = render_height.saturating_sub(vpad_rows).max(1);
 
         // User prompts use their actual display mode so collapsed prompts
         // stay truncated (3 lines + ellipsis) in sticky headers.

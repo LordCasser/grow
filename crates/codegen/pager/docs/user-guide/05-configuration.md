@@ -332,33 +332,6 @@ Contributions that can start project code or services take effect only after fol
 
 For the exact replacement and accumulation units, see [Precedence](#precedence). Permission rule evaluation is described in [Permissions and Safety](22-permissions-and-safety.md).
 
-### Memory
-
-Persist knowledge across sessions (requires `--experimental-memory` or `GROW_MEMORY=1`).
-
-```toml
-[memory]
-enabled = false                       # enable memory
-
-[memory.session]
-save_on_end = true                    # write metadata summary on session end
-
-[memory.watcher]
-enabled = true                        # watch memory files for external edits
-
-[memory.search]
-max_results = 6                       # default number of results
-min_score = 0.35                      # minimum relevance score
-
-[memory.initial_injection]
-enabled = true                        # auto-inject memory on first turn
-min_score = 0.0                       # score threshold for first-turn injection
-
-[memory.embedding]
-model = "embedding-model"             # embedding model name
-dimensions = 1024                     # vector dimensions
-```
-
 ### Subagents
 
 ```toml
@@ -380,20 +353,9 @@ To pin the model a subagent uses, set its entry under `[subagents.models]`. `per
 
 `classifier_input` selects the input scope for a child Auto judgment on a locked exact call. `context` (the default) judges the call against an ephemeral, read-only snapshot of the primary task context. `request_only` sends only the structured proposed action and classifier policy, reducing token use when the deployment intentionally does not need task intent. Neither mode writes the judgment prompt or result into the primary conversation.
 
-### Goal Behavior and workflow engine
+### Goal Behavior
 
 Goal is exposed when `create_goal`, `get_goal`, `update_goal`, and `todo_write` are registered. Goal has no separate planner, verifier, blackboard, or summarizer configuration. An active Goal continues when the session is idle and work is ready; structured waits for all current work suspend model polling until a dependency changes. Each continuation audits the entire objective before either completing it or choosing the next slice tracked by the session-owned durable TODO plan. Paused, blocked, budget-limited, and complete Goals are durable stopped state and do not keep Goal Behavior selected.
-
-The workflow engine powers the Workflow Workspace, named `.grow/workflows/*.rhai` and `~/.grow/workflows/*.rhai` Definitions, and immutable Runs. It is **on by default**. Disable it with config, environment, or remote settings; Workflow then disappears from the Behavior picker.
-
-```toml
-[workflows]
-enabled = false                       # disable background workflows (or GROW_WORKFLOWS=0)
-```
-
-Project Definitions are discovered from `<repo-root>/.grow/workflows/`; user Definitions from `~/.grow/workflows/`. Registry snapshots include diagnostics for invalid scripts, filename/meta mismatches, same-scope duplicates, untrusted paths, and publish conflicts.
-
-Each launch gets a session-unique display handle. That handle is what you see in `/workflows` and pass to `/workflow-run pause`, `resume`, or `stop`; Definition publishing is a separate validated Workspace action with an explicit Project or User scope. See [Slash Commands](04-slash-commands.md) for examples.
 
 ### Skills
 
@@ -422,7 +384,6 @@ disabled = ["user/a1b2c3d4/noisy-plugin"]
 ```toml
 [hints]
 project_picker_disabled = false        # skip the project-directory picker
-memory_modal_fullscreen = false        # remember the memory modal fullscreen state
 new_session_worktree_mode = "never"    # /new worktree prompt: "ask" | "always" | "never"
 fork_worktree_mode = "ask"             # /fork worktree prompt: "ask" | "always" | "never"
 ```
@@ -430,7 +391,6 @@ fork_worktree_mode = "ask"             # /fork worktree prompt: "ask" | "always"
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `project_picker_disabled` | bool | `false` | When `true`, skips the picker that asks you to choose a project directory on the first prompt when Grow launches from a non-project directory (home, Desktop, Downloads, `/tmp`). Set automatically when you choose **"Don't ask me again"** in that picker. |
-| `memory_modal_fullscreen` | bool | `false` | Remembers whether the memory modal was last opened fullscreen. |
 | `new_session_worktree_mode` | string | `"never"` | Worktree prompt for `/new`: `ask` shows the popup, `always` creates a worktree, `never` skips it. |
 | `fork_worktree_mode` | string | `"ask"` | Worktree prompt for `/fork`: `ask`, `always`, or `never`. |
 
@@ -733,9 +693,7 @@ Common variables are listed below.
 
 | Variable | Description |
 |----------|-------------|
-| `GROW_MEMORY` | Enable (`1`) or disable (`0`) cross-session memory |
 | `GROW_SUBAGENTS` | Enable (`1`) or disable (`0`) subagents |
-| `GROW_WORKFLOWS` | Enable (`1`) or disable (`0`) the Workflow runtime; Goal keeps its single host-owned orchestration path |
 | `GROW_WEB_FETCH` | Enable (`1`) or disable (`0`) the web_fetch tool |
 | `GROW_WEB_FETCH_ALLOW_LOCAL` | Allow `web_fetch` to explicit loopback hosts only (`localhost` / `127.0.0.0/8` / `::1`). Same as `[toolset.web_fetch] allow_local`. Default off; private/metadata stay blocked. |
 | `GROW_AGENT` | Custom agent definition path or name |
@@ -762,20 +720,17 @@ Common variables are listed below.
 | Path | Description |
 |------|-------------|
 | `~/.grow/config.toml` | Main configuration file |
-| `~/.grow/pager.toml` | TUI appearance configuration |
-| `~/.grow/sessions/` | Persisted sessions (organized by working directory) |
-| `~/.grow/memory/` | Cross-session memory files and index |
+| `~/.grow/config.toml` | Unified user configuration (`[models]`, `[provider]`, `[ui]`, `[pager]`, `[sandbox]`, `[mcp_servers]`, `[lsp.servers]`, `[hooks]`, `[permissions]`) |
+| `~/.grow/trust.toml` | Folder-trust decisions |
+| `~/.grow/state/sessions/` | Pure engine session volumes |
+| `~/.grow/state/ui.json` | Machine-written UI state (slash MRU, dashboard pins/ordering, hints) |
 | `~/.grow/skills/` | User-scoped skill definitions |
-| `~/.grow/plugins/` | User-scoped plugins |
 | `~/.grow/agents/` | User-scoped agent definitions |
-| `~/.grow/lsp.json` | LSP server configuration (user-scoped) |
-| `~/.grow/logs/` | Internal log files (e.g. `unified.jsonl`, MCP server logs) |
-| `.grow/config.toml` | Project-scoped MCP servers, plugins, permission rules, and MCP output cap |
+| `~/.grow/logs/` | Unified log files (`unified.jsonl`, `hooks.log`, `debug/`, `traces/`, `crash/`, `sandbox-events.jsonl`) |
+| `.grow/config.toml` | Project-scoped MCP servers, LSP servers, permission rules, hooks, and additive custom sandbox profiles |
 | `.grow/skills/` | Project-scoped skill definitions |
-| `.grow/plugins/` | Project-scoped plugins |
 | `.grow/agents/` | Project-scoped agent definitions |
 | `.grow/hooks/` | Project-scoped hooks |
-| `.grow/lsp.json` | LSP server configuration |
 
 ---
 
@@ -785,12 +740,10 @@ Some settings can be set per-project by placing files in `.grow/` inside your re
 
 | File | What it configures |
 |------|--------------------|
-| `.grow/config.toml` | MCP servers, plugins, permission rules, and the `[mcp] max_output_bytes` tool-result cap (other sections load only from `~/.grow/config.toml`) |
+| `.grow/config.toml` | MCP servers (`[mcp_servers]`), LSP servers (`[lsp.servers]`), permission rules, hooks, and additive custom sandbox profiles (`[sandbox.profiles.<name>]`). User-only security and terminal keys (`[sandbox].profile`, `[permissions].mode`, `[hooks].disabled`, `[ui]`, `[pager]`, `[dashboard]`, `[folder_trust]`) cannot be overridden by a project config. |
 | `.grow/skills/` | Project-specific skills |
 | `.grow/hooks/` | Project-specific lifecycle hooks |
 | `.grow/agents/` | Project-specific agent definitions |
-| `.grow/lsp.json` | LSP server configuration |
-| `.grow/sandbox.toml` | Custom sandbox profiles |
 | `AGENTS.md` | Project instructions (system prompt) |
 
 Project-scoped MCP servers override global ones with the same name (full replacement, not a merge).
@@ -799,18 +752,11 @@ Project-scoped MCP servers override global ones with the same name (full replace
 
 ## LSP servers
 
-Language servers power passive diagnostics and the optional `lsp` tool (see the [`lsp_tools`](#general-settings) feature flag). Definitions come from three sources and merge by server name:
+Language servers power passive diagnostics and the optional `lsp` tool (see the [`lsp_tools`](#general-settings) feature flag). Configure them under `[lsp.servers.<name>]` in `config.toml`:
 
 | Source | Location | Scope |
 |--------|----------|-------|
-| User | `~/.grow/lsp.json` | All projects |
-| Project | `.grow/lsp.json` | Current repository |
-| Plugin | A trusted plugin's `.lsp.json` file, or an inline `lspServers` block in its `plugin.json` | Wherever the plugin is enabled |
+| User | `~/.grow/config.toml` (`[lsp.servers.<name>]`) | All projects |
+| Project | `.grow/config.toml` (`[lsp.servers.<name>]`) | Current repository (requires trust) |
 
-When the same server name comes from more than one source, it resolves highest-priority first:
-
-1. **Project** — `.grow/lsp.json`
-2. **User** — `~/.grow/lsp.json`
-3. **Plugins** — file-based `.lsp.json`, then inline `lspServers`, in plugin load order
-
-Project and user entries replace lower-priority ones of the same name. Plugin entries only add servers whose names aren't already defined by a local file, so a local `lsp.json` always wins over a plugin. Plugin LSP servers load only after the plugin is trusted (see [Plugins](09-plugins.md)).
+Project entries replace user entries of the same server name once the workspace is trusted.

@@ -16,8 +16,8 @@
 //! Side-by-side: the left column is `max(50% of the content width, logo width
 //! + padding)`, the logo centered horizontally and vertically inside it; the
 //! right column holds the vertically-centered text group: version badge →
-//! subtitle → info slot (announcement) → menu. Stacked: logo on top, text
-//! group below, the whole block vertically centered.
+//! subtitle → optional runtime meta → menu → optional tip/status slot. Stacked:
+//! logo on top, text group below, the whole block vertically centered.
 //!
 //! The component is parameterized for reuse by the agent empty-state (Task B):
 //! `with_menu`, `with_info` and `interactive` (hover styling) can be toggled
@@ -25,11 +25,13 @@
 //! standalone in [`super::logo`] so Task B can render a bare centered logo.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Span;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 
+use crate::render::line_utils::truncate_line;
 use crate::theme::Theme;
+use crate::views::prompt_widget::PromptFlag;
 
 use super::logo::{self, LogoSize};
 
@@ -37,12 +39,12 @@ use super::logo::{self, LogoSize};
 /// Matches the old stacked `MENU_MIN_WIDTH` so the menu row layout is stable.
 const STACKED_TEXT_WIDTH: u16 = 51;
 
-/// Rows the promo announcement CTA reserves in the info slot: a spacer row above the
-/// `[label]` button row. Reserved on top of the announcement text rows so the
-/// message never paints over the button.
-const ANNOUNCEMENT_CTA_ROWS: u16 = 2;
+/// Maximum width (cols) of the tip slot beneath `Quit` in the hero text group.
+/// Matches `MENU_MAX_WIDTH - KEY_RIGHT_PAD` (51 - 4) so wrapped tips align
+/// cleanly between the menu labels on the left and the shortcut keys on the right.
+const HERO_TIP_MAX_WIDTH: u16 = 47;
 
-const HERO_SUBTITLE: &str = "Thanks for trying Grow, give feedback with /feedback!";
+const HERO_SUBTITLE: &str = "Async local-first coding agent";
 
 /// Which logo the hero shows (both tiers are the same art family).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,21 +59,16 @@ pub(super) enum HeroMode {
 
 /// Inputs to [`compute_hero`].
 #[derive(Default)]
-pub(super) struct HeroLayoutInput<'a> {
+pub(super) struct HeroLayoutInput {
     pub(super) content_area: Rect,
     /// Error/warning row height; 0 when there's nothing to show.
     pub(super) error_height: u16,
+    /// Optional active runtime metadata line (default model / flags); 0 or 1.
+    pub(super) meta_height: u16,
     pub(super) menu_height: u16,
     pub(super) tip_height: u16,
-    pub(super) announcement: Option<&'a announcements::Announcement>,
-    /// Whether a long announcement is expanded inline (vs. collapsed to 2 lines).
-    pub(super) expanded: bool,
-    /// Whether the info slot reserves a promo announcement CTA (spacer + button).
-    pub(super) has_promo_cta: bool,
     /// Hide the menu (agent empty-state reuse; the home page keeps it).
     pub(super) with_menu: bool,
-    /// Hide the announcement info slot (agent empty-state reuse; home keeps it).
-    pub(super) with_info: bool,
 }
 
 /// Computed areas for the borderless hero.
@@ -80,8 +77,7 @@ pub(super) struct HeroLayout {
     /// The whole hero block (logo + text group), vertically centered.
     ///
     /// `dead_code` (lib target): read by the geometry tests; the renderer
-    /// only consumes the per-section rects below. Task B's agent empty-state
-    /// layout may use the block rect directly.
+    /// only consumes the per-section rects below.
     #[allow(dead_code)]
     pub(super) hero: Rect,
     /// Logo area (zero when the mode is [`HeroMode::TextOnly`]).
@@ -93,22 +89,23 @@ pub(super) struct HeroLayout {
     #[allow(dead_code)]
     pub(super) text: Rect,
     pub(super) version: Rect,
-    /// "Thanks for trying Grow" line — hidden when the info slot is shown.
+    /// Grow 3.0.0 runtime tagline.
     pub(super) subtitle: Rect,
-    /// Info slot (announcement), zero when no announcement fits.
-    pub(super) info: Rect,
+    /// Optional active model / runtime flag line, zero when omitted.
+    pub(super) meta: Rect,
     pub(super) menu: Rect,
-    /// Fixed tip row at the bottom of the content area (zero without a tip).
+    /// Tip / pending-confirmation / update slot directly below the menu inside
+    /// the hero text group (zero when omitted or out of vertical room).
     pub(super) tip: Rect,
     /// Error/warning row above the hero (zero without one).
     pub(super) error: Rect,
 }
 
-/// Fixed rows below the hero: the tip + its gap (no bottom version row on the
-/// home page — the badge moved into the hero's text group).
-pub(super) fn fixed_below(tip_height: u16) -> u16 {
-    let tip_gap = if tip_height > 0 { 1u16 } else { 0 };
-    tip_height + tip_gap
+/// Width (cols) available to the hero tip slot for a given `content_width`.
+/// Identical across `SideBySide`, `Stacked`, and `TextOnly` modes because
+/// `SideBySide`'s right column is at least `RIGHT_COL_MIN` (55) >= `HERO_TIP_MAX_WIDTH`.
+pub(super) fn tip_width(content_width: u16) -> u16 {
+    text_group_width(content_width).min(HERO_TIP_MAX_WIDTH)
 }
 
 /// Side-by-side gate for the big logo: active logo width + padding + minimum
@@ -178,33 +175,6 @@ fn mode_geometry(mode: HeroMode, content_width: u16, base_text_height: u16) -> (
     }
 }
 
-/// Height the info slot may reserve (announcement rows, clamped to fit).
-fn info_slot_height(
-    text_width: u16,
-    base_block_height: u16,
-    input: &HeroLayoutInput<'_>,
-    gap_err: u16,
-    fixed_below: u16,
-) -> u16 {
-    if !input.with_info {
-        return 0;
-    }
-    let Some(ann) = input.announcement else {
-        return 0;
-    };
-    let desired = announcement_desired_rows(ann, text_width, input.expanded, input.has_promo_cta);
-    let slack = input
-        .content_area
-        .height
-        .saturating_sub(gap_err + input.error_height + base_block_height + fixed_below);
-    // The info slot needs a spacer row above it once it has content.
-    if slack >= 1 {
-        desired.min(slack - 1)
-    } else {
-        0
-    }
-}
-
 /// Candidate modes in degradation order for the given content-area size.
 fn candidates(w: u16, h: u16) -> &'static [HeroMode] {
     let (big_w, big_h) = big_gate();
@@ -231,54 +201,47 @@ fn candidates(w: u16, h: u16) -> &'static [HeroMode] {
 }
 
 /// Compute the hero layout. The mode resolves by trying the candidate tiers in
-/// degradation order (big → small → stacked-small → text-only), clamping the
-/// announcement slot to what actually fits — a logo is only shown when the
-/// full block fits without deforming the content.
-pub(super) fn compute_hero(input: HeroLayoutInput<'_>) -> HeroLayout {
+/// degradation order (big → small → stacked-small → text-only) — a logo is
+/// only shown when the full block fits without deforming the content.
+pub(super) fn compute_hero(input: HeroLayoutInput) -> HeroLayout {
     let zero = Rect::default();
     let content_area = input.content_area;
     let w = content_area.width;
     let h = content_area.height;
     let gap_err = if input.error_height > 0 { 1 } else { 0 };
-    let fixed_below = fixed_below(input.tip_height);
     let menu_h = if input.with_menu {
         input.menu_height
     } else {
         0
     };
-    // version(1) + subtitle(1) + gap-before-menu(1) + menu.
-    let base_text_h = 1 + 1 + u16::from(menu_h > 0) + menu_h;
+    let meta_h = input.meta_height.min(1);
+    let menu_gap = u16::from(menu_h > 0);
+    let tip_h = input.tip_height;
+    let tip_gap = u16::from(tip_h > 0);
+    // version(1) + subtitle(1) + optional meta(0|1) + gap-before-menu(0|1) + menu
+    // + gap-before-tip(0|1) + optional tip.
+    let text_h = 1 + 1 + meta_h + menu_gap + menu_h + tip_gap + tip_h;
 
-    // Resolve the mode + info slot: first candidate whose full block fits.
-    let (mode, info_h) = candidates(w, h)
+    // Resolve the mode: first candidate whose full block fits.
+    let mode = candidates(w, h)
         .iter()
         .copied()
-        .find_map(|mode| {
-            let (text_w, _logo_h, base_h) = mode_geometry(mode, w, base_text_h);
-            let info_h = info_slot_height(text_w, base_h, &input, gap_err, fixed_below);
-            let block_h = base_h + if info_h > 0 { 1 + info_h } else { 0 };
-            (h >= gap_err + input.error_height + block_h + fixed_below).then_some((mode, info_h))
+        .find(|&mode| {
+            let (_text_w, _logo_h, block_h) = mode_geometry(mode, w, text_h);
+            h >= gap_err + input.error_height + block_h
         })
-        .unwrap_or((HeroMode::TextOnly, 0));
+        .unwrap_or(HeroMode::TextOnly);
 
-    let (text_w, _logo_h, base_h) = mode_geometry(mode, w, base_text_h);
-    let info_gap = if info_h > 0 { 1 } else { 0 };
-    let subtitle_rows = if info_h > 0 { 0 } else { 1 };
-    let menu_gap = if menu_h > 0 { 1 } else { 0 };
-    let text_h = 1 + subtitle_rows + info_gap + info_h + menu_gap + menu_h;
-    let block_h = base_h + info_gap + info_h;
+    let (text_w, _logo_h, block_h) = mode_geometry(mode, w, text_h);
 
-    let slack = h.saturating_sub(gap_err + input.error_height + block_h + fixed_below);
+    let slack = h.saturating_sub(gap_err + input.error_height + block_h);
     let top_pad = slack / 2;
-    let tip_gap = if input.tip_height > 0 { 1 } else { 0 };
-    let [_, _, error, hero_slot, _, tip, _] = Layout::vertical([
+    let [_, _, error, hero_slot, _] = Layout::vertical([
         Constraint::Length(top_pad),
         Constraint::Length(gap_err),
         Constraint::Length(input.error_height),
         Constraint::Length(block_h),
         Constraint::Min(0),
-        Constraint::Length(input.tip_height),
-        Constraint::Length(tip_gap),
     ])
     .areas(content_area);
 
@@ -287,15 +250,15 @@ pub(super) fn compute_hero(input: HeroLayoutInput<'_>) -> HeroLayout {
             let left_w = (hero_slot.width / 2).max(size.width().saturating_add(2 * logo::H_PAD));
             let logo_rect = Rect {
                 x: hero_slot.x + (left_w - size.width()) / 2,
-                y: hero_slot.y + (block_h - size.height()) / 2,
+                y: hero_slot.y + hero_slot.height.saturating_sub(size.height()) / 2,
                 width: size.width(),
-                height: size.height(),
+                height: size.height().min(hero_slot.height),
             };
             let text_rect = Rect {
                 x: hero_slot.x + left_w,
-                y: hero_slot.y + (block_h - text_h) / 2,
+                y: hero_slot.y + hero_slot.height.saturating_sub(text_h) / 2,
                 width: hero_slot.width.saturating_sub(left_w),
-                height: text_h,
+                height: text_h.min(hero_slot.height),
             };
             (logo_rect, text_rect)
         }
@@ -304,22 +267,23 @@ pub(super) fn compute_hero(input: HeroLayoutInput<'_>) -> HeroLayout {
                 x: hero_slot.x + (hero_slot.width - size.width()) / 2,
                 y: hero_slot.y,
                 width: size.width(),
-                height: size.height(),
+                height: size.height().min(hero_slot.height),
             };
+            let text_y = hero_slot.y + size.height() + 1;
             let text_rect = Rect {
                 x: hero_slot.x + (hero_slot.width - text_w) / 2,
-                y: hero_slot.y + size.height() + 1,
+                y: text_y,
                 width: text_w,
-                height: text_h,
+                height: text_h.min(content_area.bottom().saturating_sub(text_y)),
             };
             (logo_rect, text_rect)
         }
         HeroMode::TextOnly => {
             let text_rect = Rect {
                 x: hero_slot.x + (hero_slot.width - text_w) / 2,
-                y: hero_slot.y + (block_h - text_h) / 2,
+                y: hero_slot.y + hero_slot.height.saturating_sub(text_h) / 2,
                 width: text_w,
-                height: text_h,
+                height: text_h.min(hero_slot.height),
             };
             (zero, text_rect)
         }
@@ -329,34 +293,46 @@ pub(super) fn compute_hero(input: HeroLayoutInput<'_>) -> HeroLayout {
         x: text.x,
         y: text.y,
         width: text.width,
-        height: 1,
+        height: u16::from(text.y < content_area.bottom()),
     };
-    let subtitle = if subtitle_rows > 0 {
+    let subtitle_y = text.y + 1;
+    let subtitle = Rect {
+        x: text.x,
+        y: subtitle_y,
+        width: text.width,
+        height: u16::from(subtitle_y < content_area.bottom()),
+    };
+    let meta_y = text.y + 2;
+    let meta = if meta_h > 0 && meta_y < content_area.bottom() {
         Rect {
             x: text.x,
-            y: text.y + 1,
+            y: meta_y,
             width: text.width,
-            height: 1,
+            height: meta_h.min(content_area.bottom().saturating_sub(meta_y)),
         }
     } else {
         zero
     };
-    let info = if info_h > 0 {
+    let menu_y = text.y + 2 + meta_h + menu_gap;
+    let menu_avail = content_area.bottom().saturating_sub(menu_y);
+    let menu = if menu_h > 0 && menu_avail > 0 {
         Rect {
             x: text.x,
-            y: text.y + 1 + subtitle_rows + info_gap,
+            y: menu_y,
             width: text.width,
-            height: info_h,
+            height: menu_h.min(menu_avail),
         }
     } else {
         zero
     };
-    let menu = if menu_h > 0 {
+    let tip_y = text.y + 2 + meta_h + menu_gap + menu_h + tip_gap;
+    let tip_avail = content_area.bottom().saturating_sub(tip_y);
+    let tip = if tip_h > 0 && tip_avail > 0 {
         Rect {
             x: text.x,
-            y: text.y + 1 + subtitle_rows + info_gap + info_h + menu_gap,
-            width: text.width,
-            height: menu_h,
+            y: tip_y,
+            width: text.width.min(HERO_TIP_MAX_WIDTH),
+            height: tip_h.min(tip_avail),
         }
     } else {
         zero
@@ -369,7 +345,7 @@ pub(super) fn compute_hero(input: HeroLayoutInput<'_>) -> HeroLayout {
         text,
         version,
         subtitle,
-        info,
+        meta,
         menu,
         tip,
         error,
@@ -380,27 +356,20 @@ pub(super) fn compute_hero(input: HeroLayoutInput<'_>) -> HeroLayout {
 pub(super) struct HeroRects {
     /// Hit-test rect per menu item row (for click/hover).
     pub(super) menu_rects: Vec<Rect>,
-    /// Whether the announcement overflowed (the "expandable" signal).
-    pub(super) announcement_truncated: bool,
-    /// Full announcement block area (clickable anywhere to toggle), if shown.
-    pub(super) announcement_rect: Option<Rect>,
-    /// Promo announcement CTA `[label]` button rect (click → open), if drawn.
-    pub(super) promo_cta_rect: Option<Rect>,
 }
 
 /// Render the borderless hero: logo (per the layout mode), then the text group
-/// (version badge → subtitle → info slot → menu). No borders anywhere.
+/// (version badge → subtitle → optional runtime meta → menu). No borders anywhere.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_hero(
     layout: &HeroLayout,
     buf: &mut Buffer,
     theme: &Theme,
+    model_name: &str,
+    flags: &[PromptFlag<'_>],
     menu_items: &[(&str, &str)],
     selected: Option<usize>,
     mouse_pos: Option<(u16, u16)>,
-    announcement: Option<&announcements::Announcement>,
-    announcement_expanded: bool,
-    promo_cta: Option<&str>,
     interactive: bool,
     frame: crate::motion::FrameStamp,
 ) -> HeroRects {
@@ -423,7 +392,7 @@ pub(super) fn render_hero(
     );
 
     if layout.subtitle.height > 0 {
-        let subtitle_style = Style::default().fg(theme.gray);
+        let subtitle_style = Style::default().fg(theme.gray_bright);
         buf.set_span(
             layout.subtitle.x,
             layout.subtitle.y,
@@ -432,24 +401,24 @@ pub(super) fn render_hero(
         );
     }
 
-    let mut announcement_truncated = false;
-    let mut announcement_rect = None;
-    let mut promo_cta_rect = None;
-    if layout.info.height > 0
-        && let Some(ann) = announcement
-    {
-        let (text_area, truncated, cta_rect) = render_announcement_with_cta(
-            buf,
-            theme,
-            layout.info,
-            ann,
-            announcement_expanded,
-            hover,
-            promo_cta,
-        );
-        announcement_rect = Some(text_area);
-        announcement_truncated = truncated;
-        promo_cta_rect = cta_rect;
+    if layout.meta.height > 0 && (!model_name.is_empty() || !flags.is_empty()) {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if !model_name.is_empty() {
+            spans.push(Span::styled("model ", Style::default().fg(theme.gray_dim)));
+            spans.push(Span::styled(
+                model_name.to_owned(),
+                Style::default().fg(theme.accent_model),
+            ));
+        }
+        for flag in flags {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", Style::default().fg(theme.gray_dim)));
+            }
+            let style = Style::default().fg(flag.color.unwrap_or(theme.warning));
+            spans.push(Span::styled(flag.text.to_owned(), style));
+        }
+        let line = truncate_line(Line::from(spans), layout.meta.width as usize);
+        buf.set_line(layout.meta.x, layout.meta.y, &line, layout.meta.width);
     }
 
     let menu_rects = if layout.menu.height > 0 {
@@ -466,123 +435,12 @@ pub(super) fn render_hero(
         vec![]
     };
 
-    HeroRects {
-        menu_rects,
-        announcement_truncated,
-        announcement_rect,
-        promo_cta_rect,
-    }
-}
-
-/// Draw the announcement text + (optional) announcement CTA into `area`, reserving
-/// the CTA rows at the bottom so a long/expanded message never overpaints the
-/// button; the button is placed right after the drawn text + a spacer row.
-/// Returns `(text_area, truncated, promo_cta_rect)`.
-#[allow(clippy::too_many_arguments)]
-fn render_announcement_with_cta(
-    buf: &mut Buffer,
-    theme: &Theme,
-    area: Rect,
-    ann: &announcements::Announcement,
-    expanded: bool,
-    mouse_pos: Option<(u16, u16)>,
-    promo_cta: Option<&str>,
-) -> (Rect, bool, Option<Rect>) {
-    let cta_rows = if promo_cta.is_some() {
-        ANNOUNCEMENT_CTA_ROWS
-    } else {
-        0
-    };
-    let text_area = Rect {
-        height: area.height.saturating_sub(cta_rows),
-        ..area
-    };
-    let truncated = render_announcement_block(buf, theme, text_area, ann, expanded, mouse_pos);
-    let mut cta_rect = None;
-    if let Some(label) = promo_cta {
-        use unicode_width::UnicodeWidthStr;
-        let text_rows =
-            announcement_text_rows(ann, text_area.width, expanded).min(text_area.height);
-        let cta_y = area.y + text_rows + 1;
-        if cta_y < area.y + area.height {
-            // Hover follows the button cells (mouse-pos driven, like the sibling
-            // info blocks); the shared painter owns the styling + truncation.
-            let btn_w =
-                UnicodeWidthStr::width(format!("[{label}]").as_str()).min(area.width as usize);
-            let hovered = mouse_pos.is_some_and(|(mx, my)| {
-                my == cta_y && mx >= area.x && (mx as usize) < area.x as usize + btn_w
-            });
-            // Pinned (non-dismissible) promo shows its dim `cta.caption`; a
-            // dismissible one stays bare. No permission prompt on the welcome
-            // screen, so no gating; the painter drops it whole if too narrow.
-            let caption = (!crate::views::announcements::is_dismissible(ann))
-                .then(|| crate::views::announcements::usable_cta_caption(ann))
-                .flatten();
-            cta_rect = crate::views::announcements::render_cta_button(
-                buf, theme, area.x, cta_y, area.width, label, caption, hovered,
-            );
-        }
-    }
-    (text_area, truncated, cta_rect)
-}
-
-/// Render the announcement (title + message) into `area`. Collapsed wraps to
-/// 2 lines + a `…`; expanded shows what fits; the block brightens while
-/// hovered, but only when it's interactive (overflowing or already expanded).
-/// Returns whether the message was truncated (the "expandable" signal).
-fn render_announcement_block(
-    buf: &mut Buffer,
-    theme: &Theme,
-    area: Rect,
-    ann: &announcements::Announcement,
-    expanded: bool,
-    mouse_pos: Option<(u16, u16)>,
-) -> bool {
-    let over = mouse_pos.is_some_and(|(mx, my)| area.contains(Position::new(mx, my)));
-    let mut row = area.y;
-    let max_w = area.width as usize;
-    if let Some(title) = ann.title.as_deref() {
-        let title_color = match ann.severity.as_deref() {
-            Some("critical") => theme.accent_error,
-            _ => theme.warning,
-        };
-        let title_style = Style::default()
-            .fg(title_color)
-            .add_modifier(Modifier::BOLD);
-        let display = crate::render::line_utils::truncate_str(title, max_w);
-        buf.set_span(area.x, row, &Span::styled(display, title_style), area.width);
-        row += 1;
-    }
-    if let Some(msg) = ann.message.as_deref() {
-        let remaining_rows = (area.y + area.height).saturating_sub(row) as usize;
-        let max_lines = if expanded {
-            remaining_rows
-        } else {
-            remaining_rows.min(2)
-        };
-        // Only brighten when there's something to toggle (an overflowing message
-        // or the already-expanded state); a short message that fits isn't
-        // clickable, so it must not look interactive.
-        let interactive = expanded || wrapped_line_count(msg, area.width) as usize > max_lines;
-        let hovered = over && interactive;
-        let msg_style = super::hover_style(theme, hovered, Style::default().fg(theme.gray));
-        // Dim `…` affordance unless hovered.
-        let ell_style = super::hover_style(
-            theme,
-            hovered,
-            Style::default()
-                .fg(theme.gray_bright)
-                .add_modifier(Modifier::DIM),
-        );
-        return render_wrapped_text(
-            buf, area.x, row, area.width, msg, msg_style, ell_style, max_lines,
-        );
-    }
-    false
+    HeroRects { menu_rects }
 }
 
 /// Word-wrap `text` into lines no wider than `width` columns. A single word
 /// longer than `width` becomes its own (over-wide) line; the renderer clips it.
+#[cfg(test)]
 fn wrap_lines(text: &str, width: u16) -> Vec<String> {
     use unicode_width::UnicodeWidthStr;
 
@@ -609,44 +467,10 @@ fn wrap_lines(text: &str, width: u16) -> Vec<String> {
     lines
 }
 
-/// Number of rows `text` occupies when word-wrapped to `width` columns. Shared
-/// by the layout height pre-pass and the renderer so they can't drift.
-fn wrapped_line_count(text: &str, width: u16) -> u16 {
-    wrap_lines(text, width).len() as u16
-}
-
-/// Rows the announcement TEXT wants at `width`: title + message, the message
-/// capped at 2 wrapped lines unless `expanded`. Shared with the renderer so the
-/// announcement CTA is placed right after the drawn text (reserved == drawn).
-fn announcement_text_rows(ann: &announcements::Announcement, width: u16, expanded: bool) -> u16 {
-    let title_rows = if ann.title.is_some() { 1u16 } else { 0 };
-    let msg_rows = ann.message.as_deref().map_or(0, |msg| {
-        let wrapped = wrapped_line_count(msg, width);
-        if expanded { wrapped } else { wrapped.min(2) }
-    });
-    title_rows + msg_rows
-}
-
-/// Rows the announcement info slot wants at `width`: the text rows plus, when a
-/// promo announcement CTA is shown, a spacer row + the `[label]` button row
-/// (`ANNOUNCEMENT_CTA_ROWS`). Shared with the renderer (reserved == drawn).
-fn announcement_desired_rows(
-    ann: &announcements::Announcement,
-    width: u16,
-    expanded: bool,
-    has_promo_cta: bool,
-) -> u16 {
-    announcement_text_rows(ann, width, expanded)
-        + if has_promo_cta {
-            ANNOUNCEMENT_CTA_ROWS
-        } else {
-            0
-        }
-}
-
 /// Word-wrap `text` into at most `max_lines` rows at (`x`, `y`). Overflow ends
 /// the last row with a `…` painted in `ell_style`. Returns whether the text was
 /// truncated.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_wrapped_text(
     buf: &mut Buffer,
@@ -709,26 +533,6 @@ mod tests {
         crate::theme::Theme::current()
     }
 
-    /// Distinctive long security-policy message whose tail ("incidents") only
-    /// shows when expanded — mirrors the enterprise case from the bug.
-    const LONG_MSG: &str = "Enterprise security policy is now in effect for all \
-managed devices and accounts. Report security incidents";
-
-    fn ann(title: Option<&str>, message: Option<&str>) -> announcements::Announcement {
-        announcements::Announcement {
-            title: title.map(str::to_string),
-            message: message.map(str::to_string),
-            ..Default::default()
-        }
-    }
-
-    fn all_text(buf: &Buffer, area: Rect) -> String {
-        (area.y..area.y + area.height)
-            .map(|r| extract_text(buf, area.x, r, area.width))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
     fn layout(w: u16, h: u16) -> HeroLayout {
         compute_hero(HeroLayoutInput {
             content_area: Rect::new(0, 0, w, h),
@@ -764,45 +568,70 @@ managed devices and accounts. Report security incidents";
 
     #[test]
     fn hero_falls_back_when_fixed_rows_steal_space() {
-        // A tip eats the rows the small logo needs — the mode degrades rather
-        // than overflow (logo first, then the announcement slot).
-        let with_tip = compute_hero(HeroLayoutInput {
+        // In side-by-side mode, a tip sits inside the right column alongside
+        // the logo and does not steal vertical rows from the logo.
+        let side_by_side_with_tip = compute_hero(HeroLayoutInput {
             content_area: Rect::new(0, 0, 120, 28),
             menu_height: 4,
             tip_height: 2,
             with_menu: true,
             ..Default::default()
         });
-        assert_eq!(with_tip.mode, HeroMode::TextOnly);
+        assert_eq!(
+            side_by_side_with_tip.mode,
+            HeroMode::SideBySide(LogoSize::Small)
+        );
 
-        let without_tip = compute_hero(HeroLayoutInput {
+        // An error banner above the hero DOES eat rows the small logo needs,
+        // degrading cleanly rather than overflowing.
+        let with_error = compute_hero(HeroLayoutInput {
             content_area: Rect::new(0, 0, 120, 28),
+            error_height: 2,
             menu_height: 4,
             with_menu: true,
             ..Default::default()
         });
-        assert_eq!(without_tip.mode, HeroMode::SideBySide(LogoSize::Small));
+        assert_eq!(with_error.mode, HeroMode::TextOnly);
+
+        // In stacked mode, a tip below Quit adds to the stacked height and
+        // degrades to TextOnly when the combined block would overflow.
+        let stacked_with_tip = compute_hero(HeroLayoutInput {
+            content_area: Rect::new(0, 0, 80, 31),
+            menu_height: 4,
+            tip_height: 2,
+            with_menu: true,
+            ..Default::default()
+        });
+        assert_eq!(stacked_with_tip.mode, HeroMode::TextOnly);
     }
 
     #[test]
-    fn hero_announcement_clamped_to_fit() {
-        let a = ann(Some("Heads up"), Some(LONG_MSG));
-        let layout = compute_hero(HeroLayoutInput {
-            content_area: Rect::new(0, 0, 120, 30),
-            menu_height: 4,
-            announcement: Some(&a),
-            with_menu: true,
-            with_info: true,
-            ..Default::default()
-        });
-        // Side-by-side small: block = 26 rows; 4 remain for the info slot
-        // (spacer + up to 3 announcement rows).
-        assert_eq!(layout.mode, HeroMode::SideBySide(LogoSize::Small));
-        assert!(layout.info.height > 0);
-        assert!(layout.info.height <= 4);
-        // The block still fits: hero + info + flex within the content area.
-        let block_bottom = layout.hero.y + layout.hero.height;
-        assert!(block_bottom <= 30, "hero overflows: {block_bottom}");
+    fn hero_tip_sits_below_menu_aligned_with_text_column() {
+        for (w, h, expected_mode) in [
+            (180u16, 45u16, HeroMode::SideBySide(LogoSize::Big)),
+            (120u16, 35u16, HeroMode::SideBySide(LogoSize::Small)),
+            (80u16, 38u16, HeroMode::Stacked(LogoSize::Small)),
+            (48u16, 20u16, HeroMode::TextOnly),
+        ] {
+            let l = compute_hero(HeroLayoutInput {
+                content_area: Rect::new(0, 0, w, h),
+                meta_height: 1,
+                menu_height: 4,
+                tip_height: 2,
+                with_menu: true,
+                ..Default::default()
+            });
+            assert_eq!(l.mode, expected_mode, "size {w}x{h}");
+            assert_eq!(l.tip.x, l.menu.x, "tip left-aligned with menu ({w}x{h})");
+            assert_eq!(
+                l.tip.y,
+                l.menu.y + l.menu.height + 1,
+                "tip sits one blank row below Quit ({w}x{h})"
+            );
+            assert_eq!(l.tip.height, 2, "full tip height preserved ({w}x{h})");
+            assert_eq!(l.tip.width, tip_width(w), "tip width matches helper ({w}x{h})");
+            assert!(l.tip.width <= HERO_TIP_MAX_WIDTH);
+        }
     }
 
     // ── Geometry ──────────────────────────────────────────────────────────
@@ -850,8 +679,8 @@ managed devices and accounts. Report security incidents";
         assert!(l.subtitle.y == l.text.y + 1);
         assert!(l.menu.y > l.subtitle.y);
         assert_eq!(l.menu.height, 4);
-        // No announcement → subtitle shown, no info slot.
-        assert_eq!(l.info.height, 0);
+        // Without model/flags → no meta row, subtitle shown.
+        assert_eq!(l.meta.height, 0);
         assert!(l.subtitle.height > 0);
     }
 
@@ -862,13 +691,15 @@ managed devices and accounts. Report security incidents";
         let area = Rect::new(0, 0, 150, 50);
         let mut buf = Buffer::empty(area);
         let items = [
+            ("enter", "New session"),
             ("ctrl+w", "New worktree"),
             ("ctrl+s", "Resume session"),
             ("ctrl+q", "Quit"),
         ];
         let l = compute_hero(HeroLayoutInput {
             content_area: area,
-            menu_height: 3,
+            meta_height: 1,
+            menu_height: 4,
             with_menu: true,
             ..Default::default()
         });
@@ -876,11 +707,10 @@ managed devices and accounts. Report security incidents";
             &l,
             &mut buf,
             &theme(),
+            "deepseek/deepseek-flash",
+            &[],
             &items,
             None,
-            None,
-            None,
-            false,
             None,
             true,
             crate::motion::FrameStamp::default(),
@@ -904,13 +734,14 @@ managed devices and accounts. Report security incidents";
         let area = Rect::new(0, 0, 100, 40);
         let mut buf = Buffer::empty(area);
         let items = [
+            ("enter", "New session"),
             ("ctrl+w", "New worktree"),
             ("ctrl+s", "Resume session"),
             ("ctrl+q", "Quit"),
         ];
         let l = compute_hero(HeroLayoutInput {
             content_area: area,
-            menu_height: 3,
+            menu_height: 4,
             with_menu: true,
             ..Default::default()
         });
@@ -918,18 +749,18 @@ managed devices and accounts. Report security incidents";
             &l,
             &mut buf,
             &theme(),
+            "",
+            &[],
             &items,
             None,
             None,
-            None,
             false,
-            None,
-            true,
             crate::motion::FrameStamp::default(),
         );
-        assert_eq!(rects.menu_rects.len(), 3);
+        assert_eq!(rects.menu_rects.len(), 4);
         assert!(rects.menu_rects[1].y > rects.menu_rects[0].y);
         assert!(rects.menu_rects[2].y > rects.menu_rects[1].y);
+        assert!(rects.menu_rects[3].y > rects.menu_rects[2].y);
     }
 
     // ── Announcement / wrapping (moved from the old hero box) ─────────────
@@ -1018,203 +849,5 @@ managed devices and accounts. Report security incidents";
         );
         assert!(!extract_text(&buf, 0, 0, 10).is_empty());
         assert_eq!(extract_text(&buf, 0, 1, 10), "");
-    }
-
-    #[test]
-    fn announcement_collapsed_long_shows_two_lines_and_ellipsis() {
-        let area = Rect::new(0, 0, 28, 10);
-        let mut buf = Buffer::empty(area);
-        let a = ann(Some("Heads up"), Some(LONG_MSG));
-        let truncated = render_announcement_block(&mut buf, &theme(), area, &a, false, None);
-        // Title on row 0, exactly 2 wrapped message rows, then blank.
-        assert_eq!(extract_text(&buf, 0, 0, area.width), "Heads up");
-        assert!(!extract_text(&buf, 0, 1, area.width).is_empty());
-        assert!(!extract_text(&buf, 0, 2, area.width).is_empty());
-        assert_eq!(extract_text(&buf, 0, 3, area.width), "");
-        // The 2nd message line ends with the `…` affordance, and a hit-rect.
-        assert!(extract_text(&buf, 0, 2, area.width).contains('…'));
-        assert!(truncated);
-        // The tail of the message is hidden while collapsed.
-        assert!(!all_text(&buf, area).contains("incidents"));
-    }
-
-    #[test]
-    fn announcement_short_no_ellipsis_no_rect() {
-        let area = Rect::new(0, 0, 40, 6);
-        let mut buf = Buffer::empty(area);
-        let a = ann(Some("FYI"), Some("All systems normal."));
-        let truncated = render_announcement_block(&mut buf, &theme(), area, &a, false, None);
-        assert!(!truncated);
-        assert!(!all_text(&buf, area).contains('…'));
-    }
-
-    #[test]
-    fn short_announcement_does_not_brighten_on_hover() {
-        // A short message that fits isn't clickable, so hovering must not
-        // brighten it (otherwise it looks interactive when it isn't).
-        let area = Rect::new(0, 0, 40, 6);
-        let theme = theme();
-        let a = ann(Some("FYI"), Some("All systems normal."));
-        let mut buf = Buffer::empty(area);
-        // Mouse over the message row (row 1; the title is row 0).
-        let truncated = render_announcement_block(&mut buf, &theme, area, &a, false, Some((1, 1)));
-        assert!(!truncated);
-        assert_eq!(
-            buf.cell((0, 1)).unwrap().fg,
-            theme.gray,
-            "short announcement must stay dim on hover"
-        );
-    }
-
-    #[test]
-    fn overflowing_announcement_brightens_on_hover() {
-        // A collapsible (overflowing) message is interactive, so hovering it
-        // brightens the message to the primary color.
-        let area = Rect::new(0, 0, 28, 10);
-        let theme = theme();
-        let a = ann(Some("Heads up"), Some(LONG_MSG));
-        let mut buf = Buffer::empty(area);
-        let truncated = render_announcement_block(&mut buf, &theme, area, &a, false, Some((1, 1)));
-        assert!(truncated);
-        assert_eq!(
-            buf.cell((0, 1)).unwrap().fg,
-            theme.text_primary,
-            "overflowing announcement should brighten on hover"
-        );
-    }
-
-    #[test]
-    fn announcement_expanded_shows_full_message() {
-        let area = Rect::new(0, 0, 28, 12);
-        // Collapsed hides the tail; expanded reveals it.
-        let mut collapsed = Buffer::empty(area);
-        let a = ann(Some("Heads up"), Some(LONG_MSG));
-        render_announcement_block(&mut collapsed, &theme(), area, &a, false, None);
-        assert!(!all_text(&collapsed, area).contains("incidents"));
-
-        let mut expanded = Buffer::empty(area);
-        let truncated = render_announcement_block(&mut expanded, &theme(), area, &a, true, None);
-        assert!(all_text(&expanded, area).contains("incidents"));
-        // Fully shown → nothing truncated, so no `…` and no hit-rect.
-        assert!(!all_text(&expanded, area).contains('…'));
-        assert!(!truncated);
-    }
-
-    #[test]
-    fn announcement_expanded_clamped_keeps_ellipsis() {
-        // Too few rows for the full message even when expanded: still graceful
-        // (renders what fits + keeps the `…`), never overflows the area.
-        let area = Rect::new(0, 0, 28, 4);
-        let mut buf = Buffer::empty(area);
-        let a = ann(Some("Heads up"), Some(LONG_MSG));
-        let truncated = render_announcement_block(&mut buf, &theme(), area, &a, true, None);
-        assert!(truncated);
-        assert!(all_text(&buf, area).contains('…'));
-        // Nothing drawn past the area's last row.
-        assert_eq!(extract_text(&buf, 0, area.height, area.width), "");
-    }
-
-    /// The announcement CTA reserves `ANNOUNCEMENT_CTA_ROWS` on top of the text rows;
-    /// `render_announcement_with_cta` paints `[label]` below the message
-    /// — plus the dim `cta.caption` for a pinned promo that configures one; bare
-    /// for a caption-less pinned promo or a dismissible one — and returns the
-    /// button rect (button only, caption excluded).
-    #[test]
-    fn promo_cta_reserves_rows_and_returns_button_rect() {
-        let area = Rect::new(0, 0, 40, 8);
-        let a = ann(None, Some("Local maintenance notice. Open documentation."));
-        let text_rows = announcement_text_rows(&a, area.width, false);
-        assert_eq!(
-            announcement_desired_rows(&a, area.width, false, true),
-            text_rows + ANNOUNCEMENT_CTA_ROWS,
-            "a CTA reserves the spacer + button rows"
-        );
-        assert_eq!(
-            announcement_desired_rows(&a, area.width, false, false),
-            text_rows
-        );
-
-        // Pinned promo with a configured caption: button + dim caption below.
-        let mut pinned = ann(None, Some("Local maintenance notice. Open documentation."));
-        pinned.dismissible = Some(false);
-        pinned.cta = Some(announcements::AnnouncementCta {
-            label: Some("Open Docs".into()),
-            url: Some("https://example.com/grow".into()),
-            caption: Some("or use Ctrl+O".into()),
-        });
-        let mut buf = Buffer::empty(area);
-        let (text_area, _truncated, cta_rect) = render_announcement_with_cta(
-            &mut buf,
-            &theme(),
-            area,
-            &pinned,
-            false,
-            None,
-            Some("Open Docs"),
-        );
-        let rect = cta_rect.expect("CTA returns a button rect");
-        assert_eq!(
-            text_area.height,
-            area.height - ANNOUNCEMENT_CTA_ROWS,
-            "text area shrinks by the reserved CTA rows"
-        );
-        assert!(
-            rect.y >= text_area.y + text_rows,
-            "button sits below the text"
-        );
-        assert_eq!(rect.width, 11, "rect is the [Open Docs] button only");
-        let row = extract_text(&buf, area.x, rect.y, area.width);
-        assert_eq!(
-            row, "[Open Docs] or use Ctrl+O",
-            "pinned promo hero shows the configured caption; row={row:?}"
-        );
-
-        // Caption-less pinned promo: bare button (nothing hardcoded fills in).
-        pinned.cta.as_mut().unwrap().caption = None;
-        let mut buf = Buffer::empty(area);
-        let (_ta, _t, cta_rect) = render_announcement_with_cta(
-            &mut buf,
-            &theme(),
-            area,
-            &pinned,
-            false,
-            None,
-            Some("Open Docs"),
-        );
-        let rect = cta_rect.expect("caption-less pinned promo still shows the button");
-        let row = extract_text(&buf, area.x, rect.y, area.width);
-        assert_eq!(row, "[Open Docs]", "absent caption stays bare");
-
-        // Dismissible promo: bare button even with a configured caption.
-        let mut dismissible = ann(None, Some("Local maintenance notice. Open documentation."));
-        dismissible.cta = Some(announcements::AnnouncementCta {
-            label: Some("Open Docs".into()),
-            url: Some("https://example.com/grow".into()),
-            caption: Some("or use Ctrl+O".into()),
-        });
-        let mut buf = Buffer::empty(area);
-        let (_ta, _t, cta_rect) = render_announcement_with_cta(
-            &mut buf,
-            &theme(),
-            area,
-            &dismissible,
-            false,
-            None,
-            Some("Open Docs"),
-        );
-        let rect = cta_rect.expect("dismissible promo still shows the button");
-        let row = extract_text(&buf, area.x, rect.y, area.width);
-        assert!(row.contains("[Open Docs]"), "row={row:?}");
-        assert!(
-            !row.contains("Ctrl+O"),
-            "dismissible hero ignores the configured caption; row={row:?}"
-        );
-
-        // No CTA: no rect, full-height text area.
-        let mut buf = Buffer::empty(area);
-        let (text_area, _t, cta_rect) =
-            render_announcement_with_cta(&mut buf, &theme(), area, &a, false, None, None);
-        assert!(cta_rect.is_none());
-        assert_eq!(text_area.height, area.height);
     }
 }

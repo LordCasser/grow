@@ -618,13 +618,19 @@ impl<'a> EntryRenderer<'a> {
         if let Some(lines) = self.entry.cached_estimate_lines(content_width) {
             return lines;
         }
-        // Collapsed / Truncated foldable entries render a compact ~1-line header,
-        // NOT their (often huge) hidden body. Use the ENTRY-level foldability
-        // (`block.is_foldable()` OR attached hooks), matching the fold path, so a
-        // hook-only-foldable collapsed entry isn't over-counted.
+        // Collapsed / Truncated foldable entries normally render a compact
+        // ~1-line header, EXCEPT `UserPromptBlock` which renders up to its
+        // collapsed body cap (1 preview line for delegated + 1 header via
+        // `estimate_extra_rows`; up to 3 lines for ordinary prompts).
         let lines = if self.entry.display_mode != DisplayMode::Expanded && self.entry.is_foldable()
         {
-            1
+            match &self.entry.block {
+                RenderBlock::UserPrompt(p) => self
+                    .entry
+                    .estimate_source_lines(content_width)
+                    .min(p.collapsed_body_line_cap()),
+                _ => 1,
+            }
         } else {
             self.entry.estimate_source_lines(content_width)
         };

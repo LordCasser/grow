@@ -23,14 +23,26 @@ use crate::theme::Theme;
 /// Maximum number of visible rows in the dropdown (excluding separator).
 pub const MAX_DROPDOWN_ROWS: u16 = MAX_VISIBLE_SUGGESTIONS as u16;
 
-/// Hard cap on label column width (labels longer than this are truncated).
-const LABEL_CAP: usize = 40;
+/// Hard cap on command column width (labels longer than this are truncated).
+const LABEL_CAP: usize = 36;
 
-/// Gap (in spaces) between the label column and the description.
+/// Gap (in spaces) between the command column and the description.
 const LABEL_DESC_GAP: usize = 2;
 
-/// Prefix display width in columns (`"❯ "` or `"  "`).
+/// Fixed left inset in columns (`"  "`). Never shifts on selection.
 const PREFIX_W: usize = 2;
+
+/// Minimum row width to show the right-aligned muted category/source column.
+const BADGE_MIN_WIDTH: usize = 56;
+
+/// Minimum row width to show descriptions alongside commands.
+const DESC_MIN_WIDTH: usize = 34;
+
+/// Gap between description column and right-aligned category/source badge.
+const BADGE_GAP: usize = 2;
+
+/// Right padding after the badge so it does not touch the border/scrollbar.
+const RIGHT_PAD: usize = 1;
 
 /// Terminal rows needed to show every item at `items_width`, capped at
 /// [`MAX_DROPDOWN_ROWS`].
@@ -45,76 +57,89 @@ pub fn desired_item_rows(items: &[SuggestionRow], items_width: u16) -> u16 {
     flat_line_count(items, items_width as usize, MAX_DROPDOWN_ROWS as usize) as u16
 }
 
-/// The rendered `" [tag]"` suffix for a row, or `None` when untagged.
-fn tag_suffix(row: &SuggestionRow) -> Option<String> {
-    row.tag.as_ref().map(|t| format!(" [{t}]"))
+/// Resolve the single restrained lowercase badge shown on the right edge:
+/// non-builtin sources show their provenance directly (`skill`,
+/// `plugin`); builtin commands show their purpose (`session`, `config`,
+/// `inspect`, `action`).
+fn right_badge(row: &SuggestionRow) -> Option<&'static str> {
+    if let Some(source) = row.source
+        && source != crate::slash::CommandSource::BuiltIn
+    {
+        return Some(source.label());
+    }
+    row.kind.map(|kind| kind.label())
 }
 
-/// Rendered width of a row's `" [tag]"` suffix (0 when untagged). Measured
-/// without allocating: space + `[` + tag + `]` = tag width + 3. The tag shares
-/// the label column so descriptions stay aligned across tagged/untagged rows.
-fn tag_suffix_width(row: &SuggestionRow, content_w: usize) -> usize {
-    if content_w >= 52 {
-        row.tag.as_ref().map(|t| t.width() + 3).unwrap_or(0)
+/// Optional explicit `" [tag]"` suffix (e.g. `" [new]"`), omitted when it
+/// merely repeats the right-side provenance/kind badge.
+fn tag_suffix(row: &SuggestionRow) -> Option<String> {
+    let tag = row.tag.as_deref()?;
+    if right_badge(row).is_some_and(|badge| badge.eq_ignore_ascii_case(tag)) {
+        return None;
+    }
+    Some(format!(" [{tag}]"))
+}
+
+fn tag_suffix_width(row: &SuggestionRow, row_w: usize) -> usize {
+    if row_w >= BADGE_MIN_WIDTH {
+        tag_suffix(row).map_or(0, |s| s.width())
     } else {
         0
     }
 }
 
-/// Purpose labels are secondary to the command trigger. At very narrow
-/// widths, reserve the available columns for the command name first; the
-/// label reappears as soon as the row can hold it without truncating the
-/// trigger.
-fn kind_prefix(row: &SuggestionRow, content_w: usize) -> Option<&'static str> {
-    (content_w >= 18)
-        .then(|| row.kind.map(|kind| kind.label()))
-        .flatten()
-}
-
-fn kind_prefix_width(row: &SuggestionRow, content_w: usize) -> usize {
-    kind_prefix(row, content_w).map_or(0, |label| label.width() + 2)
-}
-
-fn row_label_width(row: &SuggestionRow, content_w: usize) -> usize {
-    kind_prefix_width(row, content_w) + row.display.width() + tag_suffix_width(row, content_w)
-}
-
-/// Compute the aligned label column width from all visible items.
-///
-/// The label column gets up to 60% of the available width (capped at `LABEL_CAP`).
-/// This prioritises showing the full command name over the description. The tag
-/// suffix is folded in so a `/cmd [tag]` row and a plain `/cmd` row share the
-/// same description column. Every row contributes a clamped width: ignoring
-/// an overlong command can otherwise make a one-row dynamic result collapse
-/// the aligned column to zero and hide the command name behind its kind.
-fn compute_label_column_w(items: &[SuggestionRow], content_w: usize) -> usize {
-    let budget = if content_w < 52 {
-        content_w
-    } else {
-        content_w * 3 / 5
+fn compute_badge_column_w(items: &[SuggestionRow], row_w: usize) -> usize {
+    if row_w < BADGE_MIN_WIDTH {
+        return 0;
     }
-    .min(LABEL_CAP);
+    items
+        .iter()
+        .filter_map(right_badge)
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0)
+}
+
+fn badge_reserved_width(badge_col_w: usize) -> usize {
+    if badge_col_w > 0 {
+        BADGE_GAP + badge_col_w + RIGHT_PAD
+    } else {
+        0
+    }
+}
+
+fn row_label_width(row: &SuggestionRow, row_w: usize) -> usize {
+    row.display.width() + tag_suffix_width(row, row_w)
+}
+
+/// Compute the aligned `/command` column width from all visible items.
+///
+/// The trigger column stays strictly left-aligned across every row and gets
+/// priority at narrow widths so `/command` names are never clipped behind
+/// secondary metadata.
+fn compute_label_column_w(items: &[SuggestionRow], row_w: usize, badge_col_w: usize) -> usize {
+    let avail = row_w.saturating_sub(PREFIX_W + badge_reserved_width(badge_col_w));
+    let budget = if row_w < DESC_MIN_WIDTH {
+        avail
+    } else {
+        (avail * 3 / 5).min(LABEL_CAP)
+    };
     let max_display_w = items
         .iter()
-        .map(|row| row_label_width(row, content_w).min(LABEL_CAP))
+        .map(|row| row_label_width(row, row_w).min(LABEL_CAP))
         .max()
         .unwrap_or(0);
     max_display_w.min(budget)
 }
 
 /// Build a flat list of styled lines for all visible items.
-///
-/// Each item produces one or more lines: the first has the prefix + label +
-/// first description line; continuation lines are indented to the description
-/// column. This is the same approach as `question_view::build_flat_option_lines`.
-///
-/// Returns `(flat_lines, item_first_line_indices)` where each entry in the
-/// second vec is the flat-line index where item `i` starts (for scroll targeting).
+#[allow(clippy::too_many_arguments)]
 fn build_flat_lines(
     items: &[SuggestionRow],
     selected: usize,
     hovered: Option<usize>,
     label_col_w: usize,
+    badge_col_w: usize,
     row_w: usize,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<usize>) {
@@ -139,6 +164,7 @@ fn build_flat_lines(
             item,
             is_selected,
             label_col_w,
+            badge_col_w,
             row_w,
             row_bg,
             theme,
@@ -185,12 +211,13 @@ pub fn render_dropdown(
         content_w
     };
 
-    // Compute aligned label column width across all items.
-    let label_col_w = compute_label_column_w(items, row_w.saturating_sub(PREFIX_W));
+    // Compute aligned command & right-side badge column widths across all items.
+    let badge_col_w = compute_badge_column_w(items, row_w);
+    let label_col_w = compute_label_column_w(items, row_w, badge_col_w);
 
     // Build flat line list (multi-line descriptions produce multiple lines per item).
     let (flat_lines, item_starts) =
-        build_flat_lines(items, selected, hovered, label_col_w, row_w, theme);
+        build_flat_lines(items, selected, hovered, label_col_w, badge_col_w, row_w, theme);
 
     // Compute scroll offset so the selected item's first line is visible.
     let selected_start = item_starts.get(selected).copied().unwrap_or(0);
@@ -282,11 +309,17 @@ pub struct RenderedDropdown {
 /// `cap` so the empty-query dropdown (every command listed) doesn't wrap
 /// hundreds of descriptions just to compare against a single-digit height.
 fn flat_line_count(items: &[SuggestionRow], row_w: usize, cap: usize) -> usize {
-    let label_col_w = compute_label_column_w(items, row_w.saturating_sub(PREFIX_W));
-    let desc_space = row_w.saturating_sub(PREFIX_W + label_col_w + LABEL_DESC_GAP);
+    let badge_col_w = compute_badge_column_w(items, row_w);
+    let label_col_w = compute_label_column_w(items, row_w, badge_col_w);
+    let badge_reserved = badge_reserved_width(badge_col_w);
+    let desc_space = if row_w < DESC_MIN_WIDTH {
+        0
+    } else {
+        row_w.saturating_sub(PREFIX_W + label_col_w + LABEL_DESC_GAP + badge_reserved)
+    };
     let mut lines = 0usize;
     for item in items {
-        lines += if item.description.is_empty() || desc_space < 14 {
+        lines += if item.description.is_empty() || desc_space < 10 {
             1
         } else {
             simple_word_wrap(&item.description, desc_space).len()
@@ -300,16 +333,19 @@ fn flat_line_count(items: &[SuggestionRow], row_w: usize, cap: usize) -> usize {
 
 /// Build lines for a single dropdown item and append them to `out`.
 ///
-/// Layout (same as question view):
-/// - First line:  `❯ /command-name  First line of description`
-/// - Continuation: `                 Wrapped description text`
-///   ^indent aligned to description column
+/// Layout:
+/// - First line:   `  /command-name  First line of description     category `
+/// - Continuation: `                 Wrapped description text               `
+///
+/// Selection is indicated purely by row background + bold command text (no
+/// shifting prefix triangle or arrow).
 #[allow(clippy::too_many_arguments)]
 fn build_item_lines(
     out: &mut Vec<Line<'static>>,
     item: &SuggestionRow,
     is_selected: bool,
     label_col_w: usize,
+    badge_col_w: usize,
     total_w: usize,
     row_bg: ratatui::style::Color,
     theme: &Theme,
@@ -323,7 +359,22 @@ fn build_item_lines(
     let embed = crate::views::modal_window::embedded_row_style(theme, is_selected);
     let primary_fg = embed.map_or(theme.text_primary, |e| e.fg(theme.text_primary));
     let match_fg = embed.map_or(theme.fuzzy_accent, |e| e.fg(theme.fuzzy_accent));
-    let desc_fg = embed.map_or(theme.gray, |e| e.fg(theme.gray));
+    let desc_fg = embed.map_or(
+        if is_selected {
+            theme.text_secondary
+        } else {
+            theme.gray
+        },
+        |e| e.fg(theme.gray),
+    );
+    let badge_fg = embed.map_or(
+        if is_selected {
+            theme.gray
+        } else {
+            theme.gray_dim
+        },
+        |e| e.fg(theme.gray_dim),
+    );
     let normal_style = Style::default()
         .fg(primary_fg)
         .bg(row_bg)
@@ -331,78 +382,78 @@ fn build_item_lines(
     let match_style = Style::default().fg(match_fg).bg(row_bg).add_modifier(bold);
     let desc_style = Style::default().fg(desc_fg).bg(row_bg);
     let bg_style = Style::default().bg(row_bg);
-    let tag_style = Style::default().fg(theme.accent_system).bg(row_bg);
+    let badge_style = Style::default().fg(badge_fg).bg(row_bg);
 
-    // 1. Build prefix + label spans with fuzzy match highlighting.
-    let prefix = if is_selected {
-        crate::glyphs::prompt_arrow()
-    } else {
-        "  "
-    };
-    let prefix_span = Span::styled(
-        prefix.to_string(),
-        if is_selected { normal_style } else { bg_style },
-    );
+    // Fixed 2-cell left inset on every row so selection never shifts text.
+    let prefix_span = Span::styled("  ", bg_style);
 
-    // Optional " [tag]" suffix, right-aligned at the end of the label column
-    // (just left of the description). Truncated/reserved so the name never
-    // overruns it at narrow widths. Leading space in the suffix separates
-    // label and tag when padding is 0 (longest command+tag row).
-    let kind_text = kind_prefix(item, total_w);
-    let kind_w = kind_prefix_width(item, total_w);
-    // Source/scope is secondary metadata. Narrow layouts preserve the purpose
-    // label and command name first, then drop source before description.
-    let tag_text = (total_w >= 52)
+    let tag_text = (total_w >= BADGE_MIN_WIDTH)
         .then(|| tag_suffix(item))
         .flatten()
         .map(|s| truncate_str(&s, label_col_w));
     let tag_w = tag_text.as_deref().map(|s| s.width()).unwrap_or(0);
 
-    let label = truncate_str(&item.display, label_col_w.saturating_sub(tag_w + kind_w));
+    let label = truncate_str(&item.display, label_col_w.saturating_sub(tag_w));
     let label_w = label.width();
-    let padding = label_col_w.saturating_sub(label_w + tag_w + kind_w);
+    let padding = label_col_w.saturating_sub(label_w + tag_w);
 
-    // Build per-character spans for the label with fuzzy highlight.
     let label_spans = build_highlighted_spans(&label, &item.indices, normal_style, match_style);
 
-    // Description column indent (prefix + label + gap). `label_col_w` already
-    // includes the tag suffix, so descriptions align across tagged/untagged rows.
+    let badge_reserved = badge_reserved_width(badge_col_w);
     let desc_indent = PREFIX_W + label_col_w + LABEL_DESC_GAP;
-    let desc_space = total_w.saturating_sub(desc_indent);
+    let desc_space = if total_w < DESC_MIN_WIDTH {
+        0
+    } else {
+        total_w.saturating_sub(desc_indent + badge_reserved)
+    };
 
-    // Word-wrap description into lines of `desc_w` width.
-    let desc_lines = if item.description.is_empty() || desc_space < 14 {
+    let desc_lines = if item.description.is_empty() || desc_space < 10 {
         Vec::new()
     } else {
         simple_word_wrap(&item.description, desc_space)
     };
 
-    // 2. First line: prefix + label + padding + [tag] + gap + first desc line.
-    // Padding comes before the tag so the tag is right-aligned at the end of
-    // the label column (`]` sits just left of the description gap).
+    // First line: inset + /command + padding + optional [tag] + gap + desc + right badge.
     {
         let mut spans = vec![prefix_span];
-        if let Some(kind) = kind_text {
-            spans.push(Span::styled(
-                format!("{kind}  "),
-                Style::default().fg(theme.accent_system).bg(row_bg),
-            ));
-        }
         spans.extend(label_spans);
         if padding > 0 {
             spans.push(Span::styled(" ".repeat(padding), bg_style));
         }
         if let Some(tag_text) = tag_text {
-            spans.push(Span::styled(tag_text, tag_style));
+            spans.push(Span::styled(tag_text, badge_style));
         }
+        let mut desc_written_w = 0usize;
         if let Some(first_desc) = desc_lines.first() {
             spans.push(Span::styled(" ".repeat(LABEL_DESC_GAP), bg_style));
+            desc_written_w = first_desc.width();
             spans.push(Span::styled(first_desc.clone(), desc_style));
+        } else if badge_col_w > 0 && desc_space > 0 {
+            spans.push(Span::styled(" ".repeat(LABEL_DESC_GAP), bg_style));
+        }
+        if badge_col_w > 0 {
+            let desc_pad = desc_space.saturating_sub(desc_written_w);
+            if desc_pad > 0 {
+                spans.push(Span::styled(" ".repeat(desc_pad), bg_style));
+            }
+            spans.push(Span::styled(" ".repeat(BADGE_GAP), bg_style));
+            let badge = right_badge(item).unwrap_or("");
+            let badge_w = badge.width().min(badge_col_w);
+            let badge_left_pad = badge_col_w.saturating_sub(badge_w);
+            if badge_left_pad > 0 {
+                spans.push(Span::styled(" ".repeat(badge_left_pad), bg_style));
+            }
+            if !badge.is_empty() {
+                spans.push(Span::styled(truncate_str(badge, badge_col_w), badge_style));
+            }
+            if RIGHT_PAD > 0 {
+                spans.push(Span::styled(" ".repeat(RIGHT_PAD), bg_style));
+            }
         }
         out.push(Line::from(spans).style(bg_style));
     }
 
-    // 3. Continuation lines: indented to description column.
+    // Continuation lines: indented to description column.
     for desc_line in desc_lines.iter().skip(1) {
         let spans = vec![
             Span::styled(" ".repeat(desc_indent), bg_style),
@@ -534,7 +585,7 @@ mod tests {
                 insert_text: format!("/cmd{i}"),
                 indices: vec![],
                 tag: None,
-                kind: Some(crate::slash::CommandKind::Extension),
+                kind: Some(crate::slash::CommandKind::Action),
                 source: Some(crate::slash::CommandSource::Extension),
             })
             .collect();
@@ -557,7 +608,7 @@ mod tests {
                 insert_text: format!("/cmd{i}"),
                 indices: vec![],
                 tag: None,
-                kind: Some(crate::slash::CommandKind::Extension),
+                kind: Some(crate::slash::CommandKind::Action),
                 source: Some(crate::slash::CommandSource::Extension),
             })
             .collect();
@@ -594,7 +645,7 @@ mod tests {
             insert_text: display.into(),
             indices: vec![],
             tag: None,
-            kind: Some(crate::slash::CommandKind::Extension),
+            kind: Some(crate::slash::CommandKind::Action),
             source: Some(crate::slash::CommandSource::Extension),
         }
     }
@@ -774,7 +825,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("row {y} missing {needle:?}: {}", row_text(y)))
         };
 
-        // Row 0 (tagged): "[new]" present, and the open-bracket cell uses accent.
+        // Row 0 (tagged): "[new]" present, and the open-bracket cell uses the restrained tag color.
         assert!(
             row_text(0).contains("[new]"),
             "tagged row shows [new]: {}",
@@ -785,8 +836,8 @@ mod tests {
             .expect("open bracket in tagged row");
         assert_eq!(
             buf.cell((bracket_x, 0)).unwrap().fg,
-            theme.accent_system,
-            "tag renders in the system accent"
+            theme.gray_dim,
+            "tag renders in restrained dim metadata color"
         );
 
         // Row 1 (untagged) and row 2 (arg): no bracket at all.
@@ -845,55 +896,74 @@ mod tests {
     }
 
     #[test]
-    fn narrow_rows_keep_kind_and_command_before_source_metadata() {
+    fn command_column_stays_aligned_and_right_badge_degrades_gracefully() {
         use ratatui::buffer::Buffer;
         use ratatui::layout::Rect;
 
         let theme = Theme::default();
-        let mut item = row("/model", "Switch model and effort");
-        item.kind = Some(crate::slash::CommandKind::Control);
-        item.tag = Some("workflow".into());
+        let mut quit = row("/quit", "Quit the application");
+        quit.kind = Some(crate::slash::CommandKind::Session);
+        quit.source = Some(crate::slash::CommandSource::BuiltIn);
+
+        let mut model = row("/model", "Switch model and effort");
+        model.kind = Some(crate::slash::CommandKind::Config);
+        model.source = Some(crate::slash::CommandSource::BuiltIn);
+
+        let mut review = row("/review", "Run code review skill");
+        review.kind = Some(crate::slash::CommandKind::Action);
+        review.source = Some(crate::slash::CommandSource::Skill);
+        review.tag = Some("skill".into());
+
         let snap = SlashSnapshot {
             open: true,
-            matches: vec![item],
+            matches: vec![quit, model, review],
             selected: 0,
             ..Default::default()
         };
-        let width = 32;
-        let mut buf = Buffer::empty(Rect::new(0, 0, width, 1));
-        render_dropdown(&mut buf, Rect::new(0, 0, width, 1), &snap, None, &theme);
-        let text = (0..width)
-            .filter_map(|x| buf.cell((x, 0)).map(|cell| cell.symbol()))
-            .collect::<String>();
-        assert!(text.contains("CONTROL"), "purpose label was lost: {text}");
-        assert!(text.contains("/model"), "command name was lost: {text}");
+
+        // Standard width (>= 56): /command starts at column 2 on every row,
+        // no shifting ❯ prefix, right-side lowercase badge shown, and skill
+        // provenance is not double-tagged with `[skill]`.
+        let width = 76;
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, 3));
+        render_dropdown(&mut buf, Rect::new(0, 0, width, 3), &snap, None, &theme);
+        let row0: String = (0..width).filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol())).collect();
+        let row1: String = (0..width).filter_map(|x| buf.cell((x, 1)).map(|c| c.symbol())).collect();
+        let row2: String = (0..width).filter_map(|x| buf.cell((x, 2)).map(|c| c.symbol())).collect();
+
+        assert_eq!(row0.find("/quit"), Some(2), "row0 misaligned: {row0:?}");
+        assert_eq!(row1.find("/model"), Some(2), "row1 misaligned: {row1:?}");
+        assert_eq!(row2.find("/review"), Some(2), "row2 misaligned: {row2:?}");
+        assert!(!row0.contains('❯'), "selected row must not insert shifting ❯: {row0:?}");
+        assert!(row0.contains("session"), "missing session badge: {row0:?}");
+        assert!(row1.contains("config"), "missing config badge: {row1:?}");
         assert!(
-            !text.contains("workflow"),
-            "source metadata must collapse first on narrow rows: {text}"
+            row2.contains("skill") && !row2.contains("[skill]"),
+            "skill provenance must not duplicate [skill] tag: {row2:?}"
         );
 
-        // At widths where the purpose label would consume the command's
-        // columns, hide the secondary kind instead of truncating `/model`.
-        let narrow_width = 16;
-        let mut narrow_buf = Buffer::empty(Rect::new(0, 0, narrow_width, 1));
-        render_dropdown(
-            &mut narrow_buf,
-            Rect::new(0, 0, narrow_width, 1),
-            &snap,
-            None,
-            &theme,
-        );
-        let narrow_text = (0..narrow_width)
-            .filter_map(|x| narrow_buf.cell((x, 0)).map(|cell| cell.symbol()))
-            .collect::<String>();
+        // Narrow width (< 56): hide right badge first, preserve /command + desc.
+        let narrow_w = 44;
+        let mut narrow_buf = Buffer::empty(Rect::new(0, 0, narrow_w, 3));
+        render_dropdown(&mut narrow_buf, Rect::new(0, 0, narrow_w, 3), &snap, None, &theme);
+        let narrow0: String = (0..narrow_w)
+            .filter_map(|x| narrow_buf.cell((x, 0)).map(|c| c.symbol()))
+            .collect();
+        assert!(narrow0.contains("/quit"), "command trigger must survive: {narrow0:?}");
         assert!(
-            narrow_text.contains("/model"),
-            "narrow rows must preserve the command trigger: {narrow_text}"
+            !narrow0.contains("session"),
+            "right badge drops below 56 cols: {narrow0:?}"
         );
-        assert!(
-            !narrow_text.contains("CONTROL"),
-            "purpose label is secondary at narrow widths: {narrow_text}"
-        );
+
+        // Ultra-narrow (< 34): hide description too, preserve full /command.
+        let tiny_w = 20;
+        let mut tiny_buf = Buffer::empty(Rect::new(0, 0, tiny_w, 3));
+        render_dropdown(&mut tiny_buf, Rect::new(0, 0, tiny_w, 3), &snap, None, &theme);
+        let tiny1: String = (0..tiny_w)
+            .filter_map(|x| tiny_buf.cell((x, 1)).map(|c| c.symbol()))
+            .collect();
+        assert!(tiny1.contains("/model"), "trigger survives ultra-narrow: {tiny1:?}");
+        assert!(!tiny1.contains("Switch"), "desc drops below 34 cols: {tiny1:?}");
     }
 
     #[test]
@@ -906,9 +976,11 @@ mod tests {
             "/project-specific-command-with-a-very-long-name",
             "dynamic command",
         );
-        ascii.kind = Some(crate::slash::CommandKind::Run);
+        ascii.kind = Some(crate::slash::CommandKind::Action);
+        ascii.source = Some(crate::slash::CommandSource::BuiltIn);
         let mut cjk = row("/项目专用的超长动态命令名称", "动态命令");
-        cjk.kind = Some(crate::slash::CommandKind::Run);
+        cjk.kind = Some(crate::slash::CommandKind::Action);
+        cjk.source = Some(crate::slash::CommandSource::BuiltIn);
 
         for item in [ascii, cjk] {
             let width = 64;
@@ -924,8 +996,8 @@ mod tests {
                 .filter_map(|x| buf.cell((x, 0)).map(|cell| cell.symbol()))
                 .collect::<String>();
             assert!(
-                text.contains("RUN"),
-                "kind label must remain visible: {text}"
+                text.contains("action"),
+                "right-side lowercase kind badge must remain visible: {text}"
             );
             let prefix = &item.display[..item
                 .display
@@ -939,9 +1011,6 @@ mod tests {
                     "command prefix must remain visible: {text}"
                 );
             } else {
-                // Ratatui stores the continuation cell of each wide glyph as
-                // a blank cell. Verify the glyph sequence independently of
-                // those terminal cells.
                 let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
                 assert!(
                     compact.contains(prefix),

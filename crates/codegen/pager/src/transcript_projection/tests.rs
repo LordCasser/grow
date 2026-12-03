@@ -1,55 +1,42 @@
 use super::*;
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use acp_transport::protocol as acp;
-use shell::extensions::notification::{
-    SessionNotification as GrowNotification, SessionUpdate as GrowUpdate,
-};
-use tools::types::TaskSnapshot;
+use grow_runtime::storage::SessionTraceFile;
 
-use crate::scrollback::blocks::{BgTaskKind, ExecuteToolCallBlock, ToolCallBlock};
+use crate::scrollback::blocks::{ExecuteToolCallBlock, ToolCallBlock};
 use crate::scrollback::entry::EntryId;
 
-fn event(update: SessionUpdate) -> TranscriptEvent {
+fn event(update: ProjectedUpdate) -> TranscriptEvent {
     TranscriptEvent {
         update,
         timestamp_ms: None,
-        simulated_source: false,
     }
 }
 
-fn acp_event(update: acp::SessionUpdate, prompt_id: Option<&str>) -> TranscriptEvent {
-    let mut meta = acp::Meta::new();
+fn acp_event(update: event_model::SessionUpdate, prompt_id: Option<&str>) -> TranscriptEvent {
+    let mut meta = event_model::Meta::new();
     if let Some(prompt_id) = prompt_id {
         meta.insert(
             "promptId".into(),
             serde_json::Value::String(prompt_id.into()),
         );
     }
-    event(SessionUpdate::Acp(Box::new(
-        acp::SessionNotification::new(acp::SessionId::new("projection-test"), update)
+    event(ProjectedUpdate::SessionUpdate(Box::new(
+        event_model::SessionNotification::new(event_model::SessionId::new("projection-test"), update)
             .meta((!meta.is_empty()).then_some(meta)),
     )))
 }
 
-fn grow_event(update: GrowUpdate) -> TranscriptEvent {
-    event(SessionUpdate::Grow(Box::new(GrowNotification {
-        session_id: acp::SessionId::new("projection-test"),
-        update,
-        meta: None,
-    })))
-}
-
-fn tool_call(id: &str) -> acp::SessionUpdate {
-    acp::SessionUpdate::ToolCall(
-        acp::ToolCall::new(
-            acp::ToolCallId::new(std::sync::Arc::<str>::from(id)),
+fn tool_call(id: &str) -> event_model::SessionUpdate {
+    event_model::SessionUpdate::ToolCall(
+        event_model::ToolCall::new(
+            event_model::ToolCallId::new(std::sync::Arc::<str>::from(id)),
             "sleep 60",
         )
-        .kind(acp::ToolKind::Execute)
-        .status(acp::ToolCallStatus::Pending)
+        .kind(event_model::ToolKind::Execute)
+        .status(event_model::ToolCallStatus::Pending)
         .raw_input(Some(serde_json::json!({
             "command": "sleep 60",
             "description": "wait for a process",
@@ -57,178 +44,39 @@ fn tool_call(id: &str) -> acp::SessionUpdate {
     )
 }
 
-#[test]
-fn passive_tool_output_fragment_is_not_a_display_row() {
-    let mut projection = TranscriptProjection::default();
-    projection.apply(grow_event(GrowUpdate::ToolOutputFragment(
-        shell::extensions::notification::ToolOutputFragment {
-            tool_call_id: acp::ToolCallId::new("fragmented-tool"),
-            source_position: 42,
-            digest: "digest".into(),
-            title: "Run migration".into(),
-            kind: acp::ToolKind::Execute,
-            status: acp::ToolCallStatus::Completed,
-            byte_start: 128,
-            total_bytes: 256,
-            json: "{\"rawOutput\":\"continued\"}".into(),
-        },
-    )));
-
-    assert_eq!(projection.scrollback.len(), 0);
-}
-
-fn tool_terminal(id: &str, status: acp::ToolCallStatus) -> acp::SessionUpdate {
-    acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-        acp::ToolCallId::new(std::sync::Arc::<str>::from(id)),
-        acp::ToolCallUpdateFields::new().status(Some(status)),
+fn tool_terminal(id: &str, status: event_model::ToolCallStatus) -> event_model::SessionUpdate {
+    event_model::SessionUpdate::ToolCallUpdate(event_model::ToolCallUpdate::new(
+        event_model::ToolCallId::new(std::sync::Arc::<str>::from(id)),
+        event_model::ToolCallUpdateFields::new().status(Some(status)),
     ))
 }
 
-fn user_message(text: &str, hide_from_scrollback: bool) -> acp::SessionUpdate {
-    let mut chunk_meta = acp::Meta::new();
+fn user_message(text: &str, hide_from_scrollback: bool) -> event_model::SessionUpdate {
+    let mut chunk_meta = event_model::Meta::new();
     if hide_from_scrollback {
         chunk_meta.insert(
-            crate::acp::meta::user_message_chunk_meta::HIDE_FROM_SCROLLBACK.into(),
+            crate::stream::meta::user_message_chunk_meta::HIDE_FROM_SCROLLBACK.into(),
             serde_json::Value::Bool(true),
         );
     }
-    acp::SessionUpdate::UserMessageChunk(
-        acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text)))
+    event_model::SessionUpdate::UserMessageChunk(
+        event_model::ContentChunk::new(event_model::ContentBlock::Text(event_model::TextContent::new(text)))
             .meta((!chunk_meta.is_empty()).then_some(chunk_meta)),
     )
 }
 
-fn assistant_message(text: &str) -> acp::SessionUpdate {
-    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
-        acp::TextContent::new(text),
+fn assistant_message(text: &str) -> event_model::SessionUpdate {
+    event_model::SessionUpdate::AgentMessageChunk(event_model::ContentChunk::new(event_model::ContentBlock::Text(
+        event_model::TextContent::new(text),
     )))
 }
 
 fn turn_completed(prompt_id: &str, stop_reason: &str) -> TranscriptEvent {
-    grow_event(GrowUpdate::TurnCompleted {
+    event(ProjectedUpdate::TurnCompleted {
         prompt_id: prompt_id.into(),
-        identity: None,
         stop_reason: stop_reason.into(),
         agent_result: None,
-        usage: None,
     })
-}
-
-#[test]
-fn image_recovery_updates_reuse_one_row_and_terminalize_during_replay() {
-    use shell::extensions::notification::ImageRecoveryOperationState as State;
-    let mut projection = TranscriptProjection::default();
-    let operation_id = "image-op-1".to_owned();
-    for state in [
-        State::Started {
-            message: "Preparing image recovery…".into(),
-        },
-        State::Vision {
-            message: "Calling the configured vision model…".into(),
-        },
-        State::Ocr {
-            message: "Trying local OCR…".into(),
-        },
-        State::Completed {
-            message: "Converted 1 image".into(),
-        },
-    ] {
-        projection.apply(grow_event(GrowUpdate::ImageRecoveryOperation {
-            operation_id: operation_id.clone(),
-            prompt_id: Some("prompt-1".into()),
-            state,
-        }));
-    }
-    assert_eq!(projection.scrollback.len(), 1);
-    let crate::scrollback::block::RenderBlock::ImageRecovery(block) =
-        &projection.scrollback.get(0).unwrap().block
-    else {
-        panic!("expected image recovery operation row");
-    };
-    assert!(!block.running);
-    assert_eq!(block.message, "Converted 1 image");
-
-    projection.apply(grow_event(GrowUpdate::ImageRecoveryOperation {
-        operation_id: "interrupted-op".into(),
-        prompt_id: Some("prompt-1".into()),
-        state: State::Vision {
-            message: "Calling the configured vision model…".into(),
-        },
-    }));
-    projection.apply(grow_event(GrowUpdate::ImageRecoveryOperation {
-        operation_id: "new-prompt-op".into(),
-        prompt_id: Some("prompt-2".into()),
-        state: State::Vision {
-            message: "Calling the configured vision model…".into(),
-        },
-    }));
-    projection.apply(turn_completed("prompt-1", "cancelled"));
-    {
-        let image_rows = projection
-            .scrollback
-            .iter_entries()
-            .filter_map(|(_, entry)| match &entry.block {
-                crate::scrollback::block::RenderBlock::ImageRecovery(block) => Some(block),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(image_rows.len(), 3, "terminal marker is a separate row");
-        let interrupted = image_rows
-            .iter()
-            .find(|block| block.operation_id == "interrupted-op")
-            .unwrap();
-        assert!(!interrupted.running);
-        assert_eq!(interrupted.message, "Image recovery cancelled");
-        let new_prompt = image_rows
-            .iter()
-            .find(|block| block.operation_id == "new-prompt-op")
-            .unwrap();
-        assert!(
-            new_prompt.running,
-            "late terminal for prompt-1 must not settle prompt-2"
-        );
-        assert!(projection.scrollback.has_running_entries());
-    }
-    projection.apply(turn_completed("prompt-2", "cancelled"));
-    let new_prompt_block = projection
-        .scrollback
-        .iter_entries()
-        .find_map(|(_, entry)| match &entry.block {
-            crate::scrollback::block::RenderBlock::ImageRecovery(block)
-                if block.operation_id == "new-prompt-op" =>
-            {
-                Some(block)
-            }
-            _ => None,
-        })
-        .unwrap();
-    assert!(!new_prompt_block.running);
-    assert!(!projection.scrollback.has_running_entries());
-}
-
-#[test]
-fn unfinished_image_recovery_is_static_at_offline_snapshot_eof() {
-    use shell::extensions::notification::ImageRecoveryOperationState as State;
-    let mut projection = TranscriptProjection::default();
-    projection.apply(grow_event(GrowUpdate::ImageRecoveryOperation {
-        operation_id: "image-op-snapshot".into(),
-        prompt_id: Some("prompt-1".into()),
-        state: State::Vision {
-            message: "Calling the configured vision model…".into(),
-        },
-    }));
-    assert!(projection.scrollback.has_running_entries());
-
-    projection.finish_snapshot();
-
-    let crate::scrollback::block::RenderBlock::ImageRecovery(block) =
-        &projection.scrollback.get(0).unwrap().block
-    else {
-        panic!("expected image recovery operation row");
-    };
-    assert_eq!(block.message, "Image recovery incomplete at snapshot");
-    assert!(!block.running);
-    assert!(!projection.scrollback.has_running_entries());
 }
 
 fn execute_entries(
@@ -267,6 +115,78 @@ fn markdown(projection: &TranscriptProjection) -> String {
 }
 
 #[test]
+fn from_messages_and_assistant_message_text_select_latest_turns() {
+    let empty = TranscriptProjection::from_messages(&[]);
+    assert_eq!(
+        assistant_message_text(&empty.scrollback, 1),
+        Err("No assistant messages to copy".into())
+    );
+
+    let messages = vec![
+        TranscriptMessage {
+            index: 0,
+            role: "user".into(),
+            text: "first question".into(),
+            reasoning: None,
+            images_count: 0,
+            tool_calls: Vec::new(),
+            synthetic: false,
+            created_at: Some("2026-10-01T00:00:00Z".into()),
+        },
+        TranscriptMessage {
+            index: 1,
+            role: "assistant".into(),
+            text: "first answer".into(),
+            reasoning: Some("thinking step".into()),
+            images_count: 0,
+            tool_calls: vec![TranscriptToolCall {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "echo ok"}),
+                result_text: Some("ok\n".into()),
+                is_error: false,
+            }],
+            synthetic: false,
+            created_at: Some("2026-10-01T00:00:01Z".into()),
+        },
+        TranscriptMessage {
+            index: 2,
+            role: "user".into(),
+            text: "second question".into(),
+            reasoning: None,
+            images_count: 0,
+            tool_calls: Vec::new(),
+            synthetic: false,
+            created_at: Some("2026-10-01T00:00:02Z".into()),
+        },
+        TranscriptMessage {
+            index: 3,
+            role: "assistant".into(),
+            text: "second answer".into(),
+            reasoning: None,
+            images_count: 0,
+            tool_calls: Vec::new(),
+            synthetic: false,
+            created_at: Some("2026-10-01T00:00:03Z".into()),
+        },
+    ];
+    let projected = TranscriptProjection::from_messages(&messages);
+    assert_eq!(
+        assistant_message_text(&projected.scrollback, 1),
+        Ok("second answer".into())
+    );
+    assert_eq!(
+        assistant_message_text(&projected.scrollback, 2),
+        Ok("first answer".into())
+    );
+    assert_eq!(
+        assistant_message_text(&projected.scrollback, 3),
+        Err("Only 2 assistant messages available to copy".into())
+    );
+    assert_eq!(projected.unresolved_tools(), 0);
+}
+
+#[test]
 fn cancelled_tool_stays_pending_across_next_prompt_and_assistant_response() {
     let mut projection = TranscriptProjection::default();
     projection.apply(acp_event(tool_call("tool-p1"), Some("p1")));
@@ -294,20 +214,25 @@ fn cancelled_tool_stays_pending_across_next_prompt_and_assistant_response() {
 
     let rendered = markdown(&projection);
     assert!(rendered.contains("still running at the captured snapshot"));
-    assert!(rendered.contains("Turn p1 · cancelled"));
+    assert!(rendered.contains("Turn cancelled"));
+    assert!(!rendered.contains("Turn p1"));
     assert_eq!(assistant_entries(&projection).len(), 1);
     assert_eq!(assistant_entries(&projection)[0].1, "response p2");
 }
 
 #[test]
-fn task_elapsed_uses_source_time_and_terminal_progress_cannot_resurrect_it() {
+fn subagent_elapsed_uses_source_time_and_finish_freezes_duration() {
     let mut projection = TranscriptProjection::default();
-    let timed = |value: serde_json::Value, at| {
-        let mut event = grow_event(serde_json::from_value(value).unwrap());
-        event.timestamp_ms = Some(at);
-        event
-    };
-    projection.apply(timed(serde_json::json!({"sessionUpdate":"subagent_spawned", "subagent_id":"s", "parent_session_id":"projection-test", "child_session_id":"s", "description":"inspect", "subagent_type":"explore"}), 1_000));
+    projection.apply(TranscriptEvent {
+        update: ProjectedUpdate::SubagentSpawned {
+            subagent_id: "s".into(),
+            child_session_id: "s".into(),
+            subagent_type: "explore".into(),
+            description: "inspect".into(),
+            model: None,
+        },
+        timestamp_ms: Some(1_000),
+    });
     let frame = projection.surfaces.frame(Some(61_000), false);
     assert_eq!(
         projection.surfaces.subagents["s"].display_elapsed_at(frame.now()),
@@ -318,8 +243,15 @@ fn task_elapsed_uses_source_time_and_terminal_progress_cannot_resurrect_it() {
         frame,
         "paused source clock freezes every task surface"
     );
-    projection.apply(timed(serde_json::json!({"sessionUpdate":"subagent_finished", "subagent_id":"s", "child_session_id":"s", "status":"completed", "tool_calls":2, "turns":1, "duration_ms":70_000, "tokens_used":20}), 71_000));
-    projection.apply(timed(serde_json::json!({"sessionUpdate":"subagent_progress", "subagent_id":"s", "parent_session_id":"projection-test", "child_session_id":"s", "duration_ms":80_000, "turn_count":2, "tool_call_count":3, "tokens_used":30, "context_window_tokens":100, "context_usage_pct":30, "tools_used":[], "error_count":0}), 81_000));
+    projection.apply(TranscriptEvent {
+        update: ProjectedUpdate::SubagentFinished {
+            child_session_id: "s".into(),
+            status: "completed".into(),
+            duration_ms: 70_000,
+            error: None,
+        },
+        timestamp_ms: Some(71_000),
+    });
     assert!(projection.surfaces.subagents["s"].finished);
     assert_eq!(
         projection.surfaces.subagents["s"]
@@ -347,53 +279,37 @@ fn interrupted_turn_followup_owns_the_status_row_and_delayed_terminal_does_not_h
 }
 
 #[test]
-fn shared_goal_workflow_and_schedule_surfaces_cannot_resurrect_cleared_history() {
+fn goal_and_behavior_updates_cannot_resurrect_cleared_goals() {
     let mut p = TranscriptProjection::default();
     let goal = |status: &str| {
-        grow_event(serde_json::from_value(serde_json::json!({"sessionUpdate":"goal_updated", "goal_id":"g", "objective":"inspect", "status":status, "token_budget":null, "elapsed_ms":1_000, "created_at":"saved", "updated_at":"saved"})).unwrap())
+        event(ProjectedUpdate::GoalUpdated {
+            goal_id: "g".into(),
+            objective: "inspect".into(),
+            status: status.into(),
+            tokens_used: 10,
+            token_budget: None,
+            status_message: None,
+        })
     };
+    p.apply(acp_event(
+        event_model::SessionUpdate::CurrentModeUpdate(event_model::CurrentModeUpdate::new(
+            event_model::SessionModeId::new("goal"),
+        )),
+        None,
+    ));
+    assert_eq!(p.behavior_label().as_deref(), Some("goal"));
     p.apply(goal("active"));
-    assert!(
-        p.surfaces
-            .goal
-            .as_ref()
-            .is_some_and(|g| g.status == crate::app::session::GoalDisplayStatus::Active)
-    );
+    assert_eq!(p.goal_status(), Some("active"));
     p.apply(goal("paused"));
-    assert!(
-        p.surfaces
-            .goal
-            .as_ref()
-            .is_some_and(|g| g.status == crate::app::session::GoalDisplayStatus::Paused)
-    );
+    assert_eq!(p.goal_status(), Some("paused"));
     p.apply(goal("cleared"));
     p.apply(goal("active"));
-    assert!(p.surfaces.goal.is_none());
-    let workflow = |revision, status: &str| {
-        grow_event(serde_json::from_value(serde_json::json!({"sessionUpdate":"workflow_updated", "run_id":"r", "name":"saved run", "objective":"inspect", "revision":revision, "status":status, "elapsed_ms":1_000})).unwrap())
-    };
-    p.apply(workflow(2, "active"));
-    assert_eq!(p.surfaces.workflows.len(), 1);
-    assert!(!p.surfaces.workflows[0].management_available);
-    p.apply(workflow(3, "cleared"));
-    p.apply(workflow(1, "active"));
-    assert!(p.surfaces.workflows.is_empty());
-    p.apply(grow_event(GrowUpdate::ScheduledTaskCreated {
-        task_id: "loop".into(),
-        prompt: "saved".into(),
-        human_schedule: "hourly".into(),
-        next_fire_at: None,
-    }));
-    assert_eq!(p.surfaces.scheduled.len(), 1);
-    p.apply(grow_event(GrowUpdate::ScheduledTaskDeleted {
-        task_id: "loop".into(),
-    }));
-    assert!(p.surfaces.scheduled.is_empty());
+    assert_eq!(p.goal_status(), None);
 }
 
 #[test]
 fn cross_turn_tool_terminal_updates_the_original_execute_row_once() {
-    for status in [acp::ToolCallStatus::Failed, acp::ToolCallStatus::Completed] {
+    for status in [event_model::ToolCallStatus::Failed, event_model::ToolCallStatus::Completed] {
         let mut projection = TranscriptProjection::default();
         projection.apply(acp_event(tool_call("tool-p1"), Some("p1")));
         let original_id = execute_entries(&projection)[0].0;
@@ -417,10 +333,10 @@ fn cross_turn_tool_terminal_updates_the_original_execute_row_once() {
         assert_eq!(tools[0].2.started_at, None);
         assert_eq!(tools[0].2.elapsed_ms, None);
         match status {
-            acp::ToolCallStatus::Failed => {
+            event_model::ToolCallStatus::Failed => {
                 assert_eq!(tools[0].2.error.as_deref(), Some("Command failed"));
             }
-            acp::ToolCallStatus::Completed => assert_eq!(tools[0].2.error, None),
+            event_model::ToolCallStatus::Completed => assert_eq!(tools[0].2.error, None),
             _ => unreachable!(),
         }
         assert_eq!(assistant_entries(&projection).len(), 1);
@@ -474,15 +390,15 @@ fn duplicate_user_echo_does_not_split_the_existing_reply() {
     for hidden in [false, true] {
         let mut projection = TranscriptProjection::default();
         let echo = || {
-            let mut chunk_meta = acp::Meta::new();
+            let mut chunk_meta = event_model::Meta::new();
             chunk_meta.insert("messageId".into(), serde_json::json!("p1"));
             chunk_meta.insert(
-                crate::acp::meta::user_message_chunk_meta::HIDE_FROM_SCROLLBACK.into(),
+                crate::stream::meta::user_message_chunk_meta::HIDE_FROM_SCROLLBACK.into(),
                 serde_json::json!(hidden),
             );
             acp_event(
-                acp::SessionUpdate::UserMessageChunk(
-                    acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
+                event_model::SessionUpdate::UserMessageChunk(
+                    event_model::ContentChunk::new(event_model::ContentBlock::Text(event_model::TextContent::new(
                         "prompt",
                     )))
                     .meta(Some(chunk_meta)),
@@ -508,83 +424,6 @@ fn duplicate_user_echo_does_not_split_the_existing_reply() {
             usize::from(!hidden)
         );
     }
-}
-
-#[test]
-fn background_task_keeps_started_row_and_adds_exactly_one_terminal_row() {
-    let mut projection = TranscriptProjection::default();
-    projection.apply(acp_event(tool_call("tool-bg"), Some("p1")));
-    let original_id = execute_entries(&projection)[0].0;
-    projection.apply(grow_event(GrowUpdate::TaskBackgrounded {
-        tool_call_id: "tool-bg".into(),
-        task_id: "task-bg".into(),
-        command: "sleep 5".into(),
-        cwd: "/tmp".into(),
-        output_file: "/tmp/task-bg.log".into(),
-        monitor_description: None,
-        description: Some("background wait".into()),
-    }));
-    assert_eq!(projection.unresolved_tools(), 0);
-    assert!(execute_entries(&projection).is_empty());
-    assert!(matches!(
-        &projection.scrollback.get_by_id(original_id).unwrap().block,
-        RenderBlock::BgTask(_)
-    ));
-    projection.apply(acp_event(
-        tool_terminal("tool-bg", acp::ToolCallStatus::Completed),
-        Some("p1"),
-    ));
-    assert!(execute_entries(&projection).is_empty());
-    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
-    let end = start + Duration::from_millis(750);
-    projection.apply(grow_event(GrowUpdate::TaskCompleted {
-        task_snapshot: TaskSnapshot {
-            task_id: "task-bg".into(),
-            command: "sleep 5".into(),
-            display_command: None,
-            cwd: "/tmp".into(),
-            start_time: start,
-            end_time: Some(end),
-            output: String::new(),
-            output_file: PathBuf::from("/tmp/task-bg.log"),
-            truncated: false,
-            exit_code: Some(0),
-            signal: None,
-            completed: true,
-            kind: Default::default(),
-            block_waited: false,
-            explicitly_killed: false,
-            owner_session_id: None,
-            goal_id: None,
-            goal_definition_revision: None,
-            description: Some("background wait".into()),
-            is_backgrounded: true,
-        },
-    }));
-
-    let tasks = projection
-        .scrollback
-        .iter_entries()
-        .filter_map(|(_, entry)| match &entry.block {
-            RenderBlock::BgTask(task) => Some(task),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(tasks.len(), 2);
-    assert_eq!(tasks[0].task_id, "task-bg");
-    assert!(matches!(&tasks[0].kind, BgTaskKind::Started));
-    assert_eq!(tasks[1].task_id, "task-bg");
-    assert!(
-        matches!(&tasks[1].kind, BgTaskKind::Completed { elapsed } if *elapsed == Duration::from_millis(750))
-    );
-    assert_eq!(
-        tasks
-            .iter()
-            .filter(|task| matches!(&task.kind, BgTaskKind::Completed { .. }))
-            .count(),
-        1,
-        "the background lifecycle has one terminal row",
-    );
 }
 
 #[test]
@@ -622,44 +461,231 @@ fn hidden_user_echo_separates_prompt_turns_without_leaking_its_body() {
 }
 
 #[test]
-fn interrupting_parent_message_preserves_body_and_receipt_identity() {
-    use shell::extensions::notification::{
-        AgentMessageNotice, UiNotice, UiNoticeCategory, UiNoticeTone,
+fn from_trace_reconstructs_parent_and_subagent_conversations_and_artifacts() {
+    let mut meta = GrowSessionMeta::new("root-sess", Path::new("/repo"));
+    meta.title = Some("Root Title".into());
+    let journal = [
+        serde_json::json!({
+            "changes": [{
+                "id": "session:meta",
+                "value": {
+                    "createdAt": "2026-12-02T00:00:00Z",
+                    "updatedAt": "2026-12-02T00:00:00Z",
+                    "metadata": meta.to_metadata_value()
+                }
+            }]
+        }),
+        serde_json::json!({
+            "conversationId": "main",
+            "message": {
+                "role": "user",
+                "parts": [{"type": "text", "text": "p1.abc123"}]
+            }
+        }),
+        serde_json::json!({
+            "conversationId": "main",
+            "message": {
+                "role": "assistant",
+                "content": "root reply"
+            }
+        }),
+        serde_json::json!({
+            "type": "conversation_created",
+            "conversationId": "sub-1",
+            "parentId": "main",
+            "profileId": "explore",
+            "description": "scan repo",
+            "timestampMs": 2000
+        }),
+        serde_json::json!({
+            "conversationId": "sub-1",
+            "message": {
+                "role": "assistant",
+                "content": "child finding"
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+
+    let trace = SessionTraceSnapshot {
+        session_id: "root-sess".into(),
+        files: vec![
+            SessionTraceFile {
+                relative_path: PathBuf::from("artifacts/abc123.txt"),
+                bytes: b"hydrated prompt body".to_vec(),
+            },
+            SessionTraceFile {
+                relative_path: PathBuf::from("journal.jsonl"),
+                bytes: journal.into_bytes(),
+            },
+        ],
     };
-    let notice = UiNotice {
-        correlation_id: "receipt-1".into(),
-        category: UiNoticeCategory::Coordination,
-        subject: Some(AgentMessageNotice::SUBJECT.into()),
-        description: None,
-        message: "parent sent a message".into(),
-        tone: UiNoticeTone::Info,
-        details: Some(
-            serde_json::to_string(&AgentMessageNotice {
-                source_session_id: "parent".into(),
-                message_id: "message-1".into(),
-                interrupt: true,
-                reply_to: None,
-                message: Some("stop this path and inspect the failing test".into()),
-            })
-            .unwrap(),
-        ),
-    };
-    let mut projection = TranscriptProjection::default();
-    projection.apply(acp_event(assistant_message("before "), Some("p1")));
-    projection.apply(grow_event(GrowUpdate::UiNotice(notice.clone())));
-    projection.apply(grow_event(GrowUpdate::UiNotice(notice)));
-    projection.apply(acp_event(assistant_message("after"), Some("p1")));
-    assert_eq!(assistant_entries(&projection).len(), 1);
-    assert_eq!(assistant_entries(&projection)[0].1, "before after");
-    let rendered = markdown(&projection);
-    assert_eq!(
-        rendered
-            .matches("stop this path and inspect the failing test")
-            .count(),
-        1
-    );
-    assert!(rendered.contains("Message from parent"));
+
+    let mut snap = TranscriptSnapshot::from_trace(&trace).unwrap();
+    assert_eq!(snap.nodes.len(), 2);
+    assert_eq!(snap.nodes[0].session_id, "root-sess");
+    assert_eq!(snap.nodes[0].children, vec!["sub-1"]);
+    assert_eq!(snap.nodes[1].session_id, "sub-1");
+    assert_eq!(snap.nodes[1].parent_id.as_deref(), Some("root-sess"));
+
+    let root_session = snap.read_session("root-sess").unwrap();
+    assert_eq!(root_session.messages[0].text, "hydrated prompt body");
+    let child_session = snap.read_session("sub-1").unwrap();
+    assert_eq!(child_session.messages[0].text, "child finding");
+
+    let projected = TranscriptProjection::from_trace(&trace);
+    let rendered = markdown(&projected);
+    assert!(rendered.contains("hydrated prompt body"));
+    assert!(rendered.contains("root reply"));
+    assert!(projected.has_subagent("sub-1"));
 }
 
-#[path = "behavior_tests.rs"]
-mod behavior_tests;
+#[test]
+fn turn_completed_maps_error_and_rate_limit_tones_without_leaking_prompt_id() {
+    let mut projection = TranscriptProjection::default();
+    projection.apply(TranscriptEvent {
+        update: ProjectedUpdate::TurnCompleted {
+            prompt_id: "p_01internal_err".into(),
+            stop_reason: "error".into(),
+            agent_result: Some("upstream 502".into()),
+        },
+        timestamp_ms: Some(1_000),
+    });
+    projection.apply(TranscriptEvent {
+        update: ProjectedUpdate::TurnCompleted {
+            prompt_id: "p_01internal_rl".into(),
+            stop_reason: "rate_limit".into(),
+            agent_result: Some("retry after 30s".into()),
+        },
+        timestamp_ms: Some(2_000),
+    });
+
+    let notices: Vec<_> = projection
+        .scrollback
+        .iter_entries()
+        .filter_map(|(_, e)| match &e.block {
+            crate::scrollback::block::RenderBlock::Notice(n) => Some((n.tone, n.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        vec![
+            (NoticeTone::Error, "Turn failed: upstream 502"),
+            (NoticeTone::Warning, "Turn rate-limited: retry after 30s"),
+        ]
+    );
+}
+
+#[test]
+fn from_trace_unpacks_solaris_v1_changes_journal_and_projects_delegated_child_prompt() {
+    let mut meta = GrowSessionMeta::new("root-v3", Path::new("/repo"));
+    meta.title = Some("Root Session".into());
+    meta.agent_name = Some("grow".into());
+    let journal = [
+        serde_json::json!({
+            "version": 1,
+            "seq": 1,
+            "changes": [{
+                "id": "session:meta",
+                "value": {
+                    "createdAt": "2026-12-02T13:38:00Z",
+                    "updatedAt": "2026-12-02T13:38:00Z",
+                    "metadata": meta.to_metadata_value()
+                }
+            }]
+        }),
+        serde_json::json!({
+            "version": 1,
+            "seq": 2,
+            "changes": [{
+                "id": "conversation:main",
+                "value": {
+                    "conversationId": "main",
+                    "parentId": null,
+                    "profileKey": "grow",
+                    "lifecycle": "idle"
+                }
+            }]
+        }),
+        serde_json::json!({
+            "version": 1,
+            "seq": 3,
+            "changes": [
+                {
+                    "id": "conv:conv_abc:msg:0",
+                    "value": {
+                        "index": 0,
+                        "role": "user",
+                        "content": "只读检查仓库代码并追踪同步入口",
+                        "createdAt": "2026-12-02T13:39:00Z"
+                    }
+                },
+                {
+                    "id": "conversation:conv_abc",
+                    "value": {
+                        "conversationId": "conv_abc",
+                        "parentId": "main",
+                        "profileKey": "explore",
+                        "lifecycle": "active",
+                        "activeBinding": { "model": "deepseek/deepseek-flash" },
+                        "createdAt": "2026-12-02T13:39:00Z"
+                    }
+                }
+            ]
+        }),
+        serde_json::json!({
+            "version": 1,
+            "seq": 4,
+            "changes": [{
+                "id": "conv:conv_abc:msg:1",
+                "value": {
+                    "index": 1,
+                    "role": "assistant",
+                    "content": "我会先查看仓库结构。",
+                    "createdAt": "2026-12-02T13:39:05Z"
+                }
+            }]
+        }),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let trace = grow_runtime::storage::SessionTraceSnapshot {
+        session_id: "root-v3".into(),
+        files: vec![grow_runtime::storage::SessionTraceFile {
+            relative_path: std::path::PathBuf::from("journal.jsonl"),
+            bytes: journal.into_bytes(),
+        }],
+    };
+    let mut snap = TranscriptSnapshot::from_trace(&trace).expect("parse v3 journal");
+    let child_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.session_id == "conv_abc")
+        .expect("child node discovered");
+    assert_eq!(
+        child_node.title.as_deref(),
+        Some("只读检查仓库代码并追踪同步入口")
+    );
+
+    let child_session = snap.read_session("conv_abc").expect("child session");
+    let mut proj = TranscriptProjection::default();
+    for ev in child_session.events {
+        proj.apply(ev);
+    }
+    proj.finish_snapshot();
+    match &proj.scrollback.entry(0).unwrap().block {
+        crate::scrollback::block::RenderBlock::UserPrompt(u) => {
+            assert_eq!(u.delegated_from.as_deref(), Some("main"));
+            assert_eq!(u.delegated_agent.as_deref(), Some("explore"));
+            assert_eq!(u.message_id.as_deref(), Some("delegated-prompt:conv_abc"));
+            assert_eq!(u.text, "只读检查仓库代码并追踪同步入口");
+        }
+        other => panic!("expected delegated UserPrompt at index 0, got {other:?}"),
+    }
+}

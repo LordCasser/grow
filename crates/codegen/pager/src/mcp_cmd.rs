@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
-use shell::util::config::{McpServerConfig, McpServerTransportConfig};
+use config_types::{McpServerConfig, McpServerTransportConfig};
 
 use crate::util::display_user_grow_path;
 
@@ -149,8 +149,8 @@ fn run_list(json: bool) -> Result<()> {
     // Include project-scoped servers (nearest definition wins), matching what
     // a session started in this directory would load from config.toml files.
     let cwd = current_dir_or_exit();
-    let servers = shell::util::config::load_mcp_server_configs_with_project(&cwd);
-    let disabled = shell::util::config::disabled_mcp_server_names(&cwd);
+    let servers = grow_runtime::config::load_mcp_server_configs_with_project(&cwd);
+    let disabled = grow_runtime::config::disabled_mcp_server_names(&cwd);
 
     if json {
         let payload: serde_json::Value = servers
@@ -249,7 +249,7 @@ async fn run_add(args: AddArgs) -> Result<()> {
     };
 
     let path = scope_target(args.scope);
-    shell::util::config::save_mcp_server_config_at(&path, name, &config).await?;
+    grow_runtime::config::save_mcp_server_config_at(&path, name, &config).await?;
     println!("Added {summary} to {} config", args.scope.label());
     println!("File modified: {}", scope_display(args.scope, &path));
     Ok(())
@@ -432,8 +432,8 @@ fn current_dir_or_exit() -> PathBuf {
 /// Resolve the config file path for a scope.
 fn scope_target(scope: McpScope) -> PathBuf {
     match scope {
-        McpScope::User => shell::util::config::user_config_path(),
-        McpScope::Project => shell::util::config::project_config_path(&current_dir_or_exit()),
+        McpScope::User => grow_runtime::config::user_config_path(),
+        McpScope::Project => grow_runtime::config::project_config_path(&current_dir_or_exit()),
     }
 }
 
@@ -462,7 +462,7 @@ fn select_remove_site(
     project_site: Option<PathBuf>,
     scope: Option<McpScope>,
 ) -> Result<(McpScope, PathBuf), RemoveError> {
-    use shell::util::config::user_config_path;
+    use grow_runtime::config::user_config_path;
 
     match scope {
         Some(McpScope::User) => user_defined
@@ -488,16 +488,16 @@ fn surviving_definition(
 ) -> Option<(McpScope, PathBuf)> {
     project_site
         .map(|path| (McpScope::Project, path))
-        .or_else(|| user_defined.then(|| (McpScope::User, shell::util::config::user_config_path())))
+        .or_else(|| user_defined.then(|| (McpScope::User, grow_runtime::config::user_config_path())))
 }
 
-/// Grow TOML, personal disable state, and the plugin catalog.
+/// Grow TOML and personal disable state.
 fn mcp_server_is_known(name: &str, cwd: &Path) -> bool {
-    shell::util::config::cli_known_mcp_server_names(cwd).contains(name)
+    grow_runtime::config::cli_known_mcp_server_names(cwd).contains(name)
 }
 
 fn available_mcp_server_names(cwd: &Path) -> Vec<String> {
-    let mut names: Vec<String> = shell::util::config::cli_known_mcp_server_names(cwd)
+    let mut names: Vec<String> = grow_runtime::config::cli_known_mcp_server_names(cwd)
         .into_iter()
         .collect();
     names.sort();
@@ -505,8 +505,6 @@ fn available_mcp_server_names(cwd: &Path) -> Vec<String> {
 }
 
 async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
-    // Do not use validate_server_name (add-only: [A-Za-z0-9_-]). Enable/disable
-    // also targets plugin names that may contain dots or other keys.
     if name.is_empty() {
         bail!("Server name cannot be empty.");
     }
@@ -523,11 +521,11 @@ async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
         std::process::exit(1);
     }
 
-    let was_disabled = shell::util::config::disabled_mcp_server_names(&cwd).contains(name);
+    let was_disabled = grow_runtime::config::disabled_mcp_server_names(&cwd).contains(name);
 
-    let modified = shell::util::config::save_mcp_server_enabled_in(name, enabled, &cwd).await?;
+    let modified = grow_runtime::config::save_mcp_server_enabled_in(name, enabled, &cwd).await?;
 
-    let now_disabled = shell::util::config::disabled_mcp_server_names(&cwd).contains(name);
+    let now_disabled = grow_runtime::config::disabled_mcp_server_names(&cwd).contains(name);
     let now_enabled = !now_disabled;
 
     if enabled && now_disabled {
@@ -550,7 +548,7 @@ async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
         println!("Disabled MCP server '{name}'.");
     }
 
-    let user_config = shell::util::config::user_config_path();
+    let user_config = grow_runtime::config::user_config_path();
     for path in &modified {
         if path == &user_config {
             println!("File modified: {}", display_user_grow_path("config.toml"));
@@ -562,7 +560,7 @@ async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
 }
 
 async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()> {
-    use shell::util::config::{
+    use grow_runtime::config::{
         delete_mcp_server_config_at, mcp_server_defined_at, user_config_path,
     };
 
@@ -570,7 +568,7 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
 
     // Project configs from cwd up to the repo root, nearest first.
     let find_project_site = || {
-        shell::config::find_project_configs(&cwd)
+        grow_runtime::config::find_project_configs(&cwd)
             .into_iter()
             .rev()
             .find(|path| mcp_server_defined_at(path, name))
@@ -596,7 +594,6 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
 
     let existed = delete_mcp_server_config_at(&path, name).await?;
     if !existed {
-        // Race guard: the entry vanished between the existence check and the delete.
         eprintln!("No MCP server named '{name}' in {} config", scope.label());
         std::process::exit(1);
     }
@@ -604,8 +601,6 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
     println!("Removed MCP server '{name}' from {} config", scope.label());
     println!("File modified: {}", scope_display(scope, &path));
 
-    // A scoped delete can leave the name defined in the other scope or an
-    // ancestor .grow/config.toml, where it still resolves for sessions.
     let still_user_defined = mcp_server_defined_at(&user_config_path(), name);
     if let Some((survivor_scope, remaining)) =
         surviving_definition(still_user_defined, find_project_site())
@@ -621,7 +616,7 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
 
 async fn run_doctor(json: bool, name: Option<String>) -> Result<()> {
     let cwd = current_dir_or_exit();
-    let report = shell::mcp_doctor::run_doctor(&cwd, name.as_deref()).await;
+    let report = grow_runtime::config::run_mcp_doctor(&cwd, name.as_deref()).await;
 
     if let Some(ref filter) = name
         && report.servers.is_empty()
@@ -639,7 +634,7 @@ async fn run_doctor(json: bool, name: Option<String>) -> Result<()> {
             serde_json::to_string_pretty(&report).unwrap_or_default()
         );
     } else {
-        shell::mcp_doctor::print_report(&report);
+        grow_runtime::config::print_mcp_doctor_report(&report);
     }
 
     if report.failing_count > 0 {
@@ -1006,7 +1001,7 @@ mod tests {
 
     #[test]
     fn select_remove_site_covers_scope_presence_matrix() {
-        let user = shell::util::config::user_config_path();
+        let user = grow_runtime::config::user_config_path();
         let project = PathBuf::from("/repo/.grow/config.toml");
 
         // No scope: single hits resolve, both scopes is ambiguous, neither is
@@ -1051,7 +1046,7 @@ mod tests {
 
     #[test]
     fn surviving_definition_prefers_project_then_user() {
-        let user = shell::util::config::user_config_path();
+        let user = grow_runtime::config::user_config_path();
         let project = PathBuf::from("/repo/.grow/config.toml");
 
         // The mirror of the remove note: a user-scope delete with a project

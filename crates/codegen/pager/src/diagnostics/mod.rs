@@ -44,6 +44,34 @@ pub use model::{
 };
 pub use view::{DiagnosticSnapshot, view};
 
+/// Convert `pager_render::terminal::TerminalDiagnostic` into `::diagnostics::events::TerminalDiagnostic`.
+pub(crate) fn to_diagnostics_terminal(
+    t: crate::terminal::TerminalDiagnostic,
+) -> ::diagnostics::events::TerminalDiagnostic {
+    ::diagnostics::events::TerminalDiagnostic {
+        brand: t.brand,
+        multiplexer: t.multiplexer,
+        is_ssh: t.is_ssh,
+        is_byobu: t.is_byobu,
+        term_var: t.term_var,
+        tmux_version: t.tmux_version,
+        xtversion: t.xtversion,
+        term_version: t.term_version,
+        term_version_source: t.term_version_source,
+        host_os: t.host_os,
+        display_server: t.display_server,
+        modifier_cmd_fate: t.modifier_cmd_fate,
+        modifier_opt_fate: t.modifier_opt_fate,
+        enter_modifier_fate: t.enter_modifier_fate,
+        hyperlink_osc8: t.hyperlink_osc8,
+        hyperlink_skip_reason: t.hyperlink_skip_reason,
+        clipboard_route: t.clipboard_route,
+        clipboard_native_tool: t.clipboard_native_tool,
+        kitty_event_types_withheld: t.kitty_event_types_withheld,
+        clipboard_data_control: t.clipboard_data_control,
+    }
+}
+
 /// Broad classification of a startup warning.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum WarningCategory {
@@ -389,10 +417,10 @@ fn sandbox_profile_conflict_warning_from(conflicts: Vec<String>) -> Option<Termi
         fix: None,
         config_path: None,
         note: Some(format!(
-            "Grow is using the user profile. Compare `.grow/sandbox.toml` with {}, then rename \
+            "Grow is using the user profile. Compare `[sandbox.profiles]` in `.grow/config.toml` with {}, then rename \
              or remove the conflicting project profile. Project settings can add profile names \
              but can't redefine a user profile.",
-            crate::util::display_user_grow_path("sandbox.toml")
+            crate::util::display_user_grow_path("config.toml")
         )),
     })
 }
@@ -2126,8 +2154,8 @@ mod tests {
         assert!(w.config_path.is_none());
         assert!(w.note.as_deref().is_some_and(|note| {
             note.contains("rename or remove")
-                && note.contains(".grow/sandbox.toml")
-                && note.contains(&crate::util::display_user_grow_path("sandbox.toml"))
+                && note.contains(".grow/config.toml")
+                && note.contains(&crate::util::display_user_grow_path("config.toml"))
                 && note.contains("can't redefine")
         }));
     }

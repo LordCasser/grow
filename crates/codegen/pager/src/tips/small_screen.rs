@@ -46,8 +46,8 @@ pub fn small_screen_tip() -> EphemeralTip {
     EphemeralTip::new(
         SMALL_SCREEN_TIP_KEY,
         Line::from(vec![
-            Span::styled("Tight on space? Try ", dim),
-            Span::styled("/compact-mode", command),
+            Span::styled("Tight on space? Try compact mode in ", dim),
+            Span::styled("/settings", command),
         ]),
     )
     .with_session_seen_cap(SMALL_SCREEN_TIP_SEEN_KEY, SMALL_SCREEN_TIP_SEEN_CAP)
@@ -94,7 +94,7 @@ mod tests {
     fn small_screen_tip_advertises_compact_mode() {
         let tip = small_screen_tip();
         let text: String = tip.line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "Tight on space? Try /compact-mode");
+        assert_eq!(text, "Tight on space? Try compact mode in /settings");
     }
 
     #[test]

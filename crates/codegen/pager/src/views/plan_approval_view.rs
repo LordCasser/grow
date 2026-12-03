@@ -1,5 +1,4 @@
-use acp_transport::AcpResult;
-use acp_transport::protocol as acp;
+use crate::views::question_view::{ExtResponse, ExtResponseResult};
 
 pub use tools::implementations::grow_build::plan_control::{
     PlanApprovalExtRequest, PlanApprovalExtResponse, PlanApprovalOutcome,
@@ -39,7 +38,7 @@ pub struct PlanApprovalViewState {
     pub artifact_revision: u64,
     pub artifact_hash: String,
     pub stashed_prompt: StashedPrompt,
-    pub response_tx: Option<tokio::sync::oneshot::Sender<AcpResult<acp::ExtResponse>>>,
+    pub response_tx: Option<tokio::sync::oneshot::Sender<ExtResponseResult>>,
     pub(crate) decision_response: Option<PlanApprovalExtResponse>,
 
     pub focus: PlanApprovalFocus,
@@ -59,7 +58,7 @@ impl PlanApprovalViewState {
     pub fn new(
         request: PlanApprovalExtRequest,
         stashed_prompt: StashedPrompt,
-        response_tx: tokio::sync::oneshot::Sender<AcpResult<acp::ExtResponse>>,
+        response_tx: tokio::sync::oneshot::Sender<ExtResponseResult>,
     ) -> Self {
         Self {
             source_session_id: request.session_id.clone(),
@@ -128,12 +127,12 @@ fn build_plan_approval_response(
 }
 
 fn send_plan_approval_response(
-    tx: tokio::sync::oneshot::Sender<AcpResult<acp::ExtResponse>>,
+    tx: tokio::sync::oneshot::Sender<ExtResponseResult>,
     response: &PlanApprovalExtResponse,
 ) {
     let raw = serde_json::value::to_raw_value(response)
         .expect("PlanApprovalExtResponse serialization should not fail");
-    tx.send(Ok(acp::ExtResponse::new(raw.into()))).ok();
+    tx.send(Ok(ExtResponse::new(raw.into()))).ok();
 }
 
 fn send_ext_response(
@@ -225,7 +224,7 @@ mod tests {
 
     fn make_test_state() -> (
         PlanApprovalViewState,
-        tokio::sync::oneshot::Receiver<AcpResult<acp::ExtResponse>>,
+        tokio::sync::oneshot::Receiver<ExtResponseResult>,
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let request = PlanApprovalExtRequest {

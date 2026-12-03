@@ -16,7 +16,6 @@ educe = { workspace = true, features = ["Debug"] }
 tty-utils = { workspace = true }
 config = { path = "../config" }
 version = { workspace = true }
-token-estimation = { workspace = true }
 async-lsp = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
@@ -46,7 +45,6 @@ serde_path_to_error = { workspace = true }
 tool-runtime = { workspace = true }
 tool-types = { workspace = true }
 tool-protocol = { workspace = true }
-sampling-types = { path = "../sampling-types" }
 
 futures = { workspace = true }
 similar = { workspace = true }

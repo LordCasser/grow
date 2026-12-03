@@ -17,6 +17,10 @@ use crate::matcher::HookMatcher;
 pub struct HookRegistry {
     #[serde(deserialize_with = "deserialize_registry_hooks")]
     hooks: HashMap<HookEventName, Vec<HookSpec>>,
+    /// Ephemeral session-scoped enable/disable overrides (`name -> enabled`) that supersede
+    /// `$GROW_HOME/disabled-hooks` without writing to disk.
+    #[serde(skip)]
+    session_overrides: HashMap<String, bool>,
 }
 
 fn recompile_matcher(spec: &mut HookSpec) {
@@ -63,9 +67,30 @@ impl HookRegistry {
 
     /// Returns true when any enabled hook is registered for `event`.
     pub fn has_enabled_hooks(&self, event: HookEventName) -> bool {
-        self.hooks_for(event)
-            .iter()
-            .any(|s| s.validate().is_ok() && s.enabled && !crate::trust::is_hook_disabled(&s.name))
+        self.hooks_for(event).iter().any(|s| {
+            s.validate().is_ok() && !self.is_spec_effectively_disabled(s)
+        })
+    }
+
+    /// Replace ephemeral in-memory session overrides (`hook_name -> enabled`).
+    pub fn set_session_overrides(&mut self, overrides: HashMap<String, bool>) {
+        self.session_overrides = overrides;
+    }
+
+    /// Check whether a hook name is disabled by session override or disk policy.
+    pub fn is_hook_policy_disabled(&self, hook_name: &str) -> bool {
+        if let Some(&enabled) = self.session_overrides.get(hook_name) {
+            return !enabled;
+        }
+        crate::trust::is_hook_disabled(hook_name)
+    }
+
+    /// Check whether a hook spec is effectively disabled (considering session override first).
+    pub fn is_spec_effectively_disabled(&self, spec: &HookSpec) -> bool {
+        if let Some(&enabled) = self.session_overrides.get(&spec.name) {
+            return !enabled;
+        }
+        !spec.enabled || crate::trust::is_hook_disabled(&spec.name)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -275,7 +300,10 @@ pub fn registry_from_specs_deduped(specs: Vec<HookSpec>) -> HookRegistry {
             );
         }
     }
-    HookRegistry { hooks }
+    HookRegistry {
+        hooks,
+        session_overrides: HashMap::new(),
+    }
 }
 
 /// Convenience wrapper: load hooks from a single global directory and optional

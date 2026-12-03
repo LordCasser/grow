@@ -1,6 +1,6 @@
 //! Allocator memory-release seam.
 //!
-//! Resuming a large session parses the whole `updates.jsonl` and stages the
+//! Resuming a large session projects paginated history and stages the
 //! replay in memory — a multi-hundred-MB transient for big sessions. The
 //! allocations are freed once replay completes, but with jemalloc the freed
 //! pages stay attached to the process (macOS additionally counts `MADV_FREE`d
@@ -22,8 +22,8 @@
 //!
 //! [`release_retained_memory`] is invoked after every known multi-MB drop:
 //!
-//! - session-load replay completion (`dispatch/session/load.rs`) — the parsed
-//!   `updates.jsonl` staging transient (100s of MB for long sessions)
+//! - session-load replay completion (`dispatch/session/load.rs`) — the
+//!   projected history staging transient for long sessions
 //! - reconnect-reload window finalize/abort/supersede
 //!   (`agent_view/session.rs`) — gated on `apply_reload_outcome` reporting a
 //!   heavy drop: the stashed pre-reload `ScrollbackState` (full-replay

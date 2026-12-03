@@ -16,7 +16,15 @@ use crate::appearance::AppearanceConfig;
 use crate::scrollback::block::{BlockContent, join_searchable};
 use crate::scrollback::types::{AccentStyle, BlockContext, BlockLine, BlockOutput, DisplayMode};
 use crate::theme::Theme;
-use shell::extensions::notification::SubagentPermissionOutcome;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentPermissionOutcome {
+    Approved,
+    Denied,
+    TimedOut,
+    Unavailable,
+    Cancelled,
+}
 
 #[derive(Debug, Clone)]
 pub struct SubagentPermissionEvent {

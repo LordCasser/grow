@@ -10,7 +10,6 @@ pub mod builder;
 pub mod config;
 pub mod discovery;
 pub mod error;
-pub mod plugins;
 pub mod prompt;
 pub mod repo;
 mod resource_roots;

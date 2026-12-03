@@ -175,7 +175,7 @@ mod tests {
     fn suggest_args_prepends_auto_option() {
         with_test_env(|| {
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let ctx = AppCtx {
                 models: &models,
                 agents: &[],
@@ -186,8 +186,6 @@ mod tests {
                 auto_permission_available: false,
                 current_permission: "ask",
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
-                workflows_available: true,
                 screen_mode: crate::app::ScreenMode::Fullscreen,
             };
             let items = cmd.suggest_args(&ctx, "").expect("should return items");
@@ -203,7 +201,7 @@ mod tests {
         with_test_env(|| {
             theme_cache::set_auto_mode(true);
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let ctx = AppCtx {
                 models: &models,
                 agents: &[],
@@ -214,8 +212,6 @@ mod tests {
                 auto_permission_available: false,
                 current_permission: "ask",
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
-                workflows_available: true,
                 screen_mode: crate::app::ScreenMode::Fullscreen,
             };
             let items = cmd.suggest_args(&ctx, "").expect("should return items");
@@ -232,7 +228,7 @@ mod tests {
         with_test_env(|| {
             theme_cache::set_auto_mode(false);
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let ctx = AppCtx {
                 models: &models,
                 agents: &[],
@@ -243,8 +239,6 @@ mod tests {
                 auto_permission_available: false,
                 current_permission: "ask",
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
-                workflows_available: true,
                 screen_mode: crate::app::ScreenMode::Fullscreen,
             };
             let items = cmd.suggest_args(&ctx, "").expect("should return items");
@@ -262,7 +256,7 @@ mod tests {
             theme_cache::set_auto_mode(false);
             theme_cache::set(ThemeKind::GrowNight);
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let ctx = AppCtx {
                 models: &models,
                 agents: &[],
@@ -273,8 +267,6 @@ mod tests {
                 auto_permission_available: false,
                 current_permission: "ask",
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
-                workflows_available: true,
                 screen_mode: crate::app::ScreenMode::Fullscreen,
             };
             let items = cmd.suggest_args(&ctx, "").expect("should return items");
@@ -296,7 +288,7 @@ mod tests {
             theme_cache::set_auto_mode(true);
             theme_cache::set(ThemeKind::GrowNight);
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let ctx = AppCtx {
                 models: &models,
                 agents: &[],
@@ -307,8 +299,6 @@ mod tests {
                 auto_permission_available: false,
                 current_permission: "ask",
                 cwd: std::path::Path::new("."),
-                has_session_announcements: false,
-                workflows_available: true,
                 screen_mode: crate::app::ScreenMode::Fullscreen,
             };
             let items = cmd.suggest_args(&ctx, "").expect("should return items");
@@ -331,7 +321,7 @@ mod tests {
     fn run_explicit_dispatches_set_theme_action() {
         with_test_env(|| {
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
@@ -340,7 +330,7 @@ mod tests {
                 screen_mode: crate::app::ScreenMode::Inline,
                 pager_state: crate::settings::PagerLocalSnapshot {
                     multiline_mode: false,
-                    permission_mode: shell::util::config::PermissionMode::Ask,
+                    permission_mode: grow_runtime::PermissionMode::Ask,
                     ..crate::settings::PagerLocalSnapshot::default()
                 },
             };
@@ -372,7 +362,7 @@ mod tests {
                 ThemeKind::available().len(),
             );
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
@@ -381,7 +371,7 @@ mod tests {
                 screen_mode: crate::app::ScreenMode::Inline,
                 pager_state: crate::settings::PagerLocalSnapshot {
                     multiline_mode: false,
-                    permission_mode: shell::util::config::PermissionMode::Ask,
+                    permission_mode: grow_runtime::PermissionMode::Ask,
                     ..crate::settings::PagerLocalSnapshot::default()
                 },
             };
@@ -402,7 +392,7 @@ mod tests {
     fn run_auto_dispatches_set_theme_auto() {
         with_test_env(|| {
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
@@ -411,7 +401,7 @@ mod tests {
                 screen_mode: crate::app::ScreenMode::Inline,
                 pager_state: crate::settings::PagerLocalSnapshot {
                     multiline_mode: false,
-                    permission_mode: shell::util::config::PermissionMode::Ask,
+                    permission_mode: grow_runtime::PermissionMode::Ask,
                     ..crate::settings::PagerLocalSnapshot::default()
                 },
             };
@@ -430,7 +420,7 @@ mod tests {
     fn run_alias_normalises_to_canonical() {
         with_test_env(|| {
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
@@ -439,7 +429,7 @@ mod tests {
                 screen_mode: crate::app::ScreenMode::Inline,
                 pager_state: crate::settings::PagerLocalSnapshot {
                     multiline_mode: false,
-                    permission_mode: shell::util::config::PermissionMode::Ask,
+                    permission_mode: grow_runtime::PermissionMode::Ask,
                     ..crate::settings::PagerLocalSnapshot::default()
                 },
             };
@@ -536,7 +526,7 @@ mod tests {
     fn run_unknown_lists_auto_in_available() {
         with_test_env(|| {
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
@@ -545,7 +535,7 @@ mod tests {
                 screen_mode: crate::app::ScreenMode::Inline,
                 pager_state: crate::settings::PagerLocalSnapshot {
                     multiline_mode: false,
-                    permission_mode: shell::util::config::PermissionMode::Ask,
+                    permission_mode: grow_runtime::PermissionMode::Ask,
                     ..crate::settings::PagerLocalSnapshot::default()
                 },
             };
@@ -563,7 +553,7 @@ mod tests {
     fn run_truecolor_theme_dispatches_set_theme_action() {
         with_test_env(|| {
             let cmd = ThemeCommand;
-            let models = crate::acp::model_state::ModelState::default();
+            let models = crate::stream::model_state::ModelState::default();
             let bundle = crate::app::bundle::BundleState::default();
             let mut ctx = CommandExecCtx {
                 models: &models,
@@ -572,7 +562,7 @@ mod tests {
                 screen_mode: crate::app::ScreenMode::Inline,
                 pager_state: crate::settings::PagerLocalSnapshot {
                     multiline_mode: false,
-                    permission_mode: shell::util::config::PermissionMode::Ask,
+                    permission_mode: grow_runtime::PermissionMode::Ask,
                     ..crate::settings::PagerLocalSnapshot::default()
                 },
             };

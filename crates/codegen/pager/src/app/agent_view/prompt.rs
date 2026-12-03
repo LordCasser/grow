@@ -4,8 +4,8 @@
 #[cfg(test)]
 use super::test_fixtures;
 use super::{
-    AgentDeferredSend, AgentPane, AgentView, PromptInputMode, PromptMode, is_bang_key, is_hash_key,
-    remember_mode_enabled, resolve_action,
+    AgentDeferredSend, AgentPane, AgentView, PromptInputMode, PromptMode, is_bang_key,
+    resolve_action,
 };
 use crate::actions::{ActionId, ActionRegistry, When};
 use crate::app::actions::Action;
@@ -476,21 +476,7 @@ impl AgentView {
             return InputOutcome::Changed;
         }
 
-        // 0d2. Remember mode activation: `#` on empty prompt enters remember mode.
-        //     Gated by `[features] remember_mode = true` in config.toml (default: off).
-        if self.prompt_input_mode == PromptInputMode::Normal
-            && is_hash_key(key)
-            && self.prompt.text().is_empty()
-            && !self.prompt.file_search_visible()
-            && !self.prompt.history_search.is_active()
-            && remember_mode_enabled()
-        {
-            self.prompt_input_mode = PromptInputMode::Remember;
-            return InputOutcome::Changed;
-        }
-
-        // 0e. Exit special input mode on empty prompt using per-mode exit keys
-        //     (Bash/Remember: Backspace/Esc/Ctrl+W/U/C; Feedback: Backspace/Esc only).
+        // 0e. Exit special input mode on empty prompt using per-mode exit keys.
         //     With non-empty text, Esc falls through to Esc policy
         //     (cancel / mid-turn swallow / clear / rewind). Mode is preserved
         //     for re-focus.
@@ -579,16 +565,8 @@ impl AgentView {
                         return InputOutcome::Changed;
                     }
                     if let Some(text) = self.prompt.try_send() {
-                        // Remember + slash_accepted_send: treat as normal SendPrompt
-                        // (the slash path accepted a no-arg command that fell through).
-                        let action_mode = if self.prompt_input_mode == PromptInputMode::Remember
-                            && slash_accepted_send
-                        {
-                            PromptInputMode::Normal
-                        } else {
-                            self.prompt_input_mode
-                        };
-                        let action = action_mode.send_action(text);
+                        let _ = slash_accepted_send;
+                        let action = self.prompt_input_mode.send_action(text);
                         self.prompt_input_mode = PromptInputMode::Normal;
                         return InputOutcome::Action(action);
                     }
@@ -747,9 +725,6 @@ impl AgentView {
                     }
                     self.prompt.refresh_slash(&self.session.models);
                     if let Some(eff) = self.notify_suggestion_text_changed() {
-                        effects.push(eff);
-                    }
-                    if let Some(eff) = self.notify_plugin_cta_text_changed() {
                         effects.push(eff);
                     }
                     if let Some(action) = self.take_prompt_tip_signal() {
@@ -983,12 +958,7 @@ impl AgentView {
                 .map(str::to_owned)
             {
                 self.prompt.history_search.deactivate();
-                // Detect `! ` prefix to restore bash mode. Refined: only reset to Normal
-                // if currently in Bash (preserve Remember if active). The ! prefix
-                // restore only applies when not in Remember mode.
-                if self.prompt_input_mode != PromptInputMode::Remember
-                    && let Some(cmd) = text.strip_prefix("! ")
-                {
+                if let Some(cmd) = text.strip_prefix("! ") {
                     self.prompt_input_mode = PromptInputMode::Bash;
                     self.prompt.set_text(cmd);
                 } else if self.prompt_input_mode == PromptInputMode::Bash {
@@ -1190,13 +1160,13 @@ mod configuration_shortcut_tests {
         let mut agent = super::test_fixtures::make_agent();
         agent.session.goal_state = Some(crate::app::session::GoalDisplayState::test_stub());
         agent.session.goal_state.as_mut().unwrap().objective = "修复登录流程".into();
-        let commands = vec![agent_client_protocol::schema::v1::AvailableCommand::new(
+        let commands = vec![crate::event_model::AvailableCommand::new(
             "goal".to_string(),
             "Manage the current goal".to_string(),
         )];
         agent
             .prompt
-            .sync_acp_commands(&commands, None, &agent.session.models);
+            .sync_host_commands(&commands, None, &agent.session.models);
         agent.sync_command_selection_context();
         agent.prompt.set_text("/goal edit");
         agent.prompt.set_cursor("/goal edit".len());

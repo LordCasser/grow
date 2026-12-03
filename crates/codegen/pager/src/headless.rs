@@ -1,44 +1,39 @@
 //! Headless single-turn mode (`grow -p "prompt"`).
 //!
-//! Runs the agent in-process via `spawn_grok_shell`, drives the ACP lifecycle
-//! (init, auth, session, prompt), streams to stdout, and exits via `CancellationToken`.
+//! Runs `grow-runtime` in-process via [`RuntimeController`], drives session
+//! open/resume/fork and prompt submission, resolves interactive prompts
+//! non-interactively so headless never blocks, streams output to stdout, and
+//! shuts down cleanly on completion or cancellation.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use grow_runtime::types::PromptUsage;
+use grow_runtime::{
+    InteractionPrompt, InteractionResolution, NewSessionParams, PermissionMode, ReasoningEffort,
+    RuntimeConfig, RuntimeController, RuntimeEvent, ToolCallLifecycle,
+};
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use acp_transport::protocol as acp;
-use acp_transport::{AcpAgentTx, AcpClientMessageBox, AcpClientRx, acp_send};
-use shell::agent::auth_method::AuthMethodKind;
-use shell::agent::config::Config as AgentConfig;
-use shell::extensions::task::{CancelSubagentRequest, KillTaskRequest};
-use shell::sampling::error::{
-    RATE_LIMITED_ERROR_CODE, error_detail_from_data, format_rate_limited_user_message,
-};
-use shell::sampling::types::{
-    REASONING_EFFORT_META_KEY, parse_canonical_effort_token, reasoning_effort_meta_value,
-};
-use shell::util::config as cli_config;
-
-use crate::acp::model_state::{EffortTokenError, ModelState};
-use crate::acp::spawn::{AgentShutdownGuard, spawn_shell};
-use crate::client_identity::{HEADLESS_CLIENT_TYPE, PAGER_CLIENT_VERSION};
 use crate::headless::reducer::{
-    Lifecycle, McpServer, Reducer, SessionContext, StreamEvent, TurnEnd, map_session_update,
-    reducer_for,
+    Lifecycle, McpServer, Reducer, SessionContext, StreamEvent, ToolCallEvent, ToolCallUpdateEvent,
+    TurnEnd, reducer_for, tool_kind_wire,
 };
-
-mod ext_protocol;
-mod reducer;
-use ext_protocol::{ExtEvent, handle_ext_notification};
+use crate::event_model;
 
 mod cli;
-pub use cli::{HeadlessPrompt, OutputFormat, parse_json_schema, parse_permission_rules_lenient};
-pub(crate) use cli::{ResolvedAgent, resolve_agent_arg};
-use cli::{apply_agent_flag, parse_cli_agents, parse_comma_list, parse_permission_rules_strict};
+mod reducer;
+
+pub use cli::{
+    HeadlessPrompt, OutputFormat, ResolvedAgent, parse_json_schema, parse_permission_rules_lenient,
+    resolve_agent_arg,
+};
+use cli::parse_permission_rules_strict;
+
+const TICKS_PER_USD: f64 = 10_000_000_000.0;
 
 #[derive(Debug, Clone)]
 pub struct HeadlessOptions {
@@ -47,12 +42,14 @@ pub struct HeadlessOptions {
     /// Resume was pinned pre-sandbox; materialization must not re-run title selection.
     pub resume_title_pinned: bool,
     pub cwd: Option<PathBuf>,
-    pub permission_mode: shell::util::config::PermissionMode,
+    pub permission_mode: PermissionMode,
+    /// Explicit CLI `--permission-mode` override. `None` preserves a resumed session's saved mode.
+    pub permission_mode_override: Option<PermissionMode>,
     pub trust: bool,
     pub output_format: OutputFormat,
     /// Emit `stream_event` deltas for `streaming-messages-json`.
     pub include_partial_messages: bool,
-    pub json_schema: Option<serde_json::Value>,
+    pub json_schema: Option<Value>,
     pub model: Option<String>,
     pub rules: Option<String>,
     pub continue_last_session: bool,
@@ -67,12 +64,45 @@ pub struct HeadlessOptions {
     pub allow_rules: Vec<String>,
     pub deny_rules: Vec<String>,
     pub max_turns: Option<u32>,
-    /// Effort token (`--reasoning-effort`); resolved like `/effort` after models load.
+    /// Effort token (`--reasoning-effort`).
     pub reasoning_effort: Option<String>,
-    /// Wait for background tasks to report `task_completed` before exiting (default true).
+    /// Wait for background tasks to finish before exiting (default true).
     pub wait_for_background: bool,
     /// Max time to wait for background quiescence after the first turn ends.
     pub background_wait_timeout: Duration,
+}
+
+impl Default for HeadlessOptions {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            resume: None,
+            resume_title_pinned: false,
+            cwd: None,
+            permission_mode: PermissionMode::Ask,
+            permission_mode_override: None,
+            trust: false,
+            output_format: OutputFormat::Plain,
+            include_partial_messages: false,
+            json_schema: None,
+            model: None,
+            rules: None,
+            continue_last_session: false,
+            fork_session: false,
+            worktree: None,
+            restore_code: false,
+            agent: None,
+            agents_json: None,
+            cli_tools: None,
+            cli_disallowed_tools: None,
+            allow_rules: Vec::new(),
+            deny_rules: Vec::new(),
+            max_turns: None,
+            reasoning_effort: None,
+            wait_for_background: true,
+            background_wait_timeout: Duration::from_secs(300),
+        }
+    }
 }
 
 struct HeadlessEmitter {
@@ -80,9 +110,12 @@ struct HeadlessEmitter {
     parse_structured_output: bool,
     text_buffer: String,
     thought_buffer: String,
-    /// Schema-validated output read from the prompt-response `_meta`.
-    structured_output: Option<Result<serde_json::Value, String>>,
-    usage: Option<serde_json::Value>,
+    active_attempt: Option<(String, u32)>,
+    attempt_text_start: usize,
+    attempt_thought_start: usize,
+    /// Schema-validated output read from `TurnCompleted.structured_output`.
+    structured_output: Option<Result<Value, String>>,
+    usage: Option<Value>,
     /// Reducer for the streaming formats; `None` for `plain`/`json`.
     reducer: Option<Box<dyn Reducer>>,
     /// Set when the prompt is sent; the terminal `result.duration_ms` wall-clock.
@@ -101,6 +134,9 @@ impl HeadlessEmitter {
             parse_structured_output,
             text_buffer: String::new(),
             thought_buffer: String::new(),
+            active_attempt: None,
+            attempt_text_start: 0,
+            attempt_thought_start: 0,
             structured_output: None,
             usage: None,
             reducer: reducer_for(format),
@@ -149,7 +185,7 @@ impl HeadlessEmitter {
     }
 
     /// Emit one compact NDJSON wire line plus newline.
-    fn emit_line(&mut self, line: &serde_json::Value) {
+    fn emit_line(&mut self, line: &Value) {
         let mut buf = line.to_string();
         buf.push('\n');
         let _ = self.write_out(buf.as_bytes(), false);
@@ -175,13 +211,13 @@ impl HeadlessEmitter {
     }
 
     /// Emit a batch of NDJSON wire lines produced by the reducer.
-    fn emit_lines(&mut self, lines: Vec<serde_json::Value>) {
+    fn emit_lines(&mut self, lines: Vec<Value>) {
         for line in lines {
             self.emit_line(&line);
         }
     }
 
-    /// Render an `grow/*` lifecycle notification for the active format.
+    /// Render a lifecycle notification for the active format.
     fn on_lifecycle(&mut self, event: Lifecycle) {
         match self.format {
             OutputFormat::Plain => {
@@ -204,7 +240,7 @@ impl HeadlessEmitter {
     }
 
     /// Schema output for a terminal line: `Ok`, `Err`, or `None` when not requested.
-    fn resolved_structured_output(&self) -> Option<Result<serde_json::Value, String>> {
+    fn resolved_structured_output(&self) -> Option<Result<Value, String>> {
         if !self.parse_structured_output {
             return None;
         }
@@ -215,8 +251,9 @@ impl HeadlessEmitter {
         )
     }
 
-    /// Read structured output (or its error) from the prompt-response `_meta`.
-    fn set_structured_output_from_meta(&mut self, meta: Option<&acp::Meta>) {
+    /// Read structured output (or its error) from a `_meta` map.
+    #[allow(dead_code)]
+    fn set_structured_output_from_meta(&mut self, meta: Option<&event_model::Meta>) {
         if !self.parse_structured_output {
             return;
         }
@@ -228,9 +265,31 @@ impl HeadlessEmitter {
         }
     }
 
-    fn set_usage_from_meta(&mut self, meta: Option<&acp::Meta>) {
-        let Some(meta) = meta else { return };
-        self.usage = meta.get("usage").cloned();
+    fn note_attempt_boundary(&mut self, request_ref: Option<&str>, attempt: Option<u32>) {
+        let Some((req, att)) = request_ref.filter(|s| !s.is_empty()).zip(attempt) else {
+            return;
+        };
+        if self
+            .active_attempt
+            .as_ref()
+            .is_none_or(|(r, a)| r != req || *a != att)
+        {
+            self.attempt_text_start = self.text_buffer.len();
+            self.attempt_thought_start = self.thought_buffer.len();
+            self.active_attempt = Some((req.to_owned(), att));
+        }
+    }
+
+    fn discard_failed_attempt_buffers(&mut self, request_ref: &str, failed_attempt: u32) {
+        if self
+            .active_attempt
+            .as_ref()
+            .is_some_and(|(r, a)| r == request_ref && *a == failed_attempt)
+        {
+            self.text_buffer.truncate(self.attempt_text_start);
+            self.thought_buffer.truncate(self.attempt_thought_start);
+            self.active_attempt = None;
+        }
     }
 
     fn on_text_chunk(&mut self, text: &str) {
@@ -253,7 +312,7 @@ impl HeadlessEmitter {
 
     fn on_thought_chunk(&mut self, text: &str) {
         match self.format {
-            OutputFormat::Plain => { /* no-op */ }
+            OutputFormat::Plain => {}
             OutputFormat::Json => {
                 self.thought_buffer.push_str(text);
             }
@@ -263,11 +322,10 @@ impl HeadlessEmitter {
         }
     }
 
-    fn attach_structured_output(&self, target: &mut serde_json::Value) {
+    fn attach_structured_output(&self, target: &mut Value) {
         if !self.parse_structured_output {
             return;
         }
-        // Only the agent's validated `_meta` output is trusted; never parse the raw text buffer.
         let result = self
             .structured_output
             .clone()
@@ -281,15 +339,15 @@ impl HeadlessEmitter {
         stop_reason: &str,
         session_id: &str,
         request_id: &str,
-    ) -> serde_json::Value {
-        let mut result = serde_json::json!({
+    ) -> Value {
+        let mut result = json!({
             "text": self.text_buffer,
             "stopReason": stop_reason,
             "sessionId": session_id,
             "requestId": request_id
         });
         if !self.thought_buffer.is_empty() {
-            result["thought"] = serde_json::Value::String(self.thought_buffer.clone());
+            result["thought"] = Value::String(self.thought_buffer.clone());
         }
         if let Some(usage) = &self.usage {
             attach_result_usage(&mut result, usage);
@@ -334,27 +392,12 @@ impl HeadlessEmitter {
         }
     }
 
-    /// Emit the max turns marker for the active format.
-    fn on_max_turns(&mut self) {
-        match self.format {
-            OutputFormat::Plain => eprintln!("Max turns reached"),
-            // Conveyed by `stopReason` in the terminal JSON and result.
-            OutputFormat::Json => {}
-            OutputFormat::StreamingJson | OutputFormat::StreamingMessagesJson => {
-                let lines = self.reducer.as_mut().map(|reducer| reducer.max_turns());
-                if let Some(lines) = lines {
-                    self.emit_lines(lines);
-                }
-            }
-        }
-    }
-
     /// Emit the terminal error; `stop_reason_override` stamps a typed Messages stop reason.
     fn on_error(&mut self, message: &str, stop_reason_override: Option<&str>) {
         match self.format {
             OutputFormat::Plain => eprintln!("{message}"),
             OutputFormat::Json => {
-                let mut err = serde_json::json!({"type":"error","message": message});
+                let mut err = json!({"type": "error", "message": message});
                 if let Some(usage) = &self.usage {
                     attach_result_usage(&mut err, usage);
                 }
@@ -374,1152 +417,705 @@ impl HeadlessEmitter {
     }
 }
 
-pub(crate) fn attach_result_usage(result: &mut serde_json::Value, usage: &serde_json::Value) {
-    shell::extensions::notification::attach_result_usage_fail_closed(result, usage);
-}
+/// Fail-closed projection of [`PromptUsage`] onto headless JSON / streaming-messages result objects.
+pub(crate) fn attach_result_usage(result: &mut Value, usage: &Value) {
+    if !usage.is_object() {
+        result["usage_is_incomplete"] = Value::Bool(true);
+        return;
+    }
+    let Ok(parsed) = serde_json::from_value::<PromptUsage>(usage.clone()) else {
+        result["usage_is_incomplete"] = Value::Bool(true);
+        return;
+    };
 
-/// Snake_case wire token for an ACP stop reason.
-fn stop_reason_wire(reason: acp::StopReason) -> String {
-    match reason {
-        acp::StopReason::EndTurn => "end_turn",
-        acp::StopReason::MaxTokens => "max_tokens",
-        acp::StopReason::MaxTurnRequests => "max_turn_requests",
-        acp::StopReason::Refusal => "refusal",
-        acp::StopReason::Cancelled => "cancelled",
-        // Fail loud on an unknown future variant, then degrade to `end_turn`.
-        other => {
-            tracing::warn!(
-                stop_reason = ?other,
-                "headless: unknown ACP StopReason; defaulting wire token to end_turn"
-            );
-            "end_turn"
+    if parsed.num_turns > 0 {
+        result["num_turns"] = json!(parsed.num_turns);
+    }
+    if parsed.usage_is_incomplete {
+        result["usage_is_incomplete"] = Value::Bool(true);
+    }
+    if parsed.totals.cost_is_partial {
+        result["cost_is_partial"] = Value::Bool(true);
+    }
+    if !parsed.usage_is_incomplete
+        && !parsed.totals.cost_is_partial
+        && let Some(ticks) = parsed.totals.cost_usd_ticks
+    {
+        let usd = (ticks as f64) / TICKS_PER_USD;
+        if usd.is_finite() {
+            result["total_cost_usd"] = json!(usd);
         }
     }
-    .to_string()
-}
 
-/// Configured MCP servers for the `init` line; all report `"connected"` (status is not resolved here).
-fn mcp_server_names(cwd: &Path) -> Vec<McpServer> {
-    let servers = cli_config::load_mcp_servers(cwd);
-    servers
-        .iter()
-        .filter_map(|s| {
-            let name = match s {
-                acp::McpServer::Http(h) => h.name.clone(),
-                acp::McpServer::Sse(h) => h.name.clone(),
-                acp::McpServer::Stdio(h) => h.name.clone(),
-                _ => return None,
-            };
-            Some(McpServer {
-                name,
-                status: "connected".to_string(),
-            })
-        })
-        .collect()
-}
-
-fn auto_respond_to_permissions(
-    args: &acp::RequestPermissionRequest,
-    option_kinds: &[acp::PermissionOptionKind],
-) -> Option<acp::RequestPermissionResponse> {
-    for &option_kind in option_kinds {
-        for option in &args.options {
-            if option.kind == option_kind {
-                return Some(acp::RequestPermissionResponse::new(
-                    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
-                        option.option_id.clone(),
-                    )),
-                ));
-            }
-        }
-    }
-    None
-}
-
-fn auth_required_message() -> &'static str {
-    "No usable BYOK credential is configured. Set the provider's env_key variable or configure \
-     api_key/auth_provider in ~/.grow/config.toml."
-}
-
-/// Authenticate via the agent's `defaultAuthMethodId`, failing closed when none is available.
-async fn authenticate(
-    acp_tx: &AcpAgentTx,
-    auths: &[acp::AuthMethod],
-    default_auth_method_id: Option<&acp::AuthMethodId>,
-) -> anyhow::Result<()> {
-    let method_id = crate::acp::select_eager_auth_method(auths, default_auth_method_id)
-        .ok_or_else(|| anyhow::anyhow!(auth_required_message()))?;
-    let kind = AuthMethodKind::from_id(&method_id);
-    if !kind.is_api_key() {
-        anyhow::bail!(auth_required_message());
-    }
-    let _resp: acp::AuthenticateResponse = acp_send(
-        acp::AuthenticateRequest::new(method_id)
-            .meta(serde_json::json!({"headless": true}).as_object().cloned()),
-        acp_tx,
-    )
-    .await?;
-    Ok(())
-}
-
-fn build_headless_init_request(rules: Option<&str>) -> acp::InitializeRequest {
-    let mut meta = serde_json::json!({
-        "clientType": HEADLESS_CLIENT_TYPE,
-        "clientVersion": PAGER_CLIENT_VERSION,
+    let t = &parsed.totals;
+    let buckets_known = t.cache_read_unknown_calls == 0 && t.cache_write_unknown_calls == 0;
+    let uncached_input = buckets_known.then(|| {
+        t.input_tokens
+            .saturating_sub(t.cached_read_tokens.saturating_add(t.cache_creation_tokens))
     });
-    if let Some(rules) = rules {
-        meta["rules"] = serde_json::json!(rules);
-    }
-    meta["startupHints"] = serde_json::json!({
-        "nonInteractive": true,
-        "skipGitStatus": true,
-        "skipProjectLayout": true,
+    let cache_read = (t.cache_read_unknown_calls == 0).then_some(t.cached_read_tokens);
+    let cache_creation = (t.cache_write_unknown_calls == 0).then_some(t.cache_creation_tokens);
+
+    result["usage"] = json!({
+        "input_tokens": uncached_input,
+        "full_input_tokens": t.input_tokens,
+        "output_tokens": t.output_tokens,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_creation,
+        "cache_read_known_input_tokens": t.cache_read_known_input_tokens,
+        "cache_read_unknown_calls": t.cache_read_unknown_calls,
+        "cache_write_unknown_calls": t.cache_write_unknown_calls,
     });
 
-    acp::InitializeRequest::new(acp::ProtocolVersion::V1)
-        .client_capabilities(
-            acp::ClientCapabilities::new()
-                .fs(acp::FileSystemCapabilities::new())
-                .terminal(false),
-        )
-        .meta(meta.as_object().cloned())
-}
-
-struct OpenedSession {
-    session_id: acp::SessionId,
-    models: ModelState,
-    /// Directory the session is anchored to (launch cwd, resume `original_cwd`, or fork `write_cwd`).
-    cwd: PathBuf,
-}
-
-async fn open_session(
-    acp_tx: &AcpAgentTx,
-    cwd: &Path,
-    session_id_flag: Option<&str>,
-    restore_code: Option<bool>,
-) -> anyhow::Result<OpenedSession> {
-    let mcp_servers = cli_config::load_mcp_servers(cwd);
-
-    if let Some(sid) = session_id_flag {
-        let try_load: Result<acp::LoadSessionResponse, _> = acp_send(
-            acp::LoadSessionRequest::new(acp::SessionId::new(sid.to_string()), cwd.to_path_buf())
-                .mcp_servers(mcp_servers.clone())
-                .meta({
-                    let mut m = acp::Meta::new();
-                    m.insert("noReplay".into(), serde_json::Value::Bool(true));
-                    if let Some(true) = restore_code {
-                        m.insert("grow/restore_code".into(), serde_json::Value::Bool(true));
-                    }
-                    Some(m)
-                }),
-            acp_tx,
-        )
-        .await;
-        if let Ok(resp) = try_load {
-            let requested_session_id = acp::SessionId::new(sid.to_string());
-            return Ok(OpenedSession {
-                session_id: crate::acp::meta::session_load_identity(
-                    resp.meta.as_ref(),
-                    &requested_session_id,
-                ),
-                models: ModelState::from(
-                    shell::agent::models::SessionModelState::from_config_options(
-                        resp.config_options,
-                    ),
-                ),
-                cwd: cwd.to_path_buf(),
+    if !parsed.model_usage.is_empty() {
+        let mut models = serde_json::Map::with_capacity(parsed.model_usage.len());
+        for (model_name, row) in &parsed.model_usage {
+            let row_buckets_known =
+                row.cache_read_unknown_calls == 0 && row.cache_write_unknown_calls == 0;
+            let row_uncached_input = row_buckets_known.then(|| {
+                row.input_tokens
+                    .saturating_sub(row.cached_read_tokens.saturating_add(row.cache_creation_tokens))
             });
+            let mut entry = serde_json::Map::new();
+            entry.insert("inputTokens".into(), json!(row_uncached_input));
+            entry.insert("fullInputTokens".into(), json!(row.input_tokens));
+            entry.insert("outputTokens".into(), json!(row.output_tokens));
+            entry.insert("cacheReadInputTokens".into(), json!(row.cached_read_tokens));
+            entry.insert(
+                "cacheCreationInputTokens".into(),
+                json!(row.cache_creation_tokens),
+            );
+            entry.insert(
+                "cacheReadKnownInputTokens".into(),
+                json!(row.cache_read_known_input_tokens),
+            );
+            entry.insert(
+                "cacheReadUnknownCalls".into(),
+                json!(row.cache_read_unknown_calls),
+            );
+            entry.insert(
+                "cacheWriteUnknownCalls".into(),
+                json!(row.cache_write_unknown_calls),
+            );
+            if !parsed.usage_is_incomplete
+                && !row.cost_is_partial
+                && let Some(ticks) = row.cost_usd_ticks
+            {
+                let usd = (ticks as f64) / TICKS_PER_USD;
+                if usd.is_finite() {
+                    entry.insert("costUSD".into(), json!(usd));
+                }
+            }
+            models.insert(model_name.clone(), Value::Object(entry));
         }
-        anyhow::bail!("Session does not exist");
+        result["modelUsage"] = Value::Object(models);
     }
-
-    let new_resp: acp::NewSessionResponse = acp_send(
-        acp::NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers),
-        acp_tx,
-    )
-    .await?;
-    Ok(OpenedSession {
-        session_id: new_resp.session_id,
-        models: ModelState::from(
-            shell::agent::models::SessionModelState::from_config_options(new_resp.config_options),
-        ),
-        cwd: cwd.to_path_buf(),
-    })
 }
 
-async fn open_session_with_id(
-    acp_tx: &AcpAgentTx,
+fn infer_tool_kind(tool_name: &str) -> event_model::ToolKind {
+    let normalized = tool_name.strip_prefix("Grow:").unwrap_or(tool_name);
+    match normalized {
+        "read_file" => event_model::ToolKind::Read,
+        "write_file" | "search_replace" | "edit_file" | "apply_patch" => event_model::ToolKind::Edit,
+        "grep" | "list_dir" | "glob" | "lsp" => event_model::ToolKind::Search,
+        "bash" | "run_terminal_command" => event_model::ToolKind::Execute,
+        "web_fetch" | "web_search" => event_model::ToolKind::Fetch,
+        "switch_mode" => event_model::ToolKind::SwitchMode,
+        _ => event_model::ToolKind::Other,
+    }
+}
+
+fn resolve_resume_session_id(
+    controller: &RuntimeController,
     cwd: &Path,
-    session_id: &str,
-) -> anyhow::Result<OpenedSession> {
-    let cwd_str = cwd.to_string_lossy();
-    crate::app::session_startup::ensure_session_id_available(session_id, &cwd_str)?;
-    let mcp_servers = cli_config::load_mcp_servers(cwd);
-    let new_resp: acp::NewSessionResponse = acp_send(
-        acp::NewSessionRequest::new(cwd.to_path_buf())
-            .mcp_servers(mcp_servers)
-            .meta(
-                serde_json::json!({ "sessionId": session_id })
-                    .as_object()
-                    .cloned(),
-            ),
-        acp_tx,
-    )
-    .await?;
-    Ok(OpenedSession {
-        session_id: new_resp.session_id,
-        models: ModelState::from(
-            shell::agent::models::SessionModelState::from_config_options(new_resp.config_options),
-        ),
-        cwd: cwd.to_path_buf(),
-    })
-}
-
-async fn fork_then_open(
-    acp_tx: &AcpAgentTx,
-    launch_cwd: &Path,
-    parent_id: &str,
-    parent_cwd: Option<&Path>,
-    new_id: Option<&str>,
-    restore_code: Option<bool>,
-) -> anyhow::Result<OpenedSession> {
-    use crate::app::session_startup::{
-        effective_fork_new_cwd, ensure_session_id_available, fork_response_error,
-        fork_response_new_session_id, fork_session_params, parent_session_is_worktree,
-    };
-    let launch_cwd_str = launch_cwd.to_string_lossy().into_owned();
-    // Match interactive: child lands under the parent session cwd, not the launch cwd.
-    let new_cwd_str = effective_fork_new_cwd(&launch_cwd_str, parent_cwd);
-    let write_cwd = PathBuf::from(&new_cwd_str);
-    if let Some(nid) = new_id {
-        ensure_session_id_available(nid, &new_cwd_str)?;
-    }
-    let parent_is_worktree = parent_session_is_worktree(parent_id, &write_cwd);
-    let payload = fork_session_params(parent_id, &write_cwd, new_id, parent_is_worktree);
-    let fork_params = serde_json::value::to_raw_value(&payload)
-        .map_err(|e| anyhow::anyhow!("serialize fork params: {e}"))?;
-    let req = acp::ExtRequest::new("grow/session/fork", fork_params.into());
-    let resp = acp_send(req, acp_tx).await?;
-    if let Some(err) = fork_response_error(resp.0.get()) {
-        anyhow::bail!("fork failed: {err}");
-    }
-    let child = fork_response_new_session_id(resp.0.get())
-        .ok_or_else(|| anyhow::anyhow!("fork response missing newSessionId"))?;
-    match open_session(acp_tx, &write_cwd, Some(&child), restore_code).await {
-        Ok(opened) => Ok(opened),
-        Err(e) => Err(anyhow::anyhow!(
-            "fork succeeded as {child} but load failed: {e}"
-        )),
-    }
-}
-
-/// Apply `-m` / effort after session open. Effort is soft-ignored on a non-supporting
-/// model (still applying `-m`) but hard-fails on a genuinely unknown token.
-async fn apply_headless_model_and_effort(
-    acp_tx: &AcpAgentTx,
-    session_id: &acp::SessionId,
-    models: &ModelState,
-    model_name: Option<&str>,
-    effort_token: Option<&str>,
-) -> anyhow::Result<()> {
-    if model_name.is_none() && effort_token.is_none() {
-        return Ok(());
-    }
-
-    let model_id = if let Some(name) = model_name {
-        models
-            .resolve_by_id(name)
-            .unwrap_or_else(|| shell::agent::models::ModelId::new(name))
-    } else {
-        models.current.clone().ok_or_else(|| {
-            anyhow::anyhow!("--reasoning-effort: no active model to apply effort to")
-        })?
-    };
-
-    let effort = match effort_token {
-        None => None,
-        // Pre-catalog: canonical tokens are already stamped; remapped menu ids can't resolve yet.
-        Some(token) if models.available.is_empty() => {
-            if parse_canonical_effort_token(token).is_none() {
-                anyhow::bail!(
-                    "--reasoning-effort: unknown effort level '{token}' \
-                     (model catalog unavailable; remapped menu ids require a loaded catalog)"
-                );
+    resume: Option<&str>,
+    continue_last_session: bool,
+) -> Result<String> {
+    if let Some(target) = resume {
+        if target.is_empty() {
+            let entries = controller.list_sessions(Some(cwd))?;
+            if let Some(first) = entries.first() {
+                return Ok(first.meta.id.clone());
             }
-            None
+            let all = controller.list_sessions(None)?;
+            return all
+                .first()
+                .map(|e| e.meta.id.clone())
+                .ok_or_else(|| anyhow::anyhow!("No sessions available to resume"));
         }
-        Some(token) => match models.resolve_effort_for_model(&model_id, token) {
-            Ok(effort) => Some(effort),
-            Err(EffortTokenError::Unsupported) => {
-                tracing::warn!(
-                    model = %model_id.0,
-                    token,
-                    "--reasoning-effort: model does not support reasoning effort; ignoring"
-                );
-                None
-            }
-            Err(err) => anyhow::bail!("--reasoning-effort: {}", err.message()),
-        },
-    };
-
-    if model_name.is_none() && effort.is_none() {
-        return Ok(());
+        let all = controller.list_sessions(None)?;
+        if let Some(exact) = all.iter().find(|e| e.meta.id == target) {
+            return Ok(exact.meta.id.clone());
+        }
+        let cwd_entries = controller.list_sessions(Some(cwd))?;
+        if let Some(by_title) = cwd_entries
+            .iter()
+            .chain(all.iter())
+            .find(|e| e.meta.title.as_deref() == Some(target))
+        {
+            return Ok(by_title.meta.id.clone());
+        }
+        return Ok(target.to_owned());
     }
+    if continue_last_session {
+        let entries = controller.list_sessions(Some(cwd))?;
+        return entries
+            .first()
+            .map(|e| e.meta.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("No previous session found in {}", cwd.display()));
+    }
+    anyhow::bail!("missing resume or continue flag")
+}
 
-    let meta = effort.map(|eff| {
-        let mut m = acp::Meta::new();
-        m.insert(
-            REASONING_EFFORT_META_KEY.to_string(),
-            reasoning_effort_meta_value(eff),
-        );
-        m
-    });
-
-    let (config_id, value) = if model_name.is_none() {
-        (
-            shell::agent::session_config::REASONING_EFFORT_CONFIG_ID,
-            effort
-                .expect("effort-only update requires an effort")
-                .as_str()
-                .to_string(),
-        )
-    } else {
-        (
-            shell::agent::session_config::MODEL_CONFIG_ID,
-            model_id.0.to_string(),
-        )
-    };
-    acp_send(
-        acp::SetSessionConfigOptionRequest::new(
-            session_id.clone(),
-            config_id,
-            acp::SessionConfigOptionValue::value_id(value),
-        )
-        .meta(meta),
-        acp_tx,
-    )
-    .await
-    .map_err(|e| {
-        if let Some(name) = model_name {
-            anyhow::anyhow!(
-                "Couldn't set model '{}': {}. Run 'grow models' to see available models.",
-                name,
-                e
+fn interaction_resolution_for_headless(
+    prompt: &InteractionPrompt,
+    permission_mode: PermissionMode,
+) -> (&str, InteractionResolution) {
+    match prompt {
+        InteractionPrompt::ToolApproval {
+            interaction_id,
+            non_bypassable,
+            ..
+        } => {
+            let approved = permission_mode == PermissionMode::AlwaysApprove && !non_bypassable;
+            (
+                interaction_id.as_str(),
+                InteractionResolution::ToolApproval {
+                    approved,
+                    remember_rule: None,
+                    switch_mode: None,
+                    feedback: (!approved).then(|| {
+                        if *non_bypassable {
+                            "Protected path edit requires interactive Diff approval and cannot be auto-approved in headless mode".to_owned()
+                        } else {
+                            "Tool approval denied in non-interactive headless mode".to_owned()
+                        }
+                    }),
+                },
             )
-        } else {
-            anyhow::anyhow!("Couldn't apply reasoning effort: {e}")
         }
-    })?;
-    tracing::debug!(
-        model_id = %model_id.0,
-        effort = ?effort,
-        "headless: model/effort set"
-    );
-    Ok(())
-}
-
-/// Startup-materialization context for headless (`-p`) runs; never chat mode.
-fn headless_materialize_ctx(
-    has_worktree: bool,
-    resume_title_pinned: bool,
-) -> crate::app::session_startup::MaterializeCtx {
-    crate::app::session_startup::MaterializeCtx {
-        has_worktree,
-        title_resolution: if resume_title_pinned {
-            crate::app::session_startup::TitleResolution::PinnedPreSandbox
-        } else {
-            crate::app::session_startup::TitleResolution::Allowed
-        },
+        InteractionPrompt::AskUser { interaction_id, .. } => (
+            interaction_id.as_str(),
+            InteractionResolution::AskUser {
+                answer: json!({}),
+            },
+        ),
+        InteractionPrompt::PlanApproval { interaction_id, .. } => {
+            let approved = permission_mode == PermissionMode::AlwaysApprove;
+            (
+                interaction_id.as_str(),
+                InteractionResolution::PlanApproval {
+                    approved,
+                    feedback: (!approved).then(|| {
+                        "Plan approval unavailable in non-interactive headless mode".to_owned()
+                    }),
+                },
+            )
+        }
     }
 }
 
-/// Run a headless single-turn prompt: spawn the agent, drive the ACP lifecycle, stream to stdout.
+fn map_tool_lifecycle_events(
+    seen_tool_calls: &mut HashSet<String>,
+    call_id: &str,
+    tool_name: &str,
+    status: ToolCallLifecycle,
+    raw_input: Option<Value>,
+    output_text: Option<String>,
+    is_error: bool,
+) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    let proto_status = match status {
+        ToolCallLifecycle::Queued | ToolCallLifecycle::AwaitingApproval => {
+            event_model::ToolCallStatus::Pending
+        }
+        ToolCallLifecycle::Running | ToolCallLifecycle::Backgrounded => {
+            event_model::ToolCallStatus::InProgress
+        }
+        ToolCallLifecycle::Completed if !is_error => event_model::ToolCallStatus::Completed,
+        ToolCallLifecycle::Completed | ToolCallLifecycle::Failed | ToolCallLifecycle::Cancelled => {
+            event_model::ToolCallStatus::Failed
+        }
+    };
+    let is_terminal = matches!(
+        status,
+        ToolCallLifecycle::Completed | ToolCallLifecycle::Failed | ToolCallLifecycle::Cancelled
+    );
+
+    if seen_tool_calls.insert(call_id.to_owned()) {
+        let kind = infer_tool_kind(tool_name);
+        let initial_status = if is_terminal {
+            event_model::ToolCallStatus::InProgress
+        } else {
+            proto_status
+        };
+        events.push(StreamEvent::ToolCall(ToolCallEvent {
+            tool_call_id: call_id.to_owned(),
+            title: tool_name.to_owned(),
+            tool_kind: tool_kind_wire(kind),
+            status: Some(initial_status),
+            tool_name: tool_name.to_owned(),
+            is_skill: tool_name == "load_skill",
+            raw_input: raw_input.unwrap_or_else(|| json!({})),
+            raw_output: None,
+            content: json!([]),
+            locations: json!([]),
+        }));
+    }
+
+    if is_terminal
+        || matches!(
+            status,
+            ToolCallLifecycle::Running | ToolCallLifecycle::Backgrounded
+        )
+    {
+        let raw_output = output_text.map(Value::String).unwrap_or(Value::Null);
+        events.push(StreamEvent::ToolCallUpdate(ToolCallUpdateEvent {
+            tool_call_id: call_id.to_owned(),
+            status: Some(proto_status),
+            content: json!([]),
+            raw_output,
+            locations: json!([]),
+        }));
+    }
+
+    events
+}
+
+/// Compatibility entry point forwarding to [`run`] with a fresh cancellation token.
 pub async fn run_single_turn(
     prompt: HeadlessPrompt,
-    verbatim: bool,
+    _verbatim: bool,
     options: HeadlessOptions,
 ) -> Result<()> {
-    // Stamp proxy requests as headless before the agent issues its first request.
-    shell::http::set_process_client_mode_headless();
+    run(prompt, options, CancellationToken::new()).await
+}
 
-    let cwd = match options.cwd {
+/// Run a headless single-turn prompt over `grow-runtime`.
+pub async fn run(
+    prompt: HeadlessPrompt,
+    opts: HeadlessOptions,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let effective_cwd = match opts.cwd {
         None => std::env::current_dir()?,
         Some(ref p) => dunce::canonicalize(p)?,
     };
 
-    let mut emitter = HeadlessEmitter::new(options.output_format, options.json_schema.is_some());
+    let mut emitter = HeadlessEmitter::new(opts.output_format, opts.json_schema.is_some());
 
-    if options.include_partial_messages
-        && options.output_format != OutputFormat::StreamingMessagesJson
-    {
+    if opts.include_partial_messages && opts.output_format != OutputFormat::StreamingMessagesJson {
         eprintln!(
             "warning: --include-partial-messages only affects --output-format streaming-messages-json; ignoring it"
         );
     }
 
-    let t_spawn = Instant::now();
-    let raw_config = shell::config::load_effective_config()
-        .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
-    let mut agent_config = AgentConfig::new_from_toml_cfg(&raw_config)
-        .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-
-    // Canonical-only early stamp; remaps need the post-session catalog resolve below.
-    if let Some(ref token) = options.reasoning_effort
-        && let Some(effort) = parse_canonical_effort_token(token)
-    {
-        agent_config.reasoning_effort_override = Some(effort);
-    }
-    // Stamp `-m` early so the initial system prompt uses it, not a later SetSessionModel.
-    if let Some(ref model) = options.model {
-        agent_config.default_model_override = Some(model.clone());
+    if opts.trust {
+        grow_runtime::config::grant_folder_trust(&effective_cwd);
     }
 
-    agent_config.resolve_runtime_fields(&shell::agent::config::RuntimeResolutionContext {
-        raw_config: &raw_config,
-        remote_settings: None,
-        cli_subagents: None,
-        cli_session_title_model: None,
-        cli_experimental_memory: false,
-        cli_no_memory: false,
-        laziness_debug_log: None,
-    });
-
-    agent_config.mode = shell::agent::config::AgentMode::Headless;
-    agent_config.default_permission_mode = options.permission_mode;
-
-    apply_agent_flag(&options.agent, &mut agent_config);
-
-    if let Some(ref json) = options.agents_json {
-        agent_config.cli_agents = parse_cli_agents(json)?;
-    }
-
-    agent_config.cli_agent_overrides = shell::agent::config::CliAgentOverrides {
-        tools: parse_comma_list(options.cli_tools.as_deref()),
-        disallowed_tools: parse_comma_list(options.cli_disallowed_tools.as_deref()),
-        permission_rules: parse_permission_rules_strict(&options.allow_rules, &options.deny_rules)?,
-        max_turns: options.max_turns,
-    };
-
-    if options.trust {
-        shell::agent::folder_trust::grant_folder_trust(&cwd);
-    }
-
-    let cancel = CancellationToken::new();
-    let memory_config = agent_config.memory_config.clone();
-    let spawned = match spawn_shell(agent_config, &cancel, memory_config).await {
-        Ok(s) => s,
+    let mut runtime_cfg = match RuntimeConfig::load(Some(&effective_cwd)) {
+        Ok(cfg) => cfg,
         Err(e) => {
-            let msg = format!("Couldn't start session: {e}");
+            let msg = format!("Failed to load config: {e}");
             emitter.on_error(&msg, None);
             anyhow::bail!("{msg}");
         }
     };
-    let _agent_guard = AgentShutdownGuard::new(cancel.clone(), Some(spawned.thread_handle));
-    let (acp_tx, mut acp_rx) = (spawned.channel.tx, spawned.channel.rx);
-    crate::unified_log::init(acp_tx.clone());
-    crate::unified_log::info(
-        "pager started",
-        None,
-        Some(serde_json::json!({"mode": "headless"})),
-    );
-    crate::unified_log::flush();
 
-    let init_req = build_headless_init_request(options.rules.as_deref());
-    let init_resp: acp::InitializeResponse = match acp_send(init_req, &acp_tx).await {
-        Ok(r) => r,
+    let cli_rules = match parse_permission_rules_strict(&opts.allow_rules, &opts.deny_rules) {
+        Ok(rules) => rules,
         Err(e) => {
-            let msg = format!("Couldn't initialize: {e}");
+            let msg = e.to_string();
             emitter.on_error(&msg, None);
-            anyhow::bail!("{msg}");
+            return Err(e);
         }
     };
-    tracing::debug!(
-        elapsed_ms = t_spawn.elapsed().as_millis() as u64,
-        "headless: spawn + initialize complete"
-    );
+    runtime_cfg.permission_rules.allow.extend(cli_rules.allow);
+    runtime_cfg.permission_rules.deny.extend(cli_rules.deny);
+    runtime_cfg.permission_mode = opts.permission_mode;
 
-    let t_auth = Instant::now();
-    let default_auth_method_id = crate::acp::parse_default_auth_method_id(init_resp.meta.as_ref());
-    if let Err(error) = authenticate(
-        &acp_tx,
-        &init_resp.auth_methods,
-        default_auth_method_id.as_ref(),
-    )
-    .await
-    {
-        emitter.on_error(&error.to_string(), None);
-        return Err(error);
-    }
-    tracing::debug!(
-        elapsed_ms = t_auth.elapsed().as_millis() as u64,
-        "headless: authenticate complete"
-    );
+    let effort_override: Option<ReasoningEffort> = match opts.reasoning_effort.as_deref() {
+        None => None,
+        Some(token) => match grow_runtime::config::parse_reasoning_effort(token) {
+            Some(eff) => Some(eff),
+            None => {
+                let msg = format!("--reasoning-effort: unknown effort level '{token}'");
+                emitter.on_error(&msg, None);
+                anyhow::bail!("{msg}");
+            }
+        },
+    };
 
-    use crate::app::session_startup::{self, MaterializedStartup, SessionStartupFlags};
-    let has_resume_id = options.resume.as_deref().filter(|s| !s.is_empty());
-    let resume_most_recent = options.resume.as_deref() == Some("");
-    let intent = session_startup::session_startup_intent_from_flags(SessionStartupFlags {
-        session_id: options.session_id.as_deref(),
-        resume_session_id: has_resume_id,
-        resume_most_recent,
-        continue_last_session: options.continue_last_session,
-        fork_session: options.fork_session,
-        has_worktree: options.worktree.is_some(),
-    })
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mcp_servers: Vec<McpServer> = runtime_cfg
+        .mcp_servers
+        .iter()
+        .filter(|(_, cfg)| cfg.enabled)
+        .map(|(name, _)| McpServer {
+            name: name.clone(),
+            status: "connected".to_owned(),
+        })
+        .collect();
 
-    let cwd_str = cwd.to_string_lossy().to_string();
-    let materialized = session_startup::materialize_startup_for_cwd(
-        headless_materialize_ctx(options.worktree.is_some(), options.resume_title_pinned),
-        intent,
-        &cwd_str,
-    )
-    .await?;
+    let controller = RuntimeController::new(effective_cwd.clone(), None, runtime_cfg, None);
+    let mut rx = controller.subscribe();
 
-    let restore_code = options.restore_code.then_some(true);
-    let t_session = Instant::now();
-    let opened = match materialized {
-        MaterializedStartup::NewAuto => open_session(&acp_tx, &cwd, None, None).await,
-        MaterializedStartup::NewWithId { session_id } => {
-            open_session_with_id(&acp_tx, &cwd, &session_id).await
+    let cli_tools_parsed = opts
+        .cli_tools
+        .as_deref()
+        .map(grow_runtime::presets::parse_cli_tool_list);
+    let cli_disallowed_parsed = opts
+        .cli_disallowed_tools
+        .as_deref()
+        .map(grow_runtime::presets::parse_cli_tool_list);
+
+    let opened_snap = if opts.resume.is_some() || opts.continue_last_session {
+        match resolve_resume_session_id(
+            &controller,
+            &effective_cwd,
+            opts.resume.as_deref(),
+            opts.continue_last_session,
+        ) {
+            Ok(target_id) => {
+                let res = if opts.fork_session {
+                    controller
+                        .fork_session(
+                            Some(&target_id),
+                            opts.session_id.as_deref(),
+                            opts.worktree.is_some(),
+                            opts.worktree.clone(),
+                        )
+                        .await
+                } else {
+                    controller.load_session(&target_id).await
+                };
+                match res {
+                    Ok(mut snap) => {
+                        if opts.restore_code {
+                            if let Err(e) = controller.restore_session_code().await {
+                                let msg = format!("--restore-code failed: {e}");
+                                emitter.on_error(&msg, None);
+                                controller.shutdown().await;
+                                anyhow::bail!("{msg}");
+                            }
+                        }
+                        if let Some(explicit_mode) = opts.permission_mode_override {
+                            let _ = controller.set_permission_mode(explicit_mode).await;
+                        }
+                        if let Some(ref agent_sel) = opts.agent {
+                            if let Err(e) = controller.switch_agent(agent_sel).await {
+                                let msg = format!("Couldn't select agent '{agent_sel}': {e}");
+                                emitter.on_error(&msg, None);
+                                controller.shutdown().await;
+                                anyhow::bail!("{msg}");
+                            }
+                            snap.agent_name = agent_sel.clone();
+                        }
+                        if opts.model.is_some() || effort_override.is_some() {
+                            let target_model = opts
+                                .model
+                                .as_deref()
+                                .unwrap_or_else(|| snap.model_state.current_model_id.as_str())
+                                .to_owned();
+                            if let Err(e) =
+                                controller.switch_model(&target_model, effort_override).await
+                            {
+                                let msg = format!("Couldn't set model '{target_model}': {e}");
+                                emitter.on_error(&msg, None);
+                                controller.shutdown().await;
+                                anyhow::bail!("{msg}");
+                            }
+                            snap.model_state.current_model_id = target_model.into();
+                        }
+                        if cli_tools_parsed.is_some()
+                            || cli_disallowed_parsed.is_some()
+                            || opts.rules.is_some()
+                        {
+                            if let Err(e) = controller
+                                .apply_cli_session_overrides(
+                                    cli_tools_parsed.clone(),
+                                    cli_disallowed_parsed.clone(),
+                                    opts.rules.clone(),
+                                )
+                                .await
+                            {
+                                let msg = format!("Failed to apply CLI overrides: {e}");
+                                emitter.on_error(&msg, None);
+                                controller.shutdown().await;
+                                anyhow::bail!("{msg}");
+                            }
+                        }
+                        Ok(snap)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
         }
-        MaterializedStartup::Resume {
-            session_id,
-            original_cwd,
-            ..
-        } => {
-            let load_cwd = original_cwd.as_deref().unwrap_or(cwd.as_path());
-            open_session(&acp_tx, load_cwd, Some(session_id.as_str()), restore_code).await
-        }
-        MaterializedStartup::Fork {
-            parent_session_id,
-            parent_cwd,
-            new_session_id,
-            ..
-        } => {
-            fork_then_open(
-                &acp_tx,
-                &cwd,
-                &parent_session_id,
-                parent_cwd.as_deref(),
-                new_session_id.as_deref(),
-                restore_code,
-            )
+    } else {
+        controller
+            .new_session(NewSessionParams {
+                session_id: opts.session_id.clone(),
+                cwd: Some(effective_cwd.clone()),
+                model_override: opts.model.clone(),
+                effort_override,
+                permission_mode: Some(opts.permission_mode),
+                output_schema: opts.json_schema.clone(),
+                create_worktree: opts.worktree.is_some(),
+                worktree_label: opts.worktree.clone(),
+                agent_override: opts.agent.clone(),
+                cli_agents_json: opts.agents_json.clone(),
+                cli_tools: cli_tools_parsed,
+                cli_disallowed_tools: cli_disallowed_parsed,
+                extra_rules: opts.rules.clone(),
+                max_turns: opts.max_turns,
+                is_non_interactive: true,
+                ..Default::default()
+            })
             .await
-        }
     };
-    let OpenedSession {
-        session_id,
-        models: session_models,
-        cwd: session_cwd,
-    } = match opened {
-        Ok(v) => v,
+
+    let snap = match opened_snap {
+        Ok(s) => s,
         Err(e) => {
             let msg = format!("Couldn't create session: {e}");
             emitter.on_error(&msg, None);
+            controller.shutdown().await;
             anyhow::bail!("{msg}");
         }
     };
-    tracing::debug!(
-        elapsed_ms = t_session.elapsed().as_millis() as u64,
-        session_id = %session_id.0,
-        "headless: open_session complete"
-    );
 
-    let track_active = std::env::var("GROW_TRACK_HEADLESS").is_ok();
-    if track_active {
-        let _ = shell::active_sessions::register(shell::active_sessions::ActiveSession {
-            session_id: session_id.clone(),
-            pid: std::process::id(),
-            cwd: cwd.display().to_string(),
-            opened_at: chrono::Utc::now(),
-        });
-    }
+    let current_model = snap.model_state.current_model_id.as_str().to_owned();
+    let context_window = snap
+        .model_state
+        .available_models
+        .iter()
+        .find(|m| m.model_id == snap.model_state.current_model_id)
+        .and_then(|m| m.context_window);
 
-    // Seed the reducer's session context BEFORE applying model/effort so a later failure carries it.
-    {
-        let model = options
-            .model
-            .clone()
-            .or_else(|| session_models.current_model_id_str().map(str::to_string));
-        let permission_mode = Some(
-            shell::util::config::permission_mode_canonical_str(options.permission_mode).to_owned(),
-        );
-        emitter.begin_session(SessionContext {
-            session_id: session_id.0.to_string(),
-            model,
-            cwd: session_cwd.to_string_lossy().to_string(),
-            permission_mode,
-            mcp_servers: mcp_server_names(&session_cwd),
-            include_partial_messages: options.include_partial_messages,
-            context_window: session_models.get_context_window(),
-        });
-    }
+    emitter.begin_session(SessionContext {
+        session_id: snap.session_id.clone(),
+        model: (!current_model.is_empty()).then_some(current_model),
+        cwd: snap.cwd.to_string_lossy().into_owned(),
+        permission_mode: Some(opts.permission_mode.as_canonical().to_owned()),
+        mcp_servers,
+        include_partial_messages: opts.include_partial_messages,
+        context_window,
+    });
 
-    if let Err(e) = apply_headless_model_and_effort(
-        &acp_tx,
-        &session_id,
-        &session_models,
-        options.model.as_deref(),
-        options.reasoning_effort.as_deref(),
-    )
-    .await
-    {
+    let parts = prompt.into_content_parts();
+    emitter.mark_prompt_started();
+    if let Err(e) = controller.submit_prompt(parts, false).await {
         let msg = e.to_string();
         emitter.on_error(&msg, None);
-        anyhow::bail!("{msg}");
+        controller.shutdown().await;
+        return Err(e);
     }
 
-    let prompt_blocks = prompt.into_content_blocks();
-
-    let prompt_meta = {
-        let mut meta = serde_json::Map::new();
-        if verbatim {
-            meta.insert("verbatim".to_string(), serde_json::Value::Bool(true));
-        }
-        if let Some(ref schema) = options.json_schema {
-            meta.insert("outputSchema".to_string(), schema.clone());
-        }
-        meta.insert(
-            "screenMode".to_string(),
-            serde_json::Value::String("headless".to_string()),
-        );
-        Some(meta)
-    };
-
-    let request = acp::PromptRequest::new(session_id.clone(), prompt_blocks).meta(prompt_meta);
-    let t_prompt = Instant::now();
-    emitter.mark_prompt_started();
-    let mut ttf_logged = false;
-    let mut prompt_fut = Box::pin(acp_send(request, &acp_tx));
-    let mut prompt_result = None;
-    // Tracked regardless of wait_for_background so the exit reaper always sees running work.
-    let mut pending_bg: HashSet<BackgroundWork> = HashSet::new();
-    // Tombstone of completed ids so an out-of-order backgrounded never re-arms them.
-    let mut completed_bg: HashSet<BackgroundWork> = HashSet::new();
-    let mut prompt_done_at: Option<Instant> = None;
-    // On mid-turn channel close, break (not bail) so the exit path still drains and reaps.
-    let mut connection_closed = false;
-
-    loop {
+    let mut seen_tool_calls = HashSet::new();
+    let outcome: Result<()> = loop {
         if emitter.write_error.is_some() {
-            tracing::warn!("headless: stdout write failed; stopping the stream loop");
-            break;
+            let _ = controller.cancel_turn(true).await;
+            break Ok(());
         }
-        // Drain buffered ACP first: PromptResponse can complete while task_backgrounded is still queued.
-        if options.wait_for_background && prompt_result.is_some() && pending_bg.is_empty() {
-            drain_pending_acp_messages(
-                &mut acp_rx,
-                &mut emitter,
-                t_prompt,
-                &mut ttf_logged,
-                options.permission_mode,
-                &session_id,
-                &mut pending_bg,
-                &mut completed_bg,
-            );
-            if pending_bg.is_empty() {
-                tracing::debug!("headless: no pending background tasks, exiting");
-                break;
-            }
-        }
-
-        if options.wait_for_background
-            && let Some(done_at) = prompt_done_at
-            && done_at.elapsed() >= options.background_wait_timeout
-        {
-            tracing::warn!(
-                pending_bg = pending_bg.len(),
-                timeout_secs = options.background_wait_timeout.as_secs(),
-                "headless: background wait timed out, exiting"
-            );
-            break;
-        }
-
-        let timeout_deadline = if options.wait_for_background
-            && prompt_result.is_some()
-            && !pending_bg.is_empty()
-            && let Some(done_at) = prompt_done_at
-        {
-            let remaining = options
-                .background_wait_timeout
-                .saturating_sub(done_at.elapsed());
-            if remaining.is_zero() {
-                Duration::from_millis(50)
-            } else {
-                remaining
-            }
-        } else {
-            Duration::from_secs(3600)
-        };
 
         tokio::select! {
             biased;
-            msg = acp_rx.recv() => {
-                let Some(msg) = msg else {
-                    emitter.on_error("Connection closed unexpectedly", None);
-                    connection_closed = true;
-                    break;
+            _ = cancel.cancelled() => {
+                let _ = controller.cancel_turn(true).await;
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                let mut settled = false;
+                while let Ok(recv_res) = tokio::time::timeout_at(drain_deadline, rx.recv()).await {
+                    match recv_res.map(|env| env.event) {
+                        Ok(RuntimeEvent::TurnCancelled { conversation_id, turn_id })
+                            if conversation_id == "main" =>
+                        {
+                            emitter.on_end("cancelled", &snap.session_id, &turn_id);
+                            settled = true;
+                            break;
+                        }
+                        Ok(RuntimeEvent::TurnCompleted {
+                            conversation_id,
+                            turn_id,
+                            usage,
+                            structured_output,
+                        }) if conversation_id == "main" => {
+                            emitter.usage = serde_json::to_value(&usage).ok();
+                            if opts.json_schema.is_some() {
+                                emitter.structured_output = structured_output.map(Ok);
+                            }
+                            emitter.on_end("end_turn", &snap.session_id, &turn_id);
+                            settled = true;
+                            break;
+                        }
+                        Ok(RuntimeEvent::TurnFailed {
+                            conversation_id,
+                            code,
+                            message,
+                            ..
+                        }) if conversation_id == "main" => {
+                            let override_reason = (code == "context-length-exceeded"
+                                || code == "context_window_exceeded")
+                                .then_some("context_window_exceeded");
+                            emitter.on_error(&message, override_reason);
+                            controller.shutdown().await;
+                            return Err(anyhow::anyhow!("{message}"));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        _ => {}
+                    }
+                }
+                if !settled {
+                    emitter.on_end("cancelled", &snap.session_id, "");
+                }
+                break Ok(());
+            }
+            recv_res = rx.recv() => {
+                let event = match recv_res {
+                    Ok(env) => env.event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "headless: runtime event receiver lagged");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let msg = "Runtime event stream closed unexpectedly";
+                        emitter.on_error(msg, None);
+                        break Err(anyhow::anyhow!(msg));
+                    }
                 };
-                handle_headless_acp_message(
-                    msg.boxed(),
-                    &mut emitter,
-                    t_prompt,
-                    &mut ttf_logged,
-                    options.permission_mode,
-                    &session_id,
-                    &mut pending_bg,
-                    &mut completed_bg,
-                );
-            }
-            res = &mut prompt_fut, if prompt_result.is_none() => {
-                prompt_result = Some(res);
-                prompt_done_at = Some(Instant::now());
-                if !options.wait_for_background {
-                    drain_acp_with_grace(
-                        &mut acp_rx,
-                        Duration::from_millis(750),
-                        &mut emitter,
-                        t_prompt,
-                        &mut ttf_logged,
-                        options.permission_mode,
-                        &session_id,
-                        &mut pending_bg,
-                        &mut completed_bg,
-                    )
-                    .await;
-                    break;
-                }
-                // Drain now so a task_backgrounded around completion is recorded before the empty-check.
-                drain_pending_acp_messages(
-                    &mut acp_rx,
-                    &mut emitter,
-                    t_prompt,
-                    &mut ttf_logged,
-                    options.permission_mode,
-                    &session_id,
-                    &mut pending_bg,
-                    &mut completed_bg,
-                );
-            }
-            _ = tokio::time::sleep(timeout_deadline), if options.wait_for_background
-                && prompt_result.is_some()
-                && !pending_bg.is_empty() =>
-            {
-                // Wake to re-check the timeout at the top of the loop.
-            }
-        }
-    }
 
-    // Final drain-to-empty so the reaper sees work buffered right at exit (the timeout path skips draining).
-    drain_pending_acp_messages(
-        &mut acp_rx,
-        &mut emitter,
-        t_prompt,
-        &mut ttf_logged,
-        options.permission_mode,
-        &session_id,
-        &mut pending_bg,
-        &mut completed_bg,
-    );
-
-    if !pending_bg.is_empty() {
-        tracing::warn!(
-            pending_bg = pending_bg.len(),
-            "headless: killing background work still pending at exit"
-        );
-        reap_pending_background_tasks(&pending_bg, &session_id, &acp_tx).await;
-    }
-
-    crate::unified_log::flush_blocking().await;
-
-    if track_active {
-        // Non-blocking flock so a slow/network ~/.grow can't hang exit.
-        let _ = shell::active_sessions::try_unregister(&session_id);
-    }
-    // A mid-turn ACP close already reaped above; return that error before the normal outcome.
-    if connection_closed {
-        anyhow::bail!("Connection closed unexpectedly");
-    }
-    let outcome: Result<()> = match prompt_result {
-        Some(Ok(resp)) => {
-            let stop_reason = stop_reason_wire(resp.stop_reason);
-            emitter.set_structured_output_from_meta(resp.meta.as_ref());
-            emitter.set_usage_from_meta(resp.meta.as_ref());
-            // Prefer the response `_meta` ids, falling back to the typed session id rather than "".
-            let sid = resp
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("sessionId"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| session_id.0.as_ref());
-            let rid = match resp
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("requestId"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                Some(r) => r,
-                None => {
-                    tracing::warn!(
-                        "headless: prompt response carried no requestId; emitting an empty requestId"
-                    );
-                    ""
-                }
-            };
-            let is_max_turns = resp
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("cancellationCategory"))
-                .and_then(|v| v.as_str())
-                == Some("max_turns_reached");
-            if is_max_turns {
-                emitter.on_max_turns();
-                emitter.on_end(&stop_reason, sid, rid);
-                Err(anyhow::anyhow!("max turns reached"))
-            } else {
-                emitter.on_end(&stop_reason, sid, rid);
-                Ok(())
-            }
-        }
-        Some(Err(err)) => {
-            let msg = if i32::from(err.code) == RATE_LIMITED_ERROR_CODE {
-                let detail = err.data.as_ref().and_then(error_detail_from_data);
-                crate::app::sanitize_user_error(&format_rate_limited_user_message(
-                    detail.as_deref(),
-                ))
-            } else {
-                err.to_string()
-            };
-            if let Some(usage) = shell::sampling::error::prompt_usage_from_error(&err) {
-                match serde_json::to_value(&usage) {
-                    Ok(v) => emitter.usage = Some(v),
-                    // Log rather than swallow: a serialize failure would drop the frozen spend fields.
-                    Err(e) => tracing::warn!(
-                        error = %e,
-                        "headless: failed to serialize prompt-error usage; spend fields dropped"
-                    ),
+                match event {
+                    RuntimeEvent::TextDelta {
+                        conversation_id,
+                        request_ref,
+                        attempt,
+                        delta,
+                        ..
+                    } if conversation_id == "main" => {
+                        if !delta.is_empty() {
+                            emitter.note_attempt_boundary(request_ref.as_deref(), attempt);
+                            emitter.on_text_chunk(&delta);
+                        }
+                    }
+                    RuntimeEvent::ReasoningDelta {
+                        conversation_id,
+                        request_ref,
+                        attempt,
+                        delta,
+                        ..
+                    } if conversation_id == "main" => {
+                        if !delta.is_empty() {
+                            emitter.note_attempt_boundary(request_ref.as_deref(), attempt);
+                            emitter.on_thought_chunk(&delta);
+                        }
+                    }
+                    RuntimeEvent::AttemptRetry {
+                        conversation_id,
+                        purpose,
+                        request_ref,
+                        failed_attempt,
+                        had_delta,
+                        ..
+                    } if conversation_id == "main" && purpose == "turn" && had_delta => {
+                        emitter.discard_failed_attempt_buffers(&request_ref, failed_attempt);
+                    }
+                    RuntimeEvent::ToolCallState {
+                        conversation_id,
+                        call_id,
+                        tool_name,
+                        status,
+                        raw_input,
+                        output_text,
+                        is_error,
+                        ..
+                    } if conversation_id == "main" => {
+                        for stream_ev in map_tool_lifecycle_events(
+                            &mut seen_tool_calls,
+                            &call_id,
+                            &tool_name,
+                            status,
+                            raw_input,
+                            output_text,
+                            is_error,
+                        ) {
+                            emitter.reduce_and_emit(stream_ev);
+                        }
+                    }
+                    RuntimeEvent::InteractionRequested(prompt) => {
+                        let (interaction_id, resolution) =
+                            interaction_resolution_for_headless(&prompt, opts.permission_mode);
+                        let _ = controller
+                            .resolve_interaction(interaction_id, resolution)
+                            .await;
+                    }
+                    RuntimeEvent::CompactionStarted {
+                        conversation_id, ..
+                    } if conversation_id == "main" => {
+                        emitter.on_lifecycle(Lifecycle::CompactStarted { percentage: 0 });
+                    }
+                    RuntimeEvent::CompactionSettled {
+                        conversation_id,
+                        trigger,
+                        compacted: true,
+                        before_tokens,
+                        ..
+                    } if conversation_id == "main" => {
+                        emitter.on_lifecycle(Lifecycle::CompactCompleted {
+                            pre_tokens: before_tokens.unwrap_or(0),
+                            async_compact: trigger == "async",
+                        });
+                    }
+                    RuntimeEvent::TurnCompleted {
+                        conversation_id,
+                        turn_id,
+                        usage,
+                        structured_output,
+                    } if conversation_id == "main" => {
+                        emitter.usage = serde_json::to_value(&usage).ok();
+                        if opts.json_schema.is_some() {
+                            emitter.structured_output = structured_output.map(Ok);
+                        }
+                        emitter.on_end("end_turn", &snap.session_id, &turn_id);
+                        break Ok(());
+                    }
+                    RuntimeEvent::TurnFailed {
+                        conversation_id,
+                        code,
+                        message,
+                        ..
+                    } if conversation_id == "main" => {
+                        let stop_reason_override = (code == "context-length-exceeded"
+                            || code == "context_window_exceeded")
+                            .then_some("context_window_exceeded");
+                        emitter.on_error(&message, stop_reason_override);
+                        break Err(anyhow::anyhow!("{message}"));
+                    }
+                    RuntimeEvent::TurnCancelled {
+                        conversation_id,
+                        turn_id,
+                    } if conversation_id == "main" => {
+                        emitter.on_end("cancelled", &snap.session_id, &turn_id);
+                        break Ok(());
+                    }
+                    _ => {}
                 }
             }
-            let stop_reason_override =
-                shell::sampling::error::context_window_exceeded_for_turn_error(&err)
-                    .then_some("context_window_exceeded");
-            emitter.on_error(&msg, stop_reason_override);
-            Err(anyhow::anyhow!("{msg}"))
         }
-        None => Ok(()),
     };
 
-    // A hard stdout write error outranks the normal outcome: output is dead, so exit non-zero.
+    if outcome.is_ok() && opts.wait_for_background {
+        controller
+            .wait_for_background_work(opts.background_wait_timeout)
+            .await;
+    }
+
+    controller.shutdown().await;
+    crate::unified_log::flush_blocking().await;
+
     if let Some(err) = emitter.take_output_error() {
         return Err(anyhow::Error::new(err).context("headless: stdout write failed"));
     }
     outcome
-}
-
-/// Background work tracked for exit: bash/monitor tasks and background subagents, keyed by id.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum BackgroundWork {
-    Task(String),
-    Subagent(String),
-}
-
-/// Ext request that kills one unit of background work (subagent cancel or task kill).
-fn reap_request_for_work(
-    work: &BackgroundWork,
-    session_id: &acp::SessionId,
-) -> serde_json::Result<acp::ExtRequest> {
-    let (method, params) = match work {
-        BackgroundWork::Subagent(id) => (
-            "grow/subagent/cancel",
-            serde_json::value::to_raw_value(&CancelSubagentRequest {
-                session_id: session_id.0.to_string(),
-                subagent_id: id.clone(),
-            })?,
-        ),
-        BackgroundWork::Task(id) => (
-            "grow/task/kill",
-            serde_json::value::to_raw_value(&KillTaskRequest {
-                session_id: session_id.0.to_string(),
-                task_id: id.clone(),
-            })?,
-        ),
-    };
-    Ok(acp::ExtRequest::new(method, params.into()))
-}
-
-/// Best-effort kill of background work still pending at exit so it never outlives the process.
-async fn reap_pending_background_tasks(
-    pending_bg: &HashSet<BackgroundWork>,
-    session_id: &acp::SessionId,
-    acp_tx: &AcpAgentTx,
-) {
-    for work in pending_bg {
-        let request = match reap_request_for_work(work, session_id) {
-            Ok(request) => request,
-            Err(e) => {
-                tracing::warn!(?work, error = %e, "headless: failed to build reap request");
-                continue;
-            }
-        };
-        let method = request.method.clone();
-        match tokio::time::timeout(Duration::from_secs(10), acp_send(request, acp_tx)).await {
-            Ok(Ok(_)) => {
-                tracing::debug!(?work, %method, "headless: reaped pending background work")
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(?work, %method, error = %e, "headless: failed to reap background work")
-            }
-            Err(_) => {
-                tracing::warn!(?work, %method, "headless: timed out reaping background work")
-            }
-        }
-    }
-}
-
-/// Track a background lifecycle event. `completed_bg` tombstones finished ids so a late or
-/// out-of-order backgrounded/spawned cannot resurrect them into `pending_bg`.
-fn track_background_lifecycle(
-    event: ExtEvent,
-    pending_bg: &mut HashSet<BackgroundWork>,
-    completed_bg: &mut HashSet<BackgroundWork>,
-) {
-    match event {
-        ExtEvent::TaskBackgrounded {
-            task_id,
-            is_monitor,
-        } => {
-            let work = BackgroundWork::Task(task_id);
-            if completed_bg.contains(&work) {
-                tracing::debug!(
-                    is_monitor,
-                    "headless: ignoring task_backgrounded for already-completed task"
-                );
-            } else {
-                pending_bg.insert(work);
-                tracing::debug!(
-                    pending = pending_bg.len(),
-                    is_monitor,
-                    "headless: tracking background task"
-                );
-            }
-        }
-        ExtEvent::TaskCompleted { task_id } => {
-            let work = BackgroundWork::Task(task_id);
-            let was_pending = pending_bg.remove(&work);
-            completed_bg.insert(work);
-            if was_pending {
-                tracing::debug!(
-                    pending = pending_bg.len(),
-                    "headless: background task completed"
-                );
-            }
-        }
-        ExtEvent::SubagentSpawned { subagent_id } => {
-            let work = BackgroundWork::Subagent(subagent_id);
-            if completed_bg.contains(&work) {
-                tracing::debug!(
-                    "headless: ignoring subagent_spawned for already-finished subagent"
-                );
-            } else {
-                pending_bg.insert(work);
-                tracing::debug!(
-                    pending = pending_bg.len(),
-                    "headless: tracking background subagent"
-                );
-            }
-        }
-        ExtEvent::SubagentFinished { subagent_id } => {
-            let work = BackgroundWork::Subagent(subagent_id);
-            let was_pending = pending_bg.remove(&work);
-            completed_bg.insert(work);
-            if was_pending {
-                tracing::debug!(
-                    pending = pending_bg.len(),
-                    "headless: background subagent finished"
-                );
-            }
-        }
-        // Routed to the emitter by the caller, never tracked.
-        ExtEvent::MonitorEvent | ExtEvent::None | ExtEvent::Lifecycle(_) | ExtEvent::Stream(_) => {}
-    }
-}
-
-/// Non-blocking drain-to-empty of `acp_rx`, so background work buffered around prompt
-/// completion is recorded in `pending_bg` before the empty-check decides whether to exit.
-#[allow(clippy::too_many_arguments)]
-fn drain_pending_acp_messages(
-    acp_rx: &mut AcpClientRx,
-    emitter: &mut HeadlessEmitter,
-    t_prompt: Instant,
-    ttf_logged: &mut bool,
-    permission_mode: shell::util::config::PermissionMode,
-    root_session_id: &acp::SessionId,
-    pending_bg: &mut HashSet<BackgroundWork>,
-    completed_bg: &mut HashSet<BackgroundWork>,
-) {
-    while let Ok(msg) = acp_rx.try_recv() {
-        handle_headless_acp_message(
-            msg.boxed(),
-            emitter,
-            t_prompt,
-            ttf_logged,
-            permission_mode,
-            root_session_id,
-            pending_bg,
-            completed_bg,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drain_acp_with_grace(
-    acp_rx: &mut AcpClientRx,
-    grace: Duration,
-    emitter: &mut HeadlessEmitter,
-    t_prompt: Instant,
-    ttf_logged: &mut bool,
-    permission_mode: shell::util::config::PermissionMode,
-    root_session_id: &acp::SessionId,
-    pending_bg: &mut HashSet<BackgroundWork>,
-    completed_bg: &mut HashSet<BackgroundWork>,
-) {
-    let deadline = Instant::now() + grace;
-    loop {
-        while let Ok(msg) = acp_rx.try_recv() {
-            handle_headless_acp_message(
-                msg.boxed(),
-                emitter,
-                t_prompt,
-                ttf_logged,
-                permission_mode,
-                root_session_id,
-                pending_bg,
-                completed_bg,
-            );
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            msg = acp_rx.recv() => {
-                let Some(msg) = msg else { break; };
-                handle_headless_acp_message(
-                    msg.boxed(),
-                    emitter,
-                    t_prompt,
-                    ttf_logged,
-                    permission_mode,
-                    root_session_id,
-                    pending_bg,
-                    completed_bg,
-                );
-            }
-            _ = tokio::time::sleep(remaining) => {
-                break;
-            }
-        }
-    }
-}
-
-/// Process one inbound ACP client message; shared by `recv()` and `try_recv()`.
-#[allow(clippy::too_many_arguments)]
-fn handle_headless_acp_message(
-    msg: AcpClientMessageBox,
-    emitter: &mut HeadlessEmitter,
-    t_prompt: Instant,
-    ttf_logged: &mut bool,
-    permission_mode: shell::util::config::PermissionMode,
-    root_session_id: &acp::SessionId,
-    pending_bg: &mut HashSet<BackgroundWork>,
-    completed_bg: &mut HashSet<BackgroundWork>,
-) {
-    match msg {
-        AcpClientMessageBox::SessionNotification(boxed) => {
-            match &boxed.request.update {
-                acp::SessionUpdate::AgentMessageChunk(chunk) => {
-                    if let acp::ContentBlock::Text(text) = &chunk.content
-                        && !text.text.is_empty()
-                    {
-                        if !*ttf_logged {
-                            *ttf_logged = true;
-                            tracing::debug!(
-                                elapsed_ms = t_prompt.elapsed().as_millis() as u64,
-                                "headless: time-to-first-chunk"
-                            );
-                        }
-                        emitter.on_text_chunk(&text.text);
-                    }
-                }
-                acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-                    if let acp::ContentBlock::Text(text) = &chunk.content
-                        && !text.text.is_empty()
-                    {
-                        if !*ttf_logged {
-                            *ttf_logged = true;
-                            tracing::debug!(
-                                elapsed_ms = t_prompt.elapsed().as_millis() as u64,
-                                "headless: time-to-first-thought"
-                            );
-                        }
-                        emitter.on_thought_chunk(&text.text);
-                    }
-                }
-                acp::SessionUpdate::ToolCall(_)
-                | acp::SessionUpdate::ToolCallUpdate(_)
-                | acp::SessionUpdate::Plan(_)
-                | acp::SessionUpdate::AvailableCommandsUpdate(_) => {
-                    if let Some(event) = map_session_update(&boxed.request.update) {
-                        emitter.reduce_and_emit(event);
-                    }
-                }
-                _ => {}
-            }
-            let _ = boxed.response_tx.send(Ok(()));
-        }
-        AcpClientMessageBox::RequestPermission(req) => {
-            if permission_mode.is_always_approve() && req.request.session_id == *root_session_id {
-                if let Some(resp) = auto_respond_to_permissions(
-                    &req.request,
-                    &[
-                        acp::PermissionOptionKind::AllowOnce,
-                        acp::PermissionOptionKind::AllowAlways,
-                    ],
-                ) {
-                    let _ = req.response_tx.send(Ok(resp));
-                } else {
-                    let _ = req.response_tx.send(Ok(acp::RequestPermissionResponse::new(
-                        acp::RequestPermissionOutcome::Cancelled,
-                    )));
-                }
-            } else {
-                let _ = req.response_tx.send(Ok(acp::RequestPermissionResponse::new(
-                    acp::RequestPermissionOutcome::Cancelled,
-                )));
-            }
-        }
-        AcpClientMessageBox::ExtNotification(notif) => {
-            let event = handle_ext_notification(&notif);
-            let _ = notif.response_tx.send(Ok(()));
-            match event {
-                ExtEvent::Lifecycle(l) => emitter.on_lifecycle(l),
-                ExtEvent::Stream(event) => emitter.reduce_and_emit(*event),
-                other => track_background_lifecycle(other, pending_bg, completed_bg),
-            }
-        }
-        AcpClientMessageBox::WaitForTerminalExit(args) => {
-            args.response_tx
-                .send(Err(crate::acp::wait_for_exit_not_supported(
-                    "headless mode",
-                )))
-                .ok();
-        }
-        _ => {}
-    }
 }
 
 #[cfg(test)]

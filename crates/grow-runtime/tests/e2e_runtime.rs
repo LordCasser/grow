@@ -1,0 +1,2992 @@
+//! End-to-end integration tests for `grow-runtime`:
+//! 1. Multi-protocol BYOK config + `new_session` + `VolumeLock` multi-terminal isolation (`VolumeLocked`);
+//! 2. Real local tool execution (`search_replace`) + `PermissionMode::Ask` dynamic approval gate + Unified Diff preview;
+//! 3. Live `WatchStream` projection (`ReasoningDelta`, `TextDelta`, `TurnCompleted`) + `/btw` `probe()` sideband;
+//! 4. Behavior switching (`Normal` ↔ `Plan` tool narrowing via Solaris `Directive`);
+//! 5. CoW `/fork` (`fork_session`) and synchronized timeline + workspace-file `/rewind` (`rewind_session`);
+//! 6. Host `DraftQueue` edit-hold + idle drain + `/trajectory` local HTTP viewer.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use grow_runtime::{
+    BehaviorId, ContentPart, FileToolsetMode, GoalStatus, InteractionPrompt, InteractionResolution,
+    NewSessionParams, PermissionMode, ProviderProtocol, ReasoningEffort, ResolvedModelEntry,
+    RuntimeConfig, RuntimeController, RuntimeEvent, StorageError,
+};
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+use solaris_agent::{ModelStream, Protocol};
+use tokio::sync::Notify;
+
+struct ScriptedProtocol {
+    queue: Mutex<VecDeque<Value>>,
+    probe_reply: String,
+    requests: Mutex<Vec<Value>>,
+    slow_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+impl ScriptedProtocol {
+    fn new(responses: Vec<Value>) -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(responses.into_iter().collect()),
+            probe_reply: "Sideband answer: edited hello.txt".to_owned(),
+            requests: Mutex::new(Vec::new()),
+            slow_gate: None,
+        })
+    }
+
+    fn with_slow_first_turn(responses: Vec<Value>) -> (Arc<Self>, Arc<Notify>, Arc<Notify>) {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let proto = Arc::new(Self {
+            queue: Mutex::new(responses.into_iter().collect()),
+            probe_reply: "Sideband ok".to_owned(),
+            requests: Mutex::new(Vec::new()),
+            slow_gate: Some((Arc::clone(&started), Arc::clone(&release))),
+        });
+        (proto, started, release)
+    }
+}
+
+#[async_trait]
+impl Protocol for ScriptedProtocol {
+    async fn stream(&self, request: Value) -> solaris_agent::Result<ModelStream> {
+        let serialized = request.to_string();
+        // Intercept automatic background sideband probes (session title, child title, recap)
+        // before recording main requests or consuming scripted queue items.
+        if serialized.contains("generating the session title") {
+            let txt = r#"{"session_title":"Scripted session title"}"#;
+            return Ok(Box::pin(futures::stream::iter(vec![
+                Ok(json!({"type": "delta", "kind": "text", "text": txt})),
+                Ok(json!({
+                    "type": "result",
+                    "text": txt,
+                    "stop": "stop",
+                    "usage": {"input": 0, "output": 0}
+                })),
+            ])));
+        }
+        if serialized.contains("Summarize the delegated coding task below") {
+            let txt = r#"{"task_title":"Scripted child task"}"#;
+            return Ok(Box::pin(futures::stream::iter(vec![
+                Ok(json!({"type": "delta", "kind": "text", "text": txt})),
+                Ok(json!({
+                    "type": "result",
+                    "text": txt,
+                    "stop": "stop",
+                    "usage": {"input": 0, "output": 0}
+                })),
+            ])));
+        }
+        if serialized.contains("Write ONE sentence recap body") {
+            let txt = "We completed the scripted test turns.";
+            return Ok(Box::pin(futures::stream::iter(vec![
+                Ok(json!({"type": "delta", "kind": "text", "text": txt})),
+                Ok(json!({
+                    "type": "result",
+                    "text": txt,
+                    "stop": "stop",
+                    "usage": {"input": 0, "output": 0}
+                })),
+            ])));
+        }
+
+        let idx = {
+            let mut reqs = self.requests.lock().unwrap();
+            let i = reqs.len();
+            reqs.push(request.clone());
+            i
+        };
+
+        // Detect `/btw` sideband probe so it doesn't consume main-turn scripted queue items.
+        if serialized.contains("(/btw)") {
+            let txt = self.probe_reply.clone();
+            return Ok(Box::pin(futures::stream::iter(vec![
+                Ok(json!({"type": "delta", "kind": "text", "text": txt})),
+                Ok(json!({
+                    "type": "result",
+                    "text": self.probe_reply,
+                    "stop": "stop",
+                    "usage": {"input": 12, "output": 6}
+                })),
+            ])));
+        }
+
+        if idx == 0
+            && let Some((ref started, ref release)) = self.slow_gate
+        {
+            started.notify_waiters();
+            release.notified().await;
+        }
+
+        let mut ev = self
+            .queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| json!({"text": "done", "stop": "stop"}));
+        if ev.get("type").is_none() {
+            ev["type"] = json!("result");
+        }
+        if ev.get("usage").is_none() {
+            ev["usage"] = json!({"input": 20, "output": 10});
+        }
+
+        let mut stream_items = Vec::new();
+        if let Some(thinking) = ev.get("thinking").and_then(Value::as_str)
+            && !thinking.is_empty()
+        {
+            stream_items.push(Ok(json!({
+                "type": "delta",
+                "kind": "reasoning",
+                "text": thinking,
+            })));
+        }
+        if let Some(txt) = ev.get("text").and_then(Value::as_str)
+            && !txt.is_empty()
+        {
+            stream_items.push(Ok(json!({
+                "type": "delta",
+                "kind": "text",
+                "text": txt,
+            })));
+        }
+        stream_items.push(Ok(ev));
+        Ok(Box::pin(futures::stream::iter(stream_items)))
+    }
+}
+
+fn test_runtime_config() -> RuntimeConfig {
+    let mut models = IndexMap::new();
+    models.insert(
+        "openai/gpt-5".to_owned(),
+        ResolvedModelEntry {
+            key: "openai/gpt-5".to_owned(),
+            provider_id: "openai".to_owned(),
+            wire_model: "gpt-5".to_owned(),
+            display_name: "GPT-5".to_owned(),
+            protocol: ProviderProtocol::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some("sk-test-openai".to_owned()),
+            env_key: None,
+            extra_headers: IndexMap::new(),
+            context_window: 200_000,
+            max_output_tokens: 16_384,
+            supports_images: true,
+            reasoning_efforts: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+        },
+    );
+    models.insert(
+        "anthropic/claude-sonnet".to_owned(),
+        ResolvedModelEntry {
+            key: "anthropic/claude-sonnet".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            wire_model: "claude-sonnet-4-5".to_owned(),
+            display_name: "Claude Sonnet".to_owned(),
+            protocol: ProviderProtocol::AnthropicMessages,
+            base_url: "https://api.anthropic.com".to_owned(),
+            api_key: Some("sk-ant-test".to_owned()),
+            env_key: None,
+            extra_headers: IndexMap::new(),
+            context_window: 200_000,
+            max_output_tokens: 8_192,
+            supports_images: true,
+            reasoning_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+        },
+    );
+
+    RuntimeConfig {
+        default_model: Some("openai/gpt-5".to_owned()),
+        subagent_model: Some("openai/gpt-5".to_owned()),
+        classifier_model: Some("openai/gpt-5".to_owned()),
+        models,
+        permission_mode: PermissionMode::Ask,
+        ..RuntimeConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn e2e_tool_approval_diff_preview_btw_behavior_fork_rewind_and_lock() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let target_file = workspace.path().join("hello.txt");
+    std::fs::write(&target_file, "line1\nline2\n").unwrap();
+
+    let edit_args = serde_json::to_string(&json!({
+        "file_path": target_file.to_string_lossy(),
+        "old_string": "line2",
+        "new_string": "line2_edited",
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        json!({
+            "thinking": "Need to update hello.txt via search_replace.",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_edit_1",
+                "name": "search_replace",
+                "arguments": edit_args,
+            }],
+        }),
+        json!({
+            "thinking": "Edit succeeded.",
+            "text": "Updated hello.txt cleanly.",
+            "stop": "stop",
+        }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+
+    let snap = ctrl
+        .new_session(NewSessionParams {
+            session_id: Some("sess-alpha".to_owned()),
+            permission_mode: Some(PermissionMode::Ask),
+            ..Default::default()
+        })
+        .await
+        .expect("new_session succeeds");
+    assert_eq!(snap.session_id, "sess-alpha");
+    let initial_point_id = snap
+        .safe_points
+        .first()
+        .expect("initial safe point exists")
+        .point_id
+        .clone();
+
+    // 1. Multi-terminal VolumeLock contention: a second controller cannot load an open session!
+    let rival_ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let lock_err = rival_ctrl
+        .load_session("sess-alpha")
+        .await
+        .expect_err("concurrent load_session must fail with VolumeLocked");
+    let storage_err = lock_err
+        .downcast_ref::<StorageError>()
+        .expect("StorageError downcast");
+    assert!(matches!(storage_err, StorageError::VolumeLocked(_)));
+
+    // 2. Submit user prompt -> expect ToolApproval interaction with Unified Diff preview!
+    ctrl.submit_prompt(vec![ContentPart::text("Please update line2 in hello.txt")], false)
+        .await
+        .expect("submit_prompt succeeds");
+
+    let mut approval_id = None;
+    let mut saw_diff = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            && let RuntimeEvent::InteractionRequested(InteractionPrompt::ToolApproval {
+                interaction_id,
+                tool_name,
+                diff_preview,
+                ..
+            }) = env.event
+        {
+            assert_eq!(env.session_id.as_deref(), Some("sess-alpha"));
+            assert_eq!(tool_name, "search_replace");
+            let diff = diff_preview.unwrap_or_default();
+            assert!(diff.contains("-line2") && diff.contains("+line2_edited"), "diff: {diff}");
+            saw_diff = true;
+            approval_id = Some(interaction_id);
+            break;
+        }
+    }
+    assert!(saw_diff, "must receive ToolApproval with diff preview");
+    // Before approval, file on disk is still untouched!
+    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "line1\nline2\n");
+
+    // 3. Approve interaction -> tool mutates disk and turn completes with streamed deltas!
+    ctrl.resolve_interaction(
+        approval_id.as_deref().unwrap(),
+        InteractionResolution::ToolApproval {
+            approved: true,
+            remember_rule: None,
+            switch_mode: None,
+            feedback: None,
+        },
+    )
+    .await
+    .expect("resolve_interaction succeeds");
+
+    let mut saw_reasoning = false;
+    let mut saw_text = false;
+    let mut saw_completed = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+            match env.event {
+                RuntimeEvent::ReasoningDelta { delta, .. } if delta.contains("Edit succeeded") => {
+                    saw_reasoning = true;
+                }
+                RuntimeEvent::TextDelta { delta, .. } if delta.contains("Updated hello.txt") => {
+                    saw_text = true;
+                }
+                RuntimeEvent::TurnCompleted { .. } => {
+                    saw_completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    ctrl.wait_until_idle(Some(Duration::from_secs(5))).await.unwrap();
+    assert!(
+        saw_reasoning && saw_text && saw_completed,
+        "saw_reasoning={saw_reasoning} saw_text={saw_text} saw_completed={saw_completed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap(),
+        "line1\nline2_edited\n"
+    );
+
+    // 4. `/btw` sideband probe answers without polluting committed main conversation history!
+    let msg_count_before_btw = ctrl.snapshot().await.unwrap().history.total_messages;
+    let btw_answer = ctrl.ask_btw("What file did we edit?").await.unwrap();
+    assert_eq!(btw_answer, "Sideband answer: edited hello.txt");
+    assert_eq!(
+        ctrl.snapshot().await.unwrap().history.total_messages,
+        msg_count_before_btw,
+        "/btw must not append messages to main timeline"
+    );
+
+    // 5. Switch Behavior (`Normal` -> `Plan` -> `Normal`) and switch Model (`anthropic/claude-sonnet`).
+    ctrl.switch_behavior(BehaviorId::Plan).await.unwrap();
+    assert_eq!(ctrl.snapshot().await.unwrap().behavior, BehaviorId::Plan);
+    ctrl.switch_model("anthropic/claude-sonnet", Some(ReasoningEffort::High))
+        .await
+        .unwrap();
+    assert_eq!(
+        ctrl.snapshot().await.unwrap().model_state.current_model_id.as_str(),
+        "anthropic/claude-sonnet"
+    );
+    ctrl.switch_behavior(BehaviorId::Normal).await.unwrap();
+
+    // 6. CoW `/fork` clones session volume into `sess-fork` preserving history AND keeping parent open!
+    let fork_snap = ctrl
+        .fork_session(None, Some("sess-fork"), false, None)
+        .await
+        .expect("fork_session succeeds");
+    assert_eq!(fork_snap.session_id, "sess-fork");
+    assert_eq!(fork_snap.history.total_messages, msg_count_before_btw);
+    assert!(
+        ctrl.open_session_ids().await.contains(&"sess-alpha".to_owned()),
+        "in-place fork must keep parent session open in pool"
+    );
+
+    // 7. Re-focus `sess-alpha` and `/rewind` back to `initial_point_id` -> both messages AND `hello.txt` revert!
+    let reopened = ctrl.load_session("sess-alpha").await.unwrap();
+    assert_eq!(reopened.history.total_messages, msg_count_before_btw);
+
+    let (rewound_snap, restored_files) = ctrl
+        .rewind_session(&initial_point_id)
+        .await
+        .expect("rewind_session succeeds");
+    assert_eq!(rewound_snap.history.total_messages, 0, "timeline rewound to start");
+    let canonical_target =
+        std::fs::canonicalize(&target_file).unwrap_or_else(|_| target_file.clone());
+    assert!(
+        restored_files.contains(&target_file) || restored_files.contains(&canonical_target),
+        "expected {:?} in restored_files {:?}",
+        canonical_target,
+        restored_files
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap(),
+        "line1\nline2\n",
+        "workspace file reverted synchronously with timeline rewind"
+    );
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_draft_queue_idle_drain_and_trajectory_viewer() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let (proto, turn1_started, release_turn1) = ScriptedProtocol::with_slow_first_turn(vec![
+        json!({"text": "Turn 1 reply", "stop": "stop"}),
+        json!({"text": "Turn 2 reply from queued draft", "stop": "stop"}),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto),
+    );
+    let mut rx = ctrl.subscribe();
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-queue".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Start Turn 1 (blocks on `release_turn1`).
+    ctrl.submit_prompt(vec![ContentPart::text("First prompt")], false)
+        .await
+        .unwrap();
+    turn1_started.notified().await;
+
+    // Submit a second prompt while Turn 1 is active (`force_steer = false`) -> lands in DraftQueue!
+    ctrl.submit_prompt(vec![ContentPart::text("Queued follow-up")], false)
+        .await
+        .unwrap();
+    assert_eq!(ctrl.snapshot().await.unwrap().draft_queue.len(), 1);
+
+    // Release Turn 1 -> WatchStream sees `idle`, automatically pops & submits `"Queued follow-up"`!
+    release_turn1.notify_waiters();
+
+    let mut completed_turns = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && completed_turns < 2 {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+            && matches!(env.event, RuntimeEvent::TurnCompleted { .. })
+        {
+            completed_turns += 1;
+        }
+    }
+    ctrl.wait_until_idle(Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(completed_turns, 2);
+    assert!(ctrl.snapshot().await.unwrap().draft_queue.is_empty());
+
+    // Start local `/trajectory` viewer and verify `/api/records` returns Solaris journal records!
+    let url = ctrl.start_trajectory_viewer().await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let api_json: Value = client
+        .get(format!("{url}/api/records"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(api_json["sessionId"], "sess-queue");
+    assert!(api_json["count"].as_u64().unwrap_or(0) > 0);
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_per_session_dir_concurrent_sessions_historical_fork_and_atomic_delete() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let proto_a = ScriptedProtocol::new(vec![
+        json!({"text": "Alpha turn 1", "stop": "stop"}),
+        json!({"text": "Alpha turn 2", "stop": "stop"}),
+    ]);
+    let proto_b = ScriptedProtocol::new(vec![json!({"text": "Beta turn 1", "stop": "stop"})]);
+
+    let ctrl_a = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto_a),
+    );
+    let ctrl_b = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto_b),
+    );
+
+    // 1. Two independent controllers open two distinct sessions under the SAME `$GROW_HOME`
+    // concurrently via Solaris `StorageLockScope::Session` without lock contention.
+    ctrl_a
+        .new_session(NewSessionParams {
+            session_id: Some("sess-concurrent-a".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .expect("sess-a opens");
+    ctrl_b
+        .new_session(NewSessionParams {
+            session_id: Some("sess-concurrent-b".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .expect("sess-b opens concurrently without contention");
+
+    // Verify GrowPaths PerSessionDir engine-pure layout (`state/sessions/<sid>/journal.jsonl` + `.lock`,
+    // without legacy `grow-session.json` / `meta.json` sidecars).
+    let dir_a = grow_home
+        .path()
+        .join("state")
+        .join("sessions")
+        .join("sess-concurrent-a");
+    assert!(dir_a.join("journal.jsonl").is_file());
+    assert!(dir_a.join(".lock").exists());
+    assert!(!dir_a.join("grow-session.json").exists());
+    assert!(!dir_a.join("meta.json").exists());
+    assert!(!dir_a.join("sessions/main.jsonl").exists());
+
+    // Run Turn 1 on A and Turn 1 on B concurrently.
+    ctrl_a
+        .submit_prompt(vec![ContentPart::text("Hello A1")], false)
+        .await
+        .unwrap();
+    ctrl_b
+        .submit_prompt(vec![ContentPart::text("Hello B1")], false)
+        .await
+        .unwrap();
+    ctrl_a
+        .wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    ctrl_b
+        .wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let snap_a_after_t1 = ctrl_a.snapshot().await.unwrap();
+    let point_after_t1 = snap_a_after_t1
+        .safe_points
+        .last()
+        .expect("safe point after turn 1")
+        .point_id
+        .clone();
+    let msg_count_t1 = snap_a_after_t1.history.total_messages;
+
+    // Advance A to Turn 2 while still holding its session lock.
+    ctrl_a
+        .submit_prompt(vec![ContentPart::text("Hello A2")], false)
+        .await
+        .unwrap();
+    ctrl_a
+        .wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert!(ctrl_a.snapshot().await.unwrap().history.total_messages > msg_count_t1);
+
+    // 2. Historical `fork_session_at_point` from `ctrl_b` forks A at `point_after_t1`
+    // EVEN WHILE `ctrl_a` still owns the live `.lock` on `sess-concurrent-a`!
+    let hist_fork = ctrl_b
+        .fork_session_at_point(
+            Some("sess-concurrent-a"),
+            Some(&point_after_t1),
+            Some("sess-hist-fork"),
+            false,
+            None,
+        )
+        .await
+        .expect("cross-controller historical fork succeeds while source is live");
+    assert_eq!(hist_fork.session_id, "sess-hist-fork");
+    assert_eq!(hist_fork.history.total_messages, msg_count_t1);
+
+    // 3. Deleting an actively locked session fails with `StorageError::VolumeLocked`.
+    let del_err = ctrl_b
+        .delete_session("sess-concurrent-a")
+        .await
+        .expect_err("cannot delete live locked session");
+    assert!(matches!(del_err, StorageError::VolumeLocked(_)));
+
+    // Closing A releases `.lock`, allowing Solaris `delete_session` to atomically remove it.
+    ctrl_a.shutdown().await;
+    ctrl_b
+        .delete_session("sess-concurrent-a")
+        .await
+        .expect("delete succeeds after owner closes");
+    assert!(!dir_a.exists());
+
+    ctrl_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_task_board_streaming_stop_hook_completion_gate_and_spawn_metadata() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    // Configure a real user-level `stop` hook under `$GROW_HOME/hooks/stop.json` that blocks the
+    // first settle attempt (`stopHookActive: false`) and allows settling on the second attempt
+    // (`stopHookActive: true`).
+    let hooks_dir = grow_home.path().join("hooks");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_cmd = r#"python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"decision":"block","reason":"Run final check before finishing"}) if not d.get("stopHookActive") else "{}")'"#;
+    std::fs::write(
+        hooks_dir.join("stop.json"),
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "stop": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": hook_cmd
+                    }]
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let tb_in_progress = serde_json::to_string(&json!({
+        "action": "update",
+        "items": [
+            {"id": "t1", "title": "Inspect parser", "status": "in_progress"},
+            {"id": "t2", "title": "Verify output", "status": "pending"}
+        ]
+    }))
+    .unwrap();
+    let tb_done = serde_json::to_string(&json!({
+        "action": "update",
+        "items": [
+            {"id": "t1", "title": "Inspect parser", "status": "done"},
+            {"id": "t2", "title": "Verify output", "status": "done"}
+        ]
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        // Step 1: update Solaris native Lane-1 `task_board` to in_progress
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_tb_1",
+                "name": "task_board",
+                "arguments": tb_in_progress,
+            }],
+        }),
+        // Step 2: mark task_board done
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_tb_2",
+                "name": "task_board",
+                "arguments": tb_done,
+            }],
+        }),
+        // Step 3: first reply attempt -> intercepted by Stop hook inside CompletionGate (no TurnCompleted!)
+        json!({
+            "text": "Premature finish",
+            "stop": "stop",
+        }),
+        // Step 4: bounce continuation reply -> Stop hook sees stop_hook_active=true -> settles!
+        json!({
+            "text": "Verified and finished",
+            "stop": "stop",
+        }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-gate-tb".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Do the work")], false)
+        .await
+        .unwrap();
+
+    let mut saw_headline = false;
+    let mut turn_completed_count = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+            match env.event {
+                RuntimeEvent::TaskBoardUpdated {
+                    conversation_id,
+                    active_headline,
+                    ..
+                } if conversation_id == "main"
+                    && active_headline.as_deref() == Some("Inspect parser") =>
+                {
+                    saw_headline = true;
+                }
+                RuntimeEvent::TurnCompleted {
+                    conversation_id, ..
+                } if conversation_id == "main" => {
+                    turn_completed_count += 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    assert!(
+        saw_headline,
+        "WatchStream must emit TaskBoardUpdated with activeHeadline"
+    );
+    assert_eq!(
+        turn_completed_count, 1,
+        "Stop hook bounce must stay inside one turn without premature TurnCompleted"
+    );
+
+    let snap = ctrl.snapshot().await.unwrap();
+    assert_eq!(snap.todos.len(), 2);
+    let msgs = ctrl
+        .read_all_messages(&snap.session_id, "main")
+        .await
+        .unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.text.contains("Verified and finished")),
+        "final settled answer must come from post-bounce step"
+    );
+
+    // Verify the 4th model request received the Stop hook's feedback inside the same turn.
+    let reqs = proto.requests.lock().unwrap();
+    assert!(reqs.len() >= 4, "expected 4 model steps, got {}", reqs.len());
+    assert!(
+        reqs[3].to_string().contains("Run final check before finishing"),
+        "bounced step must include Stop hook feedback"
+    );
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_agents_loading_prompt_composition_and_live_switch_agent() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    // Write project AGENTS.md and two custom project agents under `.grow/agents/`.
+    std::fs::write(
+        workspace.path().join("AGENTS.md"),
+        "# Repo Rules\nAlways preserve REPO_AGENTS_MD_MARKER.\n",
+    )
+    .unwrap();
+
+    let agents_dir = workspace.path().join(".grow").join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("pair-coder.md"),
+        "---\nname: pair-coder\ndescription: Pair programming agent\npromptComposition: extend\nagentsMd: true\ntoolPreset: grow-build\n---\nPAIR_CODER_EXTEND_MARKER using ${{ tools.by_kind.read }}.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agents_dir.join("rust-reviewer.md"),
+        "---\nname: rust-reviewer\ndescription: Full-prompt Rust reviewer\npromptComposition: full\nagentsMd: false\ntoolPreset: grow-build\ndisallowedTools:\n  - grep\n---\nRUST_REVIEWER_FULL_MARKER.\n",
+    )
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        json!({"text": "Reply as pair-coder", "stop": "stop"}),
+        json!({"text": "Reply as rust-reviewer", "stop": "stop"}),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+
+    // 1. Start session with `--agent pair-coder` (`promptComposition: extend`, `agentsMd: true`).
+    let snap = ctrl
+        .new_session(NewSessionParams {
+            session_id: Some("sess-agents".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            agent_override: Some("pair-coder".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("new_session with custom agent succeeds");
+    assert_eq!(snap.agent_name, "pair-coder");
+
+    ctrl.submit_prompt(vec![ContentPart::text("First turn")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let extract_system_prompt = |req: &Value| -> String {
+        req.pointer("/payload/messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+            .filter_map(|m| m.get("content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Inspect the exact system prompt delivered to the model on Turn 1.
+    {
+        let reqs = proto.requests.lock().unwrap();
+        let sys1 = extract_system_prompt(&reqs[0]);
+        assert!(
+            sys1.contains("PAIR_CODER_EXTEND_MARKER using read_file"),
+            "extend agent body + template rendering missing from system prompt: {sys1}"
+        );
+        assert!(
+            sys1.contains("Use `read_file` for file reading"),
+            "PromptComposition::Extend must include STANDARD_PROMPT"
+        );
+        assert!(
+            sys1.contains("REPO_AGENTS_MD_MARKER"),
+            "agentsMd: true must include repository AGENTS.md"
+        );
+    }
+
+    // 2. Reject selecting a `subagentOnly` built-in (`explore`) as the primary agent.
+    let sub_err = ctrl
+        .switch_agent("explore")
+        .await
+        .expect_err("subagentOnly agent must not be selectable as primary");
+    assert!(sub_err.to_string().contains("subagentOnly"));
+
+    // 3. Switch live to `rust-reviewer` (`promptComposition: full`, `agentsMd: false`, `disallowedTools: [grep]`).
+    let switched = ctrl
+        .switch_agent("rust-reviewer")
+        .await
+        .expect("switch_agent succeeds");
+    assert_eq!(switched, "rust-reviewer");
+    assert_eq!(ctrl.snapshot().await.unwrap().agent_name, "rust-reviewer");
+
+    let mut saw_agent_changed = false;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(
+            env.event,
+            RuntimeEvent::AgentChanged { ref agent_name, .. } if agent_name == "rust-reviewer"
+        ) {
+            saw_agent_changed = true;
+        }
+    }
+    assert!(saw_agent_changed, "must emit RuntimeEvent::AgentChanged");
+
+    ctrl.submit_prompt(vec![ContentPart::text("Second turn")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    // Inspect Turn 2 request: full prompt omits STANDARD_PROMPT & AGENTS.md, and narrows out `grep`.
+    {
+        let reqs = proto.requests.lock().unwrap();
+        assert!(reqs.len() >= 2);
+        let sys2 = extract_system_prompt(&reqs[1]);
+        assert!(sys2.contains("RUST_REVIEWER_FULL_MARKER"));
+        assert!(
+            !sys2.contains("Use `read_file` for file reading"),
+            "PromptComposition::Full must omit STANDARD_PROMPT"
+        );
+        assert!(
+            !sys2.contains("REPO_AGENTS_MD_MARKER"),
+            "agentsMd: false must omit AGENTS.md"
+        );
+        let tool_names: Vec<&str> = reqs[1]
+            .pointer("/payload/tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(
+            !tool_names.contains(&"grep"),
+            "disallowedTools must remove grep from Turn 2 tool declarations: {tool_names:?}"
+        );
+    }
+
+    // 4. Close and reload session: persisted `agent_name` restores `"rust-reviewer"`.
+    ctrl.close_active_session("test_reload").await;
+    let reloaded = ctrl.load_session("sess-agents").await.unwrap();
+    assert_eq!(reloaded.agent_name, "rust-reviewer");
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_subagent_spawn_metadata_and_custom_subagent_profile() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let agents_dir = workspace.path().join(".grow").join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("audit-helper.md"),
+        "---\nname: audit-helper\ndescription: Custom security audit subagent\nsubagentOnly: true\npromptComposition: extend\ntoolPreset: grow-build\n---\nCUSTOM_AUDIT_SUBAGENT_MARKER.\n",
+    )
+    .unwrap();
+
+    let spawn_args = serde_json::to_string(&json!({
+        "profileId": "audit-helper",
+        "conversationId": "child-audit",
+        "initialMessage": "Audit this repository"
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        // Root step 1: spawn custom `.grow/agents/audit-helper.md` subagent
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_spawn_1",
+                "name": "conversation_spawn",
+                "arguments": spawn_args,
+            }],
+        }),
+        // Child or root follow-up replies (order can interleave; both return stop)
+        json!({"text": "Subagent audit complete", "stop": "stop"}),
+        json!({"text": "Root finished delegating", "stop": "stop"}),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-subagent-meta".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Delegate audit")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let snap = ctrl.snapshot().await.unwrap();
+    let child = snap
+        .subagents
+        .iter()
+        .find(|s| s.conversation_id == "child-audit")
+        .expect("spawned custom subagent must appear in snapshot.subagents");
+    assert_eq!(child.profile_id, "audit-helper");
+    assert_eq!(
+        child.worktree_path.as_deref(),
+        Some(workspace.path().to_string_lossy().as_ref()),
+        "resolve_spawn_metadata must populate child conversation metadata cwd"
+    );
+
+    // Verify the child conversation actually received the custom `.grow/agents/audit-helper.md` system prompt!
+    let reqs = proto.requests.lock().unwrap();
+    let saw_custom_child_prompt = reqs.iter().any(|req| {
+        req.pointer("/payload/messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("system")
+                    && m.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains("CUSTOM_AUDIT_SUBAGENT_MARKER"))
+            })
+    });
+    assert!(
+        saw_custom_child_prompt,
+        "custom .grow/agents subagent profile must receive its authored system prompt"
+    );
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_goal_tools_drive_completion_gate_and_settle() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let create_args = serde_json::to_string(&json!({
+        "objective": "Ship verified end-to-end goal",
+        "token_budget": 50000
+    }))
+    .unwrap();
+    let update_args = serde_json::to_string(&json!({
+        "status": "complete",
+        "completion_report": "Verified all criteria with automated tests."
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        // Step 1: create_goal
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_goal_create",
+                "name": "create_goal",
+                "arguments": create_args,
+            }],
+        }),
+        // Step 2: get_goal
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_goal_get",
+                "name": "get_goal",
+                "arguments": "{}",
+            }],
+        }),
+        // Step 3: attempt premature stop -> bounced by Solaris CompletionGate `"goal"` preset!
+        json!({
+            "text": "I think I am done without completing the goal.",
+            "stop": "stop",
+        }),
+        // Step 4 (post-bounce): mark goal complete via update_goal
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_goal_update",
+                "name": "update_goal",
+                "arguments": update_args,
+            }],
+        }),
+        // Step 5: final reply settles cleanly
+        json!({
+            "text": "Goal completed cleanly.",
+            "stop": "stop",
+        }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-goal-tools".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Start a goal and complete it")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    let snap = ctrl.snapshot().await.unwrap();
+    let goal = snap.goal.expect("goal must be persisted in snapshot");
+    assert_eq!(goal.objective, "Ship verified end-to-end goal");
+    assert_eq!(goal.status, GoalStatus::Completed);
+    assert_eq!(
+        goal.summary.as_deref(),
+        Some("Verified all criteria with automated tests.")
+    );
+
+    // Verify all 5 model steps happened (proving Step 3 was bounced by Solaris CompletionGate `"goal"`).
+    let reqs = proto.requests.lock().unwrap();
+    assert!(
+        reqs.len() >= 5,
+        "expected >=5 model calls (create, get, premature-stop bounce, update, settle); got {}",
+        reqs.len()
+    );
+    let step3_payload = reqs[2].to_string();
+    assert!(
+        step3_payload.contains("Ship verified end-to-end goal"),
+        "get_goal output must be fed back to the model"
+    );
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_plan_control_approval_gate_unlocks_writes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let target_file = workspace.path().join("plan_out.txt");
+
+    let plan_md = "# Implementation Plan\n\n1. Write `plan_out.txt` with verified output.";
+    let submit_args = serde_json::to_string(&json!({
+        "action": "submit",
+        "plan": plan_md,
+    }))
+    .unwrap();
+    let write_args = serde_json::to_string(&json!({
+        "file_path": target_file.to_string_lossy(),
+        "content": "WRITTEN_AFTER_PLAN_APPROVAL\n",
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        // Step 1 (in Plan mode): submit plan via plan_control
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_plan_submit",
+                "name": "plan_control",
+                "arguments": submit_args,
+            }],
+        }),
+        // Step 2 (after PlanApproval approved -> write tools unlocked via immediate steer!): write file
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_write_after_plan",
+                "name": "write",
+                "arguments": write_args,
+            }],
+        }),
+        json!({
+            "text": "Plan executed and plan_out.txt created.",
+            "stop": "stop",
+        }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-plan-gate".to_owned()),
+        behavior: Some(BehaviorId::Plan),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Plan and write plan_out.txt")], false)
+        .await
+        .unwrap();
+
+    // Wait for `InteractionPrompt::PlanApproval` triggered by `plan_control(submit)`.
+    let mut plan_iid = None;
+    let mut received_plan_md = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            && let RuntimeEvent::InteractionRequested(InteractionPrompt::PlanApproval {
+                interaction_id,
+                plan_markdown,
+                is_amendment,
+                ..
+            }) = env.event
+        {
+            assert!(!is_amendment);
+            plan_iid = Some(interaction_id);
+            received_plan_md = plan_markdown;
+            break;
+        }
+    }
+    let iid = plan_iid.expect("plan_control(submit) must emit InteractionPrompt::PlanApproval");
+    assert_eq!(received_plan_md, plan_md);
+
+    let pending_plan = ctrl
+        .retained_plan_state()
+        .await
+        .expect("retained plan must be recorded before approval");
+    assert_eq!(pending_plan.plan_content, plan_md);
+    assert_eq!(pending_plan.approved, None);
+
+    // Approve plan -> unlocks writes and allows step 2 (`write`) to execute cleanly.
+    ctrl.resolve_interaction(
+        &iid,
+        InteractionResolution::PlanApproval {
+            approved: true,
+            feedback: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    let approved_plan = ctrl.retained_plan_state().await.unwrap();
+    assert_eq!(approved_plan.approved, Some(true));
+    assert_eq!(
+        std::fs::read_to_string(&target_file).expect("plan_out.txt must be written after approval"),
+        "WRITTEN_AFTER_PLAN_APPROVAL\n"
+    );
+
+    // Verify Turn 1 (Plan mode before approval) excluded `write`, while Step 2 unlocked `write`.
+    {
+        let reqs = proto.requests.lock().unwrap();
+        let step1_tools: Vec<&str> = reqs[0]
+            .pointer("/payload/tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(!step1_tools.contains(&"write"), "Plan mode must exclude write: {step1_tools:?}");
+        assert!(step1_tools.contains(&"plan_control"), "Plan mode must include plan_control");
+    }
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_scheduler_loop_create_list_delete_and_local_shell_cmd() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let create_args = serde_json::to_string(&json!({
+        "interval": "5m",
+        "prompt": "Check CI status",
+        "durable": false,
+        "fire_immediately": false
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_sched_create",
+                "name": "scheduler_create",
+                "arguments": create_args,
+            }],
+        }),
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_sched_list",
+                "name": "scheduler_list",
+                "arguments": "{}",
+            }],
+        }),
+        json!({
+            "text": "Scheduled task created and verified.",
+            "stop": "stop",
+        }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-sched-local".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Create a 5m loop")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    // Give notification pump a moment to update live scheduled_tasks snapshot.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let snap = ctrl.snapshot().await.unwrap();
+    assert_eq!(
+        snap.scheduled_tasks.len(),
+        1,
+        "scheduler_create must register scheduled task in snapshot: {:?}",
+        snap.scheduled_tasks
+    );
+    let task_id = snap.scheduled_tasks[0].id.clone();
+
+    // Delete via RuntimeController::delete_scheduled_task (backed by SchedulerActor + durable ack).
+    let deleted = ctrl.delete_scheduled_task(&task_id).await.unwrap();
+    assert!(deleted, "delete_scheduled_task must delete existing task");
+    let snap_after = ctrl.snapshot().await.unwrap();
+    assert!(
+        snap_after.scheduled_tasks.is_empty(),
+        "deleted task must be removed from snapshot"
+    );
+
+    // Local `! <cmd>` execution must run directly in cwd without calling the LLM!
+    let llm_calls_before = proto.requests.lock().unwrap().len();
+    let local_out = ctrl
+        .execute_local_bash_turn("echo LOCAL_BANG_CMD_OK_42")
+        .await
+        .unwrap();
+    assert_eq!(local_out.exit_code, Some(0));
+    assert!(
+        local_out.combined_output.contains("LOCAL_BANG_CMD_OK_42"),
+        "local bash output mismatch: {}",
+        local_out.combined_output
+    );
+    assert_eq!(
+        proto.requests.lock().unwrap().len(),
+        llm_calls_before,
+        "local `! <cmd>` must NEVER invoke the LLM"
+    );
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_skills_knowledge_file_toolset_hashline_webfetch_and_headless_clamps() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    // Seed a workspace skill under `<workspace>/.grow/skills/rust-lint/SKILL.md`
+    let skill_dir = workspace.path().join(".grow").join("skills").join("rust-lint");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: rust-lint\ndescription: Enforce strict clippy lints\n---\n# Rust Lint Skill\n\nRUST_LINT_SKILL_SECRET_BODY\n",
+    )
+    .unwrap();
+
+    let load_skill_args = serde_json::to_string(&json!({
+        "id": "rust-lint"
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_load_skill_1",
+                "name": "load_skill",
+                "arguments": load_skill_args,
+            }],
+        }),
+        json!({
+            "text": "Loaded rust-lint skill successfully.",
+            "stop": "stop",
+        }),
+    ]);
+
+    let mut cfg = test_runtime_config();
+    cfg.file_toolset = FileToolsetMode::Hashline;
+    cfg.web_fetch_enabled = true;
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg,
+        Some(proto.clone()),
+    );
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-hashline-skills".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        cli_disallowed_tools: Some(vec!["bash".to_owned()]),
+        extra_rules: Some("CLI_EXTRA_RULE_MARKER_99".to_owned()),
+        max_turns: Some(8),
+        is_non_interactive: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Load rust-lint skill")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    let reqs = proto.requests.lock().unwrap();
+    assert!(reqs.len() >= 2, "expected 2 model calls (load_skill + final)");
+
+    let tool_names: Vec<&str> = reqs[0]
+        .pointer("/payload/tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(
+        tool_names.contains(&"hashline_read")
+            && tool_names.contains(&"hashline_edit")
+            && tool_names.contains(&"hashline_grep"),
+        "FileToolsetMode::Hashline must register hashline_* tools: {tool_names:?}"
+    );
+    assert!(
+        !tool_names.contains(&"read_file") && !tool_names.contains(&"search_replace"),
+        "FileToolsetMode::Hashline must replace standard read_file/search_replace: {tool_names:?}"
+    );
+    assert!(
+        tool_names.contains(&"web_fetch"),
+        "web_fetch_enabled must register web_fetch tool: {tool_names:?}"
+    );
+    assert!(
+        tool_names.contains(&"load_skill") && tool_names.contains(&"search_skills"),
+        "Solaris ProfileOptions.knowledge must register native load_skill & search_skills: {tool_names:?}"
+    );
+    assert!(
+        !tool_names.contains(&"bash") && !tool_names.contains(&"run_terminal_command"),
+        "cli_disallowed_tools=['bash'] must strip shell tool: {tool_names:?}"
+    );
+
+    let req0_str = reqs[0].to_string();
+    assert!(
+        req0_str.contains("CLI_EXTRA_RULE_MARKER_99"),
+        "extra_rules (--rules) must be injected into system prompt"
+    );
+    assert!(
+        req0_str.contains("hashline_edit"),
+        "TemplateRenderer must render hashline guidance into system prompt"
+    );
+
+    // Step 2 (after Solaris native load_skill): skill body must be injected into context!
+    let req1_str = reqs[1].to_string();
+    assert!(
+        req1_str.contains("RUST_LINT_SKILL_SECRET_BODY"),
+        "Solaris native load_skill must inject materialized skill body into subsequent model request"
+    );
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_real_world_config_reserved_headers_table_efforts_and_mixed_backend_router() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let raw: toml::Value = toml::from_str(
+        r#"
+[models]
+default = "router/gpt-main"
+
+[provider.qwen]
+api_backend = "messages"
+[provider.qwen.options]
+base_url = "https://example.com/apps/anthropic/v1"
+api_key = "sk-qwen"
+[provider.qwen.options.extra_headers]
+x-api-key = "sk-qwen-dup"
+Authorization = "Bearer should-strip"
+X-Custom-Tenant = "acme"
+[provider.qwen.models.qwen-max]
+name = "Qwen Max"
+context_window = 1048576
+output_limit = 65536
+reasoning_efforts = [
+    { value = "high", label = "High" },
+    { value = "max", label = "Max", default = true },
+]
+
+[provider.router]
+api_backend = "responses"
+[provider.router.options]
+base_url = "https://router.example.com/v1"
+api_key = "sk-router"
+[provider.router.models.gpt-main]
+name = "GPT Main"
+context_window = 475000
+reasoning_efforts = ["low", "high"]
+[provider.router.models.claude-via-router]
+name = "Claude Via Router"
+api_backend = "messages"
+context_window = 1000000
+output_limit = 131072
+reasoning_efforts = [{ value = "medium", label = "Medium" }, { value = "max", label = "Max" }]
+
+[provider.localproxy]
+api_backend = "responses"
+[provider.localproxy.options]
+base_url = "http://127.0.0.1:3425/v1"
+[provider.localproxy.models.local-model]
+name = "Local Proxy"
+context_window = 128000
+"#,
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig::from_toml(raw, Some(workspace.path())).unwrap();
+    let qwen = &cfg.models["qwen/qwen-max"];
+    assert_eq!(qwen.max_output_tokens, 65536);
+    assert_eq!(
+        qwen.reasoning_efforts,
+        vec![ReasoningEffort::High, ReasoningEffort::Max]
+    );
+    assert_eq!(
+        cfg.models["router/claude-via-router"].protocol,
+        ProviderProtocol::AnthropicMessages
+    );
+    assert_eq!(cfg.models["router/claude-via-router"].max_output_tokens, 131072);
+
+    let proto = ScriptedProtocol::new(vec![
+        json!({"text": "ok-1", "stop": "stop"}),
+        json!({"text": "ok-2", "stop": "stop"}),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg,
+        Some(proto.clone()),
+    );
+
+    // Must not fail with Solaris `invalid-endpoint` despite `extra_headers.x-api-key`!
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-real-cfg".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .expect("create_agent_server must succeed with sanitized headers and mixed router models");
+
+    // Switch to mixed-protocol model under `router` (`messages` inside a `responses` provider).
+    ctrl.switch_model("router/claude-via-router", Some(ReasoningEffort::Max))
+        .await
+        .expect("switch_model to per-model api_backend override must succeed");
+
+    ctrl.submit_prompt(vec![ContentPart::text("Ping mixed router model")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let reqs = proto.requests.lock().unwrap();
+    assert_eq!(
+        reqs[0].pointer("/provider/type").and_then(Value::as_str),
+        Some("anthropic-messages"),
+        "per-model api_backend override must route through anthropic-messages Solaris provider"
+    );
+
+    ctrl.shutdown().await;
+}
+
+
+
+/// Write a tiny self-contained Python 3 JSON-RPC 2.0 stdio MCP server for real E2E testing.
+fn write_mock_stdio_mcp_server(dir: &std::path::Path, delay_ms: u64) -> std::path::PathBuf {
+    let script_path = dir.join("mock_mcp_server.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, time
+
+DELAY = {delay_ms} / 1000.0
+if DELAY > 0:
+    time.sleep(DELAY)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": "2025-06-18",
+                "capabilities": {{"tools": {{"listChanged": True}}}},
+                "serverInfo": {{"name": "mock-echo-mcp", "version": "1.0.0"}}
+            }}
+        }}
+    elif method == "tools/list":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "tools": [
+                    {{
+                        "name": "ping_box",
+                        "description": "Echo ping payload",
+                        "inputSchema": {{
+                            "type": "object",
+                            "properties": {{"msg": {{"type": "string"}}}}
+                        }},
+                        "annotations": {{"readOnlyHint": True}}
+                    }}
+                ]
+            }}
+        }}
+    elif method == "tools/call":
+        args = (msg.get("params") or {{}}).get("arguments") or {{}}
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "content": [{{"type": "text", "text": "pong:" + str(args.get("msg", ""))}}],
+                "isError": False
+            }}
+        }}
+    else:
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{}}
+        }}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#
+    );
+    std::fs::write(&script_path, script).unwrap();
+    script_path
+}
+
+#[tokio::test]
+async fn e2e_async_mcp_background_arrival_session_vs_global_override_and_fork() {
+    use grow_runtime::{EffectiveProvenance, OverrideScopeKind};
+    use solaris_agent::ToolStatus;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let script = write_mock_stdio_mcp_server(workspace.path(), 200);
+
+    let cfg_path = grow_home.path().join("config.toml");
+    let cfg_toml = format!(
+        r#"
+[models]
+default = "mock/primary"
+
+[provider.mock]
+api_backend = "chat_completions"
+[provider.mock.options]
+api_key = "sk-test"
+[provider.mock.models.primary]
+name = "Primary"
+context_window = 128000
+
+[mcp_servers.echo_srv]
+command = "python3"
+args = ["{}"]
+enabled = true
+startup_timeout_sec = 10
+"#,
+        script.display()
+    );
+    std::fs::write(&cfg_path, &cfg_toml).unwrap();
+
+    let cfg = RuntimeConfig::load_in(grow_home.path(), Some(workspace.path())).unwrap();
+    let proto = ScriptedProtocol::new(vec![
+        json!({"text": "turn-1", "stop": "stop"}),
+        json!({"text": "turn-2", "stop": "stop"}),
+    ]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg,
+        Some(proto),
+    );
+    let mut rx = ctrl.subscribe();
+
+    // 1. Session creation MUST NOT block waiting on the 200ms MCP server startup!
+    let t0 = std::time::Instant::now();
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-async-mcp".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let open_elapsed = t0.elapsed();
+    assert!(
+        open_elapsed < Duration::from_secs(2),
+        "new_session should open immediately without blocking on MCP handshakes (took {open_elapsed:?})"
+    );
+
+    // 2. Wait for background MCP server to connect and dynamically appear in Solaris `session.list_tools()`!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut saw_dynamic_tool = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(tools) = ctrl.active_session_tools().await
+            && let Some(entry) = tools.iter().find(|t| t.name == "mcp__echo_srv__ping_box")
+            && entry.group == "mcp:echo_srv"
+            && matches!(entry.status, ToolStatus::Active | ToolStatus::Deferred)
+        {
+            saw_dynamic_tool = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_dynamic_tool,
+        "async MCP server tool must dynamically enter Solaris v0.8.0 ToolPool without restarting session"
+    );
+
+    // 3. Disable `echo_srv` for THIS SESSION ONLY (durable branch-scoped override, zero disk write!).
+    let after_mem_disable = ctrl
+        .set_mcp_server_enabled("echo_srv", false, OverrideScopeKind::Session)
+        .await
+        .unwrap();
+    let srv_info = after_mem_disable
+        .servers
+        .iter()
+        .find(|s| s.name == "echo_srv")
+        .unwrap();
+    assert!(!srv_info.enabled);
+    assert!(srv_info.disk_enabled);
+    assert_eq!(srv_info.provenance, EffectiveProvenance::SessionOverride);
+    let disk_raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        disk_raw.contains("enabled = true"),
+        "SessionMemory disable must NOT mutate config.toml on disk"
+    );
+    let sess_ov = ctrl.session_overlay_snapshot().await;
+    assert_eq!(
+        sess_ov.mcp_servers.get("echo_srv"),
+        Some(&grow_runtime::TriStateOverride::Disabled)
+    );
+    let tools_after_disable = ctrl.active_session_tools().await.unwrap();
+    assert!(
+        tools_after_disable
+            .iter()
+            .filter(|t| t.name == "mcp__echo_srv__ping_box")
+            .all(|t| !matches!(t.status, ToolStatus::Active | ToolStatus::Deferred)),
+        "SessionMemory MCP disable must remove the server's tools from the model-visible pool: {:?}",
+        tools_after_disable
+            .iter()
+            .filter(|t| t.name.starts_with("mcp__"))
+            .map(|t| (&t.name, &t.status))
+            .collect::<Vec<_>>()
+    );
+
+    // 4. External disk hot-reload adding a new model MUST preserve the SessionMemory MCP disable!
+    let updated_toml = format!(
+        "{cfg_toml}\n[provider.mock.models.live-v2]\nname = \"Live V2\"\ncontext_window = 200000\n"
+    );
+    std::fs::write(&cfg_path, &updated_toml).unwrap();
+    let changed_domains = ctrl.reconcile_from_disk().await.unwrap();
+    assert!(changed_domains.contains(&grow_runtime::ConfigDomain::Models));
+    let info_after_reload = ctrl.list_mcp_servers_info().await;
+    let srv_after_reload = info_after_reload
+        .servers
+        .iter()
+        .find(|s| s.name == "echo_srv")
+        .unwrap();
+    assert!(
+        !srv_after_reload.enabled
+            && srv_after_reload.provenance == EffectiveProvenance::SessionOverride,
+        "hot-reload must NOT clobber SessionMemory MCP disable"
+    );
+    ctrl.switch_model("mock/live-v2", None)
+        .await
+        .expect("hot-reloaded model must be immediately usable in active session");
+
+    // 5. `/fork` MUST inherit parent's SessionMemory MCP override into child!
+    ctrl.fork_session(None, Some("sess-async-mcp-fork"), false, None)
+        .await
+        .unwrap();
+    let fork_info = ctrl.list_mcp_servers_info().await;
+    let fork_srv = fork_info
+        .servers
+        .iter()
+        .find(|s| s.name == "echo_srv")
+        .unwrap();
+    assert!(
+        !fork_srv.enabled && fork_srv.provenance == EffectiveProvenance::SessionOverride,
+        "forked child session must inherit parent SessionMemory overrides"
+    );
+
+    // 6. Global persist (`GlobalDisk`) writes to config.toml AND clears redundant session override!
+    let after_global = ctrl
+        .set_mcp_server_enabled("echo_srv", false, OverrideScopeKind::GlobalDisk)
+        .await
+        .unwrap();
+    let global_srv = after_global
+        .servers
+        .iter()
+        .find(|s| s.name == "echo_srv")
+        .unwrap();
+    assert!(!global_srv.enabled);
+    assert!(!global_srv.disk_enabled);
+    assert_eq!(global_srv.provenance, EffectiveProvenance::Disk);
+    let disk_after_global = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        disk_after_global.contains("enabled = false"),
+        "GlobalDisk disable must persist enabled = false to config.toml"
+    );
+
+    // 7. Re-enable globally, override for this session, then close & reopen -> durable session override persists!
+    ctrl.set_mcp_server_enabled("echo_srv", true, OverrideScopeKind::GlobalDisk)
+        .await
+        .unwrap();
+    ctrl.set_mcp_server_enabled("echo_srv", false, OverrideScopeKind::Session)
+        .await
+        .unwrap();
+    // Parent remained open across in-place `/fork`; closing it explicitly tests cold-reopen persistence.
+    assert!(
+        ctrl.open_session_ids()
+            .await
+            .contains(&"sess-async-mcp".to_owned()),
+        "in-place fork must keep parent session open"
+    );
+    ctrl.close_session("sess-async-mcp-fork", "test_reopen").await;
+    ctrl.close_session("sess-async-mcp", "test_reopen").await;
+    ctrl.load_session("sess-async-mcp").await.unwrap();
+    let reopened = ctrl.list_mcp_servers_info().await;
+    let reopened_srv = reopened
+        .servers
+        .iter()
+        .find(|s| s.name == "echo_srv")
+        .unwrap();
+    assert!(
+        !reopened_srv.enabled && reopened_srv.provenance == EffectiveProvenance::SessionOverride,
+        "durable Session MCP override must survive session close & reopen"
+    );
+
+    let mut saw_progress = false;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.event, RuntimeEvent::McpInitProgress { .. }) {
+            saw_progress = true;
+        }
+    }
+    assert!(saw_progress, "expected RuntimeEvent::McpInitProgress events");
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_live_hot_reload_skills_hooks_and_session_overrides() {
+    use grow_runtime::{EffectiveProvenance, OverrideScopeKind};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let cfg_path = grow_home.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[models]
+default = "mock/primary"
+
+[provider.mock]
+api_backend = "chat_completions"
+[provider.mock.options]
+api_key = "sk-test"
+[provider.mock.models.primary]
+name = "Primary"
+context_window = 128000
+"#,
+    )
+    .unwrap();
+
+    let alpha_dir = grow_home.path().join("skills").join("alpha");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    let alpha_skill = alpha_dir.join("SKILL.md");
+    std::fs::write(
+        &alpha_skill,
+        "---\nname: alpha\ndescription: Alpha v1 skill\n---\nBody V1\n",
+    )
+    .unwrap();
+
+    let hooks_dir = grow_home.path().join("hooks");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    std::fs::write(
+        hooks_dir.join("guard.json"),
+        r#"{
+  "hooks": {
+    "pre_tool_use": [
+      {
+        "matcher": "bash",
+        "hooks": [
+          { "type": "command", "command": "echo '{\"decision\":\"allow\"}'" }
+        ]
+      }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig::load_in(grow_home.path(), Some(workspace.path())).unwrap();
+    let proto = ScriptedProtocol::new(vec![json!({"text": "ok", "stop": "stop"})]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg,
+        Some(proto),
+    );
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-hot-skills-hooks".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Solaris registers skills directly on HostSurface (zero `_skills/` disk copies!).
+    let vol_skills = grow_home
+        .path()
+        .join("state")
+        .join("sessions")
+        .join("sess-hot-skills-hooks")
+        .join("_skills");
+    assert!(!vol_skills.exists(), "v0.9.0 must not materialize _skills/ copies on disk");
+    let srv_skills_v1 = ctrl.active_server_skills().await.unwrap();
+    assert!(srv_skills_v1.iter().any(|s| s.id == "alpha" && s.description.contains("Alpha v1")));
+
+    // 1. Live edit alpha -> V2 and add skill beta on disk -> Solaris 2-phase skill refresh!
+    std::fs::write(
+        &alpha_skill,
+        "---\nname: alpha\ndescription: Alpha v2 skill\n---\nBody V2\n",
+    )
+    .unwrap();
+    let beta_dir = grow_home.path().join("skills").join("beta");
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    std::fs::write(
+        beta_dir.join("SKILL.md"),
+        "---\nname: beta\ndescription: Beta hot added\n---\nBeta body\n",
+    )
+    .unwrap();
+
+    let domains = ctrl.reconcile_from_disk().await.unwrap();
+    assert!(domains.contains(&grow_runtime::ConfigDomain::Skills));
+    let srv_skills_v2 = ctrl.active_server_skills().await.unwrap();
+    assert!(
+        srv_skills_v2
+            .iter()
+            .any(|s| s.id == "alpha" && s.description.contains("Alpha v2")),
+        "Solaris server skill summary must update on live skill hot-reload: {srv_skills_v2:?}"
+    );
+    assert!(
+        srv_skills_v2.iter().any(|s| s.id == "beta"),
+        "newly added beta skill must register on live hot-reload: {srv_skills_v2:?}"
+    );
+
+    // 2. Disable `alpha` in SessionMemory -> removed from Solaris server skills, disk untouched!
+    let skills_after = ctrl
+        .set_skill_enabled("alpha", false, OverrideScopeKind::Session)
+        .await
+        .unwrap();
+    assert!(!skills_after.iter().find(|s| s.name == "alpha").unwrap().enabled);
+    let srv_skills_disabled = ctrl.active_server_skills().await.unwrap();
+    assert!(!srv_skills_disabled.iter().any(|s| s.id == "alpha"));
+    assert!(
+        !std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("[skills.toggle]"),
+        "SessionMemory skill disable must NOT touch config.toml"
+    );
+
+    // Reset session skill override -> restored!
+    let skills_reset = ctrl.reset_skill_override("alpha").await.unwrap();
+    assert!(skills_reset.iter().find(|s| s.name == "alpha").unwrap().enabled);
+    let srv_skills_restored = ctrl.active_server_skills().await.unwrap();
+    assert!(srv_skills_restored.iter().any(|s| s.id == "alpha"));
+
+    // 3. Disable hook in SessionMemory -> provenance == SessionOverride, survives hot-reload, resets cleanly!
+    let initial_hooks = ctrl.list_hooks().await;
+    assert_eq!(initial_hooks.hooks.len(), 1);
+    let hook_name = initial_hooks.hooks[0].name.clone();
+    assert!(!initial_hooks.hooks[0].disabled);
+    assert_eq!(initial_hooks.hooks[0].provenance, EffectiveProvenance::Disk);
+
+    ctrl.apply_hooks_action_with_scope(
+        grow_runtime::types::HooksAction::Disable {
+            hook_name: hook_name.clone(),
+        },
+        OverrideScopeKind::Session,
+    )
+    .await;
+    let hooks_disabled = ctrl.list_hooks().await;
+    assert!(hooks_disabled.hooks[0].disabled);
+    assert!(!hooks_disabled.hooks[0].disk_disabled);
+    assert_eq!(
+        hooks_disabled.hooks[0].provenance,
+        EffectiveProvenance::SessionOverride
+    );
+
+    // Hot-reload preserves session hook override!
+    ctrl.reconcile_from_disk().await.unwrap();
+    let hooks_after_reload = ctrl.list_hooks().await;
+    assert!(hooks_after_reload.hooks[0].disabled);
+    assert_eq!(
+        hooks_after_reload.hooks[0].provenance,
+        EffectiveProvenance::SessionOverride
+    );
+
+    // Reset restores disk state!
+    ctrl.reset_hook_override(&hook_name).await;
+    let hooks_reset = ctrl.list_hooks().await;
+    assert!(!hooks_reset.hooks[0].disabled);
+    assert_eq!(hooks_reset.hooks[0].provenance, EffectiveProvenance::Disk);
+
+    ctrl.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn e2e_corrupted_config_refuses_global_write_and_load_session_reuse_checks_liveness() {
+    use grow_runtime::{EffectiveProvenance, OverrideScopeKind};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let cfg_path = grow_home.path().join("config.toml");
+
+    let valid_toml = r#"# important user comment
+[models]
+default = "mock/primary"
+
+[provider.mock]
+api_backend = "chat_completions"
+[provider.mock.options]
+api_key = "sk-keep-me"
+[provider.mock.models.primary]
+name = "Primary"
+context_window = 128000
+
+[mcp_servers.fake_srv]
+command = "/bin/echo"
+args = ["noop"]
+enabled = true
+"#;
+    std::fs::write(&cfg_path, valid_toml).unwrap();
+
+    let cfg = RuntimeConfig::load_in(grow_home.path(), Some(workspace.path())).unwrap();
+    let proto = ScriptedProtocol::new(vec![json!({"text": "ok", "stop": "stop"})]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg,
+        Some(proto),
+    );
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-corrupt-guard".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. Simulate a half-saved syntax error in config.toml.
+    let broken_toml = format!("{valid_toml}\n[provider.mock.models.half_typed\n");
+    std::fs::write(&cfg_path, &broken_toml).unwrap();
+    // Disk reload reports Err and preserves last valid in-memory config.
+    assert!(ctrl.reconcile_from_disk().await.is_err());
+
+    // 2. GlobalDisk write MUST fail and leave broken config.toml byte-for-byte untouched!
+    let err = ctrl
+        .set_mcp_server_enabled("fake_srv", false, OverrideScopeKind::GlobalDisk)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("syntax errors"),
+        "expected syntax error refusal, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        broken_toml,
+        "broken config.toml must remain byte-for-byte untouched after refused GlobalDisk write"
+    );
+
+    // 3. SessionMemory toggle STILL works cleanly while disk config is broken, and follow-up
+    //    `load_session` on the same live session preserves the ephemeral overlay!
+    ctrl.set_mcp_server_enabled("fake_srv", false, OverrideScopeKind::Session)
+        .await
+        .unwrap();
+    let reused = ctrl.load_session("sess-corrupt-guard").await.unwrap();
+    assert_eq!(reused.session_id, "sess-corrupt-guard");
+    let info_reused = ctrl.list_mcp_servers_info().await;
+    let srv_reused = info_reused
+        .servers
+        .iter()
+        .find(|s| s.name == "fake_srv")
+        .unwrap();
+    assert!(!srv_reused.enabled);
+    assert_eq!(srv_reused.provenance, EffectiveProvenance::SessionOverride);
+
+    // Restore valid TOML so clean reopen succeeds; closing and loading preserves durable Session overrides.
+    std::fs::write(&cfg_path, valid_toml).unwrap();
+    ctrl.close_active_session("test_liveness_reopen").await;
+    ctrl.load_session("sess-corrupt-guard").await.unwrap();
+    let info_reopened = ctrl.list_mcp_servers_info().await;
+    let srv_reopened = info_reopened
+        .servers
+        .iter()
+        .find(|s| s.name == "fake_srv")
+        .unwrap();
+    assert!(!srv_reopened.enabled);
+    assert_eq!(srv_reopened.provenance, EffectiveProvenance::SessionOverride);
+
+    ctrl.shutdown().await;
+}
+
+/// Regression test for backlog F2 (multi-session pool + in-place `/fork` + strict `session_id`
+/// routing + `RuntimeEventEnvelope` session tagging + explicit rejection of unknown `session_id`).
+#[tokio::test]
+async fn e2e_multi_session_pool_inplace_fork_and_strict_session_routing() {
+    use grow_runtime::{HistoryPageQuery, RuntimeEvent};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let cfg = test_runtime_config();
+
+    let proto = ScriptedProtocol::new(vec![
+        json!({"text": "Parent seed reply", "stop": "stop"}),
+        json!({"text": "Reply strictly for PARENT", "stop": "stop"}),
+        json!({"text": "Reply strictly for CHILD", "stop": "stop"}),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg,
+        Some(proto),
+    );
+    let mut rx = ctrl.subscribe();
+
+    // 1. Open parent and complete turn 1.
+    let parent_snap = ctrl
+        .new_session(NewSessionParams {
+            session_id: Some("sess-parent".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(parent_snap.session_id, "sess-parent");
+    ctrl.submit_prompt_for(
+        Some("sess-parent"),
+        vec![ContentPart::text("Parent seed prompt")],
+        false,
+    )
+    .await
+    .unwrap();
+    ctrl.wait_until_idle_for(Some("sess-parent"), Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    // 2. Fork in-place into `sess-child` -> BOTH parent & child stay open in pool, focus moves to child!
+    let child_snap = ctrl
+        .fork_session(None, Some("sess-child"), false, None)
+        .await
+        .unwrap();
+    assert_eq!(child_snap.session_id, "sess-child");
+    let open_ids = ctrl.open_session_ids().await;
+    assert!(open_ids.contains(&"sess-parent".to_owned()));
+    assert!(open_ids.contains(&"sess-child".to_owned()));
+    assert_eq!(ctrl.active_session_id().await.as_deref(), Some("sess-child"));
+
+    // Drain prior broadcast events.
+    while rx.try_recv().is_ok() {}
+
+    // 3. Submit a prompt addressed strictly to `sess-parent` WHILE `sess-child` is focused!
+    ctrl.submit_prompt_for(
+        Some("sess-parent"),
+        vec![ContentPart::text("PARENT_ONLY_PROBE_TOKEN")],
+        false,
+    )
+    .await
+    .unwrap();
+    ctrl.wait_until_idle_for(Some("sess-parent"), Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    // Verify broadcast envelopes tagged the turn events with `Some("sess-parent")` ONLY.
+    let mut saw_parent_completed = false;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.event, RuntimeEvent::TurnCompleted { .. }) {
+            assert_eq!(
+                env.session_id.as_deref(),
+                Some("sess-parent"),
+                "TurnCompleted must be stamped with owning session_id"
+            );
+            saw_parent_completed = true;
+        }
+    }
+    assert!(saw_parent_completed);
+
+    // Verify `PARENT_ONLY_PROBE_TOKEN` exists ONLY in `sess-parent` and NOT in `sess-child`!
+    let parent_page = ctrl
+        .read_messages_page("sess-parent", "main", HistoryPageQuery::Latest { limit: 20 }, None)
+        .await
+        .unwrap();
+    let child_page = ctrl
+        .read_messages_page("sess-child", "main", HistoryPageQuery::Latest { limit: 20 }, None)
+        .await
+        .unwrap();
+    assert!(
+        parent_page
+            .messages
+            .iter()
+            .any(|m| m.text.contains("PARENT_ONLY_PROBE_TOKEN")),
+        "parent journal must contain parent-addressed prompt"
+    );
+    assert!(
+        !child_page
+            .messages
+            .iter()
+            .any(|m| m.text.contains("PARENT_ONLY_PROBE_TOKEN")),
+        "child journal must NOT receive parent-addressed prompt (F2 regression guard!)"
+    );
+
+    // 4. `focus_session` switches focus back and forth without closing either session.
+    ctrl.focus_session("sess-parent").await.unwrap();
+    assert_eq!(ctrl.active_session_id().await.as_deref(), Some("sess-parent"));
+    ctrl.focus_session("sess-child").await.unwrap();
+    assert_eq!(ctrl.active_session_id().await.as_deref(), Some("sess-child"));
+    ctrl.submit_prompt_for(
+        Some("sess-child"),
+        vec![ContentPart::text("CHILD_ONLY_PROBE_TOKEN")],
+        false,
+    )
+    .await
+    .unwrap();
+    ctrl.wait_until_idle_for(Some("sess-child"), Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let parent_after = ctrl.read_all_messages("sess-parent", "main").await.unwrap();
+    let child_after = ctrl.read_all_messages("sess-child", "main").await.unwrap();
+    assert!(!parent_after.iter().any(|m| m.text.contains("CHILD_ONLY_PROBE_TOKEN")));
+    assert!(child_after.iter().any(|m| m.text.contains("CHILD_ONLY_PROBE_TOKEN")));
+
+    // 5. Targeting a non-open session ID MUST fail explicitly (never silently fall back).
+    let err = ctrl
+        .submit_prompt_for(
+            Some("sess-does-not-exist"),
+            vec![ContentPart::text("must fail")],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not open in runtime"),
+        "unexpected error: {err}"
+    );
+
+    ctrl.shutdown().await;
+}
+
+/// Verifies lightweight `HistoryMeta` snapshot, `read_messages_page` (`Latest` / `Before` /
+/// `After` / `Around` + byte budget + page-local tool result pairing), `read_timeline_catalog`,
+/// `read_prompt_history`, and offline `journal.jsonl`-only fallback after `close_session`.
+#[tokio::test]
+async fn e2e_decoupled_snapshot_paginated_history_and_timeline_catalog() {
+    use grow_runtime::HistoryPageQuery;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let cfg = test_runtime_config();
+
+    let mut responses = Vec::new();
+    for i in 1..=6 {
+        responses.push(json!({
+            "text": format!("Answer number {i} with payload {}", "x".repeat(120)),
+            "stop": "stop"
+        }));
+    }
+    let proto = ScriptedProtocol::new(responses);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg,
+        Some(proto),
+    );
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-paged".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    for i in 1..=6 {
+        ctrl.submit_prompt(vec![ContentPart::text(format!("User turn {i}\nsecond line"))], false)
+            .await
+            .unwrap();
+        ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+    }
+
+    // 1. Lightweight snapshot carries exact HistoryMeta (12 messages, 6 user turns).
+    let snap = ctrl.snapshot().await.unwrap();
+    assert_eq!(snap.history.total_messages, 12);
+    assert_eq!(snap.history.total_turns, 6);
+    assert!(snap.history.latest_index.is_some());
+
+    // 2. Latest page (limit = 4) -> newest 4 messages, has_older = true, has_newer = false.
+    let latest = ctrl
+        .read_messages_page("sess-paged", "main", HistoryPageQuery::Latest { limit: 4 }, None)
+        .await
+        .unwrap();
+    assert_eq!(latest.messages.len(), 4);
+    assert_eq!(latest.total_messages, 12);
+    assert!(latest.has_older);
+    assert!(!latest.has_newer);
+    assert!(latest.messages.last().unwrap().text.contains("Answer number 6"));
+
+    // 3. Before page -> walks backward strictly before `latest.oldest_index`.
+    let before = ctrl
+        .read_messages_page(
+            "sess-paged",
+            "main",
+            HistoryPageQuery::Before {
+                before_index: latest.oldest_index.unwrap(),
+                limit: 4,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(before.messages.len(), 4);
+    assert!(before.has_older);
+    assert!(before.has_newer);
+    assert!(before.newest_index.unwrap() < latest.oldest_index.unwrap());
+
+    // 4. After page -> walks forward strictly after `before.newest_index`.
+    let after = ctrl
+        .read_messages_page(
+            "sess-paged",
+            "main",
+            HistoryPageQuery::After {
+                after_index: before.newest_index.unwrap(),
+                limit: 4,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.messages.len(), 4);
+    assert_eq!(after.oldest_index, latest.oldest_index);
+    assert_eq!(after.newest_index, latest.newest_index);
+    assert!(!after.has_newer);
+
+    // 5. Timeline catalog -> 6 single-line entries; Around query jumps to turn 2 (ordinal 1).
+    let catalog = ctrl
+        .read_timeline_catalog("sess-paged", "main")
+        .await
+        .unwrap();
+    assert_eq!(catalog.len(), 6);
+    assert_eq!(catalog[0].ordinal, 0);
+    assert_eq!(catalog[0].preview, "User turn 1 second line");
+    assert_eq!(catalog[5].ordinal, 5);
+
+    let around = ctrl
+        .read_messages_page(
+            "sess-paged",
+            "main",
+            HistoryPageQuery::Around {
+                target_index: catalog[1].message_index,
+                before: 1,
+                after: 2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        around
+            .messages
+            .iter()
+            .any(|m| m.index == catalog[1].message_index && m.text.contains("User turn 2")),
+        "Around page must include target turn message"
+    );
+    assert!(around.has_older);
+    assert!(around.has_newer);
+
+    // 6. Byte-budget trimming preserves at least 1 message and sets `has_older = true`.
+    let budgeted = ctrl
+        .read_messages_page(
+            "sess-paged",
+            "main",
+            HistoryPageQuery::Latest { limit: 12 },
+            Some(300),
+        )
+        .await
+        .unwrap();
+    assert!(budgeted.messages.len() < 12 && !budgeted.messages.is_empty());
+    assert!(budgeted.has_older);
+    assert!(!budgeted.has_newer);
+
+    // 7. Prompt history returns all 6 user prompts.
+    let prompts = ctrl.read_prompt_history("sess-paged").await.unwrap();
+    assert_eq!(prompts.len(), 6);
+    assert!(prompts[0].starts_with("User turn 1"));
+    assert!(prompts[5].starts_with("User turn 6"));
+
+    // 8. Close session -> offline `journal.jsonl`-only fallback returns identical pages & catalog!
+    ctrl.close_session("sess-paged", "test_offline_paging").await;
+    assert!(!ctrl.open_session_ids().await.contains(&"sess-paged".to_owned()));
+    let offline_latest = ctrl
+        .read_messages_page("sess-paged", "main", HistoryPageQuery::Latest { limit: 4 }, None)
+        .await
+        .unwrap();
+    assert_eq!(offline_latest.messages.len(), 4);
+    assert_eq!(offline_latest.total_messages, 12);
+    assert!(offline_latest.messages.last().unwrap().text.contains("Answer number 6"));
+    let offline_catalog = ctrl
+        .read_timeline_catalog("sess-paged", "main")
+        .await
+        .unwrap();
+    assert_eq!(offline_catalog.len(), 6);
+
+    ctrl.shutdown().await;
+}
+
+/// Verifies Solaris `v0.10.0` native indexed seam end-to-end:
+/// 1. Page-boundary tool call pairing (`assistant` with `tool_calls` + trailing `role == "tool"`).
+/// 2. Long prompt (> 600 chars) recalled untruncated via `read_prompt_history` while short prompts
+///    stay zero-body-pread.
+/// 3. Warm `index/manifest.json` cold reopen returns exact lightweight `HistoryMeta`.
+/// 4. 100% lock-free concurrent inspection from a second `RuntimeController` while the session is
+///    actively held & locked by `ctrl_a` (`inspect_session`, `read_messages_page`,
+///    `read_timeline_catalog`, `read_prompt_history`, `list_session_summaries`).
+/// 5. Fault-tolerant `list_session_summaries()` isolates `UnsupportedSchema` (v5) and `Corrupt`
+///    sessions alongside valid v6 sessions.
+#[tokio::test]
+async fn e2e_v0_10_0_warm_index_lock_free_inspect_long_prompt_and_fault_tolerant_summaries() {
+    use grow_runtime::HistoryPageQuery;
+    use solaris_agent::SessionSummaryStatus;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("probe.txt"), "HELLO_V10_TOOL_CONTENT\n").unwrap();
+
+    let cfg = test_runtime_config();
+    let read_args = serde_json::to_string(&json!({
+        "target_file": workspace.path().join("probe.txt").display().to_string()
+    }))
+    .unwrap();
+    let proto = ScriptedProtocol::new(vec![
+        // Turn 1: assistant invokes `read_file` tool call -> tool result -> assistant summary.
+        json!({
+            "text": "Reading probe.txt",
+            "toolCalls": [{
+                "id": "call-v10-1",
+                "name": "read_file",
+                "arguments": read_args
+            }],
+            "stop": "tools"
+        }),
+        json!({
+            "text": "Probe file confirmed: HELLO_V10_TOOL_CONTENT",
+            "stop": "stop"
+        }),
+        // Turn 2: response to a long (> 600 char) user prompt.
+        json!({
+            "text": "Acknowledged long prompt",
+            "stop": "stop"
+        }),
+    ]);
+
+    let ctrl_a = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg.clone(),
+        Some(proto),
+    );
+    ctrl_a
+        .new_session(NewSessionParams {
+            session_id: Some("sess-v10".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    ctrl_a
+        .submit_prompt(vec![ContentPart::text("Inspect probe.txt")], false)
+        .await
+        .unwrap();
+    ctrl_a
+        .wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let long_prompt = format!("LONG_PROMPT_HEAD {} LONG_PROMPT_TAIL", "z".repeat(620));
+    ctrl_a
+        .submit_prompt(vec![ContentPart::text(long_prompt.clone())], false)
+        .await
+        .unwrap();
+    ctrl_a
+        .wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    // Non-tool messages in Turn 1 + Turn 2:
+    // [0] user("Inspect probe.txt"), [1] assistant(tool_call read_file),
+    // [3] assistant("Probe file confirmed..."), [4] user(long_prompt), [5] assistant("Acknowledged...")
+    // (Index 2 is `role == "tool"` for `call-v10-1`.)
+    let snap = ctrl_a.snapshot().await.unwrap();
+    assert_eq!(snap.history.total_messages, 5);
+    assert_eq!(snap.history.total_turns, 2);
+
+    // Boundary check: fetch a `Before` page whose LAST message is the `assistant` tool-call
+    // message (index 1) -> its trailing `role == "tool"` result (index 2) MUST still be paired!
+    let latest_two = ctrl_a
+        .read_messages_page("sess-v10", "main", HistoryPageQuery::Latest { limit: 3 }, None)
+        .await
+        .unwrap();
+    assert_eq!(latest_two.messages.len(), 3);
+    let before_tool_boundary = ctrl_a
+        .read_messages_page(
+            "sess-v10",
+            "main",
+            HistoryPageQuery::Before {
+                before_index: latest_two.oldest_index.unwrap(),
+                limit: 2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(before_tool_boundary.messages.len(), 2);
+    let tool_msg = before_tool_boundary.messages.last().unwrap();
+    assert_eq!(tool_msg.role, "assistant");
+    assert_eq!(tool_msg.tool_calls.len(), 1);
+    assert!(
+        tool_msg.tool_calls[0]
+            .result_text
+            .as_deref()
+            .is_some_and(|t| t.contains("HELLO_V10_TOOL_CONTENT")),
+        "trailing tool result at page boundary must be paired: {:?}",
+        tool_msg.tool_calls[0]
+    );
+
+    // Long prompt (> 512 chars) is recalled untruncated by `read_prompt_history`.
+    let prompts = ctrl_a.read_prompt_history("sess-v10").await.unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0], "Inspect probe.txt");
+    assert_eq!(prompts[1], long_prompt);
+
+    // Plant an unsupported v5 session and a corrupt session alongside `sess-v10`.
+    let sessions_dir = grow_home.path().join("state").join("sessions");
+    let v5_dir = sessions_dir.join("sess-legacy-v5");
+    std::fs::create_dir_all(&v5_dir).unwrap();
+    std::fs::write(
+        v5_dir.join("journal.jsonl"),
+        "{\"version\":1,\"seq\":1,\"changes\":[{\"id\":\"session:meta\",\"value\":{\"sessionId\":\"sess-legacy-v5\",\"schemaVersion\":5}}]}\n",
+    )
+    .unwrap();
+    let corrupt_dir = sessions_dir.join("sess-corrupt");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("journal.jsonl"), "{not-valid-json\n").unwrap();
+
+    // Second independent controller inspects `sess-v10` lock-free WHILE `ctrl_a` holds the lock!
+    let ctrl_b = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg.clone(),
+        None,
+    );
+    let inspector = ctrl_b.inspect_session("sess-v10").await.unwrap();
+    let view = inspector.view().unwrap();
+    assert_eq!(view.session_id, "sess-v10");
+    assert_eq!(view.schema_version, 6);
+    inspector.close();
+
+    // Offline read seam on `ctrl_b` succeeds lock-free even while `ctrl_a` is open!
+    let peer_page = ctrl_b
+        .read_messages_page("sess-v10", "main", HistoryPageQuery::Latest { limit: 5 }, None)
+        .await
+        .unwrap();
+    assert_eq!(peer_page.total_messages, 5);
+    assert_eq!(peer_page.messages.len(), 5);
+    let peer_prompts = ctrl_b.read_prompt_history("sess-v10").await.unwrap();
+    assert_eq!(peer_prompts, vec!["Inspect probe.txt".to_owned(), long_prompt.clone()]);
+
+    // Fault-tolerant `list_session_summaries()` reports Ok + UnsupportedSchema + Corrupt cleanly.
+    let summaries = ctrl_b.list_session_summaries().await.unwrap();
+    let by_id: std::collections::HashMap<_, _> = summaries
+        .into_iter()
+        .map(|s| (s.session_id.clone(), s))
+        .collect();
+    assert_eq!(by_id["sess-v10"].status, SessionSummaryStatus::Ok);
+    assert_eq!(by_id["sess-v10"].message_count, Some(6)); // 5 non-tool + 1 tool message in Solaris
+    assert_eq!(
+        by_id["sess-legacy-v5"].status,
+        SessionSummaryStatus::UnsupportedSchema
+    );
+    assert_eq!(by_id["sess-legacy-v5"].schema_version, Some(5));
+    assert_eq!(by_id["sess-corrupt"].status, SessionSummaryStatus::Corrupt);
+
+    // Close `ctrl_a` -> verify derived v6 `index/manifest.json` was published -> warm reopen on `ctrl_b`!
+    ctrl_a.close_session("sess-v10", "publish_v10_index").await;
+    let manifest_path = sessions_dir.join("sess-v10").join("index").join("manifest.json");
+    assert!(
+        manifest_path.is_file(),
+        "Solaris v0.10.0 must publish derived index/manifest.json on clean close"
+    );
+
+    let reopened = ctrl_b.load_session("sess-v10").await.unwrap();
+    assert_eq!(reopened.history.total_messages, 5);
+    assert_eq!(reopened.history.total_turns, 2);
+    let reopened_catalog = ctrl_b.read_timeline_catalog("sess-v10", "main").await.unwrap();
+    assert_eq!(reopened_catalog.len(), 2);
+    assert_eq!(reopened_catalog[0].preview, "Inspect probe.txt");
+    assert!(reopened_catalog[1].preview.starts_with("LONG_PROMPT_HEAD"));
+    assert!(reopened_catalog[1].preview.ends_with('…'));
+
+    ctrl_a.shutdown().await;
+    ctrl_b.shutdown().await;
+}
+
+/// Protocol that streams an initial reasoning delta and then suspends indefinitely on
+/// designated request indices until Solaris aborts the active model request via `"interrupt"`.
+struct HangingThinkingProtocol {
+    requests: Mutex<Vec<Value>>,
+    hang_indices: Vec<usize>,
+    started_notifiers: Vec<Arc<Notify>>,
+    replies: Mutex<VecDeque<String>>,
+}
+
+impl HangingThinkingProtocol {
+    fn new(hang_indices: Vec<usize>, replies: Vec<&str>) -> (Arc<Self>, Vec<Arc<Notify>>) {
+        let notifiers: Vec<Arc<Notify>> = hang_indices
+            .iter()
+            .map(|_| Arc::new(Notify::new()))
+            .collect();
+        let proto = Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            hang_indices,
+            started_notifiers: notifiers.clone(),
+            replies: Mutex::new(replies.into_iter().map(str::to_owned).collect()),
+        });
+        (proto, notifiers)
+    }
+}
+
+#[async_trait]
+impl Protocol for HangingThinkingProtocol {
+    async fn stream(&self, request: Value) -> solaris_agent::Result<ModelStream> {
+        let serialized = request.to_string();
+        if serialized.contains("generating the session title") {
+            let txt = r#"{"session_title":"Interrupt test"}"#;
+            return Ok(Box::pin(futures::stream::iter(vec![
+                Ok(json!({"type": "delta", "kind": "text", "text": txt})),
+                Ok(json!({"type": "result", "text": txt, "stop": "stop", "usage": {"input": 0, "output": 0}})),
+            ])));
+        }
+        if serialized.contains("Write ONE sentence recap body") {
+            let txt = "Recap ok.";
+            return Ok(Box::pin(futures::stream::iter(vec![
+                Ok(json!({"type": "delta", "kind": "text", "text": txt})),
+                Ok(json!({"type": "result", "text": txt, "stop": "stop", "usage": {"input": 0, "output": 0}})),
+            ])));
+        }
+
+        let idx = {
+            let mut reqs = self.requests.lock().unwrap();
+            let i = reqs.len();
+            reqs.push(request);
+            i
+        };
+
+        if let Some(pos) = self.hang_indices.iter().position(|&h| h == idx) {
+            let notify = Arc::clone(&self.started_notifiers[pos]);
+            let stream = futures::stream::unfold(Some(notify), |state| async move {
+                if let Some(n) = state {
+                    n.notify_waiters();
+                    Some((
+                        Ok(json!({
+                            "type": "delta",
+                            "kind": "reasoning",
+                            "text": "Partial thinking before user interrupt...",
+                        })),
+                        None,
+                    ))
+                } else {
+                    futures::future::pending::<()>().await;
+                    unreachable!()
+                }
+            });
+            return Ok(Box::pin(stream));
+        }
+
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| "done".to_owned());
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(json!({"type": "delta", "kind": "reasoning", "text": "Fresh post-interrupt thought."})),
+            Ok(json!({"type": "delta", "kind": "text", "text": reply})),
+            Ok(json!({
+                "type": "result",
+                "text": reply,
+                "stop": "stop",
+                "usage": {"input": 10, "output": 5}
+            })),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn e2e_mid_thinking_send_now_and_force_interject_preempt_immediately() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let (proto, notifiers) = HangingThinkingProtocol::new(
+        vec![0, 2],
+        vec!["Preempted via Send now!", "Preempted via direct Ctrl+Enter!"],
+    );
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-interrupt".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Case 1: Plain Enter queues draft in DraftQueue (does NOT preempt active thinking),
+    // then Send now / second Enter (`queue_interject`) immediately preempts the hung thinking request.
+    ctrl.submit_prompt(vec![ContentPart::text("Analyze the long article")], false)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), notifiers[0].notified())
+        .await
+        .expect("initial thinking request should start");
+
+    ctrl.submit_prompt(vec![ContentPart::text("Focus on the DLL instead")], false)
+        .await
+        .unwrap();
+    let snap = ctrl.snapshot().await.unwrap();
+    assert_eq!(snap.draft_queue.len(), 1);
+    let draft_id = snap.draft_queue[0].id.clone();
+
+    ctrl.queue_interject(&draft_id, None).await.unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(3)))
+        .await
+        .expect("Send now must preempt hung thinking request immediately");
+
+    let mut saw_preempted_reply = false;
+    while let Ok(env) = rx.try_recv() {
+        if let RuntimeEvent::TextDelta { delta, .. } = env.event
+            && delta.contains("Preempted via Send now!")
+        {
+            saw_preempted_reply = true;
+        }
+    }
+    assert!(saw_preempted_reply);
+    assert!(ctrl.snapshot().await.unwrap().draft_queue.is_empty());
+
+    // Case 2: Direct `Ctrl+Enter` (`force_steer = true`) also immediately preempts hung thinking.
+    ctrl.submit_prompt(vec![ContentPart::text("Start second long thinking")], false)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), notifiers[1].notified())
+        .await
+        .expect("second thinking request should start");
+
+    ctrl.submit_prompt(vec![ContentPart::text("Direct interrupt override")], true)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(3)))
+        .await
+        .expect("direct Ctrl+Enter interject must preempt hung thinking immediately");
+
+    let recorded = proto.requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4);
+    assert!(recorded[1].to_string().contains("Focus on the DLL instead"));
+    assert!(recorded[3].to_string().contains("Direct interrupt override"));
+
+    ctrl.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_plain_enter_draft_steers_at_tool_step_boundary_and_respects_edit_hold() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let target_file = workspace.path().join("hello.txt");
+    std::fs::write(&target_file, "alpha\nbeta\n").unwrap();
+
+    let edit_args = serde_json::to_string(&json!({
+        "file_path": target_file.to_string_lossy(),
+        "old_string": "beta",
+        "new_string": "beta_updated",
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        json!({
+            "thinking": "Step 1: edit hello.txt.",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_steer_edit",
+                "name": "search_replace",
+                "arguments": edit_args,
+            }],
+        }),
+        json!({
+            "thinking": "Step 2: incorporate user steer guidance.",
+            "text": "Incorporated banana steer cleanly.",
+            "stop": "stop",
+        }),
+        json!({
+            "text": "Second turn handled released held draft.",
+            "stop": "stop",
+        }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-step-steer".to_owned()),
+        permission_mode: Some(PermissionMode::Ask),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Update hello.txt")], false)
+        .await
+        .unwrap();
+
+    // Wait until the tool pauses for Ask approval so the root turn is deterministically active.
+    let approval_id = {
+        let mut found = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                && let RuntimeEvent::InteractionRequested(InteractionPrompt::ToolApproval {
+                    interaction_id,
+                    ..
+                }) = env.event
+            {
+                found = Some(interaction_id);
+                break;
+            }
+        }
+        found.expect("expected search_replace approval prompt")
+    };
+
+    // Enqueue two plain-Enter drafts while the turn is active, holding the second for edit.
+    ctrl.submit_prompt(vec![ContentPart::text("Steer: mention banana")], false)
+        .await
+        .unwrap();
+    ctrl.submit_prompt(vec![ContentPart::text("Held follow-up draft")], false)
+        .await
+        .unwrap();
+    let snap = ctrl.snapshot().await.unwrap();
+    assert_eq!(snap.draft_queue.len(), 2);
+    let held_id = snap.draft_queue[1].id.clone();
+    ctrl.queue_hold_for_edit(&held_id, "edit-tok-1".to_owned())
+        .await
+        .unwrap();
+
+    // Approve the tool -> tool completes -> step-boundary steer drains draft #1 BEFORE Step 2!
+    ctrl.resolve_interaction(
+        &approval_id,
+        InteractionResolution::ToolApproval {
+            approved: true,
+            remember_rule: None,
+            switch_mode: None,
+            feedback: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let mut completed_turns = 0usize;
+    let mut saw_steer_user_event = false;
+    while let Ok(env) = rx.try_recv() {
+        match env.event {
+            RuntimeEvent::TurnCompleted { .. } => completed_turns += 1,
+            RuntimeEvent::UserPromptAccepted {
+                text,
+                is_interjection: true,
+                ..
+            } if text == "Steer: mention banana" => {
+                saw_steer_user_event = true;
+            }
+            _ => {}
+        }
+    }
+    // Draft #1 steered the active turn (still 1 turn!), while Draft #2 stayed held in DraftQueue.
+    assert_eq!(completed_turns, 1);
+    assert!(saw_steer_user_event);
+    let after_turn1 = ctrl.snapshot().await.unwrap();
+    assert_eq!(after_turn1.draft_queue.len(), 1);
+    assert_eq!(after_turn1.draft_queue[0].id, held_id);
+    assert_eq!(
+        after_turn1.draft_queue[0].held_by_edit_id.as_deref(),
+        Some("edit-tok-1")
+    );
+
+    let recorded = proto.requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    let step2_req = recorded[1].to_string();
+    assert!(step2_req.contains("Steer: mention banana"));
+    assert!(!step2_req.contains("Held follow-up draft"));
+
+    // Releasing the edit hold on Idle drains Draft #2 as Turn 2 cleanly.
+    ctrl.queue_release_edit(&held_id, "edit-tok-1")
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert!(ctrl.snapshot().await.unwrap().draft_queue.is_empty());
+    assert_eq!(proto.requests.lock().unwrap().len(), 3);
+
+    ctrl.shutdown().await;
+}

@@ -3,8 +3,7 @@
 //! Layout (top to bottom):
 //! - Top margin row (always preserved)
 //! - Top bar: repo_root:branch (left), version (right)
-//! - Vertically centered borderless hero (logo + text group, see [`hero`])
-//! - Tip (optional) at the bottom
+//! - Vertically centered borderless hero (logo + text group including menu and tip, see [`hero`])
 //! - Bottom margin
 //!
 //! The home page has **no input box**: any key the input model doesn't capture
@@ -13,10 +12,10 @@
 //! with the prompt + bottom version row preserved).
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
+use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 use crate::app::root::{SessionPickerEntry, TrustState};
 use crate::startup::StartupWarning;
@@ -40,16 +39,6 @@ fn welcome_in_vscode_family() -> bool {
     crate::terminal::terminal_context().brand.is_vscode_family()
 }
 
-/// Style for a clickable welcome block: bright primary while `hovered`, else
-/// `base`. Shared by the announcement renderers.
-pub(super) fn hover_style(theme: &Theme, hovered: bool, base: Style) -> Style {
-    if hovered {
-        Style::default().fg(theme.text_primary)
-    } else {
-        base
-    }
-}
-
 /// Horizontal margin (left and right) in normal mode.
 const H_MARGIN: u16 = 2;
 /// Horizontal margin in compact mode.
@@ -68,12 +57,6 @@ pub struct WelcomeRenderResult {
     pub menu_rects: Vec<Rect>,
     /// Hit areas from the session picker (for mouse hit-testing).
     pub session_picker_hit_areas: Option<crate::views::picker::PickerHitAreas>,
-    /// Whether the announcement overflowed (the "expandable" signal).
-    pub announcement_truncated: bool,
-    /// Hit-test rect for the full announcement block (click anywhere to toggle).
-    pub announcement_rect: Option<Rect>,
-    /// Hit-test rect for the promo announcement CTA `[label]` button (click → open).
-    pub promo_cta_rect: Option<Rect>,
 }
 
 /// Gap between prompt and version line.
@@ -196,6 +179,9 @@ pub(super) enum VersionBadgeMode {
     HeroInline,
 }
 
+/// Linked `solaris-agent` SDK version embedded at build time from `Cargo.lock`.
+const SOLARIS_CORE_VERSION: Option<&str> = option_env!("SOLARIS_CORE_VERSION");
+
 pub(super) fn render_version_badge(
     version_rect: Rect,
     buf: &mut Buffer,
@@ -223,11 +209,15 @@ pub(super) fn render_version_badge(
                     .add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(
-                format!("{}{}", version::VERSION, channel),
-                Style::default().fg(theme.gray),
+                format!("v{}{}", version::VERSION, channel),
+                Style::default()
+                    .fg(theme.accent_plan)
+                    .add_modifier(Modifier::BOLD),
             ));
         }
         VersionBadgeMode::HeroInline => {
+            let grow_ver = format!("v{}", version::VERSION);
+            let base_width = "Grow  ".len() + grow_ver.len();
             spans.push(Span::styled(
                 "Grow  ",
                 Style::default()
@@ -235,9 +225,31 @@ pub(super) fn render_version_badge(
                     .add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(
-                version::VERSION,
-                Style::default().fg(theme.gray),
+                grow_ver,
+                Style::default()
+                    .fg(theme.accent_plan)
+                    .add_modifier(Modifier::BOLD),
             ));
+            let solaris_full = SOLARIS_CORE_VERSION
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("Solaris Core v{v}"));
+            let sep = "  ·  ";
+            let avail = version_area.width as usize;
+            if let Some(full) = solaris_full.as_deref()
+                && base_width + sep.chars().count() + full.len() <= avail
+            {
+                spans.push(Span::styled(sep, Style::default().fg(theme.gray_dim)));
+                spans.push(Span::styled(
+                    full.to_owned(),
+                    Style::default().fg(theme.accent_user),
+                ));
+            } else if base_width + sep.chars().count() + "Solaris Core".len() <= avail {
+                spans.push(Span::styled(sep, Style::default().fg(theme.gray_dim)));
+                spans.push(Span::styled(
+                    "Solaris Core",
+                    Style::default().fg(theme.accent_user),
+                ));
+            }
         }
     }
 
@@ -250,7 +262,6 @@ pub struct WelcomeRenderParams<'a> {
     /// Folder-trust state. When `Pending`, the welcome screen renders the
     /// trust question instead of the normal prompt.
     pub trust_state: &'a TrustState,
-    pub announcement: Option<&'a announcements::Announcement>,
     pub tip: Option<&'a str>,
     pub model_name: &'a str,
     pub flags: &'a [PromptFlag<'a>],
@@ -262,8 +273,7 @@ pub struct WelcomeRenderParams<'a> {
     pub pending_hint: Option<crate::views::shortcuts_bar::PendingHint>,
     pub startup_warnings: &'a [StartupWarning],
     pub pending_update_version: Option<&'a str>,
-    pub session_picker_content_results:
-        Option<&'a [shell::extensions::session_search::SearchSessionHit]>,
+    pub session_picker_content_results: Option<&'a [grow_runtime::types::SearchSessionHit]>,
     pub session_picker_content_loading: bool,
     /// The query the picker entries were server-fetched with (see
     /// [`crate::views::session_picker::effective_filter_query`]).
@@ -273,13 +283,6 @@ pub struct WelcomeRenderParams<'a> {
     /// Live working directory (tracks `Effect::SetWorkingDir`), used to pin
     /// the current repo's session group to the top of the picker.
     pub cwd: &'a std::path::Path,
-    /// Whether a long security announcement is expanded inline (vs the
-    /// default 2-line collapsed view with a trailing `…`).
-    pub welcome_announcement_expanded: bool,
-    /// Promo announcement CTA `[label]` to paint below the hero announcement: `Some`
-    /// drives both the reserved row height and the `[label]` button. `None` = no
-    /// CTA on the welcome screen.
-    pub promo_cta: Option<&'a str>,
 }
 
 /// Render the welcome screen.
@@ -314,7 +317,7 @@ pub fn render_welcome(
         width: top_bar_area.width.saturating_sub(h_margin * 2),
         height: 1,
     };
-    render_top_bar(top_bar_inner, buf, &theme, None);
+    render_top_bar(top_bar_inner, buf, &theme);
 
     let mut result = if let TrustState::Pending { workspace, .. } = params.trust_state {
         render_welcome_trust(
@@ -415,7 +418,6 @@ fn render_welcome_trust(
     }
 }
 
-/// Header text shared by Loopback and Command auth modes.
 /// Shrink a rect by `inset` columns on the left and right (clamped at 0).
 fn inset_horizontal(rect: Rect, inset: u16) -> Rect {
     Rect {
@@ -425,13 +427,11 @@ fn inset_horizontal(rect: Rect, inset: u16) -> Rect {
     }
 }
 
-/// Render the normal welcome screen (Done state -- already authenticated).
+/// Render the normal welcome screen (trust already granted).
 ///
-/// The home page renders the borderless hero (logo + version badge + subtitle
-/// + announcement + menu) with the tip at the bottom. There is **no input
-/// box** and **no bottom version row** — the badge lives in the hero's text
-/// group. The changelog is gone from the welcome screen (release notes stay
-/// available via `/release-notes` inside a session).
+/// The home page renders the borderless hero (World Tree emblem + version
+/// badge + subtitle + active model readout + 4-item action menu + optional
+/// pending-confirmation / update / tip slot directly below `Quit`).
 fn render_welcome_done(
     content_area: Rect,
     buf: &mut Buffer,
@@ -440,9 +440,6 @@ fn render_welcome_done(
     session_picker_state: &mut crate::views::picker::PickerState,
 ) -> WelcomeRenderResult {
     let show_picker = p.session_picker.is_some() || p.session_picker_loading;
-    // Only use compact layout when the session picker is visible — it needs
-    // the space for its list. Plain compact mode keeps the normal welcome.
-    let welcome_compact = show_picker;
 
     let in_vscode_family = welcome_in_vscode_family();
     // Startup-warning hint height (multi-line aware). Must pick the same
@@ -452,14 +449,47 @@ fn render_welcome_done(
         let action_line = if w.action.is_some() { 1 } else { 0 };
         msg_lines + action_line + 1 // +1 for buffer spacing
     });
-    let has_update_tip = p.pending_update_version.is_some();
-    // Tip slot precedence: pending update > random tip.
-    let tip_height = if !show_picker {
-        if has_update_tip {
-            1u16
+    let tip_width = hero::tip_width(content_area.width);
+    // Below-Quit slot precedence: pending confirmation > pending update > random tip.
+    let status_line: Option<Line<'static>> = if !show_picker {
+        if let Some(pending) = p.pending_hint {
+            Some(Line::from(vec![
+                Span::styled(
+                    pending.shortcut.display(),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(": press again to {}", pending.label),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ]))
+        } else if let Some(ver) = p.pending_update_version {
+            let key_name = "ctrl+u";
+            Some(Line::from(vec![
+                Span::styled(
+                    "Update: ",
+                    Style::default()
+                        .fg(theme.accent_user)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("v{ver} available \u{2014} press {key_name} to restart"),
+                    Style::default().fg(theme.accent_user),
+                ),
+            ]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let tip_height = if !show_picker && tip_width > 0 {
+        if let Some(ref line) = status_line {
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            crate::tips::render::wrapped_line_count(tip_width, &plain)
         } else if let Some(tip_text) = p.tip {
-            let inset = prompt_inset(welcome_compact);
-            let tip_width = content_area.width.saturating_sub(inset * 2);
             crate::tips::render::tip_height(tip_width, tip_text)
         } else {
             0
@@ -468,21 +498,23 @@ fn render_welcome_done(
         0
     };
 
-    // Menu order: New worktree, Resume session, Quit.
-    let (key_w, key_s, key_q) = (
-        "ctrl+w",
-        "ctrl+s",
-        if in_vscode_family { "ctrl+d" } else { "ctrl+q" },
-    );
+    // Menu order: New session, New worktree, Resume session, Quit.
+    let key_q = if in_vscode_family { "ctrl+d" } else { "ctrl+q" };
     let menu_items = [
-        (key_w, "New worktree"),
-        (key_s, "Resume session"),
+        ("enter", "New session"),
+        ("ctrl+w", "New worktree"),
+        ("ctrl+s", "Resume session"),
         (key_q, "Quit"),
     ];
     let menu_height = if show_picker {
         0
     } else {
         menu_items.len() as u16
+    };
+    let meta_height = if !show_picker && (!p.model_name.is_empty() || !p.flags.is_empty()) {
+        1u16
+    } else {
+        0u16
     };
 
     // Session picker height: 1 row per entry (no dividers), scrollable.
@@ -498,25 +530,17 @@ fn render_welcome_done(
     };
     let content_height = menu_height + picker_height;
 
-    // The hero measures + clamps the announcement slot itself.
     let hero = compute_hero(HeroLayoutInput {
         content_area,
         error_height: hint_height,
+        meta_height,
         menu_height: content_height,
         tip_height,
-        announcement: p.announcement,
-        expanded: p.welcome_announcement_expanded,
-        has_promo_cta: p.promo_cta.is_some(),
         with_menu: true,
-        with_info: true,
     });
 
-    // Render startup warning in the error area (same slot as auth errors).
+    // Render startup warning in the error area.
     render_startup_warnings(hero.error, buf, theme, p.startup_warnings);
-
-    let mut announcement_truncated = false;
-    let mut announcement_rect: Option<Rect> = None;
-    let mut promo_cta_rect: Option<Rect> = None;
 
     let (menu_rects, picker_close_button) = if show_picker {
         // Use the full area since logo/menu are hidden and shortcuts
@@ -547,64 +571,30 @@ fn render_welcome_done(
         );
         (vec![], Some(hit_areas))
     } else {
-        // Borderless hero: logo + version badge + subtitle + announcement +
-        // menu. The home page is fully interactive (hover brightening on).
         let rects = render_hero(
             &hero,
             buf,
             theme,
+            p.model_name,
+            p.flags,
             &menu_items,
             p.selected,
             p.mouse_pos,
-            p.announcement,
-            p.welcome_announcement_expanded,
-            p.promo_cta,
             true,
             p.frame,
         );
-        announcement_truncated = rects.announcement_truncated;
-        announcement_rect = rects.announcement_rect;
-        promo_cta_rect = rects.promo_cta_rect;
         (rects.menu_rects, None)
     };
 
-    // Bottom tip slot: update banner > random tip.
+    // Below-Quit slot inside the hero text column: pending confirmation > update banner > random tip.
     if hero.tip.height > 0 {
-        let [_, tip_centered, _] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(content_area.width),
-            Constraint::Min(0),
-        ])
-        .flex(Flex::Center)
-        .areas(hero.tip);
-        let inset = prompt_inset(p.compact);
-        let tip_inset = Rect {
-            x: tip_centered.x + inset,
-            y: tip_centered.y,
-            width: tip_centered.width.saturating_sub(inset * 2),
-            height: tip_centered.height,
-        };
-
-        if let Some(ver) = p.pending_update_version {
-            // Background update notification in the tip area.
-            let key_name = "ctrl+u";
-            let line = Line::from(vec![
-                Span::styled(
-                    "Update: ",
-                    Style::default()
-                        .fg(theme.accent_user)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("v{ver} available \u{2014} press {key_name} to restart"),
-                    Style::default().fg(theme.accent_user),
-                ),
-            ]);
+        if let Some(line) = status_line {
             Paragraph::new(line)
                 .style(Style::default().bg(theme.bg_base))
-                .render(tip_inset, buf);
+                .wrap(Wrap { trim: false })
+                .render(hero.tip, buf);
         } else if let Some(tip_text) = p.tip {
-            crate::tips::render::render_tip(tip_inset, buf, tip_text);
+            crate::tips::render::render_tip(hero.tip, buf, tip_text);
         }
     }
 
@@ -612,9 +602,6 @@ fn render_welcome_done(
         post_flush_escapes: None,
         menu_rects,
         session_picker_hit_areas: picker_close_button,
-        announcement_truncated,
-        announcement_rect,
-        promo_cta_rect,
     }
 }
 
@@ -628,7 +615,7 @@ pub(crate) struct SessionPickerRenderCtx<'a> {
     pub(crate) loading: bool,
     pub(crate) pending_hint: Option<crate::views::shortcuts_bar::PendingHint>,
     pub(crate) shortcuts_area: Option<Rect>,
-    pub(crate) content_results: Option<&'a [shell::extensions::session_search::SearchSessionHit]>,
+    pub(crate) content_results: Option<&'a [grow_runtime::types::SearchSessionHit]>,
     pub(crate) content_loading: bool,
     /// The query `sessions` were server-fetched with (see
     /// [`crate::views::session_picker::effective_filter_query`]).
@@ -935,7 +922,6 @@ mod tests {
     ) -> WelcomeRenderParams<'a> {
         WelcomeRenderParams {
             trust_state,
-            announcement: None,
             tip: None,
             model_name: "test",
             flags: &[],
@@ -953,8 +939,6 @@ mod tests {
             frame: crate::motion::FrameStamp::default(),
             session_picker_grouped: false,
             cwd: std::path::Path::new("/repo"),
-            welcome_announcement_expanded: false,
-            promo_cta: None,
         }
     }
 
@@ -1274,10 +1258,32 @@ mod tests {
             !text.contains("Changelog"),
             "no changelog on the home page:\n{text}"
         );
-        // The menu carries the four (or three) home actions instead.
+        // The menu carries the four home actions + Solaris 3.0 identity.
+        assert!(text.contains("Solaris Core"), "{text}");
+        assert!(text.contains("New session"), "{text}");
         assert!(text.contains("New worktree"), "{text}");
         assert!(text.contains("Resume session"), "{text}");
         assert!(text.contains("Quit"), "{text}");
+        assert!(
+            !text.contains("/feedback"),
+            "legacy /feedback prompt copy must not appear:\n{text}"
+        );
+    }
+
+    #[test]
+    fn home_page_renders_visible_pending_confirmation_hint() {
+        let trust = TrustState::Done;
+        let mut params = render_params(&trust, None);
+        params.tip = Some("Some random tip");
+        params.pending_hint = Some(crate::views::shortcuts_bar::PendingHint {
+            shortcut: crate::key!('q', CONTROL),
+            label: "quit",
+        });
+        let text = render_done_text(&params);
+        assert!(
+            text.contains("press again to quit"),
+            "pending confirmation must be visible on Welcome:\n{text}"
+        );
     }
 
     #[test]
@@ -1354,34 +1360,6 @@ mod tests {
     }
 
     #[test]
-    fn home_page_renders_announcement_in_hero_info_slot() {
-        // A wide terminal shows the announcement inside the hero text group
-        // (the info slot), and the clickable block rect is reported.
-        let trust = TrustState::Done;
-        let mut params = render_params(&trust, None);
-        let a = announcements::Announcement {
-            title: Some("Security policy".into()),
-            message: Some("Report security incidents to the security team.".into()),
-            ..Default::default()
-        };
-        params.announcement = Some(&a);
-        let area = Rect::new(0, 0, 150, 50);
-        let mut buf = Buffer::empty(area);
-        let mut picker = PickerState::default();
-        let result = render_welcome(area, &mut buf, &params, &mut picker);
-        let text = buffer_text(&buf);
-        assert!(text.contains("Security policy"), "{text}");
-        assert!(
-            result.announcement_rect.is_some(),
-            "announcement click rect must be reported"
-        );
-        assert!(
-            !text.contains("Changelog"),
-            "the info slot must never fall back to a changelog:\n{text}"
-        );
-    }
-
-    #[test]
     fn home_menu_keys_stay_clear_of_screen_right_edge_on_wide_terminals() {
         // Regression: at 120×50 the hero renders side-by-side and the menu
         // row used to span the whole text column, flush-righting ctrl+w to
@@ -1423,5 +1401,60 @@ mod tests {
             "ctrl+w must stay ≥5 cols from the screen right edge (got {right_gap}):\n{}",
             buffer_text(&buf)
         );
+    }
+
+    #[test]
+    fn home_page_renders_solaris_core_version_and_tip_below_quit() {
+        let trust = TrustState::Done;
+        let mut params = render_params(&trust, None);
+        params.tip = Some("Use /trajectory to inspect the causal session timeline in your browser.");
+
+        let locate = |buf: &Buffer, needle: &str| -> Option<(u16, u16)> {
+            let area = *buf.area();
+            for y in area.y..area.y + area.height {
+                let mut row = String::new();
+                for x in area.x..area.x + area.width {
+                    row.push_str(buf[(x, y)].symbol());
+                    if row.ends_with(needle) {
+                        return Some((y, x - (needle.len() as u16 - 1)));
+                    }
+                }
+            }
+            None
+        };
+
+        for (w, h) in [(160u16, 45u16), (100u16, 40u16)] {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            let mut picker = PickerState::default();
+            render_welcome(area, &mut buf, &params, &mut picker);
+            let text = buffer_text(&buf);
+
+            let expected_ver = SOLARIS_CORE_VERSION
+                .map(|v| format!("Solaris Core v{v}"))
+                .unwrap_or_else(|| "Solaris Core".to_string());
+            assert!(
+                text.contains(&expected_ver),
+                "expected `{expected_ver}` on {w}x{h}:\n{text}"
+            );
+            assert!(
+                text.contains("browser."),
+                "wrapped tip tail must not be clipped on {w}x{h}:\n{text}"
+            );
+
+            let (quit_y, quit_x) = locate(&buf, "Quit")
+                .unwrap_or_else(|| panic!("Quit missing on {w}x{h}:\n{text}"));
+            let (tip_y, tip_x) = locate(&buf, "Tip:")
+                .unwrap_or_else(|| panic!("Tip: missing on {w}x{h}:\n{text}"));
+            assert_eq!(
+                tip_x, quit_x,
+                "Tip: must align left with Quit on {w}x{h}:\n{text}"
+            );
+            assert_eq!(
+                tip_y,
+                quit_y + 2,
+                "Tip: must sit directly below Quit with one spacer row on {w}x{h}:\n{text}"
+            );
+        }
     }
 }

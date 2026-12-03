@@ -2,26 +2,26 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
-use shell::session::persistence::list_recent_summaries;
+use chrono::{DateTime, TimeZone, Utc};
 
 pub async fn collect_recent_dirs(limit: usize) -> Vec<(PathBuf, DateTime<Utc>)> {
-    let summaries = match list_recent_summaries(500).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "project picker: failed to list recent sessions");
-            return vec![];
-        }
-    };
     match tokio::task::spawn_blocking(move || {
-        let mut latest: std::collections::HashMap<String, DateTime<Utc>> = Default::default();
-        for s in &summaries {
-            if s.is_hidden() {
-                continue;
+        let entries = match grow_runtime::storage::list_sessions_in(&config::grow_home(), None) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "project picker: failed to list recent sessions");
+                return vec![];
             }
-            let entry = latest.entry(s.info.cwd.clone()).or_insert(s.updated_at);
-            if s.updated_at > *entry {
-                *entry = s.updated_at;
+        };
+        let mut latest: std::collections::HashMap<String, DateTime<Utc>> = Default::default();
+        for s in entries.into_iter().take(500) {
+            let ts = Utc
+                .timestamp_millis_opt(s.meta.updated_at_ms)
+                .single()
+                .unwrap_or_else(Utc::now);
+            let entry = latest.entry(s.meta.cwd).or_insert(ts);
+            if ts > *entry {
+                *entry = ts;
             }
         }
         let mut projects: Vec<(PathBuf, DateTime<Utc>)> = latest

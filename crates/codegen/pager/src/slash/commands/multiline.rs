@@ -46,7 +46,7 @@ impl SlashCommand for MultilineCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
@@ -62,7 +62,7 @@ mod tests {
             screen_mode: crate::app::ScreenMode::Inline,
             pager_state: PagerLocalSnapshot {
                 multiline_mode,
-                permission_mode: shell::util::config::PermissionMode::Ask,
+                permission_mode: grow_runtime::PermissionMode::Ask,
                 ..PagerLocalSnapshot::default()
             },
         }

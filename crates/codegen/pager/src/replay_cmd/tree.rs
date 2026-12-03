@@ -8,18 +8,20 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::{Terminal, backend::CrosstermBackend, buffer::Buffer, layout::Rect};
-use shell::session::storage::transcript::{TranscriptNode, TranscriptSession, capture_tree_at};
 
 use super::browser::{BrowseAction, Browser};
 use super::idle::{GapKind, TimeMap, uncovered};
 use super::panel::{Panel, PanelAction, PanelInfo};
 use super::{
-    GrowUpdate, MAX_EVENTS_PER_TICK, MAX_SPEED, PlayState, PlaybackClock, Player, ReplayArgs,
-    SessionUpdate, TerminalGuard,
+    MAX_EVENTS_PER_TICK, MAX_SPEED, PlayState, PlaybackClock, Player, ReplayArgs, TerminalGuard,
 };
 use crate::app::session::AgentState;
 use crate::motion::FrameStamp;
+use crate::event_model;
 use crate::theme::Theme;
+use crate::transcript_projection::{
+    ProjectedUpdate, TranscriptEvent, TranscriptNode, TranscriptSession, TranscriptSnapshot,
+};
 use crate::views::agent::{self, AgentViewLayout};
 use crate::views::agent_status::{AgentStatusBar, goal_status_line};
 use crate::views::shortcuts_bar::{HintItem, ShortcutsBar};
@@ -34,7 +36,6 @@ struct Node {
     spawn_at_ms: Option<u64>,
     source_shift_ms: u64,
     visible_children: HashSet<String>,
-    workflow_children: HashMap<String, Vec<String>>,
     playable: bool,
     player: Player,
     browser: Browser,
@@ -61,21 +62,15 @@ struct Replay {
     quit_armed_at: Option<Instant>,
 }
 
-fn activity_marker(event: &shell::session::storage::transcript::TranscriptEvent) -> bool {
+fn activity_marker(event: &TranscriptEvent) -> bool {
     match &event.update {
-        SessionUpdate::Acp(notification) => !matches!(
+        ProjectedUpdate::SessionUpdate(notification) => !matches!(
             &notification.update,
-            acp_transport::protocol::SessionUpdate::CurrentModeUpdate(_)
+            event_model::SessionUpdate::CurrentModeUpdate(_)
         ),
-        SessionUpdate::Grow(notification) => !matches!(
-            &notification.update,
-            GrowUpdate::GoalUpdated { .. }
-                | GrowUpdate::WorkflowUpdated { .. }
-                | GrowUpdate::SubagentProgress { .. }
-                | GrowUpdate::ControlStateUpdate(_)
-                | GrowUpdate::UiNotice(_)
-        ),
-        #[allow(unreachable_patterns)] // Only the test-support legacy oracle adds another variant.
+        #[cfg(test)]
+        ProjectedUpdate::GoalUpdated { .. } => false,
+        ProjectedUpdate::Notice { .. } => false,
         _ => true,
     }
 }
@@ -113,22 +108,13 @@ impl Replay {
                     session.unknown_activity,
                 ));
                 let mut visible_children = HashSet::new();
-                let mut workflow_children = HashMap::<String, Vec<String>>::new();
                 for event in &session.events {
-                    if let SessionUpdate::Grow(notification) = &event.update
-                        && let GrowUpdate::SubagentSpawned {
-                            child_session_id,
-                            workflow_run_id,
-                            ..
-                        } = &notification.update
+                    if let ProjectedUpdate::SubagentSpawned {
+                        child_session_id,
+                        ..
+                    } = &event.update
                     {
-                        let first = visible_children.insert(child_session_id.clone());
-                        if first && let Some(run_id) = workflow_run_id {
-                            workflow_children
-                                .entry(run_id.clone())
-                                .or_default()
-                                .push(child_session_id.clone());
-                        }
+                        visible_children.insert(child_session_id.clone());
                     }
                 }
                 Node {
@@ -137,7 +123,6 @@ impl Replay {
                     spawn_at_ms: node.spawn_at_ms,
                     source_shift_ms: 0,
                     visible_children,
-                    workflow_children,
                     playable: false,
                     id: node.session_id,
                     player: Player::new(session.events),
@@ -172,13 +157,9 @@ impl Replay {
                     .queue
                     .iter()
                     .find_map(|item| match &item.event.update {
-                        SessionUpdate::Grow(notification)
-                            if matches!(
-                                &notification.update,
-                                GrowUpdate::SubagentSpawned { child_session_id, .. }
-                                    if *child_session_id == nodes[index].id
-                            ) =>
-                        {
+                        ProjectedUpdate::SubagentSpawned {
+                            child_session_id, ..
+                        } if *child_session_id == nodes[index].id => {
                             anchors[parent].map(|anchor: u64| {
                                 anchor.saturating_add(item.due_ms.max(0.0) as u64)
                             })
@@ -539,7 +520,6 @@ impl Replay {
                 .map_or(BrowseAction::None, |s| {
                     BrowseAction::Child(s.child_session_id.to_string())
                 }),
-            TaskEntryId::Workflow(id) => BrowseAction::Workflow(id),
             TaskEntryId::BgTask(id) => {
                 if let Some(task) = surfaces.bg_tasks.get(&id) {
                     node.browser.viewer =
@@ -583,38 +563,6 @@ impl Replay {
                     self.path.push(child);
                 }
             }
-            BrowseAction::Workflow(run_id) => {
-                let children = self.nodes[index]
-                    .workflow_children
-                    .get(&run_id)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|id| self.by_id.get(id).copied())
-                    .filter(|child| {
-                        self.nodes[*child].playable
-                            && self.nodes[index]
-                                .player
-                                .projection
-                                .has_subagent(&self.nodes[*child].id)
-                    })
-                    .map(|child| {
-                        (
-                            self.nodes[child].id.clone(),
-                            self.nodes[child].title.clone(),
-                        )
-                    })
-                    .collect();
-                let node = &mut self.nodes[index];
-                let position = node.player.projection.scrollback.iter_entries().find_map(|(id, entry)| matches!(&entry.block, crate::scrollback::block::RenderBlock::Workflow(w) if w.run_id == run_id).then_some(id)).and_then(|id| node.player.projection.scrollback.index_of_id(id));
-                if let Some(position) = position {
-                    node.player
-                        .projection
-                        .scrollback
-                        .set_selected(Some(position));
-                }
-                node.browser
-                    .open_workflow_picker(&node.player.projection.scrollback, children);
-            }
             BrowseAction::None => {}
         }
         false
@@ -626,9 +574,9 @@ impl Replay {
         }
         if let Event::Key(key) = &event {
             if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                let confirmed = self.quit_armed_at.is_some_and(|armed| {
-                    now.saturating_duration_since(armed) < crate::app::root::PendingAction::TTL
-                });
+                let confirmed = self
+                    .quit_armed_at
+                    .is_some_and(|armed| now.saturating_duration_since(armed) < Duration::from_secs(1));
                 self.quit_armed_at = (!confirmed).then_some(now);
                 if !confirmed {
                     self.last_notice =
@@ -795,9 +743,6 @@ impl Replay {
                             Some(TaskEntry::Scheduled { task_id, .. }) => {
                                 Some(TaskEntryId::Scheduled(task_id.clone()))
                             }
-                            Some(TaskEntry::Workflow { run_id, .. }) => {
-                                Some(TaskEntryId::Workflow(run_id.clone()))
-                            }
                             _ => None,
                         };
                         if let Some(task) = task {
@@ -882,7 +827,6 @@ impl Replay {
             &surfaces.bg_tasks,
             &surfaces.subagents,
             &surfaces.scheduled,
-            &surfaces.workflows,
             historical_frame,
         );
         let tasks_height = node.tasks.desired_height(area.height);
@@ -945,14 +889,7 @@ impl Replay {
         if let Some(goal) = &surfaces.goal {
             header.push(
                 "goal",
-                goal_status_line(
-                    goal,
-                    &theme,
-                    false,
-                    historical_frame,
-                    surfaces.total_tokens,
-                    0,
-                ),
+                goal_status_line(goal, &theme, false, historical_frame),
             );
         }
         if let Some(tokens) = surfaces.total_tokens {
@@ -963,8 +900,7 @@ impl Replay {
         }
         let total = surfaces.bg_tasks.len()
             + surfaces.subagents.len()
-            + surfaces.scheduled.len()
-            + surfaces.workflows.len();
+            + surfaces.scheduled.len();
         if total > 0 {
             header.push(
                 "tasks",
@@ -1052,11 +988,6 @@ impl Replay {
                             .values()
                             .filter(|info| info.is_running())
                             .count(),
-                        workflows: surfaces
-                            .workflows
-                            .iter()
-                            .filter(|run| run.is_active())
-                            .count(),
                     },
                     parked: turn_status::is_parkable_wait(&activity),
                     flat_background: false,
@@ -1138,7 +1069,7 @@ impl Replay {
 
 pub(super) fn run(args: ReplayArgs) -> Result<()> {
     eprintln!("Replay · 验证会话树来源…");
-    let mut snapshot = capture_tree_at(&args.session_id, &shell::util::grow_home::grow_home())?;
+    let mut snapshot = TranscriptSnapshot::capture_in(&config::grow_home(), &args.session_id)?;
     eprintln!("Replay · 准备 {} 个节点…", snapshot.nodes.len());
     let mut sessions = Vec::with_capacity(snapshot.nodes.len());
     for node in snapshot.nodes.clone() {
@@ -1176,7 +1107,6 @@ pub(super) fn run(args: ReplayArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acp_transport::protocol as acp;
 
     #[test]
     fn unknown_protection_excludes_only_its_owners_verified_offline_span() {
@@ -1323,85 +1253,52 @@ mod tests {
         crate::theme::cache::set(crate::theme::ThemeKind::GrowNight);
     }
 
-    fn text(id: &str, at: u64) -> shell::session::storage::transcript::TranscriptEvent {
-        shell::session::storage::transcript::TranscriptEvent {
-            update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-                acp::SessionId::new(id),
-                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                    acp::ContentBlock::Text(acp::TextContent::new(id)),
+    fn text(id: &str, at: u64) -> TranscriptEvent {
+        TranscriptEvent {
+            update: ProjectedUpdate::SessionUpdate(Box::new(event_model::SessionNotification::new(
+                event_model::SessionId::new(id),
+                event_model::SessionUpdate::AgentMessageChunk(event_model::ContentChunk::new(
+                    event_model::ContentBlock::Text(event_model::TextContent::new(id)),
                 )),
             ))),
             timestamp_ms: Some(at),
-            simulated_source: false,
         }
     }
 
-    fn spawn(at: u64) -> shell::session::storage::transcript::TranscriptEvent {
+    fn spawn(at: u64) -> TranscriptEvent {
         spawn_named("root", "child", at)
     }
 
-    fn spawn_named(
-        parent: &str,
-        child: &str,
-        at: u64,
-    ) -> shell::session::storage::transcript::TranscriptEvent {
-        let update: GrowUpdate = serde_json::from_value(serde_json::json!({
-            "sessionUpdate": "subagent_spawned",
-            "subagent_id": child, "parent_session_id": parent,
-            "child_session_id": child, "subagent_type": "explore",
-            "description": "inspect"
-        }))
-        .unwrap();
-        shell::session::storage::transcript::TranscriptEvent {
-            update: SessionUpdate::Grow(Box::new(
-                shell::extensions::notification::SessionNotification {
-                    session_id: acp::SessionId::new(parent),
-                    update,
-                    meta: None,
-                },
-            )),
+    fn spawn_named(_parent: &str, child: &str, at: u64) -> TranscriptEvent {
+        TranscriptEvent {
+            update: ProjectedUpdate::SubagentSpawned {
+                subagent_id: child.into(),
+                child_session_id: child.into(),
+                subagent_type: "explore".into(),
+                description: "inspect".into(),
+                model: None,
+            },
             timestamp_ms: Some(at),
-            simulated_source: false,
         }
     }
 
-    fn goal(at: u64, status: &str) -> shell::session::storage::transcript::TranscriptEvent {
-        let update: GrowUpdate = serde_json::from_value(serde_json::json!({
-            "sessionUpdate": "goal_updated",
-            "goal_id": "g1",
-            "objective": "inspect",
-            "status": status,
-            "token_budget": null,
-            "tokens_used": 10,
-            "usage_incomplete": true,
-            "elapsed_ms": 100,
-            "created_at": "2026-09-29T00:00:00Z",
-            "updated_at": "2026-09-29T00:01:00Z"
-        }))
-        .unwrap();
-        shell::session::storage::transcript::TranscriptEvent {
-            update: SessionUpdate::Grow(Box::new(
-                shell::extensions::notification::SessionNotification {
-                    session_id: acp::SessionId::new("root"),
-                    update,
-                    meta: None,
-                },
-            )),
+    fn goal(at: u64, status: &str) -> TranscriptEvent {
+        TranscriptEvent {
+            update: ProjectedUpdate::GoalUpdated {
+                goal_id: "g1".into(),
+                objective: "inspect".into(),
+                status: status.into(),
+                tokens_used: 10,
+                token_budget: None,
+                status_message: None,
+            },
             timestamp_ms: Some(at),
-            simulated_source: false,
         }
     }
 
-    fn session(
-        id: &str,
-        events: Vec<shell::session::storage::transcript::TranscriptEvent>,
-        activity: Vec<Range<u64>>,
-    ) -> TranscriptSession {
+    fn session(_id: &str, events: Vec<TranscriptEvent>, activity: Vec<Range<u64>>) -> TranscriptSession {
         TranscriptSession {
-            session_id: id.into(),
-            title: None,
-            last_timeline_seq: None,
-            source_bytes: 0,
+            messages: vec![],
             events,
             activity,
             recovery_gaps: vec![],
@@ -1416,9 +1313,7 @@ mod tests {
             session_id: id.into(),
             title: Some(id.into()),
             parent_id: parent.map(str::to_owned),
-            depth: usize::from(parent.is_some()),
             children: vec![],
-            last_timeline_seq: None,
             spawn_at_ms,
         }
     }

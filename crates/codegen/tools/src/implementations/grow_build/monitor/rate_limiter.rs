@@ -85,7 +85,7 @@ impl SuppressionTracker {
         if token_available {
             let catch_up = if self.suppressed_count > 0 {
                 let kill_name = if self.kill_tool_name.is_empty() {
-                    "kill_command_or_subagent"
+                    "kill_task"
                 } else {
                     &self.kill_tool_name
                 };

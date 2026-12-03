@@ -347,7 +347,6 @@ fn block_failed(block: &ToolCallBlock) -> bool {
         ToolCallBlock::ListDir(b) => !b.is_success(),
         ToolCallBlock::Search(b) => !b.is_success(),
         ToolCallBlock::WebFetch(b) => !b.is_success(),
-        ToolCallBlock::MemorySearch(b) => !b.is_success(),
         ToolCallBlock::IntegrationSearch(b) => !b.is_success(),
         ToolCallBlock::Skill(b) => !b.is_success(),
         ToolCallBlock::Execute(b) => !b.is_success(),
@@ -380,7 +379,7 @@ mod tests {
 
     fn sub_started(child_sid: &str) -> ScrollbackEntry {
         subagent(SubagentBlock::started(
-            "task", child_sid, "explore", None, /*is_background=*/ true,
+            "task", child_sid, "explore", None,
         ))
     }
 
@@ -621,9 +620,9 @@ mod tests {
 
     #[test]
     fn subagent_rows_bucket_with_tools_and_count_distinct_subagents() {
-        // A background subagent leaves BOTH its started row and a terminal
+        // A child conversation leaves BOTH its started row and a terminal
         // row in the run; the child-session-id source override collapses
-        // them to one displayed subagent.
+        // them to one displayed conversation.
         let entries = vec![
             read("a.rs"),
             sub_started("child-A"),
@@ -631,7 +630,7 @@ mod tests {
             sub_completed("child-A"),
         ];
         let l = label(&entries);
-        assert_eq!(l.text, "Read 2 files, Ran 1 subagent");
+        assert_eq!(l.text, "Read 2 files, Started 1 conversation");
         assert!(!l.failed);
     }
 
@@ -639,7 +638,7 @@ mod tests {
     fn subagent_completion_burst_counts_each_subagent() {
         let entries = vec![sub_completed("child-A"), sub_completed("child-B")];
         let l = label(&entries);
-        assert_eq!(l.text, "Ran 2 subagents");
+        assert_eq!(l.text, "Started 2 conversations");
     }
 
     #[test]
@@ -658,7 +657,7 @@ mod tests {
             )),
         ];
         let l = label(&entries);
-        assert_eq!(l.text, "Ran 2 subagents · 1 failed");
+        assert_eq!(l.text, "Started 2 conversations · 1 failed");
         assert!(l.failed);
     }
 
@@ -667,7 +666,7 @@ mod tests {
         let mut entries = vec![read("a.rs"), sub_started("child-A")];
         entries[1].is_running = true;
         let l = label(&entries);
-        assert_eq!(l.text, "Reading 1 file, Running 1 subagent");
+        assert_eq!(l.text, "Reading 1 file, Running 1 conversation");
         assert!(l.running);
     }
 }

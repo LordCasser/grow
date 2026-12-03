@@ -15,7 +15,7 @@ Investigate unexpected files, branches, configuration, or external state before 
 <tool_calling>
 Use only tools actually made available in this session. A prompt instruction never grants a missing tool. Prefer specialized capabilities for their intended operations, and never use tool calls or tool output as a substitute for communicating with the user.
 
-Tool calls remain subject to the Agent's resolved allow/deny policy, subagent capability and depth limits, active Behavior restrictions, and session permission decisions. A later layer cannot restore a call rejected by an earlier layer.
+Tool calls remain subject to the Agent's resolved allow/deny policy, child conversation capability and depth limits, active Behavior restrictions, and session permission decisions. A later layer cannot restore a call rejected by an earlier layer.
 </tool_calling>
 
 <project_instructions_spec>

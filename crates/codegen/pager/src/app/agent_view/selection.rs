@@ -909,8 +909,6 @@ impl AgentView {
                 crate::scrollback::block::RenderBlock::SubagentPermission(_)
             )
         });
-        let is_workflow = entry_block
-            .is_some_and(|b| matches!(b, crate::scrollback::block::RenderBlock::Workflow(_)));
         let is_btw =
             entry_block.is_some_and(|b| matches!(b, crate::scrollback::block::RenderBlock::Btw(_)));
         let is_coordination_notice = entry_block.is_some_and(|block| {
@@ -1006,21 +1004,15 @@ impl AgentView {
             }
             2 if is_bg_task => {
                 // Double-click bg task: open block viewer (same as Enter).
-                if let Some(entry) = self.scrollback.entry(idx)
-                    && let crate::scrollback::block::RenderBlock::BgTask(ref bt) = entry.block
-                    && let Some(task) = self.session.bg_tasks.get(&bt.task_id)
-                {
-                    let eid = task
-                        .scrollback_entry_id
-                        .unwrap_or_else(|| crate::scrollback::entry::EntryId::new(0));
-                    let is_running = task.status == crate::app::session::BgTaskStatus::Running;
-                    self.block_viewer =
-                        Some(crate::views::block_viewer::BlockViewerPane::for_bg_task(
-                            eid,
-                            &bt.task_id,
-                            &task.stdout,
-                            is_running,
-                        ));
+                let task_id = self.scrollback.entry(idx).and_then(|entry| {
+                    if let crate::scrollback::block::RenderBlock::BgTask(ref bt) = entry.block {
+                        Some(bt.task_id.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(task_id) = task_id {
+                    self.open_bg_task_viewer(&task_id);
                 }
             }
             2 if is_subagent => {
@@ -1045,14 +1037,6 @@ impl AgentView {
                             &member.detail_title(),
                             &member.detail_text(),
                         ));
-                }
-            }
-            2 if is_workflow => {
-                if let Some(entry) = self.scrollback.entry(idx)
-                    && let crate::scrollback::block::RenderBlock::Workflow(ref wf) = entry.block
-                {
-                    let run_id = wf.run_id.clone();
-                    self.open_workflow_detail_by_run_id(&run_id);
                 }
             }
             2 if is_btw => {
@@ -1857,8 +1841,9 @@ mod tests {
 
     #[test]
     fn subagent_permission_double_click_opens_its_detail_viewer() {
-        use crate::scrollback::blocks::{SubagentPermissionBlock, SubagentPermissionEvent};
-        use shell::extensions::notification::SubagentPermissionOutcome;
+        use crate::scrollback::blocks::{
+            SubagentPermissionBlock, SubagentPermissionEvent, SubagentPermissionOutcome,
+        };
 
         let mut agent = make_agent();
         agent
@@ -2070,8 +2055,9 @@ mod tests {
     fn word_select_mouse_pipeline_still_opens_permission_detail() {
         let mut effects = Vec::new();
         use crate::appearance::TextSelection;
-        use crate::scrollback::blocks::{SubagentPermissionBlock, SubagentPermissionEvent};
-        use shell::extensions::notification::SubagentPermissionOutcome;
+        use crate::scrollback::blocks::{
+            SubagentPermissionBlock, SubagentPermissionEvent, SubagentPermissionOutcome,
+        };
 
         crate::appearance::cache::set_keep_text_selection(TextSelection::WordSelect);
         let mut agent = make_agent();
@@ -2128,8 +2114,9 @@ mod tests {
 
     #[test]
     fn expanded_permission_run_opens_only_the_double_clicked_member_detail() {
-        use crate::scrollback::blocks::{SubagentPermissionBlock, SubagentPermissionEvent};
-        use shell::extensions::notification::SubagentPermissionOutcome;
+        use crate::scrollback::blocks::{
+            SubagentPermissionBlock, SubagentPermissionEvent, SubagentPermissionOutcome,
+        };
 
         let permission = |tool_call_id: &str, tool_name: &str| SubagentPermissionEvent {
             child_session_id: "019ff931-child".into(),
@@ -2172,56 +2159,6 @@ mod tests {
             "the selected member opens its detail modal"
         );
         assert_eq!(agent.scrollback.selected(), Some(0));
-    }
-
-    #[test]
-    fn workflow_double_click_opens_matching_run_id_and_closes_goal_detail() {
-        use crate::app::session::WorkflowRunSnapshot;
-        use crate::scrollback::blocks::WorkflowBlock;
-
-        let run = |run_id: &str| WorkflowRunSnapshot {
-            run_id: run_id.to_owned(),
-            definition_id: None,
-            definition_scope: None,
-            definition_hash: None,
-            name: "same-display-name".to_owned(),
-            objective: "objective".to_owned(),
-            status: "active".to_owned(),
-            management_available: true,
-            phases: Vec::new(),
-            current_phase: None,
-            agents: Vec::new(),
-            agent_budget: None,
-            agents_used: 0,
-            agents_remaining: None,
-            agent_usage_incomplete: false,
-            active_agents: 0,
-            elapsed_ms: 0,
-            received_at: Instant::now(),
-            pause_message: None,
-            result_summary: None,
-        };
-        let mut agent = make_agent();
-        agent.session.workflow_runs = vec![run("wf_other"), run("wf_target")];
-        agent.show_goal_detail = true;
-        agent
-            .scrollback
-            .push_block(crate::scrollback::block::RenderBlock::Workflow(
-                WorkflowBlock::started("wf_target", "same-display-name", "objective"),
-            ));
-
-        assert!(!double_click_gesture(&mut agent, Instant::now(), 0));
-
-        assert!(agent.show_workflows);
-        assert!(!agent.show_goal_detail);
-        assert_eq!(
-            agent.workflows_view.selected_run_id.as_deref(),
-            Some("wf_target")
-        );
-        assert_eq!(
-            agent.workflows_view.detail_run_id.as_deref(),
-            Some("wf_target")
-        );
     }
 
     /// The word-select tip needs a REPEATED double-click on assistant text:

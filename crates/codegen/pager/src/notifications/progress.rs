@@ -44,7 +44,7 @@ fn progress_sequence(state: ProgressState, ctx: &TerminalContext) -> Option<Stri
 
 pub fn emit_progress(state: ProgressState, ctx: &TerminalContext) {
     if let Some(seq) = progress_sequence(state, ctx) {
-        shell::util::with_locked_stderr(|stderr| {
+        client_support::stderr::with_locked_stderr(|stderr| {
             let _ = stderr.write_all(seq.as_bytes());
             let _ = stderr.flush();
         });

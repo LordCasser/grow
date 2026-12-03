@@ -79,7 +79,7 @@ fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
     dispatch(
         Action::TaskComplete(TaskResult::PromptResponse {
             agent_id: id,
-            result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled).meta(
+            result: Ok(event_model::PromptResponse::new(event_model::StopReason::Cancelled).meta(
                 serde_json::json!({ "promptId": first_pid })
                     .as_object()
                     .cloned(),
@@ -159,7 +159,7 @@ fn rewind_success(
     }
 }
 
-fn rewind_execute_owner(effect: &Effect) -> (acp::SessionId, u32) {
+fn rewind_execute_owner(effect: &Effect) -> (event_model::SessionId, u32) {
     let Effect::RewindExecute {
         session_id,
         session_binding_epoch,
@@ -179,7 +179,7 @@ fn late_rewind_success_does_not_change_replacement_session() {
     let (session_id, session_binding_epoch) = rewind_execute_owner(&effects[0]);
 
     let agent = app.agents.get_mut(&id).unwrap();
-    agent.bind_session_id(acp::SessionId::new("replacement-session"));
+    agent.bind_session_id(event_model::SessionId::new("replacement-session"));
     assert!(agent.rewind_state.is_none());
     assert!(agent.rewind_read.is_none());
     assert!(agent.rewind_points.is_none());
@@ -979,7 +979,7 @@ fn stacked_rewinds_each_get_their_own_pid_and_orphans_drop_independently() {
     let pr = |pid: &Option<String>| {
         Action::TaskComplete(TaskResult::PromptResponse {
             agent_id: id,
-            result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)
+            result: Ok(event_model::PromptResponse::new(event_model::StopReason::Cancelled)
                 .meta(serde_json::json!({ "promptId": pid }).as_object().cloned())),
             http_status: None,
             prompt_id: None,
@@ -1002,8 +1002,8 @@ fn user_block(text: &str, pi: Option<usize>) -> RenderBlock {
 /// files-only rewind (no truncation) must not purge.
 #[test]
 fn rewind_success_truncation_releases_retained_memory() {
-    use crate::memory_release::test_support;
-    test_support::install_counting_hook();
+    use crate::memory_release::test_support as mem_test;
+    mem_test::install_counting_hook();
 
     let response = |mode: &str| crate::views::rewind::RewindResponse {
         success: true,
@@ -1023,7 +1023,7 @@ fn rewind_success_truncation_releases_retained_memory() {
         agent.scrollback.push_block(user_block("alpha", Some(0)));
         agent.scrollback.push_block(RenderBlock::agent_message("a"));
     }
-    let before = test_support::calls();
+    let before = mem_test::calls();
     dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
@@ -1034,14 +1034,14 @@ fn rewind_success_truncation_releases_retained_memory() {
         &mut app,
     );
     assert_eq!(
-        test_support::calls(),
+        mem_test::calls(),
         before,
         "a files-only rewind truncates nothing and must not purge"
     );
 
     // Conversation rewind: the tail from the anchor drops → one purge.
     let len_before = app.agents[&id].scrollback.len();
-    let before = test_support::calls();
+    let before = mem_test::calls();
     dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
@@ -1056,7 +1056,7 @@ fn rewind_success_truncation_releases_retained_memory() {
         "fixture sanity: the conversation rewind must truncate entries"
     );
     assert_eq!(
-        test_support::calls(),
+        mem_test::calls(),
         before + 1,
         "the rewound tail dropped — exactly one purge"
     );
@@ -1549,7 +1549,7 @@ fn obsolete_rewind_reads_preserve_current_interaction() {
                         .agents
                         .get_mut(&id)
                         .unwrap()
-                        .bind_session_id(acp::SessionId::new("replacement")),
+                        .bind_session_id(event_model::SessionId::new("replacement")),
                     "phase" => {
                         dispatch(Action::RewindPickerSelect(0), &mut app);
                     }

@@ -315,9 +315,13 @@ pub fn blend_area(
     }
 }
 
-/// Dim a screen area: reset all modifiers then blend toward a background color.
+/// Dim a screen area: reset all modifiers then blend both foreground and
+/// background colors toward `blend_bg`.
 ///
-/// This ensures no bold/italic/underline bleeds through the dimmed overlay.
+/// Stripping modifiers ensures no bold/italic/underline bleeds through the
+/// dimmed backdrop, and blending backgrounds softens high-saturation diff/user
+/// blocks behind floating modals while leaving `Color::Reset` and `blend_bg`
+/// cells untouched.
 pub fn dim_area(buf: &mut Buffer, area: Rect, blend_bg: ratatui::style::Color, blend_factor: f32) {
     use ratatui::style::Modifier;
 
@@ -329,8 +333,13 @@ pub fn dim_area(buf: &mut Buffer, area: Rect, blend_bg: ratatui::style::Color, b
             }
         }
     }
-    // Then blend colors.
-    crate::render::color::blend_area(buf, area, Some((blend_bg, blend_factor)), None);
+    // Blend both foreground and non-base background colors toward blend_bg.
+    crate::render::color::blend_area(
+        buf,
+        area,
+        Some((blend_bg, blend_factor)),
+        Some((blend_bg, blend_factor)),
+    );
 }
 
 #[cfg(test)]
@@ -648,5 +657,31 @@ mod tests {
         let cell = buf.cell((0, 0)).unwrap();
         assert!(matches!(cell.fg, Color::Indexed(_)));
         assert!(matches!(cell.bg, Color::Indexed(_)));
+    }
+
+    #[test]
+    fn test_dim_area_dims_both_fg_and_bg_and_strips_modifiers() {
+        use ratatui::style::Modifier;
+        let area = Rect::new(0, 0, 2, 1);
+        let mut buf = Buffer::empty(area);
+        let base = Color::Rgb(16, 16, 18);
+        if let Some(cell) = buf.cell_mut((0, 0)) {
+            cell.set_fg(Color::Rgb(220, 220, 220));
+            cell.set_bg(Color::Rgb(80, 140, 80));
+            cell.modifier = Modifier::BOLD;
+        }
+        if let Some(cell) = buf.cell_mut((1, 0)) {
+            cell.set_fg(Color::Rgb(200, 200, 200));
+            cell.set_bg(Color::Reset);
+        }
+
+        dim_area(&mut buf, area, base, 0.5);
+
+        let c0 = buf.cell((0, 0)).unwrap();
+        assert_eq!(c0.modifier, Modifier::empty());
+        assert_eq!(c0.fg, Color::Rgb(118, 118, 119));
+        assert_eq!(c0.bg, Color::Rgb(48, 78, 49));
+        // Reset background stays untouched.
+        assert_eq!(buf.cell((1, 0)).unwrap().bg, Color::Reset);
     }
 }

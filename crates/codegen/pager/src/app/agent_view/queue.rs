@@ -83,17 +83,6 @@ impl AgentView {
         crate::views::turn_status::is_parkable_wait(&self.resolve_turn_activity())
     }
 
-    /// The current wait is a foreground subagent await — steerable, but excluded
-    /// from the parked look (the parent is blocked, not completed; the
-    /// subagent reports its own progress).
-    pub(crate) fn is_waiting_on_subagent(&self) -> bool {
-        use crate::acp::tracker::{TurnActivity, WaitingReason};
-        matches!(
-            self.resolve_turn_activity(),
-            Some(TurnActivity::Waiting(WaitingReason::Subagent))
-        )
-    }
-
     /// Visible held rows for the "N queued" hint. 0 outside parked waits.
     pub(crate) fn held_queue_count(&self) -> usize {
         if !self.is_parked_wait() {
@@ -128,8 +117,7 @@ impl AgentView {
             .iter()
             .find(|e| crate::views::queue_pane::visible_held_server_row(&e.id, running))
         {
-            return crate::views::queue_pane::kind_from_wire(&entry.kind)
-                == crate::app::session::QueueEntryKind::Prompt;
+            return !entry.text.starts_with("! ");
         }
         self.session.pending_prompts.front().is_some_and(|p| {
             p.kind == crate::app::session::QueueEntryKind::Prompt && p.wire_matches_display()
@@ -151,7 +139,7 @@ impl AgentView {
     /// idle keybar and the parked turn-status cue; flips back off (the
     /// running chrome returns) the moment the wait ends and the turn resumes.
     pub(crate) fn renders_parked(&self) -> bool {
-        self.is_parked_wait() && !self.is_waiting_on_subagent()
+        self.is_parked_wait()
     }
 
     /// Live counts for the turn-status watching cue; see
@@ -175,13 +163,7 @@ impl AgentView {
             .session
             .subagent_sessions
             .values()
-            .filter(|s| s.is_running() && s.workflow_run_id.is_none())
-            .count();
-        watchers.workflows = self
-            .session
-            .workflow_runs
-            .iter()
-            .filter(|run| run.is_active())
+            .filter(|s| s.is_running())
             .count();
         watchers
     }
@@ -211,7 +193,7 @@ impl AgentView {
     /// the payload.
     pub(in crate::app) fn queue_row_prompt_like(&self, id: u64) -> Option<bool> {
         use crate::app::session::QueueEntryKind;
-        use crate::views::queue_pane::{QueueRowOrigin, kind_from_wire};
+        use crate::views::queue_pane::QueueRowOrigin;
 
         if let Some(local) = self.session.pending_prompts.iter().find(|p| p.id == id) {
             return Some(local.kind == QueueEntryKind::Prompt && local.wire_matches_display());
@@ -226,7 +208,7 @@ impl AgentView {
             .shared_queue
             .iter()
             .find(|e| e.id == server_id)?;
-        Some(kind_from_wire(&wire.kind) == QueueEntryKind::Prompt)
+        Some(!wire.text.starts_with("! "))
     }
 
     /// Atomically steer one merged-queue row into the active turn.
@@ -684,7 +666,7 @@ mod queue_steering_tests {
     #[test]
     fn server_bash_row_cannot_be_steered_or_advertised_as_sendable() {
         let mut agent = make_running_agent();
-        agent.session.shared_queue[0].kind = "bash".into();
+        agent.session.shared_queue[0].text = "! echo hi".into();
         agent.sync_queue_pane();
         let row = agent.queue.entry_ids()[0];
 
@@ -706,7 +688,7 @@ mod queue_steering_tests {
     #[test]
     fn clean_server_edit_pane_switch_releases_hold_through_caller_effects() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(agent_client_protocol::schema::v1::SessionId::new("s1"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("s1"));
         agent.prompt_mode = PromptMode::EditingQueued {
             id: 7,
             original: "queued".into(),
@@ -732,7 +714,7 @@ mod queue_steering_tests {
         assert!(matches!(
             effects.as_slice(),
             [crate::app::actions::Effect::QueueReleaseEdit { session_id, id, edit_id, .. }]
-                if session_id == &agent_client_protocol::schema::v1::SessionId::new("s1") && id == "q1" && edit_id == "edit-1"
+                if session_id == &crate::event_model::SessionId::new("s1") && id == "q1" && edit_id == "edit-1"
         ));
     }
 
@@ -752,6 +734,7 @@ mod queue_steering_tests {
             })
             .unwrap();
         let row = agent.queue.row_ref(row_id);
+        let row_version = row.as_ref().map(|r| r.version).unwrap_or(0);
         let mut effects = Vec::new();
         agent.enter_queue_edit(row_id, true, row, &mut effects);
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
@@ -764,11 +747,11 @@ mod queue_steering_tests {
                     edit_id,
                     ..
                 },
-            ] if id == "p1" && *expected_version == 2 => edit_id.clone(),
+            ] if id == "p1" && *expected_version == row_version => edit_id.clone(),
             other => panic!("expected one hold request, got {other:?}"),
         };
         effects.clear();
-        agent.confirm_server_queue_hold("p1", &edit_id, 2, &mut effects);
+        agent.confirm_server_queue_hold("p1", &edit_id, row_version, &mut effects);
         assert!(effects.is_empty());
         assert!(matches!(
             agent.prompt_mode,
@@ -786,9 +769,9 @@ mod queue_steering_tests {
         assert!(matches!(
             save,
             Some(InputOutcome::Action(Action::QueueEditShared {
-                expected_version: 2,
+                expected_version,
                 ..
-            }))
+            })) if expected_version == row_version
         ));
         assert_eq!(agent.prompt.text(), "revised text");
         agent.resolve_server_queue_save("p1", &edit_id, Err("admission_failed".into()));
@@ -829,13 +812,12 @@ mod queue_steering_tests {
             .unwrap();
         let mut effects = Vec::new();
         let row = agent.queue.row_ref(row_id);
+        let row_version = row.as_ref().map(|r| r.version).unwrap_or(0);
         agent.enter_queue_edit(row_id, true, row, &mut effects);
         let edit_id = agent.server_queue_edit.as_ref().unwrap().edit_id.clone();
-        agent.confirm_server_queue_hold("p1", &edit_id, 2, &mut effects);
+        agent.confirm_server_queue_hold("p1", &edit_id, row_version, &mut effects);
         agent.prompt.set_text("unsaved queue edit");
-        agent.bind_session_id(agent_client_protocol::schema::v1::SessionId::new(
-            "new-session",
-        ));
+        agent.bind_session_id(crate::event_model::SessionId::new("new-session"));
         assert!(agent.server_queue_edit.is_none());
         assert_eq!(agent.prompt.text(), "unsaved queue edit");
         assert!(matches!(
@@ -845,7 +827,7 @@ mod queue_steering_tests {
         assert!(matches!(
             agent.pending_queue_release.take(),
             Some(crate::app::actions::Effect::QueueReleaseEdit { session_id, id, edit_id: token, .. })
-                if session_id == agent_client_protocol::schema::v1::SessionId::new("test-session")
+                if session_id == crate::event_model::SessionId::new("test-session")
                     && id == "p1" && token == edit_id
         ));
     }
@@ -853,34 +835,8 @@ mod queue_steering_tests {
 
 #[cfg(test)]
 mod watcher_tests {
-    use super::super::{test_agent_view, test_fixtures};
-    use crate::app::session::WorkflowRunSnapshot;
+    use super::super::test_agent_view;
     use crate::views::turn_status::Watchers;
-
-    fn active_workflow(run_id: &str) -> WorkflowRunSnapshot {
-        WorkflowRunSnapshot {
-            run_id: run_id.to_owned(),
-            definition_id: None,
-            definition_scope: None,
-            definition_hash: None,
-            name: "workflow".to_owned(),
-            objective: "objective".to_owned(),
-            status: "active".to_owned(),
-            management_available: true,
-            phases: Vec::new(),
-            current_phase: None,
-            agents: Vec::new(),
-            agent_budget: None,
-            agents_used: 0,
-            agents_remaining: None,
-            agent_usage_incomplete: false,
-            active_agents: 0,
-            elapsed_ms: 0,
-            received_at: std::time::Instant::now(),
-            pause_message: None,
-            result_summary: None,
-        }
-    }
 
     fn insert_bg_task(
         agent: &mut crate::app::agent_view::AgentView,
@@ -928,63 +884,6 @@ mod watcher_tests {
                 monitors: 1,
                 loops: 0,
                 subagents: 0,
-                workflows: 0,
-            }
-        );
-    }
-
-    #[test]
-    fn workflow_children_coalesce_into_one_workflow_watcher() {
-        let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
-        agent.session.workflow_runs.push(active_workflow("wf-1"));
-        let mut child_a = test_fixtures::running_subagent_info("child-a");
-        child_a.workflow_run_id = Some("wf-1".into());
-        let mut child_b = test_fixtures::running_subagent_info("child-b");
-        child_b.workflow_run_id = Some("wf-1".into());
-        agent
-            .session
-            .subagent_sessions
-            .insert("child-a".into(), child_a);
-        agent
-            .session
-            .subagent_sessions
-            .insert("child-b".into(), child_b);
-
-        assert_eq!(
-            agent.watchers(),
-            Watchers {
-                commands: 0,
-                monitors: 0,
-                loops: 0,
-                subagents: 0,
-                workflows: 1,
-            }
-        );
-    }
-
-    #[test]
-    fn standalone_subagent_and_workflow_remain_distinct_watchers() {
-        let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
-        agent.session.workflow_runs.push(active_workflow("wf-1"));
-        let mut workflow_child = test_fixtures::running_subagent_info("workflow-child");
-        workflow_child.workflow_run_id = Some("wf-1".into());
-        agent
-            .session
-            .subagent_sessions
-            .insert("workflow-child".into(), workflow_child);
-        agent.session.subagent_sessions.insert(
-            "standalone-child".into(),
-            test_fixtures::running_subagent_info("standalone-child"),
-        );
-
-        assert_eq!(
-            agent.watchers(),
-            Watchers {
-                commands: 0,
-                monitors: 0,
-                loops: 0,
-                subagents: 1,
-                workflows: 1,
             }
         );
     }

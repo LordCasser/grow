@@ -26,7 +26,7 @@ pub use config::{
     ExecuteHeaderStyle, FollowIndicator, LayoutConfig, PromptConfig, PromptViewConfig,
     RawAltScreenMode, RawAppearanceConfig, RawTerminalConfig, ScrollConfig, ScrollbackConfig,
     ScrollbarConfig, TodoBadgeFormat, TodoConfig, ToolBullet, ToolConfig,
-    persist_respect_manual_folds,
+    persist_edit_expanded_by_default, persist_respect_manual_folds,
 };
 pub use render_mermaid::RenderMermaid;
 pub use scroll_mode::ScrollMode;

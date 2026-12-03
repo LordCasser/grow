@@ -11,22 +11,54 @@ use ratatui::{
 use crate::render::SafeBuf;
 use crate::theme::Theme;
 
+/// Compute the number of rows a plain text string needs when word-wrapped to `width`.
+pub fn wrapped_line_count(width: u16, text: &str) -> u16 {
+    use unicode_width::UnicodeWidthStr;
+
+    let max_w = width as usize;
+    if max_w == 0 {
+        return 0;
+    }
+    let mut rows: usize = 0;
+    for raw_line in text.split('\n') {
+        let mut col: usize = 0;
+        let mut has_any = false;
+        for word in raw_line.split_whitespace() {
+            let ww = word.width();
+            if !has_any {
+                rows += 1;
+                has_any = true;
+                if ww <= max_w {
+                    col = ww;
+                } else {
+                    rows += (ww - 1) / max_w;
+                    col = ((ww - 1) % max_w) + 1;
+                }
+            } else if col + 1 + ww <= max_w {
+                col += 1 + ww;
+            } else {
+                rows += 1;
+                if ww <= max_w {
+                    col = ww;
+                } else {
+                    rows += (ww - 1) / max_w;
+                    col = ((ww - 1) % max_w) + 1;
+                }
+            }
+        }
+        if !has_any {
+            rows += 1;
+        }
+    }
+    rows.max(1).min(u16::MAX as usize) as u16
+}
+
 /// Compute the number of rows a tip needs when rendered at the given `width`.
 pub fn tip_height(width: u16, tip: &str) -> u16 {
     if width == 0 {
         return 0;
     }
-    let line = tip_line(tip);
-    let line_width = line.width() as u16;
-    if line_width <= width {
-        1
-    } else {
-        // Ceiling division — word wrapping may use slightly more rows than
-        // a naive character split, but this is a close-enough upper bound.
-        (line_width as u32)
-            .div_ceil(width as u32)
-            .min(u16::MAX as u32) as u16
-    }
+    wrapped_line_count(width, &format!("Tip: {tip}"))
 }
 
 fn tip_line(tip: &str) -> Line<'_> {

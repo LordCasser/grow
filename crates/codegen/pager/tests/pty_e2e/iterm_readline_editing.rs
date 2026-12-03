@@ -103,16 +103,12 @@ async fn iterm_raw_readline_sequences_edit_picker_and_dashboard_rename() {
 
     harness.inject_keys(CTRL_BACKSLASH).expect("open dashboard");
     harness
-        .wait_for_text("+ New Agent", Duration::from_secs(10))
+        .wait_for_text("+ New session", Duration::from_secs(10))
         .expect("dashboard open");
     click_visible_text(&mut harness, ROW_TITLE);
     harness
-        .wait_for_text("[Dashboard]", Duration::from_secs(10))
-        .expect("row click attached the dashboard overlay");
-    harness
-        .inject_keys(keys::ESC)
-        .expect("close attached dashboard row");
-    wait_for_labels_absent(&mut harness, &["[Dashboard]"], Duration::from_secs(10));
+        .wait_for_text("Preview · ITERMROW", Duration::from_secs(10))
+        .expect("row click selected the dashboard preview");
     harness
         .inject_keys(b"\x12")
         .expect("dashboard Ctrl+R rename");

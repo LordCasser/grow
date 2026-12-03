@@ -11,9 +11,7 @@ alacritty_terminal = { workspace = true }
 portable-pty = { workspace = true }
 terminput = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-axum = { workspace = true, features = ["ws"] }
 futures-util = { workspace = true }
-tower-http = { workspace = true, features = ["cors"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

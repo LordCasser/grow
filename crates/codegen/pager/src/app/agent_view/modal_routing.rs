@@ -8,8 +8,6 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::text::Line;
-use ratatui::widgets::Widget;
 
 use super::{AgentView, apply_settings_outcome};
 use crate::app::actions::Action;
@@ -194,17 +192,18 @@ impl AgentView {
     /// Step the model ArgPicker from effort phase back to the model list.
     /// Returns `true` if the modal was updated (caller should not fully close).
     fn try_arg_picker_step_back_from_effort(&mut self) -> bool {
+        let intent_models = self.session.models_for_control_intent();
         Self::try_arg_picker_step_back_from_effort_modal(
             &mut self.active_modal,
             &self.prompt.slash_controller,
-            &self.session.models,
+            &intent_models,
         )
     }
 
     fn try_arg_picker_step_back_from_effort_modal(
         active_modal: &mut Option<ActiveModal>,
         slash_controller: &crate::slash::SlashController,
-        models: &crate::acp::model_state::ModelState,
+        models: &crate::stream::model_state::ModelState,
     ) -> bool {
         let Some(ActiveModal::ArgPicker {
             command,
@@ -336,69 +335,6 @@ impl AgentView {
                     return self.handle_palette_or_arg_input(&ev);
                 }
                 _ => return InputOutcome::Changed,
-            }
-        }
-
-        // RememberNoteReview: modal preview for # remember notes.
-        if let ActiveModal::RememberNoteReview {
-            ref mut scroll,
-            ref mut showing_enhanced,
-            ref enhanced_content,
-            ref mut cached_lines,
-            ref mut window,
-            ..
-        } = *modal
-        {
-            let chrome_cfg = mw::ModalWindowConfig {
-                title: "",
-                tabs: None,
-                shortcuts: &[],
-                sizing: mw::ModalSizing::default(),
-                fold_info: None,
-            };
-            match mw::handle_modal_key(window, key, &chrome_cfg) {
-                mw::ModalWindowOutcome::CloseRequested => {
-                    self.active_modal = None;
-                    return InputOutcome::Changed;
-                }
-                mw::ModalWindowOutcome::Handled => return InputOutcome::Changed,
-                mw::ModalWindowOutcome::Unhandled => {}
-                _ => {}
-            }
-
-            match key.code {
-                KeyCode::Enter => {
-                    return InputOutcome::Action(Action::SaveRememberNoteFromModal);
-                }
-                KeyCode::Char('y') if key.modifiers.is_empty() => {
-                    return InputOutcome::Action(Action::SaveRememberNoteFromModal);
-                }
-                KeyCode::Tab => {
-                    if enhanced_content.is_some() {
-                        *showing_enhanced = !*showing_enhanced;
-                        *cached_lines = None;
-                        *scroll = 0;
-                        return InputOutcome::Changed;
-                    }
-                    return InputOutcome::Unchanged;
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *scroll = scroll.saturating_add(1);
-                    return InputOutcome::Changed;
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *scroll = scroll.saturating_sub(1);
-                    return InputOutcome::Changed;
-                }
-                KeyCode::PageDown => {
-                    *scroll = scroll.saturating_add(10);
-                    return InputOutcome::Changed;
-                }
-                KeyCode::PageUp => {
-                    *scroll = scroll.saturating_sub(10);
-                    return InputOutcome::Changed;
-                }
-                _ => return InputOutcome::Unchanged,
             }
         }
 
@@ -544,36 +480,6 @@ impl AgentView {
             }
         }
 
-        // MemoryBrowser: route through ModalWindow chrome, then delegate.
-        if let ActiveModal::MemoryBrowser { state } = modal {
-            // When the filter input is focused, Esc exits filter mode
-            // instead of closing the modal. Handle before modal chrome.
-            if matches!(
-                state.mode,
-                crate::views::memory_modal::MemoryModalMode::FilterFocused
-            ) {
-                return crate::views::memory_modal::handle_memory_key(state, key);
-            }
-            let chrome_cfg = mw::ModalWindowConfig {
-                title: "",
-                tabs: None,
-                shortcuts: &[],
-                sizing: mw::ModalSizing::default(),
-                fold_info: None,
-            };
-            let outcome = mw::handle_modal_key(&mut state.window, key, &chrome_cfg);
-            match outcome {
-                ModalWindowOutcome::CloseRequested => {
-                    self.active_modal = None;
-                    return InputOutcome::Changed;
-                }
-                ModalWindowOutcome::Unhandled => {
-                    return crate::views::memory_modal::handle_memory_key(state, key);
-                }
-                _ => return InputOutcome::Changed,
-            }
-        }
-
         // Settings: route through ModalWindow chrome, then delegate.
         if let ActiveModal::Settings { state } = modal {
             // Sub-mode short-circuit: FilterFocused, PickingEnum, PickingGroup,
@@ -657,11 +563,9 @@ impl AgentView {
             | ActiveModal::DocPicker { .. }
             | ActiveModal::DocViewer { .. }
             | ActiveModal::ShortcutsHelp { .. }
-            | ActiveModal::MemoryBrowser { .. }
             | ActiveModal::Settings { .. }
             | ActiveModal::Usage { .. }
-            | ActiveModal::ResetSettingsConfirm { .. }
-            | ActiveModal::RememberNoteReview { .. } => unreachable!(),
+            | ActiveModal::ResetSettingsConfirm { .. } => unreachable!(),
         }
     }
 
@@ -690,9 +594,6 @@ impl AgentView {
                 }
                 _ => InputOutcome::Unchanged,
             };
-        }
-        if let Some(ActiveModal::MemoryBrowser { state }) = self.active_modal.as_mut() {
-            return crate::views::memory_modal::handle_memory_paste(state, text);
         }
         let settings_outcome = match self.active_modal.as_mut() {
             Some(ActiveModal::Settings { state }) => Some(
@@ -832,8 +733,9 @@ impl AgentView {
                         && item.insert_text.ends_with(char::is_whitespace);
                 if chains_to_next_phase {
                     let next_query = item.insert_text.clone();
+                    let intent_models = self.session.models_for_control_intent();
                     if let Some(cmd) = self.prompt.slash_controller.registry().get(&command_clone) {
-                        let ctx = self.prompt.slash_controller.app_ctx(&self.session.models);
+                        let ctx = self.prompt.slash_controller.app_ctx(&intent_models);
                         if let Some(next_items) = cmd.suggest_args(&ctx, &next_query)
                             && Self::arg_items_look_like_effort_phase(&next_items)
                         {
@@ -961,10 +863,6 @@ impl AgentView {
                                     Some(crate::views::modal::howto_list_modal(prev));
                                 InputOutcome::Changed
                             }
-                            PaletteCommand::Memory => {
-                                self.active_modal = None;
-                                InputOutcome::Action(Action::OpenMemoryModal)
-                            }
                             PaletteCommand::OpenExtensionsTab(tab) => {
                                 self.active_modal = None;
                                 InputOutcome::Action(Action::OpenExtensionsModal {
@@ -1024,8 +922,9 @@ impl AgentView {
                                     && let Some(command) =
                                         self.prompt.slash_controller.registry().get(&trimmed)
                                 {
+                                    let intent_models = self.session.models_for_control_intent();
                                     let ctx =
-                                        self.prompt.slash_controller.app_ctx(&self.session.models);
+                                        self.prompt.slash_controller.app_ctx(&intent_models);
                                     if let Some(items) = command.suggest_args(&ctx, "")
                                         && !items.is_empty()
                                     {
@@ -1484,7 +1383,6 @@ impl AgentView {
                     | ActiveModal::DocPicker { .. }
                     | ActiveModal::DocViewer { .. }
                     | ActiveModal::ShortcutsHelp { .. }
-                    | ActiveModal::RememberNoteReview { .. }
             )
         ) {
             // Extract window for handle_modal_mouse.
@@ -1495,7 +1393,6 @@ impl AgentView {
                 Some(ActiveModal::DocPicker { window, .. }) => window,
                 Some(ActiveModal::DocViewer { window, .. }) => window,
                 Some(ActiveModal::ShortcutsHelp { window, .. }) => window,
-                Some(ActiveModal::RememberNoteReview { window, .. }) => window,
                 _ => unreachable!(),
             };
             let outcome = mw::handle_modal_mouse(window, mouse.kind, mouse.column, mouse.row);
@@ -1559,11 +1456,8 @@ impl AgentView {
                     return InputOutcome::Changed;
                 }
                 ModalWindowOutcome::Unhandled => {
-                    // DocViewer / RememberNoteReview: wheel scrolls the markdown body.
-                    if let Some(
-                        ActiveModal::DocViewer { scroll, .. }
-                        | ActiveModal::RememberNoteReview { scroll, .. },
-                    ) = self.active_modal.as_mut()
+                    // DocViewer: wheel scrolls the markdown body.
+                    if let Some(ActiveModal::DocViewer { scroll, .. }) = self.active_modal.as_mut()
                     {
                         if modal::apply_doc_mouse_scroll(mouse.kind, scroll) {
                             return InputOutcome::Changed;
@@ -1618,28 +1512,6 @@ impl AgentView {
                     }
                     let ev = crossterm::event::Event::Mouse(*mouse);
                     return self.handle_palette_or_arg_input(&ev);
-                }
-                _ => return InputOutcome::Changed,
-            }
-        }
-
-        // MemoryBrowser: route through ModalWindow chrome, then delegate.
-        if let Some(ActiveModal::MemoryBrowser { state }) = &mut self.active_modal {
-            let outcome =
-                mw::handle_modal_mouse(&mut state.window, mouse.kind, mouse.column, mouse.row);
-            match outcome {
-                ModalWindowOutcome::CloseRequested => {
-                    self.active_modal = None;
-                    return InputOutcome::Changed;
-                }
-                ModalWindowOutcome::Handled => return InputOutcome::Changed,
-                ModalWindowOutcome::Unhandled => {
-                    return crate::views::memory_modal::handle_memory_mouse(
-                        state,
-                        mouse.kind,
-                        mouse.column,
-                        mouse.row,
-                    );
                 }
                 _ => return InputOutcome::Changed,
             }
@@ -2291,106 +2163,6 @@ impl AgentView {
                     compact,
                     &theme,
                 );
-            } else if let modal::ActiveModal::RememberNoteReview {
-                ref raw_content,
-                ref enhanced_content,
-                showing_enhanced,
-                ref mut scroll,
-                ref mut window,
-                ref mut cached_lines,
-                ..
-            } = *active_modal
-            {
-                use crate::views::modal_window::{self as mw, Shortcut};
-
-                let has_enhanced = enhanced_content.is_some();
-                let tab_label = if showing_enhanced {
-                    "Tab raw"
-                } else if has_enhanced {
-                    "Tab enhanced"
-                } else {
-                    "enhancing\u{2026}"
-                };
-
-                let shortcuts: Vec<Shortcut> = vec![
-                    Shortcut {
-                        label: "\u{2191}/\u{2193} scroll",
-                        clickable: false,
-                        id: 0,
-                    },
-                    Shortcut {
-                        label: "Enter save",
-                        clickable: false,
-                        id: 0,
-                    },
-                    Shortcut {
-                        label: tab_label,
-                        clickable: false,
-                        id: 0,
-                    },
-                    Shortcut {
-                        label: "Esc cancel",
-                        clickable: false,
-                        id: 0,
-                    },
-                ];
-
-                let compact = self.scrollback.appearance().prompt.compact;
-                let modal_config = mw::ModalWindowConfig {
-                    title: "Memory Note",
-                    tabs: None,
-                    shortcuts: &shortcuts,
-                    sizing: mw::ModalSizing {
-                        width_pct: 0.65,
-                        max_width: 100,
-                        min_width: 40,
-                        v_margin: 4,
-                        h_pad: 2,
-                        v_pad: 1,
-                        footer_lines: 2,
-                    }
-                    .with_compact(compact),
-                    fold_info: None,
-                };
-
-                if let Some(mw::ModalContentArea {
-                    content: content_area,
-                    ..
-                }) = mw::render_modal_window(buf, area, window, &modal_config, &theme)
-                {
-                    let display_content = if showing_enhanced {
-                        enhanced_content.as_deref().unwrap_or(raw_content)
-                    } else {
-                        raw_content
-                    };
-
-                    let w = content_area.width;
-                    let needs_reparse = cached_lines
-                        .as_ref()
-                        .is_none_or(|(cached_w, _)| *cached_w != w);
-                    if needs_reparse {
-                        let mc = crate::scrollback::blocks::markdown_content::MarkdownContent::new(
-                            display_content.to_string(),
-                        );
-                        let output = mc.output(w as usize);
-                        let lines: Vec<ratatui::text::Line<'static>> =
-                            output.lines.into_iter().map(|b| b.content).collect();
-                        *cached_lines = Some((w, lines));
-                    }
-                    let all_lines = &cached_lines.as_ref().unwrap().1;
-                    let max_scroll = all_lines.len().saturating_sub(content_area.height as usize);
-                    *scroll = (*scroll as usize).min(max_scroll) as u16;
-                    let start = *scroll as usize;
-                    let visible: Vec<Line> = all_lines
-                        .iter()
-                        .skip(start)
-                        .take(content_area.height as usize)
-                        .cloned()
-                        .collect();
-                    let para = ratatui::widgets::Paragraph::new(visible)
-                        .wrap(ratatui::widgets::Wrap { trim: false });
-                    para.render(content_area, buf);
-                }
             } else if let modal::ActiveModal::ShortcutsHelp {
                 entries,
                 state,
@@ -2442,8 +2214,6 @@ impl AgentView {
                         !searching,
                     );
                 }
-            } else if let modal::ActiveModal::MemoryBrowser { state: mem_state } = active_modal {
-                crate::views::memory_modal::render_memory_modal(buf, area, mem_state, compact);
             } else if let modal::ActiveModal::Settings {
                 state: settings_state,
             } = active_modal
@@ -3082,15 +2852,15 @@ mod arg_picker_profile_tests {
         let mut effects = Vec::new();
         crate::appearance::cache::set_vim_mode(true);
         let mut agent = make_agent();
-        let id = shell::agent::models::ModelId::new("grow-a");
+        let id = grow_runtime::types::ModelId::new("grow-a");
         agent.session.models.available.insert(
             id.clone(),
-            shell::agent::models::ModelInfo::new(id.clone(), "Grow A".to_string()),
+            grow_runtime::types::ModelInfo::new(id.clone(), "Grow A".to_string()),
         );
-        let id_b = shell::agent::models::ModelId::new("grow-b");
+        let id_b = grow_runtime::types::ModelId::new("grow-b");
         agent.session.models.available.insert(
             id_b.clone(),
-            shell::agent::models::ModelInfo::new(id_b, "Grow B".to_string()),
+            grow_runtime::types::ModelInfo::new(id_b, "Grow B".to_string()),
         );
         agent.session.models.current = Some(id);
         agent.open_command_picker("model", "");
@@ -3118,10 +2888,10 @@ mod arg_picker_profile_tests {
     fn arg_picker_select_emits_slash_with_catalog_id() {
         let mut effects = Vec::new();
         let mut agent = make_agent();
-        let id = shell::agent::models::ModelId::new("provider/model-a");
+        let id = grow_runtime::types::ModelId::new("provider/model-a");
         agent.session.models.available.insert(
             id.clone(),
-            shell::agent::models::ModelInfo::new(id.clone(), "Friendly Name".to_string()),
+            grow_runtime::types::ModelInfo::new(id.clone(), "Friendly Name".to_string()),
         );
         agent.session.models.current = Some(id);
         agent.open_command_picker("model", "");
@@ -3155,18 +2925,17 @@ mod settings_memory_paste_routing_tests {
     use crate::app::agent_view::test_fixtures::make_agent;
     use crate::app::root::InputOutcome;
     use crate::settings::{PagerLocalSnapshot, SettingsRegistry};
-    use crate::views::memory_modal::{MemoryModalMode, MemoryModalState};
     use crate::views::modal::ActiveModal;
     use crate::views::settings_modal::SettingsModalState;
+    use client_support::ui_config::UiConfig;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use shell::agent::config::UiConfig;
 
     fn left() -> Event {
         Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE))
     }
 
     #[test]
-    fn settings_and_memory_paste_only_into_focused_filters() {
+    fn settings_paste_only_into_focused_filter() {
         let mut effects = Vec::new();
         let registry = ActionRegistry::defaults();
         let mut agent = make_agent();
@@ -3188,22 +2957,6 @@ mod settings_memory_paste_routing_tests {
         assert!(matches!(outcome, InputOutcome::Changed));
         let Some(ActiveModal::Settings { state }) = agent.active_modal.as_ref() else {
             panic!("settings modal remains open");
-        };
-        assert_eq!(state.query(), "a中b");
-        assert_eq!(agent.prompt.text(), "hidden prompt");
-
-        let mut memory = MemoryModalState::new(Vec::new());
-        memory.mode = MemoryModalMode::FilterFocused;
-        agent.active_modal = Some(ActiveModal::MemoryBrowser {
-            state: Box::new(memory),
-        });
-        let _ = agent.handle_input(&Event::Paste("ab".to_owned()), &registry, &mut effects);
-        let _ = agent.handle_input(&left(), &registry, &mut effects);
-        let outcome =
-            agent.handle_input(&Event::Paste("中\r\n".to_owned()), &registry, &mut effects);
-        assert!(matches!(outcome, InputOutcome::Changed));
-        let Some(ActiveModal::MemoryBrowser { state }) = agent.active_modal.as_ref() else {
-            panic!("memory modal remains open");
         };
         assert_eq!(state.query(), "a中b");
         assert_eq!(agent.prompt.text(), "hidden prompt");

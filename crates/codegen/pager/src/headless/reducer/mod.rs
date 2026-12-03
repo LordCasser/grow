@@ -1,19 +1,53 @@
-//! Streaming reducers that fold the agent ACP event stream into NDJSON lines.
+//! Streaming reducers that fold the agent event stream into NDJSON lines.
 //! One `Reducer` impl per wire format, selected by [`reducer_for`]. This module
 //! owns the shared [`StreamEvent`]/[`Reducer`] types; each format is a submodule.
 
-use agent_client_protocol::schema::v1 as proto;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::headless::OutputFormat;
+use crate::event_model as proto;
 
-mod acp;
+mod streaming_json;
 mod messages;
 
-use self::acp::AcpReducer;
+use self::streaming_json::StreamingJsonReducer;
 use self::messages::MessagesReducer;
-use shell::extensions::notification::ResponseUsage;
+
+/// Per-response token usage reported on `ResponseCompleted` / `usage` lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ResponseUsage {
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub full_input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AutoCompactCancelReason {
+    UserCancelled,
+    BelowThreshold,
+    NothingToCompact,
+}
+
+impl AutoCompactCancelReason {
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::UserCancelled => "Auto-compact cancelled.",
+            Self::BelowThreshold => "Auto-compact skipped (below threshold).",
+            Self::NothingToCompact => "Auto-compact skipped (nothing to compact).",
+        }
+    }
+}
 
 /// Serialize a wire line, degrading to an `error` line rather than panicking.
 pub(crate) fn to_line<T: Serialize>(value: &T) -> Value {
@@ -52,6 +86,7 @@ pub(crate) enum StreamEvent {
     },
     Lifecycle(Lifecycle),
     /// One model response opened (Messages backend); carries real id, model, and input-side token counts.
+    #[allow(dead_code)]
     ResponseStarted {
         message_id: Option<String>,
         model: Option<String>,
@@ -60,10 +95,12 @@ pub(crate) enum StreamEvent {
         cache_creation_input_tokens: Option<u64>,
     },
     /// One reasoning block finished (Messages backend); carries its signature for in-order `signature_delta`.
+    #[allow(dead_code)]
     ReasoningCompleted {
         signature: Option<String>,
     },
     /// One model response finished; carries its stop reason, id, usage, signature, and stop sequence.
+    #[allow(dead_code)]
     ResponseCompleted {
         message_id: Option<String>,
         stop_reason: Option<String>,
@@ -75,26 +112,27 @@ pub(crate) enum StreamEvent {
 }
 
 pub(crate) struct ToolCallEvent {
-    tool_call_id: String,
-    title: String,
-    tool_kind: Option<String>,
-    status: Option<proto::ToolCallStatus>,
-    tool_name: String,
-    is_skill: bool,
-    raw_input: Value,
-    raw_output: Option<Value>,
-    content: Value,
-    locations: Value,
+    pub(crate) tool_call_id: String,
+    pub(crate) title: String,
+    pub(crate) tool_kind: Option<String>,
+    pub(crate) status: Option<proto::ToolCallStatus>,
+    pub(crate) tool_name: String,
+    pub(crate) is_skill: bool,
+    pub(crate) raw_input: Value,
+    pub(crate) raw_output: Option<Value>,
+    pub(crate) content: Value,
+    pub(crate) locations: Value,
 }
 
 pub(crate) struct ToolCallUpdateEvent {
-    tool_call_id: String,
-    status: Option<proto::ToolCallStatus>,
-    content: Value,
-    raw_output: Value,
-    locations: Value,
+    pub(crate) tool_call_id: String,
+    pub(crate) status: Option<proto::ToolCallStatus>,
+    pub(crate) content: Value,
+    pub(crate) raw_output: Value,
+    pub(crate) locations: Value,
 }
 
+#[allow(dead_code)]
 pub(crate) enum Lifecycle {
     CompactStarted {
         percentage: u8,
@@ -106,7 +144,7 @@ pub(crate) enum Lifecycle {
     CompactFailed {
         error: String,
     },
-    CompactCancelled(shell::extensions::notification::AutoCompactCancelReason),
+    CompactCancelled(AutoCompactCancelReason),
     ImageCompressed {
         message: String,
     },
@@ -116,9 +154,10 @@ impl Lifecycle {
     /// The human-readable `plain` line for this lifecycle event.
     pub(crate) fn plain_message(&self) -> String {
         match self {
-            Lifecycle::CompactStarted { percentage } => {
+            Lifecycle::CompactStarted { percentage } if *percentage > 0 => {
                 format!("Auto-compacting conversation ({percentage}% full)...")
             }
+            Lifecycle::CompactStarted { .. } => "Auto-compacting conversation...".to_string(),
             Lifecycle::CompactCompleted {
                 async_compact: true,
                 ..
@@ -128,17 +167,16 @@ impl Lifecycle {
                 "Auto-compact failed.".to_string()
             }
             Lifecycle::CompactFailed { error } => format!("Auto-compact failed: {error}"),
-            Lifecycle::CompactCancelled(
-                shell::extensions::notification::AutoCompactCancelReason::UserCancelled,
-            ) => "Auto-compact cancelled.".to_string(),
+            Lifecycle::CompactCancelled(AutoCompactCancelReason::UserCancelled) => {
+                "Auto-compact cancelled.".to_string()
+            }
             Lifecycle::CompactCancelled(reason) => reason.description().to_string(),
             Lifecycle::ImageCompressed { message } => message.clone(),
         }
     }
 }
 
-/// The `streaming-json` wire token for an ACP [`proto::ToolKind`]. Explicit typed
-/// match (not serde) so renaming a variant is a compile error, not a dropped `None`.
+/// The `streaming-json` wire token for a [`proto::ToolKind`].
 pub(crate) fn tool_kind_wire(kind: proto::ToolKind) -> Option<String> {
     let token = match kind {
         proto::ToolKind::Read => "read",
@@ -151,46 +189,34 @@ pub(crate) fn tool_kind_wire(kind: proto::ToolKind) -> Option<String> {
         proto::ToolKind::Fetch => "fetch",
         proto::ToolKind::SwitchMode => "switch_mode",
         proto::ToolKind::Other => "other",
-        _ => return serde_wire_token(&kind),
     };
     Some(token.to_string())
 }
 
-/// The `streaming-json` wire token for an ACP [`proto::ToolCallStatus`] (see [`tool_kind_wire`]).
+/// The `streaming-json` wire token for a [`proto::ToolCallStatus`].
 pub(crate) fn tool_call_status_wire(status: proto::ToolCallStatus) -> Option<String> {
     let token = match status {
         proto::ToolCallStatus::Pending => "pending",
         proto::ToolCallStatus::InProgress => "in_progress",
         proto::ToolCallStatus::Completed => "completed",
         proto::ToolCallStatus::Failed => "failed",
-        _ => return serde_wire_token(&status),
     };
     Some(token.to_string())
 }
 
-/// Fallback wire token for a future `#[non_exhaustive]` ACP variant not covered above.
-fn serde_wire_token<T: serde::Serialize>(value: &T) -> Option<String> {
-    match serde_json::to_value(value) {
-        Ok(Value::String(s)) => Some(s),
-        _ => None,
-    }
-}
-
-/// Serialize an ACP value expected to be a JSON array, degrading to `[]` on failure.
+/// Serialize a protocol value expected to be a JSON array, degrading to `[]` on failure.
 fn json_array_or_empty<T: serde::Serialize>(value: &T) -> Value {
     match serde_json::to_value(value) {
         Ok(v) => v,
         Err(e) => {
-            tracing::error!(error = %e, "headless: failed to serialize ACP value; emitting []");
+            tracing::error!(error = %e, "headless: failed to serialize protocol value; emitting []");
             json!([])
         }
     }
 }
 
 /// Canonical model-facing tool name from the `grow/tool` `_meta` envelope, else
-/// the display title, else kind, else `"tool"`. The shell stamps the wire name
-/// (`bash`, `x_search`, `read_file`) under `grow/tool.name`; without this the
-/// name falls through to the human title (`Execute ...`, `X search:`).
+/// the display title, else kind, else `"tool"`.
 fn tool_name_from(meta: Option<&proto::Meta>, title: &str, kind: Option<&str>) -> String {
     if let Some(meta) = meta
         && let Some(name) = meta
@@ -212,10 +238,7 @@ fn tool_name_from(meta: Option<&proto::Meta>, title: &str, kind: Option<&str>) -
     "tool".to_string()
 }
 
-/// Canonical tool kind from the `grow/tool` `_meta` envelope, else the ACP
-/// `ToolCall.kind`. Client tools register as `ToolKind::Other` on the early
-/// notification, so the real kind (`read`, `edit`, `execute`) rides
-/// `grow/tool.kind`; without this every client tool reports `other`.
+/// Canonical tool kind from the `grow/tool` `_meta` envelope, else the protocol `ToolCall.kind`.
 fn tool_kind_from(meta: Option<&proto::Meta>, kind: proto::ToolKind) -> Option<String> {
     if let Some(meta) = meta
         && let Some(k) = meta
@@ -258,7 +281,7 @@ pub(crate) fn tool_call_event(tc: &proto::ToolCall) -> ToolCallEvent {
     }
 }
 
-fn tool_call_update_event(tcu: &proto::ToolCallUpdate) -> ToolCallUpdateEvent {
+pub(crate) fn tool_call_update_event(tcu: &proto::ToolCallUpdate) -> ToolCallUpdateEvent {
     ToolCallUpdateEvent {
         tool_call_id: tcu.tool_call_id.0.to_string(),
         status: tcu.fields.status,
@@ -305,7 +328,8 @@ pub(crate) fn skill_names(commands: &[proto::AvailableCommand]) -> Vec<String> {
         .collect()
 }
 
-/// Map an ACP `SessionUpdate` to a [`StreamEvent`], or `None` for unsurfaced variants.
+/// Map a `SessionUpdate` to a [`StreamEvent`], or `None` for unsurfaced variants.
+#[allow(dead_code)]
 pub(crate) fn map_session_update(update: &proto::SessionUpdate) -> Option<StreamEvent> {
     Some(match update {
         proto::SessionUpdate::ToolCall(tc) => StreamEvent::ToolCall(tool_call_event(tc)),
@@ -322,7 +346,7 @@ pub(crate) fn map_session_update(update: &proto::SessionUpdate) -> Option<Stream
     })
 }
 
-/// Session facts known once the ACP session is open.
+/// Session facts known once the session is open.
 pub(crate) struct SessionContext {
     pub session_id: String,
     pub model: Option<String>,
@@ -360,6 +384,7 @@ pub(crate) trait Reducer {
 
     fn reduce(&mut self, event: StreamEvent) -> Vec<Value>;
 
+    #[cfg(test)]
     fn max_turns(&mut self) -> Vec<Value> {
         Vec::new()
     }
@@ -379,7 +404,7 @@ pub(crate) trait Reducer {
 /// The reducer for `format`, or `None` for `plain`/`json` (rendered directly).
 pub(crate) fn reducer_for(format: OutputFormat) -> Option<Box<dyn Reducer>> {
     match format {
-        OutputFormat::StreamingJson => Some(Box::new(AcpReducer)),
+        OutputFormat::StreamingJson => Some(Box::new(StreamingJsonReducer)),
         OutputFormat::StreamingMessagesJson => Some(Box::new(MessagesReducer::new())),
         OutputFormat::Plain | OutputFormat::Json => None,
     }

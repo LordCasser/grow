@@ -363,6 +363,43 @@ pub fn chevron() -> &'static str {
     }
 }
 
+/// `"▼"` (U+25BC BLACK DOWN-POINTING TRIANGLE, CP437 `0x1F`) — exposed via
+/// `glyphs` so callers do not hardcode the scroll-to-bottom indicator glyph.
+pub fn down_triangle() -> &'static str {
+    "\u{25BC}"
+}
+
+/// `"▸"` (U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE) normally, `">"` on legacy
+/// ConHost. Always 1 column wide. Used for resting collapsible fold affordances.
+pub fn right_triangle() -> &'static str {
+    if is_legacy_windows_console() {
+        ">"
+    } else {
+        "\u{25B8}"
+    }
+}
+
+/// `"↪"` (U+21AA RIGHTWARDS ARROW WITH HOOK) normally, `">"` on legacy ConHost.
+/// Always 1 column wide. Used in wrapped diff continuation gutters.
+pub fn wrap_continuation() -> &'static str {
+    if is_legacy_windows_console() {
+        ">"
+    } else {
+        "\u{21AA}"
+    }
+}
+
+/// Rounded box corners `(top_left, top_right, bottom_left, bottom_right)`:
+/// `('╭', '╮', '╰', '╯')` normally, CP437 light corners `('┌', '┐', '└', '┘')`
+/// on legacy ConHost.
+pub fn rounded_box_corners() -> (char, char, char, char) {
+    if is_legacy_windows_console() {
+        ('\u{250C}', '\u{2510}', '\u{2514}', '\u{2518}')
+    } else {
+        ('\u{256D}', '\u{256E}', '\u{2570}', '\u{256F}')
+    }
+}
+
 /// `"‹"` (U+2039 SINGLE LEFT-POINTING ANGLE QUOTATION MARK) normally,
 /// `"<"` (ASCII) on legacy ConHost. Always 1 column wide.
 ///

@@ -267,7 +267,9 @@ pub(super) async fn filter_with_fragment_wait(
         // re-emit so the populated xtversion field reaches diagnostics.
         if crate::terminal::xtversion::detected().is_some() {
             tokio::task::spawn_blocking(|| {
-                let t = crate::terminal::terminal_context().diagnostics_snapshot();
+                let t = crate::diagnostics::to_diagnostics_terminal(
+                    crate::terminal::terminal_context().diagnostics_snapshot(),
+                );
                 diagnostics::session_ctx::log_event(t);
             });
         }

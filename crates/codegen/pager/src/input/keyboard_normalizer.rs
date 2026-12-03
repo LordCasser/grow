@@ -51,22 +51,81 @@ impl ModifierProbe for OsModifierProbe {
 pub struct KeyboardNormalizer<P: ModifierProbe = OsModifierProbe> {
     probe: P,
     delivery: ModifierDelivery,
+    /// When `true` (local macOS VS Code family), `Ctrl+4` is explicitly bound
+    /// to `ToggleQueue` and must not be remapped to `Ctrl+\`.
+    reserve_ctrl_4: bool,
 }
 
 impl<P: ModifierProbe> KeyboardNormalizer<P> {
     #[cfg(test)]
     pub(crate) fn new(probe: P, delivery: ModifierDelivery) -> Self {
-        Self { probe, delivery }
+        Self {
+            probe,
+            delivery,
+            reserve_ctrl_4: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_reserve_ctrl_4(mut self, reserve_ctrl_4: bool) -> Self {
+        self.reserve_ctrl_4 = reserve_ctrl_4;
+        self
     }
 
     /// Upgrade a [`KeyEvent`] when a modifier is held but absent from the
-    /// event. Returns `Some` only if the delivered event changed.
+    /// event, or canonicalize terminal-specific control encodings into their
+    /// logical key chords. Returns `Some` only if the delivered event changed.
     pub fn rescue_key(&self, key: KeyEvent) -> Option<KeyEvent> {
         if key.code == KeyCode::Char('\u{0002}') && key.modifiers.is_empty() {
             let mut out = key;
             out.code = KeyCode::Char('b');
             out.modifiers = KeyModifiers::CONTROL;
             return Some(out);
+        }
+        // Raw C0 FS (0x1C) / GS (0x1D) arriving without CONTROL modifier.
+        if key.modifiers.is_empty() {
+            if key.code == KeyCode::Char('\u{001c}') {
+                let mut out = key;
+                out.code = KeyCode::Char('\\');
+                out.modifiers = KeyModifiers::CONTROL;
+                return Some(out);
+            }
+            if key.code == KeyCode::Char('\u{001d}') {
+                let mut out = key;
+                out.code = KeyCode::Char(']');
+                out.modifiers = KeyModifiers::CONTROL;
+                return Some(out);
+            }
+        }
+        // Crossterm's Unix legacy parser maps 0x1C (Ctrl+\) -> Ctrl+4 and
+        // 0x1D (Ctrl+]) -> Ctrl+5 whenever KKP is not active (default iTerm2,
+        // Apple Terminal, tmux without extended-keys, VTE, JetBrains, SSH).
+        // Under macOS Chinese IME with KKP active, physical Ctrl+\ / Ctrl+[ /
+        // Ctrl+] also arrive with localized punctuation (`、`, `【`, `】`).
+        if key.modifiers == KeyModifiers::CONTROL {
+            match key.code {
+                KeyCode::Char('4') if !self.reserve_ctrl_4 => {
+                    let mut out = key;
+                    out.code = KeyCode::Char('\\');
+                    return Some(out);
+                }
+                KeyCode::Char('、') => {
+                    let mut out = key;
+                    out.code = KeyCode::Char('\\');
+                    return Some(out);
+                }
+                KeyCode::Char('5') | KeyCode::Char('】') => {
+                    let mut out = key;
+                    out.code = KeyCode::Char(']');
+                    return Some(out);
+                }
+                KeyCode::Char('【') => {
+                    let mut out = key;
+                    out.code = KeyCode::Char('[');
+                    return Some(out);
+                }
+                _ => {}
+            }
         }
         if !self.delivery.benefits_from_rescue() {
             return None;
@@ -112,11 +171,11 @@ impl<P: ModifierProbe> KeyboardNormalizer<P> {
 
 impl KeyboardNormalizer<OsModifierProbe> {
     pub fn from_terminal_context() -> Self {
+        let ctx = crate::terminal::terminal_context();
         Self {
             probe: OsModifierProbe,
-            delivery: crate::terminal::terminal_context()
-                .keyboard_capabilities()
-                .modifier_delivery,
+            delivery: ctx.keyboard_capabilities().modifier_delivery,
+            reserve_ctrl_4: ctx.brand.is_vscode_family() && !ctx.is_ssh && cfg!(target_os = "macos"),
         }
     }
 }
@@ -284,5 +343,64 @@ mod tests {
             n.rescue_key(bare(KeyCode::Backspace)).unwrap().modifiers,
             KeyModifiers::ALT
         );
+    }
+
+    #[test]
+    fn legacy_ctrl_backslash_and_bracket_encodings_canonicalize() {
+        let native = ModifierDelivery::new_for_test(ModifierFate::Native, ModifierFate::Native);
+        let n = make(ModifierState::default(), native);
+
+        // Crossterm legacy Unix parse of 0x1C (Ctrl+\) -> Ctrl+4.
+        let legacy_bslash = n
+            .rescue_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL))
+            .expect("legacy 0x1C (Ctrl+4) must canonicalize to Ctrl+\\");
+        assert!(crate::key!('\\', CONTROL).matches(&legacy_bslash));
+
+        // Raw C0 0x1C without CONTROL modifier.
+        let raw_fs = n
+            .rescue_key(bare(KeyCode::Char('\u{001c}')))
+            .expect("raw FS must canonicalize to Ctrl+\\");
+        assert!(crate::key!('\\', CONTROL).matches(&raw_fs));
+
+        // Chinese Pinyin IME under KKP (`、` key with Ctrl).
+        let ime_bslash = n
+            .rescue_key(KeyEvent::new(KeyCode::Char('、'), KeyModifiers::CONTROL))
+            .expect("Ctrl+、 must canonicalize to Ctrl+\\");
+        assert!(crate::key!('\\', CONTROL).matches(&ime_bslash));
+
+        // Crossterm legacy Unix parse of 0x1D (Ctrl+]) -> Ctrl+5, raw GS, and IME brackets.
+        let legacy_rbracket = n
+            .rescue_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL))
+            .expect("legacy 0x1D (Ctrl+5) must canonicalize to Ctrl+]");
+        assert!(crate::key!(']', CONTROL).matches(&legacy_rbracket));
+
+        let raw_gs = n
+            .rescue_key(bare(KeyCode::Char('\u{001d}')))
+            .expect("raw GS must canonicalize to Ctrl+]");
+        assert!(crate::key!(']', CONTROL).matches(&raw_gs));
+
+        let ime_lbracket = n
+            .rescue_key(KeyEvent::new(KeyCode::Char('【'), KeyModifiers::CONTROL))
+            .expect("Ctrl+【 must canonicalize to Ctrl+[");
+        assert!(crate::key!('[', CONTROL).matches(&ime_lbracket));
+
+        let ime_rbracket = n
+            .rescue_key(KeyEvent::new(KeyCode::Char('】'), KeyModifiers::CONTROL))
+            .expect("Ctrl+】 must canonicalize to Ctrl+]");
+        assert!(crate::key!(']', CONTROL).matches(&ime_rbracket));
+    }
+
+    #[test]
+    fn reserved_ctrl_4_stays_untouched_for_local_macos_vscode() {
+        let native = ModifierDelivery::new_for_test(ModifierFate::Native, ModifierFate::Native);
+        let n = make(ModifierState::default(), native).with_reserve_ctrl_4(true);
+        assert!(
+            n.rescue_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL))
+                .is_none(),
+            "Ctrl+4 must stay reserved for ToggleQueue on local macOS VS Code"
+        );
+        // Raw FS and Chinese IME Ctrl+、 still canonicalize to Ctrl+\.
+        let raw_fs = n.rescue_key(bare(KeyCode::Char('\u{001c}'))).unwrap();
+        assert!(crate::key!('\\', CONTROL).matches(&raw_fs));
     }
 }

@@ -19,9 +19,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
-use workspace::permission::mcp_pretty_name_if_qualified;
 
-use crate::acp::tracker::{TurnActivity, WaitingReason};
+use crate::stream::tracker::{TurnActivity, WaitingReason};
 use crate::app::session::McpInitProgress;
 use crate::app::session::{AgentCommand, AgentState};
 use crate::render::line_utils::truncate_str;
@@ -93,18 +92,17 @@ pub struct Watchers {
     /// subagent is a background one — a foreground subagent would keep the
     /// parent in `TurnRunning`.
     pub subagents: usize,
-    pub workflows: usize,
 }
 
 impl Watchers {
     /// Total watcher count across all kinds.
     pub fn total(self) -> usize {
-        self.commands + self.monitors + self.loops + self.subagents + self.workflows
+        self.commands + self.monitors + self.loops + self.subagents
     }
 
     /// Awaitable in-flight work — the kinds a blocking task-output wait can
     /// resolve on (commands, monitors, subagents;
-    /// scheduled `/loop` tasks and workflows are not task waits).
+    /// scheduled `/loop` tasks are not task waits).
     pub fn awaitable_work(self) -> usize {
         self.commands + self.monitors + self.subagents
     }
@@ -138,7 +136,7 @@ pub(crate) fn format_still_running<'a>(
 }
 
 /// The idle watcher cue's label — e.g.
-/// `"1 command · 2 monitors · 1 loop · 1 subagent still running"`. Leads
+/// `"1 command · 2 monitors · 1 loop · 1 conversation still running"`. Leads
 /// with the counts (not an ambient "watching") so a glance under a
 /// "Worked for X" marker still reads as unfinished work. `None` when no
 /// watchers are live.
@@ -147,8 +145,7 @@ fn still_running_label(watchers: Watchers) -> Option<String> {
         (watchers.commands, "command"),
         (watchers.monitors, "monitor"),
         (watchers.loops, "loop"),
-        (watchers.subagents, "subagent"),
-        (watchers.workflows, "workflow"),
+        (watchers.subagents, "conversation"),
     ])
 }
 
@@ -159,9 +156,9 @@ pub fn is_parkable_wait(activity: &Option<TurnActivity>) -> bool {
     matches!(
         activity,
         Some(TurnActivity::Waiting(
-            WaitingReason::TaskOutput { waits: true, .. }
+            WaitingReason::ConversationObserve { waits: true, .. }
+                | WaitingReason::TaskOutput { waits: true, .. }
                 | WaitingReason::Sleep
-                | WaitingReason::Subagent
         ))
     )
 }
@@ -429,7 +426,9 @@ pub fn render_turn_status(
         && matches!(
             activity,
             Some(TurnActivity::ToolRunning { title, .. })
-                if title.starts_with("Ask: ") || title.starts_with("Ask ")
+                if title.starts_with("Ask: ")
+                    || title.starts_with("Ask ")
+                    || title == "ask_user"
         );
 
     // Phase timer (gray, same as turn timer) — hidden for ask tools
@@ -524,7 +523,7 @@ pub fn render_turn_status(
                 // that over the raw command for the status line so a sleep /
                 // long-running exec reads as `{description}…` rather than
                 // `Run sleep 5 && …`.
-                let msg = crate::acp::tracker::format_waiting_for_subject(desc);
+                let msg = crate::stream::tracker::format_waiting_for_subject(desc);
                 let display = truncate_str(&msg, available_for_label);
                 left_spans.push(Span::styled(display, activity_style));
             } else if let Some(query) = title.strip_prefix("Web search: ") {
@@ -544,16 +543,31 @@ pub fn render_turn_status(
                 let display = truncate_str(url, max_url);
                 left_spans.push(Span::styled(prefix, Style::default().fg(theme.gray)));
                 left_spans.push(Span::styled(display, Style::default().fg(theme.command)));
+            } else if let Some((server, tool)) =
+                crate::scrollback::blocks::tool::structured::split_mcp_display_name(title.as_str())
+            {
+                // MCP tool call: "Calling " (muted) + Server (bold) + " · " (muted) + tool (command).
+                let prefix = "Calling ";
+                let sep = " · ";
+                let fixed_w = prefix.width() + server.width() + sep.width();
+                let max_tool = available_for_label.saturating_sub(fixed_w).max(4);
+                let display_tool = truncate_str(&tool, max_tool);
+                left_spans.push(Span::styled(prefix, Style::default().fg(theme.gray)));
+                left_spans.push(Span::styled(
+                    server,
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                left_spans.push(Span::styled(sep, Style::default().fg(theme.gray)));
+                left_spans.push(Span::styled(
+                    display_tool,
+                    Style::default().fg(theme.command),
+                ));
             } else {
                 // Normal tool: "Run " (muted) + command (syntax-highlighted).
-                // For qualified MCP tool names the activity title is the
-                // raw `server__action` string from ACP; prettify it to
-                // `(Server) Action` so the spinner doesn't show the ugly
-                // delimiter form. Non-MCP titles (bash commands etc.) are
-                // returned untouched by `mcp_pretty_name_if_qualified`.
                 let prefix = "Run ";
-                let pretty = mcp_pretty_name_if_qualified(title.as_str());
-                let detail = pretty.as_str();
+                let detail = title.as_str();
                 let prefix_width = prefix.width();
                 let max_cmd = available_for_label.saturating_sub(prefix_width).max(5);
                 let first_line = detail.lines().next().unwrap_or(detail);
@@ -697,7 +711,9 @@ fn compute_activity(
             // Human descriptions (e.g. bash `description`) also use muted
             // secondary — they read as a wait subject (`Wait 5s…`), not a
             // green `Run <command>` invocation.
-            let is_ask = title.starts_with("Ask: ") || title.starts_with("Ask ");
+            let is_ask = title.starts_with("Ask: ")
+                || title.starts_with("Ask ")
+                || title == "ask_user";
             let has_desc = description
                 .as_deref()
                 .map(str::trim)
@@ -714,11 +730,23 @@ fn compute_activity(
             "Compacting…".to_string(),
             false,
         ),
-        (AgentState::TurnRunning, Some(TurnActivity::Retrying { attempt, .. })) => (
-            Style::default().fg(theme.warning),
-            format!("Retrying (attempt {attempt})…"),
-            false,
-        ),
+        (
+            AgentState::TurnRunning,
+            Some(TurnActivity::Retrying {
+                attempt,
+                max_retries,
+                reason,
+            }),
+        ) => {
+            let reason = reason.trim();
+            let label = match (*max_retries > 0, reason.is_empty()) {
+                (true, false) => format!("Retrying ({attempt}/{max_retries} · {reason})…"),
+                (true, true) => format!("Retrying ({attempt}/{max_retries})…"),
+                (false, false) => format!("Retrying (attempt {attempt} · {reason})…"),
+                (false, true) => format!("Retrying (attempt {attempt})…"),
+            };
+            (Style::default().fg(theme.warning), label, false)
+        }
         (AgentState::TurnRunning, Some(TurnActivity::Waiting(reason))) => (
             // Explicit wait reason (model / subagent / task output / tasks /
             // sleep): name what the agent is blocked on instead of a generic
@@ -903,9 +931,20 @@ mod tests {
         assert!(!is_parkable_wait(&Some(TurnActivity::Waiting(
             WaitingReason::Model
         ))));
+        let observe_wait = |waits| {
+            Some(TurnActivity::Waiting(WaitingReason::ConversationObserve {
+                conversation_ids: vec!["conv_1".into()],
+                subject: Some("Explore · check logs".into()),
+                waits,
+            }))
+        };
         assert!(
-            is_parkable_wait(&Some(TurnActivity::Waiting(WaitingReason::Subagent))),
-            "a blocked foreground subagent await uses the same parked presentation"
+            is_parkable_wait(&observe_wait(true)),
+            "a blocking conversation_observe(wait=true) uses the parked presentation"
+        );
+        assert!(
+            !is_parkable_wait(&observe_wait(false)),
+            "a non-blocking conversation_observe(wait=false) is not a parked wait"
         );
         assert!(!is_parkable_wait(&Some(TurnActivity::Thinking)));
         assert!(!is_parkable_wait(&None));
@@ -939,12 +978,23 @@ mod tests {
 
     #[test]
     fn waiting_reason_renders_specific_label() {
-        use crate::acp::tracker::WaitingReason;
+        use crate::stream::tracker::WaitingReason;
         let theme = Theme::current();
         let cases = [
             (WaitingReason::Model, "Waiting for response…"),
             (WaitingReason::AgentSwitch, "Switching Agent…"),
-            (WaitingReason::Subagent, "Waiting on subagent…"),
+            (
+                WaitingReason::conversation_observe(),
+                "Waiting on conversations…",
+            ),
+            (
+                WaitingReason::ConversationObserve {
+                    conversation_ids: vec!["conv_1".into()],
+                    subject: Some("Explore · quota logs".into()),
+                    waits: true,
+                },
+                "Waiting on Explore · quota logs…",
+            ),
             (WaitingReason::task_output(), "Waiting on task output…"),
             (
                 WaitingReason::TaskOutput {
@@ -1325,8 +1375,8 @@ mod tests {
             ..Watchers::default()
         });
         assert!(
-            text.contains("2 subagents still running"),
-            "idle with subagents must render the still-running cue, got: {text:?}"
+            text.contains("2 conversations still running"),
+            "idle with child conversations must render the still-running cue, got: {text:?}"
         );
     }
 
@@ -1337,18 +1387,9 @@ mod tests {
             ..Watchers::default()
         });
         assert!(
-            text.contains("1 subagent still running") && !text.contains("subagents"),
-            "single subagent must use the singular noun, got: {text:?}"
+            text.contains("1 conversation still running") && !text.contains("conversations"),
+            "single child conversation must use the singular noun, got: {text:?}"
         );
-    }
-
-    #[test]
-    fn idle_with_one_workflow_counts_run_once() {
-        let text = render_idle_with_watchers(Watchers {
-            workflows: 1,
-            ..Watchers::default()
-        });
-        assert!(text.contains("1 workflow still running"), "got: {text:?}");
     }
 
     #[test]
@@ -1368,18 +1409,17 @@ mod tests {
 
     #[test]
     fn idle_with_all_watcher_kinds_lists_all() {
-        // Commands, monitors, loops, and subagents present → one cue lists
+        // Commands, monitors, loops, and conversations present → one cue lists
         // all four in order, middle-dot separated.
         let text = render_idle_with_watchers(Watchers {
             commands: 1,
             monitors: 2,
             loops: 1,
             subagents: 3,
-            workflows: 0,
         });
         assert!(
             text.contains(
-                "1 command \u{00b7} 2 monitors \u{00b7} 1 loop \u{00b7} 3 subagents still running"
+                "1 command \u{00b7} 2 monitors \u{00b7} 1 loop \u{00b7} 3 conversations still running"
             ),
             "all kinds must be listed in one cue, got: {text:?}"
         );
@@ -1447,7 +1487,10 @@ mod tests {
 
     #[test]
     fn parked_wait_preserves_live_control_feedback_until_settled() {
-        for reason in [WaitingReason::Subagent, WaitingReason::task_output()] {
+        for reason in [
+            WaitingReason::conversation_observe(),
+            WaitingReason::task_output(),
+        ] {
             for subagents in [0, 1] {
                 for status in ["model old→new (high)", "applying model old→new (high)"] {
                     for width in [18, 80] {
@@ -1489,7 +1532,7 @@ mod tests {
 
     #[test]
     fn recorded_parked_wait_omits_input_and_execution_actions() {
-        let activity = Some(TurnActivity::Waiting(WaitingReason::Subagent));
+        let activity = Some(TurnActivity::Waiting(WaitingReason::conversation_observe()));
         let mut args = idle_args(Watchers {
             subagents: 3,
             ..Watchers::default()
@@ -1501,7 +1544,7 @@ mod tests {
         args.buttons = None;
         let (output, buf) = render_row(args, 100);
         let text = buffer_text(&buf, buf.area);
-        assert!(text.contains("3 subagents still running"));
+        assert!(text.contains("3 conversations still running"));
         assert!(!text.contains("Enter"));
         assert!(!text.contains("[stop]"));
         assert!(output.cancel_button.is_none());
@@ -1557,7 +1600,7 @@ mod tests {
 
     #[test]
     fn queued_hint_renders_after_phase_timer() {
-        let activity = Some(TurnActivity::Waiting(WaitingReason::Subagent));
+        let activity = Some(TurnActivity::Waiting(WaitingReason::conversation_observe()));
         let mut args = idle_args(Watchers::default());
         args.state = &AgentState::TurnRunning;
         args.activity = &activity;
@@ -1566,7 +1609,7 @@ mod tests {
         args.held_queue_top_sendable = true;
         let text = render_row_text(args, 80);
         assert!(
-            text.contains("Waiting on subagent… 5m59s · 1 queued — Enter to send now"),
+            text.contains("Waiting on conversations… 5m59s · 1 queued — Enter to send now"),
             "phase timer must sit between the wait label and the queued hint, got: {text:?}"
         );
     }
@@ -1599,7 +1642,7 @@ mod tests {
                 subagents: 1,
                 ..Watchers::default()
             }),
-            Some("1 subagent still running".into())
+            Some("1 conversation still running".into())
         );
         assert_eq!(
             still_running_label(Watchers {
@@ -1615,10 +1658,9 @@ mod tests {
                 monitors: 1,
                 loops: 1,
                 subagents: 2,
-                workflows: 0,
             }),
             Some(
-                "1 command \u{00b7} 1 monitor \u{00b7} 1 loop \u{00b7} 2 subagents still running"
+                "1 command \u{00b7} 1 monitor \u{00b7} 1 loop \u{00b7} 2 conversations still running"
                     .into()
             )
         );
@@ -1728,5 +1770,46 @@ mod tests {
             crate::motion::USER_WAITING_PULSE_PERIOD,
             Duration::from_millis(1_309)
         );
+    }
+
+    #[test]
+    fn mcp_tool_running_renders_calling_server_dot_tool_without_run_prefix() {
+        let area = Rect::new(0, 0, 80, 1);
+        let mut buf = Buffer::empty(area);
+        let activity = Some(TurnActivity::ToolRunning {
+            title: "mcp__atlas__project".into(),
+            description: None,
+        });
+        let state = AgentState::TurnRunning;
+        render_turn_status(
+            &mut buf,
+            area,
+            TurnStatusArgs {
+                state: &state,
+                activity: &activity,
+                turn_elapsed: Some(Duration::from_secs(1)),
+                activity_started_at: Some(Instant::now()),
+                frame: crate::motion::FrameStamp::capture(Instant::now()),
+                drain_blocked: false,
+                input_available: true,
+                buttons: None,
+                has_running_execute: false,
+                total_tokens: None,
+                mcp_init_progress: None,
+                is_bash_turn: false,
+                is_pending_user_input: false,
+                watchers: Watchers::default(),
+                parked: false,
+                flat_background: false,
+                held_queue: 0,
+                held_queue_top_sendable: false,
+                control_status: None,
+            },
+        );
+        let row: String = (0..area.width)
+            .map(|x| buf[(x, 0)].symbol())
+            .collect();
+        assert!(row.contains("Calling Atlas · project"), "row={row:?}");
+        assert!(!row.contains("Run "), "row={row:?}");
     }
 }

@@ -1369,7 +1369,7 @@ impl BashTool {
                     .to_string(),
                 renderer
                     .tool_for_kind(ToolKind::KillTaskAction)
-                    .unwrap_or("kill_command_or_subagent")
+                    .unwrap_or("kill_task")
                     .to_string(),
             )
         };

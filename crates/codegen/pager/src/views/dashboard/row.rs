@@ -1,6 +1,6 @@
 //! Dashboard rows: classification, build, filter, sort.
 use super::state::{DashboardRowId, Filter, RowState};
-use crate::acp::tracker::TurnActivity;
+use crate::stream::tracker::TurnActivity;
 use crate::app::agent_view::AgentView;
 use crate::app::roster::{RosterActivity, RosterEntry};
 use crate::app::session::AgentId;
@@ -240,7 +240,6 @@ fn build_local_rows(
             .session
             .subagent_sessions
             .values()
-            .filter(|info| info.workflow_run_id.is_none())
             .collect();
         subagents.sort_by(|a, b| {
             let a_running = !a.finished;
@@ -1156,6 +1155,7 @@ mod tests {
         SubagentInfo {
             subagent_id: Arc::from(format!("sa-{child_id}")),
             child_session_id: Arc::from(child_id),
+            parent_id: None,
             description: Arc::from("test task"),
             subagent_type: Arc::from("explore"),
             model: None,
@@ -1165,10 +1165,10 @@ mod tests {
             capability_mode: None,
             permission_mode: None,
             effective_permission_mode: None,
-            workflow_run_id: None,
             context_normalized: false,
             child_updates_replayed: false,
             history_unavailable: false,
+            last_finalized_turn_id: None,
             parent_prompt_id: None,
             started_at: now,
             last_progress_at: now,
@@ -1199,31 +1199,6 @@ mod tests {
     fn classify_subagent_running() {
         let info = make_subagent("a", false, None);
         assert_eq!(classify_subagent(&info, false), RowState::Working);
-    }
-    #[test]
-    fn full_tree_excludes_workflow_owned_subagent_rows() {
-        let mut agents = IndexMap::new();
-        let mut agent = crate::app::agent_view::test_fixtures::make_agent();
-        let mut workflow_child = make_subagent("workflow-child", false, None);
-        workflow_child.workflow_run_id = Some(Arc::from("wf_1"));
-        agent
-            .session
-            .subagent_sessions
-            .insert("workflow-child".into(), workflow_child);
-        agents.insert(AgentId(0), agent);
-        let rows = build_rows(
-            &agents,
-            &Default::default(),
-            &[],
-            Some(AgentId(0)),
-            super::super::state::Grouping::State,
-            &Filter::default(),
-            None,
-        );
-        assert!(
-            rows.iter()
-                .all(|row| !matches!(row.id, DashboardRowId::Subagent { .. }))
-        );
     }
     #[test]
     fn classify_subagent_completed() {
@@ -1801,26 +1776,24 @@ mod tests {
     /// replayed messages) and an optional current model — mirrors a
     /// session listed on the dashboard that the user hasn't opened yet.
     fn make_idle_agent_with_model(model: Option<&str>) -> AgentView {
-        use crate::acp::model_state::ModelState;
+        use crate::stream::model_state::ModelState;
         use crate::app::session::AgentSession;
+        use crate::event_model;
         use crate::scrollback::state::ScrollbackState;
-        use agent_client_protocol::schema::v1 as acp;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut models = ModelState::default();
         if let Some(m) = model {
             models.set_current(
-                shell::agent::models::ModelId::new(std::sync::Arc::from(m)),
+                grow_runtime::types::ModelId::new(std::sync::Arc::from(m)),
                 None,
             );
         }
         let session = {
             AgentSession::new(
                 AgentId(0),
-                tx,
-                Some(acp::SessionId::new("test-session")),
+                Some(event_model::SessionId::new("test-session")),
                 models,
                 PathBuf::from("/tmp"),
-                shell::util::config::PermissionMode::Ask,
+                grow_runtime::PermissionMode::Ask,
             )
         };
         AgentView::new(session, ScrollbackState::new())

@@ -9,64 +9,55 @@
 //! - `args_required()` added for the two-bit completeness model.
 //! - `validate_args()` intentionally omitted in phase 1 (folded into `run()`).
 
-use crate::acp::model_state::ModelState;
+use crate::stream::model_state::ModelState;
 use crate::app::actions::Action;
 use crate::app::bundle::BundleState;
 use crate::slash::mode_support::ModeSupport;
-use acp_transport::protocol as acp;
+use crate::event_model;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {
     Session,
-    Control,
-    Run,
-    View,
-    Settings,
-    Extension,
+    Config,
+    Inspect,
+    Action,
 }
 
 impl CommandKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Session => "SESSION",
-            Self::Control => "CONTROL",
-            Self::Run => "RUN",
-            Self::View => "VIEW",
-            Self::Settings => "SETTINGS",
-            Self::Extension => "EXTENSION",
+            Self::Session => "session",
+            Self::Config => "config",
+            Self::Inspect => "inspect",
+            Self::Action => "action",
         }
     }
 
-    fn for_builtin(name: &str) -> Self {
+    pub(crate) fn for_builtin(name: &str) -> Option<Self> {
         match name {
-            "new" | "resume" | "fork" | "delete" | "rename" | "home" | "quit" | "cd" => {
-                Self::Session
-            }
-            "model" | "effort" | "agent" | "permission" | "ask" | "always-approve" | "auto"
-            | "behavior" | "normal" | "clarify" | "plan" | "rewind" | "compact"
-            | "compact-mode" | "edit-prompt" => Self::Control,
-            "workflow" | "workflow-run" | "loop" | "remember" | "recap" | "btw" => Self::Run,
-            "help" | "shortcuts" | "docs" | "copy" | "find" | "history" | "export"
-            | "transcript" | "expand" | "context" | "dashboard" | "session-info"
-            | "announcements" | "view-plan" | "mcps" | "workflows" | "timeline" | "trajectory"
-            | "usage" | "queue" | "tasks" | "release-notes" | "tutorial" | "jump" | "doctor"
-            | "debug" | "agents" => Self::View,
-            "minimal"
-            | "fullscreen"
-            | "multiline"
-            | "vim"
-            | "vim-mode"
-            | "theme"
-            | "timestamps"
-            | "settings"
-            | "hooks"
-            | "plugins"
-            | "marketplace"
-            | "skills"
-            | "toggle-mouse-reporting"
+            "new" | "resume" | "fork" | "delete" | "rename" | "home" | "quit" | "cd" | "rewind"
+            | "compact" => Some(Self::Session),
+            "model"
+            | "effort"
+            | "agent"
+            | "permission"
+            | "behavior"
+            | "limits"
+            | "plan"
+            | "extensions"
             | "config-agents"
-            | "feedback" => Self::Settings,
-            _ => Self::Extension,
+            | "settings"
+            | "theme"
+            | "multiline"
+            | "edit-prompt"
+            | "minimal"
+            | "fullscreen"
+            | "toggle-mouse-reporting" => Some(Self::Config),
+            "help" | "docs" | "tutorial" | "dashboard" | "usage" | "info" | "queue" | "tasks"
+            | "timeline" | "trajectory" | "find" | "jump" | "expand" | "copy" | "export"
+            | "transcript" | "doctor" | "debug" | "feedback" => Some(Self::Inspect),
+            "goal" | "loop" | "recap" | "btw" => Some(Self::Action),
+            _ => None,
         }
     }
 }
@@ -75,17 +66,15 @@ impl CommandKind {
 pub enum CommandSource {
     BuiltIn,
     Skill,
-    Workflow,
     Extension,
 }
 
 impl CommandSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::BuiltIn => "BUILT-IN",
-            Self::Skill => "SKILL",
-            Self::Workflow => "WORKFLOW",
-            Self::Extension => "EXTENSION",
+            Self::BuiltIn => "built-in",
+            Self::Skill => "skill",
+            Self::Extension => "plugin",
         }
     }
 }
@@ -155,7 +144,7 @@ pub enum CommandResult {
     /// `prompt_blocks` is the actual content sent to the model.
     InjectSkill {
         display_text: String,
-        prompt_blocks: Vec<agent_client_protocol::schema::v1::ContentBlock>,
+        prompt_blocks: Vec<event_model::ContentBlock>,
         /// Whether to display as a skill invocation (teal accent) in scrollback.
         /// `true` for real skills (e.g. /commit), `false` for built-in commands
         /// like /loop that inject structured prompts but aren't skills.
@@ -215,9 +204,6 @@ pub struct AppCtx<'a> {
     pub current_permission: &'a str,
     /// Working directory of the active session (for filesystem completions).
     pub cwd: &'a std::path::Path,
-    /// Session announcements (critical or promo) exist (gates `/announcements` visibility).
-    pub has_session_announcements: bool,
-    pub workflows_available: bool,
     /// Effective render mode of this process (gates `/minimal` and
     /// `/fullscreen` visibility). Same source of truth as
     /// [`CommandExecCtx::screen_mode`], carried by the owning
@@ -231,7 +217,7 @@ pub struct AppCtx<'a> {
 /// calls return `CommandResult::Action(...)` and let dispatch handle the effect.
 pub struct CommandExecCtx<'a> {
     pub models: &'a ModelState,
-    pub session_id: Option<&'a acp::SessionId>,
+    pub session_id: Option<&'a event_model::SessionId>,
     pub bundle_state: &'a BundleState,
     pub(crate) screen_mode: crate::app::ScreenMode,
     /// Snapshot of the active agent's PAGER-owned settings, built at
@@ -264,7 +250,7 @@ pub trait SlashCommand: Send + Sync {
     /// User-facing purpose category. The builtin mapping is centralized so
     /// all completion surfaces remain exhaustive and consistent.
     fn kind(&self) -> CommandKind {
-        CommandKind::for_builtin(self.name())
+        CommandKind::for_builtin(self.name()).unwrap_or(CommandKind::Action)
     }
 
     /// Provenance is independent from purpose. ACP-backed implementations

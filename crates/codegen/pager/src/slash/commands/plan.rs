@@ -1,14 +1,14 @@
-//! `/plan` -- enter plan mode.
+//! `/plan` -- enter plan mode or inspect the current plan.
 //!
-//! `/plan` enters plan mode. `/plan <description>` enters plan mode and starts
-//! a turn with the description after the mode switch completes.
-//!
-//! Use `/view-plan` to open the current saved plan preview.
+//! - `/plan` enters plan mode.
+//! - `/plan view` opens the current saved plan preview.
+//! - `/plan <description>` enters plan mode and starts a turn with the
+//!   description after the mode switch completes.
 
 use crate::app::actions::Action;
-use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand};
+use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
 
-/// Enter plan mode.
+/// Enter plan mode or view the current plan.
 pub struct PlanCommand;
 
 impl SlashCommand for PlanCommand {
@@ -17,7 +17,7 @@ impl SlashCommand for PlanCommand {
     }
 
     fn description(&self) -> &str {
-        "[behavior] Switch to Plan"
+        "Switch to Plan mode or view the current plan"
     }
 
     fn session_scoped(&self) -> bool {
@@ -30,7 +30,7 @@ impl SlashCommand for PlanCommand {
     }
 
     fn usage(&self) -> &str {
-        "/plan [description]"
+        "/plan [view|<description>]"
     }
 
     fn takes_args(&self) -> bool {
@@ -38,13 +38,29 @@ impl SlashCommand for PlanCommand {
     }
 
     fn arg_placeholder(&self) -> Option<&str> {
-        Some("[description]")
+        Some("[view|<description>]")
+    }
+
+    fn suggest_args(&self, _ctx: &AppCtx, args_query: &str) -> Option<Vec<ArgItem>> {
+        let q = args_query.trim_start();
+        if q.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(vec![ArgItem {
+            display: "view".into(),
+            match_text: "view".into(),
+            insert_text: "view".into(),
+            description: "View the current saved plan".into(),
+        }])
     }
 
     fn run(&self, _ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
         let trimmed = args.trim();
         if trimmed.is_empty() {
             return CommandResult::Action(Action::SetBehaviorMode(tools::types::BehaviorId::Plan));
+        }
+        if trimmed.eq_ignore_ascii_case("view") {
+            return CommandResult::Action(Action::ShowPlan);
         }
         CommandResult::Action(Action::SetBehaviorThenPrompt {
             mode: tools::types::BehaviorId::Plan,
@@ -56,7 +72,7 @@ impl SlashCommand for PlanCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 

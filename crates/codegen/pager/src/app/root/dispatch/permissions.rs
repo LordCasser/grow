@@ -5,7 +5,8 @@ use super::modes::set_permission_mode;
 use crate::app::actions::Effect;
 use crate::app::agent_view::AgentView;
 use crate::app::root::{ActiveView, AppView};
-use acp_transport::protocol as acp;
+use crate::event_model;
+use crate::views::permission_view::PermissionRequestArgs;
 
 /// Shown when the user answers a permission request whose requester has
 /// already disconnected (response channel closed) — the answer cannot be
@@ -13,14 +14,11 @@ use acp_transport::protocol as acp;
 const PERMISSION_REQUESTER_GONE_TOAST: &str =
     "This permission request is no longer valid (the requester disconnected)";
 
-/// Send a permission response on the request's oneshot channel. When the
-/// receiver is gone — e.g. a subagent session was torn down or timed out
-/// while its request sat in the queue — `send` fails and the user's
-/// answer would silently do nothing; toast instead.
+/// Send a permission response on the request's oneshot channel.
 pub(crate) fn respond_permission(
     agent: &mut AgentView,
-    request: acp_transport::AcpArgs<acp::RequestPermissionRequest>,
-    response: acp::RequestPermissionResponse,
+    request: PermissionRequestArgs,
+    response: event_model::RequestPermissionResponse,
 ) {
     if request.response_tx.send(Ok(response)).is_err() {
         agent.show_toast(PERMISSION_REQUESTER_GONE_TOAST);
@@ -32,19 +30,9 @@ pub(crate) fn respond_permission(
 // ---------------------------------------------------------------------------
 
 /// Handle permission option selection (AllowOnce, AllowAlways, RejectAlways).
-///
-/// Pops the front request, sends the response, and handles queue transitions
-/// (prompt restore on empty, prompt clear on next-front).
-///
-/// Special case for [`workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID`]:
-/// when the user picks the prepended "Yes, and don't ask again for anything"
-/// option, this dispatcher (a) sends the standard `Selected` response so the
-/// in-flight request is allowed once, then (b) selects Always Approve for this
-/// session, drains any remaining queued permissions, and notifies the shell.
-/// It never changes the default permission for future sessions.
 pub(super) fn dispatch_permission_select(
     app: &mut AppView,
-    option_id: acp::PermissionOptionId,
+    option_id: event_model::PermissionOptionId,
 ) -> Vec<Effect> {
     let ActiveView::Agent(id) = app.active_view else {
         return vec![];
@@ -58,9 +46,6 @@ pub(super) fn dispatch_permission_select(
     let Some(agent) = get_active_agent_mut(app) else {
         return vec![];
     };
-    // The queued request's option list is the authority for this answer. In
-    // particular, do not allow a stale or malformed global-mode option ID to
-    // reach its side effect when the current request never offered that row.
     let Some(front) = agent.permission_queue.front() else {
         return vec![];
     };
@@ -77,22 +62,11 @@ pub(super) fn dispatch_permission_select(
         return vec![];
     };
 
-    // Detect the "enable always-approve mode" id BEFORE moving option_id
-    // into the response. Cheap str compare on the `Arc<str>` interior.
     let enable_always_approve =
-        option_id.0.as_ref() == workspace::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID;
+        option_id.0.as_ref() == grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID;
 
-    // Remember the user's choice (by option kind) so the next prompt's cursor
-    // sticks to it. Allow-flavored choices only — a rejection must not steer a
-    // later prompt's cursor onto a reject row. Also skip the two options that
-    // aren't per-prompt choices:
-    //  - the global always-approve (always-approve) option flips global auto-approve, so
-    //    there will be no subsequent prompt to land on;
-    //  - "allow all edits during this session" is edit-scoped (kind
-    //    `AllowAlways`) — letting it stick would steer an unrelated later
-    //    prompt onto its "always allow this command" row, escalating scope.
     let steers_next_cursor = !enable_always_approve
-        && option_id.0.as_ref() != workspace::permission::ALLOW_EDITS_SESSION_OPTION_ID;
+        && option_id.0.as_ref() != grow_runtime::permission::ALLOW_EDITS_SESSION_OPTION_ID;
     if steers_next_cursor
         && let Some(kind) = perm
             .options
@@ -101,7 +75,7 @@ pub(super) fn dispatch_permission_select(
             .map(|o| o.kind)
         && matches!(
             kind,
-            acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
+            event_model::PermissionOptionKind::AllowOnce | event_model::PermissionOptionKind::AllowAlways
         )
     {
         crate::appearance::permission_cursor::set_last_used_permission(
@@ -109,10 +83,6 @@ pub(super) fn dispatch_permission_select(
         );
     }
 
-    // Build response meta. MCP and bash flows are mutually exclusive at
-    // the per-request level; check MCP first because it owns the
-    // `allow-always-mcp` option id and the bash branch is the existing
-    // fallback.
     let meta = if let Some(scope) = perm
         .mcp_scope
         .as_ref()
@@ -120,16 +90,15 @@ pub(super) fn dispatch_permission_select(
     {
         let selection = match scope.selected {
             crate::views::permission_view::McpScope::Tool => {
-                workspace::permission::McpScopeSelection::Tool {
+                grow_runtime::permission::McpScopeSelection::Tool {
                     tool_name: scope.tool_name.clone(),
                 }
             }
             crate::views::permission_view::McpScope::Server => match &scope.server_prefix {
-                Some(prefix) => workspace::permission::McpScopeSelection::Server {
+                Some(prefix) => grow_runtime::permission::McpScopeSelection::Server {
                     server: prefix.clone(),
                 },
-                // Defensive: render path should disable Server when no prefix.
-                None => workspace::permission::McpScopeSelection::Tool {
+                None => grow_runtime::permission::McpScopeSelection::Tool {
                     tool_name: scope.tool_name.clone(),
                 },
             },
@@ -141,7 +110,7 @@ pub(super) fn dispatch_permission_select(
         && perm.bash_selection_count > 0
     {
         let parts: Vec<String> = h.highlighted_words[..perm.bash_selection_count].to_vec();
-        serde_json::to_value(workspace::permission::BashCommandSelectedTerms {
+        serde_json::to_value(grow_runtime::permission::BashCommandSelectedTerms {
             command_parts: parts,
         })
         .ok()
@@ -153,8 +122,8 @@ pub(super) fn dispatch_permission_select(
     respond_permission(
         agent,
         perm.request,
-        acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Selected(
-            acp::SelectedPermissionOutcome::new(option_id),
+        event_model::RequestPermissionResponse::new(event_model::RequestPermissionOutcome::Selected(
+            event_model::SelectedPermissionOutcome::new(option_id),
         ))
         .meta(meta),
     );
@@ -200,7 +169,7 @@ pub(super) fn dispatch_permission_followup(app: &mut AppView, text: String) -> V
     let option_id = perm
         .options
         .iter()
-        .find(|o| o.kind == acp::PermissionOptionKind::RejectOnce)
+        .find(|o| o.kind == event_model::PermissionOptionKind::RejectOnce)
         .map(|o| o.option_id.clone());
 
     let Some(option_id) = option_id else {
@@ -208,7 +177,7 @@ pub(super) fn dispatch_permission_followup(app: &mut AppView, text: String) -> V
         respond_permission(
             agent,
             perm.request,
-            acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Cancelled),
+            event_model::RequestPermissionResponse::new(event_model::RequestPermissionOutcome::Cancelled),
         );
         resolve_permission_queue_transition(agent);
         return vec![];
@@ -228,8 +197,8 @@ pub(super) fn dispatch_permission_followup(app: &mut AppView, text: String) -> V
     respond_permission(
         agent,
         perm.request,
-        acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Selected(
-            acp::SelectedPermissionOutcome::new(option_id),
+        event_model::RequestPermissionResponse::new(event_model::RequestPermissionOutcome::Selected(
+            event_model::SelectedPermissionOutcome::new(option_id),
         ))
         .meta(meta),
     );
@@ -250,7 +219,7 @@ pub(super) fn dispatch_permission_cancel(app: &mut AppView) -> Vec<Effect> {
     respond_permission(
         agent,
         perm.request,
-        acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Cancelled),
+        event_model::RequestPermissionResponse::new(event_model::RequestPermissionOutcome::Cancelled),
     );
 
     resolve_permission_queue_transition(agent);
@@ -278,7 +247,7 @@ pub(crate) fn drain_root_permission_queue(agent: &mut AgentView) {
             respond_permission(
                 agent,
                 perm.request,
-                acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Cancelled),
+                event_model::RequestPermissionResponse::new(event_model::RequestPermissionOutcome::Cancelled),
             );
         } else {
             retained.push_back(perm);

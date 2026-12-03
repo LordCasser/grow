@@ -23,7 +23,9 @@ fn doctor_json_bypasses_unrelated_startup_state() {
     std::fs::create_dir_all(&home).expect("create HOME");
     std::fs::create_dir_all(&grow_home).expect("create GROW_HOME");
 
-    let version_path = grow_home.join("version.json");
+    let cache_dir = grow_home.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+    let version_path = cache_dir.join("version.json");
     std::fs::write(
         &version_path,
         br#"{"stable":{"version":"999.0.0"},"checked_at":0}"#,
@@ -61,7 +63,7 @@ fn doctor_json_bypasses_unrelated_startup_state() {
         std::fs::read(&version_path).unwrap(),
         br#"{"stable":{"version":"999.0.0"},"checked_at":0}"#
     );
-    for absent in ["docs", "crash", "memtrace", "active_sessions.json"] {
+    for absent in ["state", "logs", "bin", "cache/docs"] {
         assert!(
             !grow_home.join(absent).exists(),
             "unexpected startup artifact: {absent}"
@@ -112,7 +114,8 @@ fn du_json_bypasses_unrelated_startup_state() {
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("stdout is one JSON document");
     assert_eq!(json["schemaVersion"], "1");
-    assert_eq!(json["root"], grow_home.display().to_string());
+    let expected_root = dunce::canonicalize(&grow_home).unwrap_or_else(|_| grow_home.clone());
+    assert_eq!(json["root"], expected_root.display().to_string());
     assert_eq!(json["entries"].as_array().unwrap().len(), 1);
     assert_eq!(json["entries"][0]["name"], "chat.db");
 
@@ -121,7 +124,7 @@ fn du_json_bypasses_unrelated_startup_state() {
         after, before,
         "du must not create startup artifacts or SQLite sidecars"
     );
-    for absent in ["docs", "crash", "memtrace", "active_sessions.json"] {
+    for absent in ["state", "logs", "cache", "bin"] {
         assert!(
             !grow_home.join(absent).exists(),
             "unexpected startup artifact: {absent}"

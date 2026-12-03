@@ -2,9 +2,10 @@
 //!
 //! A clean-room implementation built on the v3 pager rendering engine.
 
-pub mod acp;
+pub mod stream;
 pub mod actions;
 pub mod app;
+pub mod event_model;
 pub(crate) mod async_view;
 pub mod client_identity;
 pub mod completions_cmd;
@@ -22,7 +23,6 @@ pub mod input;
 pub mod input_log;
 pub(crate) mod local_drafts;
 pub mod mcp_cmd;
-pub mod memory_cmd;
 pub mod memory_release;
 pub mod memory_trace;
 pub(crate) mod transcript_projection;
@@ -44,8 +44,6 @@ pub mod minimal_hook;
 pub mod models;
 pub mod motion;
 pub mod notifications;
-#[allow(unused_imports, unused_macros)]
-pub mod plugin_cmd;
 pub mod project_picker;
 pub mod pty_wrap;
 pub mod replay_cmd;

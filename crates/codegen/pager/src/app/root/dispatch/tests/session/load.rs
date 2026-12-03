@@ -1,6 +1,6 @@
 //! Tests for session loading, restore, pickers, and deep search.
 use super::*;
-use shell::session::unified_list::ListScope;
+use crate::app::actions::ListScope;
 
 /// Override the pager-render owned thread-local cache for queue-drain tests.
 ///
@@ -78,17 +78,14 @@ fn session_loaded_with_restore_shows_summary_in_scrollback() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-restore"),
+            session_id: event_model::SessionId::new("sess-restore"),
             models: None,
             code_restored: true,
             restore_summary: Some(
                 "checked out abc12345, staged: true, unstaged: false, untracked: 3".into(),
             ),
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -118,10 +115,10 @@ fn session_loaded_with_restore_shows_summary_in_scrollback() {
 #[test]
 fn session_loaded_models_do_not_overwrite_new_session_default() {
     let mut app = test_app();
-    app.models = Some(shell::agent::models::SessionModelState::new(
-        shell::agent::models::ModelId::new("future-default"),
-        vec![shell::agent::models::ModelInfo::new(
-            shell::agent::models::ModelId::new("future-default"),
+    app.models = Some(grow_runtime::types::SessionModelState::new(
+        grow_runtime::types::ModelId::new("future-default"),
+        vec![grow_runtime::types::ModelInfo::new(
+            grow_runtime::types::ModelId::new("future-default"),
             "Future Default",
         )],
     ))
@@ -132,21 +129,18 @@ fn session_loaded_models_do_not_overwrite_new_session_default() {
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("session-exact"),
-            models: Some(shell::agent::models::SessionModelState::new(
-                shell::agent::models::ModelId::new("exact-current"),
-                vec![shell::agent::models::ModelInfo::new(
-                    shell::agent::models::ModelId::new("exact-current"),
+            session_id: event_model::SessionId::new("session-exact"),
+            models: Some(grow_runtime::types::SessionModelState::new(
+                grow_runtime::types::ModelId::new("exact-current"),
+                vec![grow_runtime::types::ModelInfo::new(
+                    grow_runtime::types::ModelId::new("exact-current"),
                     "Exact Current",
                 )],
             )),
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -175,15 +169,12 @@ fn session_reload_reissues_matching_deferred_behavior_to_clear_confirmation() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-behavior-applied"),
+            session_id: event_model::SessionId::new("sess-behavior-applied"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -215,15 +206,12 @@ fn session_reload_reissues_unresolved_deferred_behavior_before_prompt_drain() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-behavior-pending"),
+            session_id: event_model::SessionId::new("sess-behavior-pending"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -332,15 +320,12 @@ fn session_loaded_without_adoption_finishes_replayed_running_entries() {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-stuck"),
+            session_id: event_model::SessionId::new("sess-stuck"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -349,149 +334,6 @@ fn session_loaded_without_adoption_finishes_replayed_running_entries() {
         !agent.scrollback.has_running_entries(),
         "replayed running entries must be finished when no turn is adopted"
     );
-}
-
-#[test]
-fn deferred_latest_history_can_fail_and_retry_after_live_input() {
-    let mut app = test_app();
-    dispatch(Action::LoadSession("deferred-page".into(), None), &mut app);
-    let id = AgentId(0);
-    let session_id = acp::SessionId::new("deferred-page");
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SessionLoaded {
-            agent_id: id,
-            session_id: session_id.clone(),
-            models: None,
-            code_restored: false,
-            restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: Some("cut".into()),
-            behavior: None,
-            scheduler_snapshot: None,
-        }),
-        &mut app,
-    );
-    let Some((binding_epoch, request_id, generation)) =
-        effects.iter().find_map(|effect| match effect {
-            Effect::ReadHistoryPage {
-                binding_epoch,
-                request_id,
-                generation,
-                cut,
-                query: shell::session::storage::HistoryPageQuery::Latest,
-                ..
-            } if cut == "cut" => Some((*binding_epoch, *request_id, *generation)),
-            _ => None,
-        })
-    else {
-        panic!("runtime readiness must schedule a separate page read");
-    };
-    let agent = app.agents.get_mut(&id).unwrap();
-    assert!(!agent.session.loading_replay);
-    let live = agent.scrollback.push_block(RenderBlock::notice("live"));
-    let submission = dispatch(
-        Action::SubmitFollowUp("first live request".into()),
-        &mut app,
-    );
-    assert!(submission.iter().any(|effect| matches!(effect,
-        Effect::SendPrompt { text, .. } if text == "first live request"
-    )));
-    dispatch(
-        Action::TaskComplete(TaskResult::HistoryPageLoaded {
-            agent_id: id,
-            session_id: session_id.clone(),
-            binding_epoch,
-            request_id,
-            generation,
-            query: shell::session::storage::HistoryPageQuery::Latest,
-            result: Err("page read failed".into()),
-        }),
-        &mut app,
-    );
-    let agent = app.agents.get_mut(&id).unwrap();
-    assert!(!agent.session.loading_replay);
-    assert!(agent.history_is_partial);
-    assert!(agent.history_latest_pending);
-    let mut effects = Vec::new();
-    assert!(agent.request_latest_history_page(&mut effects));
-    let [
-        Effect::ReadHistoryPage {
-            request_id,
-            generation,
-            query: shell::session::storage::HistoryPageQuery::Latest,
-            ..
-        },
-    ] = effects.as_slice()
-    else {
-        panic!("failed latest page must be retryable");
-    };
-    let live_index = agent.scrollback.index_of_id(live).unwrap();
-    dispatch(
-        Action::TaskComplete(TaskResult::HistoryPageLoaded {
-            agent_id: id,
-            session_id,
-            binding_epoch,
-            request_id: *request_id,
-            generation: *generation,
-            query: shell::session::storage::HistoryPageQuery::Latest,
-            result: Ok(history_page_for_load(
-                &acp::SessionId::new("deferred-page"),
-                vec![history_text_row_for_load(
-                    &acp::SessionId::new("deferred-page"),
-                    1,
-                    0,
-                    "older reply",
-                )],
-                Some("older".into()),
-            )),
-        }),
-        &mut app,
-    );
-    let agent = &app.agents[&id];
-    assert!(!agent.session.plan_mode_active);
-    assert!(!agent.history_latest_pending);
-    assert_eq!(agent.history_page_cursor.as_deref(), Some("older"));
-    assert!(agent.scrollback.index_of_id(live).unwrap() > live_index);
-}
-fn history_text_row_for_load(
-    session: &acp::SessionId,
-    record: u64,
-    part: u64,
-    text: &str,
-) -> shell::session::storage::HistoryRow {
-    use shell::session::storage::{HistoryEntity, HistoryRow, HistorySourceKey, SessionUpdate};
-    HistoryRow {
-        source: HistorySourceKey { record, part },
-        entity: Some(HistoryEntity::Message {
-            event_seq: record,
-            item_ordinal: part,
-        }),
-        fragment: None,
-        update: SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-            session.clone(),
-            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
-                acp::TextContent::new(text.to_string()),
-            ))),
-        ))),
-    }
-}
-
-fn history_page_for_load(
-    session: &acp::SessionId,
-    rows: Vec<shell::session::storage::HistoryRow>,
-    older_cursor: Option<String>,
-) -> shell::session::storage::HistoryPageResponse {
-    shell::session::storage::HistoryPageResponse {
-        session_id: session.clone(),
-        cut: "cut".into(),
-        rows,
-        range: None,
-        older_cursor,
-        newer_cursor: None,
-        target_source: None,
-        descendant_ownership: None,
-    }
 }
 
 /// Cross-cwd resume anchors the agent cwd to the resolved origin cwd.
@@ -531,29 +373,26 @@ fn load_session_falls_back_to_process_cwd_when_no_session_cwd() {
 /// window open) drops the replay transient and must purge exactly once.
 #[test]
 fn session_loaded_purges_replay_transient() {
-    use crate::memory_release::test_support;
-    test_support::install_counting_hook();
+    use crate::memory_release::test_support as mem_test;
+    mem_test::install_counting_hook();
     let mut app = test_app();
     dispatch(Action::LoadSession("sess-purge".into(), None), &mut app);
     let id = AgentId(0);
-    let before = test_support::calls();
+    let before = mem_test::calls();
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-purge"),
+            session_id: event_model::SessionId::new("sess-purge"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
     assert_eq!(
-        test_support::calls(),
+        mem_test::calls(),
         before + 1,
         "load completion must purge the dropped replay transient exactly once"
     );
@@ -567,15 +406,12 @@ fn session_loaded_during_open_reload_window_defers_to_window() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-w"),
+            session_id: event_model::SessionId::new("sess-w"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -599,7 +435,7 @@ fn session_load_failed_during_open_reload_window_defers_to_window() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoadFailed {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-w"),
+            session_id: event_model::SessionId::new("sess-w"),
             error: "boom".into(),
         }),
         &mut app,
@@ -624,17 +460,14 @@ fn session_loaded_with_restore_failure_shows_warning_banner() {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-fail"),
+            session_id: event_model::SessionId::new("sess-fail"),
             models: None,
             code_restored: false,
             restore_summary: Some(
                 "restore aborted (checkout failed); stash skipped: MERGE_HEAD present".into(),
             ),
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -667,15 +500,12 @@ fn session_loaded_without_restore_no_summary() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-plain"),
+            session_id: event_model::SessionId::new("sess-plain"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -715,19 +545,16 @@ fn session_loaded_with_flag_emits_five_fetches_and_clears_flag() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("s"),
+            session_id: event_model::SessionId::new("s"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
-    assert_eq!(count_extension_fetches(&effects), 5);
+    assert_eq!(count_extension_fetches(&effects), 3);
     assert!(effects.iter().any(
         |e| matches!(e, Effect::FetchMcpsList { session_id, .. } if session_id.0.as_ref() == "s")
     ));
@@ -746,7 +573,7 @@ fn session_load_failed_clears_flag_no_fetches() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoadFailed {
             agent_id: id,
-            session_id: acp::SessionId::new("s"),
+            session_id: event_model::SessionId::new("s"),
             error: "boom".to_string(),
         }),
         &mut app,
@@ -757,7 +584,7 @@ fn session_load_failed_clears_flag_no_fetches() {
 #[test]
 fn load_session_seeds_available_commands_from_bootstrap() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "session-info".to_string(),
         "Show session info".to_string(),
     )];
@@ -813,11 +640,8 @@ fn session_loaded_drains_pending_first_prompt_to_front() {
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -886,11 +710,8 @@ fn session_loaded_combines_pending_first_prompt_before_typed_prompt() {
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -902,7 +723,7 @@ fn session_loaded_combines_pending_first_prompt_before_typed_prompt() {
         if !images.is_empty() || blocks.len() != 1 {
             return None;
         }
-        let acp::ContentBlock::Text(block) = &blocks[0] else {
+        let event_model::ContentBlock::Text(block) = &blocks[0] else {
             return None;
         };
         Some(block)
@@ -923,7 +744,7 @@ fn session_loaded_combines_pending_first_prompt_before_typed_prompt() {
     let segments = block
         .meta
         .as_ref()
-        .and_then(|meta| meta.get(crate::app::prompt_queue::COMBINED_DISPLAY_TEXTS_META))
+        .and_then(|meta| meta.get("combinedDisplayTexts"))
         .and_then(serde_json::Value::as_array)
         .map(|values| {
             values
@@ -994,15 +815,12 @@ fn loading_replay_ignores_input_and_preserves_existing_draft_until_session_loade
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-loading-draft"),
+            session_id: event_model::SessionId::new("sess-loading-draft"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1083,11 +901,8 @@ fn session_loaded_with_no_pending_first_prompt_does_not_enqueue() {
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1147,7 +962,7 @@ fn entry_title_loading_when_no_session_id() {
 /// session was last active stay orphaned as "running" forever.
 #[test]
 fn session_loaded_clears_stale_running_entries() {
-    use crate::acp::meta::NotificationMeta;
+    use crate::stream::meta::NotificationMeta;
     use std::sync::Arc;
     let mut app = test_app();
     dispatch(Action::LoadSession("sess-stale".into(), None), &mut app);
@@ -1155,13 +970,13 @@ fn session_loaded_clears_stale_running_entries() {
     let agent = app.agents.get_mut(&id).unwrap();
     let meta = NotificationMeta::default();
     agent.session.handle_update(
-        acp::SessionUpdate::ToolCall(
-            acp::ToolCall::new(
-                acp::ToolCallId::new(Arc::from("tc-stale")),
+        event_model::SessionUpdate::ToolCall(
+            event_model::ToolCall::new(
+                event_model::ToolCallId::new(Arc::from("tc-stale")),
                 "Execute `sleep 999`".to_string(),
             )
-            .kind(acp::ToolKind::Execute)
-            .status(acp::ToolCallStatus::Pending)
+            .kind(event_model::ToolKind::Execute)
+            .status(event_model::ToolCallStatus::Pending)
             .content(vec![])
             .locations(vec![]),
         ),
@@ -1169,9 +984,9 @@ fn session_loaded_clears_stale_running_entries() {
         &mut agent.scrollback,
     );
     agent.session.handle_update(
-        acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-            acp::ToolCallId::new(Arc::from("tc-stale")),
-            acp::ToolCallUpdateFields::new().status(Some(acp::ToolCallStatus::InProgress)),
+        event_model::SessionUpdate::ToolCallUpdate(event_model::ToolCallUpdate::new(
+            event_model::ToolCallId::new(Arc::from("tc-stale")),
+            event_model::ToolCallUpdateFields::new().status(Some(event_model::ToolCallStatus::InProgress)),
         )),
         &meta,
         &mut agent.scrollback,
@@ -1184,15 +999,12 @@ fn session_loaded_clears_stale_running_entries() {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-stale"),
+            session_id: event_model::SessionId::new("sess-stale"),
             models: None,
             code_restored: false,
             restore_summary: None,
-            foreground: None,
-            descendant_ownership: None,
-            history_cut: None,
             behavior: None,
-            scheduler_snapshot: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1212,6 +1024,7 @@ fn resume_focuses_existing_agent_for_open_session() {
             session_id: "wt-sess-1".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1231,6 +1044,7 @@ fn resume_focuses_existing_agent_for_open_session() {
             session_id: "new-sess-2".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1242,11 +1056,11 @@ fn resume_focuses_existing_agent_for_open_session() {
     assert!(app.agents[&agent_0].active_subagent.is_none());
     assert_eq!(
         app.agents[&agent_0].session.session_id,
-        Some(acp::SessionId::new("wt-sess-1"))
+        Some(event_model::SessionId::new("wt-sess-1"))
     );
     assert_eq!(
         app.agents[&agent_1].session.session_id,
-        Some(acp::SessionId::new("new-sess-2"))
+        Some(event_model::SessionId::new("new-sess-2"))
     );
 }
 #[test]
@@ -1259,6 +1073,7 @@ fn resume_unknown_session_still_creates_new_agent() {
             session_id: "sess-aaa".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1290,6 +1105,7 @@ fn resume_open_session_does_not_rearm_stale_overlay() {
             session_id: "sess-a".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1301,6 +1117,7 @@ fn resume_open_session_does_not_rearm_stale_overlay() {
             session_id: "sess-b".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1329,6 +1146,7 @@ fn duplicate_load_focuses_existing_owner_without_unbinding() {
             session_id: "shared-id".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1367,6 +1185,7 @@ fn resume_stale_attached_target_focuses_dashboard_row() {
             session_id: "sess-a".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1378,6 +1197,7 @@ fn resume_stale_attached_target_focuses_dashboard_row() {
             session_id: "sess-b".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1420,7 +1240,7 @@ fn resume_after_load_failed_reissues_load() {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoadFailed {
             agent_id: agent_0,
-            session_id: acp::SessionId::new("fail-then-retry"),
+            session_id: event_model::SessionId::new("fail-then-retry"),
             error: "transient".into(),
         }),
         &mut app,
@@ -1464,7 +1284,7 @@ fn session_load_failed_initial_returns_to_existing_agent() {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoadFailed {
             agent_id: placeholder,
-            session_id: acp::SessionId::new("missing-session"),
+            session_id: event_model::SessionId::new("missing-session"),
             error: "actor vanished".into(),
         }),
         &mut app,
@@ -1493,7 +1313,7 @@ fn session_load_failed_initial_returns_to_dashboard() {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoadFailed {
             agent_id: placeholder,
-            session_id: acp::SessionId::new("missing-session"),
+            session_id: event_model::SessionId::new("missing-session"),
             error: "actor vanished".into(),
         }),
         &mut app,
@@ -2507,7 +2327,7 @@ fn background_load_failure_retires_only_its_page_without_returning_to_old_origin
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoadFailed {
             agent_id: loading,
-            session_id: acp::SessionId::new("loading-background"),
+            session_id: event_model::SessionId::new("loading-background"),
             error: "failed".into(),
         }),
         &mut app,
@@ -2548,4 +2368,97 @@ fn replay_attached_frame_navigation_keeps_loading_owner() {
     dispatch(action, &mut app);
     assert_eq!(app.active_view, ActiveView::AgentDashboard);
     assert!(app.agents[&id].session.loading_replay);
+}
+
+#[test]
+fn session_loaded_with_lightweight_snapshot_triggers_off_thread_paging_and_skips_redundant_disk_reads()
+{
+    let mut app = test_app();
+    dispatch(Action::LoadSession("sess-paged".into(), None), &mut app);
+    let id = AgentId(0);
+    let snap = grow_runtime::SessionRuntimeSnapshot {
+        session_id: "sess-paged".into(),
+        title: "Saved Snapshot Title".into(),
+        cwd: PathBuf::from("/tmp"),
+        worktree_path: None,
+        model_state: grow_runtime::types::SessionModelState::new(
+            grow_runtime::types::ModelId::new("provider/model"),
+            vec![grow_runtime::types::ModelInfo::new(
+                grow_runtime::types::ModelId::new("provider/model"),
+                "Provider Model",
+            )],
+        ),
+        permission_mode: grow_runtime::PermissionMode::default(),
+        behavior: grow_runtime::BehaviorId::default(),
+        behavior_availability: None,
+        agent_name: "coder".into(),
+        available_tools: Vec::new(),
+        context: grow_runtime::types::ContextInfo::default(),
+        usage: grow_runtime::types::PromptUsage::default(),
+        history: grow_runtime::HistoryMeta {
+            total_messages: 100,
+            total_turns: 50,
+            latest_index: Some(99),
+        },
+        safe_points: Vec::new(),
+        goal: None,
+        todos: Vec::new(),
+        active_headline: None,
+        draft_queue: Vec::new(),
+        scheduled_tasks: Vec::new(),
+        background_tasks: Vec::new(),
+        subagents: Vec::new(),
+    };
+
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::SessionLoaded {
+            agent_id: id,
+            session_id: event_model::SessionId::new("sess-paged"),
+            models: None,
+            code_restored: false,
+            restore_summary: None,
+            behavior: None,
+            snapshot: Some(Box::new(snap)),
+        }),
+        &mut app,
+    );
+
+    // Control state hydrated immediately; scrollback awaits off-thread ReadHistoryPage.
+    assert_eq!(
+        app.agents[&id].generated_session_title.as_deref(),
+        Some("Saved Snapshot Title")
+    );
+    assert_eq!(
+        app.agents[&id].session.agent_name().as_deref(),
+        Some("coder")
+    );
+    assert_eq!(app.agents[&id].scrollback.turn_count(), 0);
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::ReadHistoryPage {
+                query: grow_runtime::HistoryPageQuery::Latest { .. },
+                ..
+            }
+        )),
+        "expected ReadHistoryPage(Latest), got {effects:?}"
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReadHistoryTimeline { .. })),
+        "expected ReadHistoryTimeline for partial session, got {effects:?}"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::HydrateSessionTitleFromDisk { .. })),
+        "snapshot already provided title"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::FetchSessionAgentName { .. })),
+        "snapshot already provided agent_name"
+    );
 }

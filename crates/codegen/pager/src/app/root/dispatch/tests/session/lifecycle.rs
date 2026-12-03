@@ -41,7 +41,6 @@ fn send_prompt_without_session_queues_but_no_effect() {
 #[test]
 fn session_created_sets_session_id() {
     let mut app = test_app_with_agent();
-    app.plugin_cta_enabled = true;
     let id = AgentId(0);
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     let effects = dispatch(
@@ -50,10 +49,11 @@ fn session_created_sets_session_id() {
             session_id: "new-session-123".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
-    assert_eq!(effects.len(), 6);
+    assert_eq!(effects.len(), 4);
     assert!(matches!(
         &effects[0],
         Effect::FetchPromptHistory { session_id, .. } if session_id == "new-session-123"
@@ -63,12 +63,7 @@ fn session_created_sets_session_id() {
         &effects[2],
         Effect::RefreshAvailableCommands { .. }
     ));
-    assert!(matches!(
-        &effects[3],
-        Effect::CheckMarketplaceUpdates { .. }
-    ));
-    assert!(matches!(&effects[4], Effect::FetchPluginCtaCatalog { .. }));
-    assert!(matches!(&effects[5], Effect::RegisterActiveSession { .. }));
+    assert!(matches!(&effects[3], Effect::RegisterActiveSession { .. }));
     assert_eq!(
         app.agents[&id]
             .session
@@ -84,10 +79,10 @@ fn session_created_models_do_not_overwrite_new_session_default() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     app.agents.get_mut(&id).unwrap().session.session_id = None;
-    app.models = Some(shell::agent::models::SessionModelState::new(
-        shell::agent::models::ModelId::new("future-default"),
-        vec![shell::agent::models::ModelInfo::new(
-            shell::agent::models::ModelId::new("future-default"),
+    app.models = Some(grow_runtime::types::SessionModelState::new(
+        grow_runtime::types::ModelId::new("future-default"),
+        vec![grow_runtime::types::ModelInfo::new(
+            grow_runtime::types::ModelId::new("future-default"),
             "Future Default",
         )],
     ))
@@ -97,14 +92,15 @@ fn session_created_models_do_not_overwrite_new_session_default() {
         Action::TaskComplete(TaskResult::SessionCreated {
             agent_id: id,
             session_id: "exact-session".into(),
-            models: Some(shell::agent::models::SessionModelState::new(
-                shell::agent::models::ModelId::new("exact-current"),
-                vec![shell::agent::models::ModelInfo::new(
-                    shell::agent::models::ModelId::new("exact-current"),
+            models: Some(grow_runtime::types::SessionModelState::new(
+                grow_runtime::types::ModelId::new("exact-current"),
+                vec![grow_runtime::types::ModelInfo::new(
+                    grow_runtime::types::ModelId::new("exact-current"),
                     "Exact Current",
                 )],
             )),
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -117,32 +113,6 @@ fn session_created_models_do_not_overwrite_new_session_default() {
     assert_eq!(
         app.agents[&id].session.models.current_model_id_str(),
         Some("exact-current")
-    );
-}
-#[test]
-fn session_created_omits_cta_catalog_when_disabled() {
-    let mut app = test_app_with_agent();
-    assert!(!app.plugin_cta_enabled);
-    let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().session.session_id = None;
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SessionCreated {
-            agent_id: id,
-            session_id: "new-session-123".into(),
-            models: None,
-            behavior: None,
-        }),
-        &mut app,
-    );
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchPluginCtaCatalog { .. }))
-    );
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::CheckMarketplaceUpdates { .. }))
     );
 }
 /// All System-block texts in an agent's scrollback, in order.
@@ -176,6 +146,7 @@ fn session_created_banner_advertises_resume_in_minimal_mode() {
             session_id: "new-session-123".into(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -254,11 +225,12 @@ fn worktree_session_created_sets_session_and_cwd() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::WorktreeSessionCreated {
             agent_id: id,
-            session_id: acp::SessionId::new("wt-session-1"),
+            session_id: event_model::SessionId::new("wt-session-1"),
             worktree_path: worktree_path.clone(),
             session_cwd: session_cwd.clone(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -302,10 +274,10 @@ fn worktree_session_models_do_not_overwrite_new_session_default() {
         &mut app,
     );
     let id = AgentId(0);
-    app.models = Some(shell::agent::models::SessionModelState::new(
-        shell::agent::models::ModelId::new("future-default"),
-        vec![shell::agent::models::ModelInfo::new(
-            shell::agent::models::ModelId::new("future-default"),
+    app.models = Some(grow_runtime::types::SessionModelState::new(
+        grow_runtime::types::ModelId::new("future-default"),
+        vec![grow_runtime::types::ModelInfo::new(
+            grow_runtime::types::ModelId::new("future-default"),
             "Future Default",
         )],
     ))
@@ -315,17 +287,18 @@ fn worktree_session_models_do_not_overwrite_new_session_default() {
     let _ = dispatch(
         Action::TaskComplete(TaskResult::WorktreeSessionCreated {
             agent_id: id,
-            session_id: acp::SessionId::new("worktree-exact"),
+            session_id: event_model::SessionId::new("worktree-exact"),
             worktree_path: path.clone(),
             session_cwd: path,
-            models: Some(shell::agent::models::SessionModelState::new(
-                shell::agent::models::ModelId::new("exact-current"),
-                vec![shell::agent::models::ModelInfo::new(
-                    shell::agent::models::ModelId::new("exact-current"),
+            models: Some(grow_runtime::types::SessionModelState::new(
+                grow_runtime::types::ModelId::new("exact-current"),
+                vec![grow_runtime::types::ModelInfo::new(
+                    grow_runtime::types::ModelId::new("exact-current"),
                     "Exact Current",
                 )],
             )),
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -356,11 +329,12 @@ fn worktree_session_preserves_subdirectory_offset() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::WorktreeSessionCreated {
             agent_id: id,
-            session_id: acp::SessionId::new("wt-nested-1"),
+            session_id: event_model::SessionId::new("wt-nested-1"),
             worktree_path: worktree_root.clone(),
             session_cwd: session_cwd.clone(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -485,11 +459,12 @@ fn worktree_session_created_drains_queued_prompts() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::WorktreeSessionCreated {
             agent_id: id,
-            session_id: acp::SessionId::new("wt-drain-1"),
+            session_id: event_model::SessionId::new("wt-drain-1"),
             worktree_path,
             session_cwd: PathBuf::from("/tmp/grow-worktrees/pager-abc"),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -521,9 +496,10 @@ fn session_created_drains_queued_prompts() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionCreated {
             agent_id: id,
-            session_id: acp::SessionId::new("sess-drain-1"),
+            session_id: event_model::SessionId::new("sess-drain-1"),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -558,13 +534,14 @@ fn session_created_with_flag_emits_five_fetches_and_clears_flag() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionCreated {
             agent_id: id,
-            session_id: acp::SessionId::new("s"),
+            session_id: event_model::SessionId::new("s"),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
-    assert_eq!(count_extension_fetches(&effects), 5);
+    assert_eq!(count_extension_fetches(&effects), 3);
     assert!(effects.iter().any(
         |e| matches!(e, Effect::FetchMcpsList { session_id, .. } if session_id.0.as_ref() == "s")
     ));
@@ -579,9 +556,10 @@ fn session_created_without_flag_emits_no_extension_fetches() {
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionCreated {
             agent_id: id,
-            session_id: acp::SessionId::new("s"),
+            session_id: event_model::SessionId::new("s"),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -593,7 +571,7 @@ fn session_failed_keeps_agent_clears_loading_and_toasts() {
     let id = AgentId(0);
     {
         let a = app.agents.get_mut(&id).unwrap();
-        a.session.session_id = Some(acp::SessionId::new("existing"));
+        a.session.session_id = Some(event_model::SessionId::new("existing"));
         a.session.set_pending_extensions_fetch();
         a.session.update_mcp_init_progress(0, 0);
     }
@@ -730,7 +708,7 @@ fn switch_model_without_session_does_nothing() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     app.agents.get_mut(&id).unwrap().session.session_id = None;
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
     let effects = dispatch(
         Action::SwitchModel {
             model_id,
@@ -759,6 +737,27 @@ fn new_session_seeds_mcp_init_progress() {
     assert_eq!(p.connected, 0, "seeded connected must be 0");
 }
 #[test]
+fn session_created_clears_starting_session_spinner() {
+    let mut app = test_app();
+    dispatch(Action::NewSession, &mut app);
+    let id = AgentId(0);
+    assert!(app.agents[&id].session.mcp_init_progress().is_some());
+    dispatch(
+        Action::TaskComplete(TaskResult::SessionCreated {
+            agent_id: id,
+            session_id: event_model::SessionId::new("sess-ready"),
+            models: None,
+            behavior: None,
+            snapshot: None,
+        }),
+        &mut app,
+    );
+    assert!(
+        app.agents[&id].session.mcp_init_progress().is_none(),
+        "SessionCreated must clear the 'Starting session…' spinner immediately"
+    );
+}
+#[test]
 fn new_session_without_model_switch_has_no_model_id() {
     let mut app = test_app();
     let effects = dispatch(Action::NewSession, &mut app);
@@ -776,7 +775,7 @@ fn new_session_without_model_switch_has_no_model_id() {
 #[test]
 fn new_session_seeds_available_commands_from_bootstrap() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "flush".to_string(),
         "Flush memory".to_string(),
     )];
@@ -789,7 +788,7 @@ fn new_session_seeds_available_commands_from_bootstrap() {
 #[test]
 fn new_session_empty_bootstrap_starts_at_generation_1() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = Vec::new();
+    app.bootstrap_host_commands = Vec::new();
     dispatch(Action::NewSession, &mut app);
     let id = AgentId(0);
     assert!(app.agents[&id].session.available_commands.is_empty());
@@ -798,7 +797,7 @@ fn new_session_empty_bootstrap_starts_at_generation_1() {
 #[test]
 fn worktree_session_seeds_available_commands_from_bootstrap() {
     let mut app = test_app_git();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "plugins".to_string(),
         "List plugins".to_string(),
     )];
@@ -868,7 +867,7 @@ fn new_session_starts_with_prompt_focused() {
 fn switch_model_deferred_when_no_session_id() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     let effects = dispatch(
         Action::SwitchModel {
@@ -884,12 +883,152 @@ fn switch_model_deferred_when_no_session_id() {
     );
     assert!(!app.agents[&id].session.model_switch_pending());
 }
+
+#[test]
+fn pre_session_model_switch_updates_display_projection_toast_and_project_picker_create() {
+    use crate::views::question_view::QuestionSelection;
+
+    let mut app = project_picker_app();
+    let default_id = grow_runtime::types::ModelId::new("deepseek/deepseek-flash");
+    let grok_id = grow_runtime::types::ModelId::new("magpie/grok-4.7-fast");
+    let mut grok_info = grow_runtime::types::ModelInfo::new(grok_id.clone(), "Grok 4.7 Fast");
+    grok_info.context_window = Some(500_000);
+    grok_info.reasoning_efforts = vec![
+        grow_runtime::types::ReasoningEffortOption::from_effort(grow_runtime::ReasoningEffort::Low),
+        grow_runtime::types::ReasoningEffortOption::from_effort(grow_runtime::ReasoningEffort::High),
+    ];
+    app.models.available.insert(
+        default_id.clone(),
+        grow_runtime::types::ModelInfo::new(default_id.clone(), "deepseek-flash"),
+    );
+    app.models.available.insert(grok_id.clone(), grok_info);
+    app.models.current = Some(default_id);
+
+    dispatch(Action::NewSession, &mut app);
+    let id = AgentId(0);
+    assert!(app.agents[&id].session.session_id.is_none());
+    assert!(app.agents[&id].pending_project_create.is_some());
+
+    let effects = dispatch(
+        Action::SwitchModel {
+            model_id: grok_id.clone(),
+            effort: Some(grow_runtime::ReasoningEffort::High),
+        },
+        &mut app,
+    );
+    assert!(effects.is_empty());
+
+    let agent = &app.agents[&id];
+    let display = agent.session.models_for_display();
+    assert_eq!(
+        display.prompt_label(true).as_deref(),
+        Some("magpie/grok-4.7-fast (high)")
+    );
+    assert_eq!(display.get_context_window(), Some(500_000));
+    assert!(
+        agent
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.as_str().contains("magpie/grok-4.7-fast (high)")
+                && t.as_str().contains("project")),
+        "expected visible pre-session toast, got {:?}",
+        agent.toast.as_ref().map(|(t, _)| t.as_str())
+    );
+
+    // Reopening Pick model must mark the deferred selection as `(current)`.
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .open_command_picker("model", "");
+    let Some(crate::views::modal::ActiveModal::ArgPicker { items, .. }) =
+        app.agents[&id].active_modal.as_ref()
+    else {
+        panic!("expected Pick model ArgPicker");
+    };
+    assert!(
+        items
+            .iter()
+            .any(|item| item.display == "magpie/grok-4.7-fast (current)"),
+        "Pick model must mark deferred pre-session choice as (current), got {items:?}"
+    );
+    app.agents.get_mut(&id).unwrap().active_modal = None;
+
+    // Confirming project picker carries `magpie/grok-4.7-fast` straight into CreateSession
+    // and retains explicit effort in `deferred_model_switch` for post-create application.
+    let agent_mut = app.agents.get_mut(&id).unwrap();
+    agent_mut
+        .question_view
+        .as_mut()
+        .expect("project picker")
+        .selections[0] = QuestionSelection::Single(Some(0));
+    let crate::app::root::InputOutcome::Action(action) = agent_mut.submit_question_answers_for_test(false) else {
+        panic!("expected ProjectSelected action");
+    };
+    let create_effects = dispatch(action, &mut app);
+    assert!(
+        create_effects.iter().any(|e| matches!(
+            e,
+            Effect::CreateSession {
+                model_id: Some(m),
+                ..
+            } if m == &grok_id
+        )),
+        "CreateSession must carry the pre-session chosen model, got {create_effects:?}"
+    );
+    assert_eq!(
+        app.agents[&id].session.deferred_model_switch,
+        Some((grok_id, Some(grow_runtime::ReasoningEffort::High)))
+    );
+}
+
+#[test]
+fn mid_turn_model_switch_shows_queued_toast_without_mutating_committed_model() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let current_id = grow_runtime::types::ModelId::new("deepseek/deepseek-flash");
+    let grok_id = grow_runtime::types::ModelId::new("magpie/grok-4.7-fast");
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.models.available.insert(
+        current_id.clone(),
+        grow_runtime::types::ModelInfo::new(current_id.clone(), "deepseek-flash"),
+    );
+    agent.session.models.available.insert(
+        grok_id.clone(),
+        grow_runtime::types::ModelInfo::new(grok_id.clone(), "Grok 4.7 Fast"),
+    );
+    agent.session.models.current = Some(current_id.clone());
+    agent.session.state = crate::app::session::AgentState::TurnRunning;
+
+    let effects = dispatch(
+        Action::SwitchModel {
+            model_id: grok_id.clone(),
+            effort: Some(grow_runtime::ReasoningEffort::High),
+        },
+        &mut app,
+    );
+    assert_eq!(effects.len(), 1);
+    let agent = &app.agents[&id];
+    assert_eq!(
+        agent.session.models.current,
+        Some(current_id),
+        "committed model must remain unchanged until authoritative ModelChanged"
+    );
+    assert!(
+        agent
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.as_str().contains("queued for next turn")
+                && t.as_str().contains("magpie/grok-4.7-fast (high)")),
+        "expected queued toast during running turn, got {:?}",
+        agent.toast.as_ref().map(|(t, _)| t.as_str())
+    );
+}
 #[test]
 fn deferred_model_switch_applied_on_session_created() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
-    let session_id: acp::SessionId = "new-session".into();
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let session_id: event_model::SessionId = "new-session".into();
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     app.agents
         .get_mut(&id)
@@ -902,6 +1041,7 @@ fn deferred_model_switch_applied_on_session_created() {
             session_id: session_id.clone(),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -919,7 +1059,7 @@ fn deferred_model_switch_applied_on_session_created() {
 #[test]
 fn deferred_model_switch_applied_on_worktree_session_created() {
     let mut app = test_app_git();
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
     dispatch(
         Action::NewWorktreeSession {
             load_session_id: None,
@@ -934,7 +1074,7 @@ fn deferred_model_switch_applied_on_worktree_session_created() {
         .unwrap()
         .session
         .deferred_model_switch = Some((model_id.clone(), None));
-    let session_id: acp::SessionId = "wt-session".into();
+    let session_id: event_model::SessionId = "wt-session".into();
     let effects = dispatch(
         Action::TaskComplete(TaskResult::WorktreeSessionCreated {
             agent_id: id,
@@ -943,6 +1083,7 @@ fn deferred_model_switch_applied_on_worktree_session_created() {
             session_cwd: PathBuf::from("/tmp/worktree"),
             models: None,
             behavior: None,
+            snapshot: None,
         }),
         &mut app,
     );
@@ -1004,7 +1145,7 @@ fn trust_folder_grants_and_resolves() {
     )) {
         return;
     }
-    use workspace::trust::{TrustStore, workspace_key};
+    use grow_runtime::trust::{TrustStore, workspace_key};
     simulate_release_build();
     let repo = tempfile::tempdir().expect("repo tempdir");
     let workspace = workspace_key(repo.path());
@@ -1012,7 +1153,7 @@ fn trust_folder_grants_and_resolves() {
     app.cwd = repo.path().to_path_buf();
     app.trust_state = TrustState::Pending {
         workspace: workspace.clone(),
-        expected_identity: workspace::trust::workspace_identity_for_cwd(repo.path(), &workspace)
+        expected_identity: grow_runtime::trust::workspace_identity_for_cwd(repo.path(), &workspace)
             .unwrap(),
     };
     let _ = dispatch(Action::TrustFolder, &mut app);
@@ -1034,7 +1175,7 @@ fn trust_folder_rejects_confirmation_period_replacement() {
     )) {
         return;
     }
-    use workspace::trust::{TrustStore, workspace_identity_for_cwd, workspace_key};
+    use grow_runtime::trust::{TrustStore, workspace_identity_for_cwd, workspace_key};
     simulate_release_build();
 
     let root = tempfile::tempdir().expect("repo parent tempdir");
@@ -1438,7 +1579,7 @@ fn delete_current_session_confirm_emits_effect() {
     let mut app = test_app_with_agent();
     {
         let a = app.agents.get_mut(&AgentId(0)).unwrap();
-        a.session.session_id = Some(acp::SessionId::new("sess-current"));
+        a.session.session_id = Some(event_model::SessionId::new("sess-current"));
         a.session.cwd = std::path::PathBuf::from("/repo");
     }
     assert!(dispatch(Action::DeleteCurrentSession, &mut app).is_empty());
@@ -1473,7 +1614,7 @@ fn delete_current_session_complete_welcome_and_guard() {
     use crate::app::actions::{AfterSessionDelete, TaskResult};
     let mut app = test_app_with_agent();
     app.agents.get_mut(&AgentId(0)).unwrap().session.session_id =
-        Some(acp::SessionId::new("sess-a"));
+        Some(event_model::SessionId::new("sess-a"));
     let effects = dispatch_task_result(
         TaskResult::DeleteSessionComplete {
             bindings: session_delete_bindings(&app, &("sess-a")),
@@ -1491,12 +1632,12 @@ fn delete_current_session_complete_welcome_and_guard() {
     );
     let mut app = test_app_with_agent();
     app.agents.get_mut(&AgentId(0)).unwrap().session.session_id =
-        Some(acp::SessionId::new("sess-a"));
+        Some(event_model::SessionId::new("sess-a"));
     let other = AgentId(1);
     let session = make_test_agent_session(&app, other, "unused");
     app.agents
         .insert(other, AgentView::new(session, ScrollbackState::new()));
-    app.agents.get_mut(&other).unwrap().session.session_id = Some(acp::SessionId::new("sess-b"));
+    app.agents.get_mut(&other).unwrap().session.session_id = Some(event_model::SessionId::new("sess-b"));
     app.active_view = ActiveView::Agent(other);
     let effects = dispatch_task_result(
         TaskResult::DeleteSessionComplete {
@@ -1701,7 +1842,7 @@ fn welcome_draft_survives_picker_with_model_and_preferred_session_id() {
     use crate::views::question_view::QuestionSelection;
 
     let mut app = project_picker_app();
-    let model_id = shell::agent::models::ModelId::new("picker-model");
+    let model_id = grow_runtime::types::ModelId::new("picker-model");
     app.deferred_startup.preferred_session_id = Some("preferred-picker-session".into());
     let effects = dispatch_new_session_inner(&mut app, Some(model_id.clone()));
     assert!(
@@ -1963,7 +2104,7 @@ fn dashboard_stop_with_peek_open_moves_selection_and_peek_down_one() {
     let _ = dispatch_new_session_inner(&mut app, None);
     for (i, agent) in app.agents.values_mut().enumerate() {
         agent.display_name = Some(format!("agent-{i}"));
-        agent.session.session_id = Some(acp::SessionId::new(format!("s{i}")));
+        agent.session.session_id = Some(event_model::SessionId::new(format!("s{i}")));
     }
     open_dashboard(&mut app);
     let order = dashboard_row_order(&app);
@@ -1984,7 +2125,6 @@ fn dashboard_stop_with_peek_open_moves_selection_and_peek_down_one() {
             None,
             &[],
             false,
-            None,
             None,
         );
     };
@@ -2178,7 +2318,7 @@ fn session_deletion_confirmation_rejects_rebound_or_new_local_writers() {
         app.agents
             .get_mut(&AgentId(0))
             .unwrap()
-            .bind_session_id(acp::SessionId::new(if same_session {
+            .bind_session_id(event_model::SessionId::new(if same_session {
                 "test-session"
             } else {
                 "replacement"

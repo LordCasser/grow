@@ -26,7 +26,7 @@ impl InlineMediaWorkerPermit {
     fn try_acquire() -> Option<Self> {
         use std::sync::atomic::Ordering;
         INLINE_MEDIA_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < INLINE_MEDIA_MAX_WORKERS).then_some(active + 1)
             })
             .ok()
@@ -197,7 +197,7 @@ impl AgentView {
                 // Clear the Kitty image before closing.
                 // Old code bypassed STDERR_OUTPUT_LOCK which could interleave
                 // mid-frame. Safe to revert: content is valid escapes, not raw text.
-                shell::util::with_locked_stderr(|stderr| {
+                client_support::stderr::with_locked_stderr(|stderr| {
                     let clear = PostFlush::from(overlay::clear_kitty());
                     let _ = clear.write_to(stderr);
                 });
@@ -604,7 +604,10 @@ impl AgentView {
             self.show_toast("Opening in default app\u{2026}");
             true
         } else {
-            self.show_toast("Could not open file");
+            self.show_toast_with_tone(
+                crate::scrollback::blocks::NoticeTone::Error,
+                "Could not open file",
+            );
             false
         }
     }
@@ -642,11 +645,14 @@ impl AgentView {
         {
             let path = path.clone();
             std::thread::spawn(move || {
-                if let Err(e) = shell::util::clipboard::set_image_file(&path) {
+                if let Err(e) = copy_image_file_to_clipboard(&path) {
                     tracing::debug!("copy image failed: {e}");
                 }
             });
-            self.show_toast("Copied image");
+            self.show_toast_with_tone(
+                crate::scrollback::blocks::NoticeTone::Success,
+                "Copied image",
+            );
             return Some(InputOutcome::Changed);
         }
 
@@ -717,9 +723,39 @@ impl AgentView {
     }
 }
 
+fn copy_image_file_to_clipboard(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("set the clipboard to (read (POSIX file \"{escaped}\") as «class PNGf»)");
+        if std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(&script)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(());
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(file) = std::fs::File::open(path)
+            && std::process::Command::new("wl-copy")
+                .args(["--type", "image/png"])
+                .stdin(file)
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            return Ok(());
+        }
+    }
+    let _ = crate::clipboard::SystemClipboard::try_set(&path.display().to_string());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::memory_release::test_support;
+    use crate::memory_release::test_support as mem_test;
 
     fn make_agent() -> crate::app::agent_view::AgentView {
         crate::test_util::make_agent_view(None, "/tmp")
@@ -730,7 +766,7 @@ mod tests {
     #[test]
     fn image_viewer_close_releases_retained_memory() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        test_support::install_counting_hook();
+        mem_test::install_counting_hook();
 
         let mut agent = make_agent();
         agent.image_viewer = Some(
@@ -738,11 +774,11 @@ mod tests {
                 "x.png",
             )),
         );
-        let before = test_support::calls();
+        let before = mem_test::calls();
         agent.handle_image_viewer_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(agent.image_viewer.is_none());
         assert_eq!(
-            test_support::calls(),
+            mem_test::calls(),
             before + 1,
             "closing the image viewer must purge after the image drops"
         );

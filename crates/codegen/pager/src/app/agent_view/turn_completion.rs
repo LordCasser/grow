@@ -20,8 +20,8 @@
 use std::time::Duration;
 
 use crate::notifications::NotificationEventKind;
+use crate::event_model;
 use crate::scrollback::blocks::SessionEvent;
-use acp_transport::protocol as acp;
 
 use super::AgentView;
 use crate::app::root::dispatch::drain_root_permission_queue;
@@ -240,7 +240,7 @@ impl AgentView {
 
         // Either the driver's RPC or the durable notification can win. Close
         // image activity at their shared exact-prompt boundary, not on one rail.
-        crate::app::acp_handler::settle_unfinished_image_recovery(
+        crate::app::runtime_handler::settle_unfinished_image_recovery(
             &mut self.scrollback,
             ending_prompt_id.as_deref(),
             if meta.was_cancelling {
@@ -332,6 +332,7 @@ fn terminal_marker_event(
     }
     Some(SessionEvent::TurnCompleted {
         elapsed: Some(elapsed),
+        delivered_to: None,
     })
 }
 
@@ -369,7 +370,7 @@ fn terminal_notification(
 impl AgentView {
     pub(in crate::app) fn merge_finalized_pr_meta(
         &mut self,
-        result: &Result<acp::PromptResponse, String>,
+        result: &Result<event_model::PromptResponse, String>,
     ) {
         let incoming = match result {
             Ok(pr) => FinalizedPrMeta {

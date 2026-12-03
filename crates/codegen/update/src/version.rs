@@ -4,8 +4,6 @@ use anyhow::Result;
 use serde::Deserialize;
 use tokio::fs;
 
-use config::grow_home;
-
 const TTL_SECONDS_BEFORE_AUTO_UPDATE: Duration = Duration::from_secs(60 * 30);
 pub const GH_RELEASE_REPO: &str = "LordCasser/grow";
 
@@ -124,7 +122,7 @@ pub async fn fetch_latest_version(config: &UpdateConfig) -> Result<String> {
 /// `stable_version` records the current stable channel pointer so that
 /// `channel_label()` can derive `[alpha]` vs `[stable]` without network I/O.
 pub async fn write_version_cache(version: &str, stable_version: Option<&str>) {
-    let version_path = grow_home().join("version.json");
+    let version_path = config::grow_paths().version_file();
     let now = time::OffsetDateTime::now_utc();
     let json = GrowVersion::new(
         version.to_string(),
@@ -164,7 +162,7 @@ pub async fn get_latest_version(config: &UpdateConfig) -> Result<String> {
 
 /// True if `version.json` exists and is within TTL.
 pub async fn is_version_cache_fresh() -> bool {
-    let version_path = grow_home().join("version.json");
+    let version_path = config::grow_paths().version_file();
     let now = time::OffsetDateTime::now_utc();
     if let Ok(version_str) = fs::read_to_string(&version_path).await
         && let Ok(version) = serde_json::from_str::<GrowVersion>(&version_str)
@@ -257,7 +255,7 @@ pub(crate) async fn try_fetch_stable_pointer() -> Option<String> {
 /// Returns `None` if the file doesn't exist, can't be parsed, or has no
 /// `stable_version` field (e.g. written by an older binary).
 pub fn cached_stable_version() -> Option<String> {
-    let version_path = grow_home().join("version.json");
+    let version_path = config::grow_paths().version_file();
     let content = std::fs::read_to_string(&version_path).ok()?;
     let gv: GrowVersion = serde_json::from_str(&content).ok()?;
     gv.stable_version

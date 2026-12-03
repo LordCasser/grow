@@ -68,18 +68,6 @@ const ROW_HEIGHT: u16 = 3;
 /// Per-group-header visual height (label row + 1-cell breathing gap).
 const GROUP_HEADER_HEIGHT: u16 = 2;
 
-/// Promo announcement CTA for the dashboard header, resolved through the shared
-/// slot gate by the producer (`AppView` in `app::root`).
-#[derive(Clone, Copy)]
-pub struct HeaderPromoCta<'a> {
-    /// The `[label]` button text.
-    pub label: &'a str,
-    /// Non-dismissible promo → the `Ctrl+O` override applies.
-    pub pinned: bool,
-    /// The promo's trimmed `cta.caption` accessor value; pinned-gated at paint.
-    pub caption: Option<&'a str>,
-}
-
 /// Render the dashboard. Mirrors `agent_view::draw` — returns the
 /// cursor position to place after the frame is committed.
 ///
@@ -98,22 +86,15 @@ pub fn render_dashboard(
     // quit" for Ctrl+Q / Ctrl+C / Ctrl+D). Threaded to the footer so the
     // session-less dashboard shows the same feedback the agent view does.
     pending_hint: Option<crate::views::shortcuts_bar::PendingHint>,
-    // Leader-mode session roster (FleetView). Empty in non-leader mode,
-    // which naturally gates the appended roster-only rows.
+    // Session roster (on-disk sessions).
     roster: &[crate::app::roster::RosterEntry],
-    // Whether the local on-disk session roster is still being fetched
-    // (non-leader mode). When true and there's nothing to show yet, the
-    // empty body reads "Loading sessions…" instead of the "no agents
-    // yet" hint so a fresh open doesn't flash an empty-looking screen.
+    // Whether the local on-disk session roster is still being fetched.
+    // When true and there's nothing to show yet, the empty body reads
+    // "Loading sessions…" instead of the "no agents yet" hint so a fresh
+    // open doesn't flash an empty-looking screen.
     dashboard_sessions_loading: bool,
-    // Promo announcement CTA to paint in the header after the location label
-    // (`None` = no CTA); field meanings live on [`HeaderPromoCta`].
-    promo_cta: Option<HeaderPromoCta<'_>>,
     current: Option<AgentId>,
 ) -> Option<(u16, u16)> {
-    // Cache whether a pinned (non-dismissible) promo CTA is live so the key
-    // handler can steal Ctrl+O for it; the dispatch re-resolves the gate.
-    state.pinned_promo_cta_live = promo_cta.is_some_and(|cta| cta.pinned);
     // Re-anchor selection BEFORE we build the rows so that the
     // visible set drives selection clamping.
     let theme = Theme::current();
@@ -192,7 +173,7 @@ pub fn render_dashboard(
     ensure_peek_viewport_lifecycle(state, agents);
 
     // Header.
-    render_header(buf, layout.header, &theme, &rows, state, promo_cta);
+    render_header(buf, layout.header, &theme, &rows, state);
 
     // Body: key off visible rows (local agents + roster), not the local map alone.
     if rows.is_empty() {
@@ -398,7 +379,6 @@ fn render_header(
     theme: &Theme,
     rows: &[DashboardRow],
     state: &mut DashboardState,
-    promo_cta: Option<HeaderPromoCta<'_>>,
 ) {
     use ratatui::text::{Line, Span};
 
@@ -410,7 +390,6 @@ fn render_header(
     // survives the per-frame rect reset.
     state.new_agent_button_hit.set(None);
     state.location_hit.set(None);
-    state.promo_cta_hit.set(None);
 
     if area.area() == 0 {
         return;
@@ -595,21 +574,12 @@ fn render_header(
     // ` │ ` separator (3 cells, painted by `AgentStatusBar::render`
     // before its first item), or the full chip area when no chips
     // rendered. `truncate_line` appends `…` when the path is cut.
-    let full_label_budget = chip_rects
+    let label_budget = chip_rects
         .values()
         .map(|r| r.x)
         .min()
         .map(|min_x| min_x.saturating_sub(3).saturating_sub(area.x))
         .unwrap_or(chip_area.width) as usize;
-    // Reserve the announcement CTA (lead space + `[label]` + pinned-only `cta.caption`)
-    // so the location label truncates first (reservation-first); the shared
-    // painter then clamps to the space left, so it can't overpaint chips.
-    // Caption gates on pinned only: the Ctrl+O CTA chord is handled before the peek-permission key handler, so it opens the CTA (not always-approve) even while a peek prompt is pending.
-    let promo_caption = promo_cta.and_then(|cta| cta.pinned.then_some(cta.caption).flatten());
-    let promo_reserve = promo_cta.map_or(0usize, |cta| {
-        1 + crate::views::announcements::promo_cta_reserve(cta.label, promo_caption) as usize
-    });
-    let label_budget = full_label_budget.saturating_sub(promo_reserve);
     let mut location = crate::views::welcome::location_line_at(theme, &state.cwd);
     // 1-cell left inset, matching the old ` Agents` label.
     location
@@ -640,33 +610,6 @@ fn render_header(
             width: hit_w,
             height: 1,
         }));
-    }
-
-    // Announcement CTA painted right after the location label,
-    // clamped to the space left before the chips — a lead space then the shared
-    // clamping button painter. Pointer click → Dashboard, Ctrl+O → Keyboard.
-    if let Some(HeaderPromoCta { label, .. }) = promo_cta {
-        let avail = full_label_budget.saturating_sub(location_w as usize);
-        if avail > 1 {
-            let cta_x = area.x + location_w;
-            buf.set_span(
-                cta_x,
-                area.y,
-                &Span::styled(" ", Style::default().bg(theme.bg_base)),
-                1,
-            );
-            let painted = crate::views::announcements::render_cta_button(
-                buf,
-                theme,
-                cta_x + 1,
-                area.y,
-                (avail - 1) as u16,
-                label,
-                promo_caption,
-                state.promo_cta_hit.hovered,
-            );
-            state.promo_cta_hit.set(painted);
-        }
     }
 }
 
@@ -2648,9 +2591,8 @@ fn paint_dispatch_config_badge(
 
     let behavior = match state.pending_behavior {
         tools::types::BehaviorId::Normal => "normal",
-        tools::types::BehaviorId::Clarify => "clarify",
+        tools::types::BehaviorId::Orchestrator => "orchestrator",
         tools::types::BehaviorId::Plan => "plan",
-        tools::types::BehaviorId::Workflow => "workflow",
         tools::types::BehaviorId::Goal => "goal",
     };
     let permission = state.pending_permission.as_canonical();
@@ -2676,6 +2618,7 @@ fn paint_dispatch_config_badge(
         model_name: &model_label,
         flags: &flags,
         multiline: state.multiline_mode,
+        vim_mode: false,
         usage_warning: None,
         usage_warning_critical: false,
     };
@@ -3786,7 +3729,6 @@ mod tests {
             &roster,
             false,
             None,
-            None,
         );
 
         let content = buf_to_text(&buf);
@@ -3836,7 +3778,6 @@ mod tests {
                 None,
                 &roster,
                 false,
-                None,
                 None,
             );
             buf_to_text(&buf)
@@ -4007,7 +3948,7 @@ mod tests {
         let layout = super::super::layout::compute_layout(area);
         // Manually paint each region so we don't need a live AgentView.
         buf.set_style(area, Style::default().bg(theme.bg_base));
-        render_header(&mut buf, layout.header, &theme, &rows, &mut state, None);
+        render_header(&mut buf, layout.header, &theme, &rows, &mut state);
         render_rows(&mut buf, layout.list, &theme, &rows, &mut state);
         let _ = render_dispatch(&mut buf, layout.dispatch, &theme, &mut state, None);
         let registry = crate::actions::ActionRegistry::defaults();
@@ -4054,7 +3995,7 @@ mod tests {
         focused.list_focused = true;
         focused.focus_new_agent_button();
         let mut buf = Buffer::empty(area);
-        render_header(&mut buf, area, &theme, &rows, &mut focused, None);
+        render_header(&mut buf, area, &theme, &rows, &mut focused);
         let rect = focused
             .new_agent_button_hit
             .rect
@@ -4072,14 +4013,7 @@ mod tests {
         let mut input_focused = DashboardState::new();
         input_focused.focus_new_agent_button();
         let mut input_buf = Buffer::empty(area);
-        render_header(
-            &mut input_buf,
-            area,
-            &theme,
-            &rows,
-            &mut input_focused,
-            None,
-        );
+        render_header(&mut input_buf, area, &theme, &rows, &mut input_focused);
         let input_rect = input_focused
             .new_agent_button_hit
             .rect
@@ -4097,7 +4031,7 @@ mod tests {
             crate::app::session::AgentId(0),
         ));
         let mut buf2 = Buffer::empty(area);
-        render_header(&mut buf2, area, &theme, &rows, &mut unfocused, None);
+        render_header(&mut buf2, area, &theme, &rows, &mut unfocused);
         let rect2 = unfocused
             .new_agent_button_hit
             .rect
@@ -4131,7 +4065,7 @@ mod tests {
 
         // First render populates the button's hit rect.
         let mut buf = Buffer::empty(area);
-        render_header(&mut buf, area, &theme, &rows, &mut state, None);
+        render_header(&mut buf, area, &theme, &rows, &mut state);
         let rect = state.new_agent_button_hit.rect.expect("button must render");
 
         // Moving the mouse over the button flips hover on.
@@ -4143,7 +4077,7 @@ mod tests {
         // Re-render with hover active → text_primary fg, background
         // unchanged (still bg_base — no fill on hover).
         let mut buf2 = Buffer::empty(area);
-        render_header(&mut buf2, area, &theme, &rows, &mut state, None);
+        render_header(&mut buf2, area, &theme, &rows, &mut state);
         let cell = &buf2[(rect.x, rect.y)];
         assert_eq!(
             cell.fg, theme.text_primary,
@@ -4163,7 +4097,7 @@ mod tests {
             "moving the mouse off the button must flip hover off",
         );
         let mut buf3 = Buffer::empty(area);
-        render_header(&mut buf3, area, &theme, &rows, &mut state, None);
+        render_header(&mut buf3, area, &theme, &rows, &mut state);
         let cell3 = &buf3[(rect.x, rect.y)];
         assert_eq!(
             cell3.bg, theme.bg_base,
@@ -4195,7 +4129,7 @@ mod tests {
         state.cwd = std::path::PathBuf::from("/grow-staged-cwd-marker");
 
         let mut buf = Buffer::empty(area);
-        render_header(&mut buf, area, &theme, &rows, &mut state, None);
+        render_header(&mut buf, area, &theme, &rows, &mut state);
 
         let top_row: String = (0..area.width)
             .map(|x| buf[(x, 0)].symbol().to_string())
@@ -4219,7 +4153,7 @@ mod tests {
         let mut off = DashboardState::new();
         off.cwd_has_git_ancestor = true;
         let mut buf = Buffer::empty(area);
-        render_header(&mut buf, area, &theme, &rows, &mut off, None);
+        render_header(&mut buf, area, &theme, &rows, &mut off);
         let text = buf_to_text(&buf);
         assert!(
             text.contains("[+ New session]") && !text.contains("Worktree"),
@@ -4231,7 +4165,7 @@ mod tests {
         armed.cwd_has_git_ancestor = true;
         armed.dispatch_worktree = true;
         let mut buf2 = Buffer::empty(area);
-        render_header(&mut buf2, area, &theme, &rows, &mut armed, None);
+        render_header(&mut buf2, area, &theme, &rows, &mut armed);
         let text2 = buf_to_text(&buf2);
         assert!(
             text2.contains("[+ New Worktree]"),
@@ -4243,7 +4177,7 @@ mod tests {
         armed_no_git.cwd_has_git_ancestor = false;
         armed_no_git.dispatch_worktree = true;
         let mut buf3 = Buffer::empty(area);
-        render_header(&mut buf3, area, &theme, &rows, &mut armed_no_git, None);
+        render_header(&mut buf3, area, &theme, &rows, &mut armed_no_git);
         let text3 = buf_to_text(&buf3);
         assert!(
             text3.contains("[+ New session]") && !text3.contains("Worktree"),
@@ -6298,7 +6232,6 @@ mod tests {
             &[],
             false,
             None,
-            None,
         );
 
         // Sample cells across the area; none should retain the seed
@@ -6367,7 +6300,7 @@ mod tests {
             header_test_row(3, RowState::Working, "c"),
             header_test_row(4, RowState::Idle, "d"),
         ];
-        render_header(&mut buf, area, &theme, &rows, &mut state, None);
+        render_header(&mut buf, area, &theme, &rows, &mut state);
         let content = buf_to_text(&buf);
         let basename = cwd_basename();
         assert!(
@@ -6404,7 +6337,7 @@ mod tests {
         let area = Rect::new(0, 0, 120, 1);
         let mut buf = Buffer::empty(area);
         let mut state = DashboardState::new();
-        render_header(&mut buf, area, &theme, &[], &mut state, None);
+        render_header(&mut buf, area, &theme, &[], &mut state);
         assert!(
             state.location_hit.rect.is_some(),
             "render_header must record a click target for the location label",
@@ -6420,7 +6353,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let mut state = DashboardState::new();
         state.location_hit.hovered = true;
-        render_header(&mut buf, area, &theme, &[], &mut state, None);
+        render_header(&mut buf, area, &theme, &[], &mut state);
 
         // Leading inset (x=0) is a space → must NOT be underlined.
         let inset = buf.cell((0, 0)).expect("inset cell");
@@ -6716,14 +6649,7 @@ mod tests {
         let mut state = DashboardState::new();
         // Only one Idle row — no awaiting/working/done/failed chips.
         let rows = vec![header_test_row(1, RowState::Idle, "x")];
-        render_header(
-            &mut buf,
-            Rect::new(0, 0, 120, 1),
-            &theme,
-            &rows,
-            &mut state,
-            None,
-        );
+        render_header(&mut buf, Rect::new(0, 0, 120, 1), &theme, &rows, &mut state);
         let content = buf_to_text(&buf);
         assert!(
             content.contains("1 idle"),
@@ -6748,14 +6674,7 @@ mod tests {
             header_test_row(1, RowState::Inactive, "a"),
             header_test_row(2, RowState::Idle, "b"),
         ];
-        render_header(
-            &mut buf,
-            Rect::new(0, 0, 120, 1),
-            &theme,
-            &rows,
-            &mut state,
-            None,
-        );
+        render_header(&mut buf, Rect::new(0, 0, 120, 1), &theme, &rows, &mut state);
         let content = buf_to_text(&buf);
         assert!(
             content.contains("1 idle"),
@@ -6781,7 +6700,7 @@ mod tests {
 
         // 0 agents — the location still shows.
         let mut buf = Buffer::empty(area);
-        render_header(&mut buf, area, &theme, &[], &mut state, None);
+        render_header(&mut buf, area, &theme, &[], &mut state);
         let c = buf_to_text(&buf);
         assert!(
             c.contains(&basename),
@@ -6791,7 +6710,7 @@ mod tests {
         // 1 agent.
         let mut buf = Buffer::empty(area);
         let rows = vec![header_test_row(1, RowState::Idle, "x")];
-        render_header(&mut buf, area, &theme, &rows, &mut state, None);
+        render_header(&mut buf, area, &theme, &rows, &mut state);
         let c = buf_to_text(&buf);
         assert!(
             c.contains(&basename),
@@ -6815,7 +6734,7 @@ mod tests {
             header_test_row(2, RowState::Working, "b"),
             header_test_row(3, RowState::Idle, "c"),
         ];
-        render_header(&mut buf, area, &theme, &rows, &mut state, None);
+        render_header(&mut buf, area, &theme, &rows, &mut state);
         let content = buf_to_text(&buf);
         // Chips and button must survive the (long) location label.
         for chunk in ["1 awaiting", "1 working", "1 idle", "[+ New session]"] {
@@ -7476,14 +7395,7 @@ mod tests {
             ..header_test_row(11, RowState::Completed, "child")
         };
         let rows = vec![parent, sub_completed];
-        render_header(
-            &mut buf,
-            Rect::new(0, 0, 160, 1),
-            &theme,
-            &rows,
-            &mut state,
-            None,
-        );
+        render_header(&mut buf, Rect::new(0, 0, 160, 1), &theme, &rows, &mut state);
         let content = buf_to_text(&buf);
         // Only the top-level parent counts: its Working chip shows.
         assert!(

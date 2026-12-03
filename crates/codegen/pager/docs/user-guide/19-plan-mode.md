@@ -40,7 +40,7 @@ the approval lifecycle inside that Behavior.
 You can enter plan mode yourself in two ways:
 
 - **`/plan`** -- Select Plan for the current session. On the dashboard, this stages Plan for the next session you start. Run `/plan <description>` to enter plan mode and start a turn with that description after the mode switch succeeds.
-- **Ctrl+X, then B** -- Open the Behavior picker and select Plan. The same picker selects Normal, Clarify, Workflow, and Goal when those Behaviors are available.
+- **Ctrl+X, then B** -- Open the Behavior picker and select Plan. The same picker selects Normal, Orchestrator, Workflow, and Goal when those Behaviors are available.
 
 Permission is selected independently through `Ctrl+X P` or `/permission`;
 `Ctrl+R` remains the prompt editor's redo shortcut.

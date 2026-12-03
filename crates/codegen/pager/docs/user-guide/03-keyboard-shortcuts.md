@@ -141,7 +141,7 @@ Actions that affect the agent session, available from the agent screen.
 | `Ctrl+X`, then `A` | Agent screen | Open the enabled-Agent picker |
 | `Ctrl+X`, then `E` | Agent screen | Open the reasoning-effort picker |
 | `Ctrl+X`, then `P` | Agent screen | Open the Permission picker |
-| `Ctrl+X`, then `B` | Agent screen | Open the Behavior picker (Normal / Clarify / Plan / Workflow / Goal) |
+| `Ctrl+X`, then `B` | Agent screen | Open the Behavior picker (Normal / Orchestrator / Plan / Goal) |
 | `Ctrl+X`, then `C` | Agent screen | Close the session after runtime confirmation, retaining history |
 | `Ctrl+X`, then `D` | Agent screen | Request permanent deletion; confirm with `Y`, cancel with `N` / `Esc` |
 | `Ctrl+X`, then `Ctrl+X` or `X` | Agent screen | Stop session work; idle sessions remain open |

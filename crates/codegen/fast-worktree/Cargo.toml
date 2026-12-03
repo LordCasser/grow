@@ -26,6 +26,7 @@ metadata = ["dep:rusqlite", "dep:serde", "dep:serde_json", "dep:sqlite-journal"]
 anyhow = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
+config = { workspace = true }
 crossbeam = { workspace = true }
 dashmap = { workspace = true }
 dunce = { workspace = true }

@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-03
+skip_specs: true
+skip_specs_reason: Pure workspace dependency and unreachable dead-crate pruning (no behavior, interface, state, security, or persistence contract changes).

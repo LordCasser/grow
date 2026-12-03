@@ -1,9 +1,9 @@
 //! Frame rendering for [`AgentView`]: the `draw` entry point plus shortcut
 //! hints and the subagent fullscreen view.
 use super::{
-    ActivePane, AgentPane, AgentView, AgentViewLayout, CtaPhase, InlineMediaHitAreas,
-    MODE_BANNER_FADE, PromptMode, collect_citation_links, dropdown_items_width,
-    render_dropdown_chrome, supports_osc22,
+    ActivePane, AgentPane, AgentView, AgentViewLayout, InlineMediaHitAreas, MODE_BANNER_FADE,
+    PromptMode, collect_citation_links, dropdown_items_width, render_dropdown_chrome,
+    supports_osc22,
 };
 use crate::actions::{ActionId, ActionRegistry};
 use crate::key;
@@ -518,7 +518,7 @@ impl AgentView {
         let inner = frame.content;
         let _border_style = Style::default().fg(border_color);
         let info = self.session.subagent_sessions.get(child_sid);
-        let raw_description = info.map(|s| s.description.as_ref()).unwrap_or("subagent");
+        let raw_description = info.map(|s| s.description.as_ref()).unwrap_or("conversation");
         let is_running = info.is_some_and(|s| s.is_running());
         let elapsed = info
             .map(|s| crate::util::format_duration(s.display_elapsed_at(frame_stamp.now())))
@@ -747,18 +747,8 @@ impl AgentView {
         self.in_dashboard_overlay = in_dashboard_overlay;
         let super::BannerSlotParams {
             height: banner_height,
-            announcements: banner_announcements,
-            hidden_ids: hidden_announcement_ids,
             tip,
         } = banner;
-        self.session_banner_active = crate::views::announcements::first_session_announcement(
-            banner_announcements,
-            hidden_announcement_ids,
-        )
-        .is_some();
-        self.pinned_promo_cta_live =
-            crate::views::announcements::promo_cta(banner_announcements, hidden_announcement_ids)
-                .is_some_and(|(owner, _, _)| !crate::views::announcements::is_dismissible(owner));
         self.frame_occluder_rects.clear();
         self.clear_scrollback_selection_state();
         self.refresh_prompt_suggestion_gate();
@@ -783,7 +773,7 @@ impl AgentView {
                 || self.active_modal.is_some())
         {
             self.inline_media_active = false;
-            shell::util::with_locked_stderr(|stderr| {
+            client_support::stderr::with_locked_stderr(|stderr| {
                 for &id in self.inline_media_ids.values() {
                     let clear = crate::terminal::image::clear_kitty_image(id);
                     let _ = std::io::Write::write_all(stderr, clear.as_bytes());
@@ -796,13 +786,10 @@ impl AgentView {
             && let Some(ref child_sid) = self.active_subagent.clone()
         {
             if let Some(esc) = self.take_own_inline_media_clear_escapes() {
-                shell::util::with_locked_stderr(|stderr| {
+                client_support::stderr::with_locked_stderr(|stderr| {
                     let _ = std::io::Write::write_all(stderr, esc.as_bytes());
                 });
             }
-            self.hit_announcement_hide.clear();
-            self.hit_announcement_cta.clear();
-            self.hit_promo_cta.clear();
             return self.draw_subagent_fullscreen(
                 &child_sid.clone(),
                 area,
@@ -815,16 +802,15 @@ impl AgentView {
             );
         }
         if let Some(esc) = self.take_subagent_inline_media_clear_escapes() {
-            shell::util::with_locked_stderr(|stderr| {
+            client_support::stderr::with_locked_stderr(|stderr| {
                 let _ = std::io::Write::write_all(stderr, esc.as_bytes());
             });
         }
         let appearance = self.scrollback.appearance().clone();
         let layout_cfg = &appearance.scrollback.layout;
         let scrollbar_cfg = &appearance.scrollback.scrollbar;
-        let model_label = self
-            .session
-            .models
+        let display_models = self.session.models_for_display();
+        let model_label = display_models
             .prompt_label(crate::appearance::cache::load_show_model_provider())
             .unwrap_or_else(|| "unknown".to_string());
         let effective_plan = self.session.effective_plan_mode();
@@ -901,7 +887,7 @@ impl AgentView {
             },
             show_accent_line: false,
             show_borders: true,
-            title: self.display_name.clone(),
+            title: None,
             image_preview: true,
         };
         let compact = appearance.prompt.compact;
@@ -1124,7 +1110,6 @@ impl AgentView {
             &self.session.bg_tasks,
             &self.session.subagent_sessions,
             &self.session.scheduled_tasks,
-            &self.session.workflow_runs,
             frame_stamp,
         );
         if self.active_pane == ActivePane::Tasks && !self.tasks.is_visible() {
@@ -1181,11 +1166,7 @@ impl AgentView {
         };
         let _tool_usage_height = 0u16;
         let btw_height = 0;
-        let cta_height = match &self.plugin_cta.phase {
-            CtaPhase::Hidden => 0,
-            CtaPhase::Matched { .. } if self.prompt.text().trim().is_empty() => 0,
-            _ => 1,
-        };
+        let cta_height = 0;
         let follow_ups_height = u16::from(self.follow_ups.is_some());
         let catalog_total = appearance
             .show_timeline
@@ -1202,7 +1183,7 @@ impl AgentView {
             area.width,
             timeline_count,
         );
-        let mut layout = AgentViewLayout::compute(
+        let mut layout = AgentViewLayout::compute_with_overlay(
             area,
             layout_cfg,
             scrollbar_cfg,
@@ -1221,6 +1202,7 @@ impl AgentView {
             prompt_gap,
             1,
             compact,
+            in_dashboard_overlay,
         );
         let search_active =
             self.scrollback_search.is_some() && self.active_pane == AgentPane::Scrollback;
@@ -1292,7 +1274,7 @@ impl AgentView {
                     self.timeline_rail = None;
                     self.timeline_hover = None;
                     self.timeline_hover_preview = None;
-                    layout = AgentViewLayout::compute(
+                    layout = AgentViewLayout::compute_with_overlay(
                         area,
                         layout_cfg,
                         scrollbar_cfg,
@@ -1311,6 +1293,7 @@ impl AgentView {
                         prompt_gap,
                         1,
                         compact,
+                        in_dashboard_overlay,
                     );
                     if search_reserved_rows > 0 {
                         layout.scrollback.height -= search_reserved_rows;
@@ -1349,7 +1332,6 @@ impl AgentView {
             &self.session.bg_tasks,
             &self.session.subagent_sessions,
             &self.session.scheduled_tasks,
-            &self.session.workflow_runs,
         );
         if running_count > 0 {
             let spinner_frames = crate::glyphs::dot_spinner_frames();
@@ -1377,13 +1359,6 @@ impl AgentView {
             );
         }
         if let Some(ref goal) = self.session.goal_state {
-            let active_subagent_tokens: u64 = self
-                .session
-                .subagent_sessions
-                .values()
-                .filter(|s| !s.finished && s.workflow_run_id.is_none())
-                .filter_map(|s| s.tokens_used)
-                .sum();
             status.push(
                 "goal",
                 crate::views::agent_status::goal_status_line(
@@ -1391,8 +1366,6 @@ impl AgentView {
                     &theme,
                     self.hit_goal_status.hovered,
                     frame_stamp,
-                    self.session.context_state.as_ref().map(|c| c.used),
-                    active_subagent_tokens,
                 ),
             );
         } else if !self.is_subagent_view && self.session.session_id.is_some() {
@@ -1402,12 +1375,6 @@ impl AgentView {
                     self.session.session_usage.as_ref(),
                     &theme,
                     self.hit_usage_status.hovered,
-                    self.session.state.is_turn_running()
-                        || self
-                            .session
-                            .subagent_sessions
-                            .values()
-                            .any(|child| !child.finished),
                 ),
             );
         }
@@ -1419,7 +1386,7 @@ impl AgentView {
             status.push("mcp", mcp_line);
         }
         let ctx_used = self.session.context_state.as_ref().map(|c| c.used);
-        let model_window = self.session.models.get_context_window();
+        let model_window = self.session.models_for_display().get_context_window();
         let ctx_total = self
             .session
             .context_state
@@ -1547,15 +1514,7 @@ impl AgentView {
             .min()
             .map(|min_x| min_x.saturating_sub(layout.status_bar.x).saturating_sub(1))
             .unwrap_or(layout.status_bar.width);
-        let promo_cta =
-            crate::views::announcements::promo_cta(banner_announcements, hidden_announcement_ids);
-        let promo_reserve = promo_cta.map_or(0u16, |(_, label, _)| {
-            1 + crate::views::announcements::promo_cta_reserve(label, None)
-        });
-        let cwd_line = truncate_line(
-            cwd_line,
-            max_cwd_width.saturating_sub(promo_reserve) as usize,
-        );
+        let cwd_line = truncate_line(cwd_line, max_cwd_width as usize);
         let cwd_width = cwd_line.width() as u16;
         buf.set_line_safe(
             layout.status_bar.x,
@@ -1571,32 +1530,7 @@ impl AgentView {
             width: visible_path_width,
             height: 1,
         });
-        let mut promo_cta_rect = None;
-        if let Some((_owner, label, _url)) = promo_cta {
-            let avail = max_cwd_width.saturating_sub(cwd_width);
-            if avail > 1 {
-                let cta_x = layout.status_bar.x + cwd_width;
-                buf.set_span(
-                    cta_x,
-                    layout.status_bar.y,
-                    &Span::styled(" ", Style::default().bg(theme.bg_base)),
-                    1,
-                );
-                promo_cta_rect = crate::views::announcements::render_cta_button(
-                    buf,
-                    &theme,
-                    cta_x + 1,
-                    layout.status_bar.y,
-                    avail - 1,
-                    label,
-                    None,
-                    self.hit_promo_cta.hovered,
-                );
-            }
-        }
         let dropdown_open = self.prompt.any_dropdown_open();
-        self.hit_promo_cta
-            .set_unless_dropdown(promo_cta_rect, dropdown_open);
         let mut inline_edit_cursor: Option<(u16, u16)> = None;
         {
             self.sync_pending_user_input_marks();
@@ -1644,7 +1578,35 @@ impl AgentView {
                 } else {
                     layout.scrollback
                 };
-                if let Some(size) = pick_empty_logo(empty_area.width, empty_area.height) {
+                if self.history_latest_pending {
+                    if empty_area.height > 0 && empty_area.width > 0 {
+                        let spinner = crate::motion::spinner_glyph(
+                            frame_stamp,
+                            crate::glyphs::braille_spinner_frames(),
+                        );
+                        let total = self.history_window.total_messages;
+                        let label = if total > 0 {
+                            format!("{spinner} Loading session history ({total} messages)…")
+                        } else {
+                            format!("{spinner} Loading session history…")
+                        };
+                        let y = empty_area.y + empty_area.height / 2;
+                        let line = Line::from(Span::styled(
+                            label,
+                            Style::default().fg(theme.gray_bright).bg(theme.bg_base),
+                        ))
+                        .alignment(ratatui::layout::Alignment::Center);
+                        ratatui::widgets::Paragraph::new(line).render(
+                            Rect {
+                                x: empty_area.x,
+                                y,
+                                width: empty_area.width,
+                                height: 1,
+                            },
+                            buf,
+                        );
+                    }
+                } else if let Some(size) = pick_empty_logo(empty_area.width, empty_area.height) {
                     let logo_h = size.height();
                     // Horizontal centering comes from the logo lines' own
                     // `Alignment::Center` across the full scrollback width; the
@@ -1662,6 +1624,42 @@ impl AgentView {
                         &theme,
                         size.art(),
                         frame_stamp,
+                    );
+                }
+            } else if self.scrollback.scroll_offset() <= 2
+                && (self.history_window.has_older
+                    || (self.history_page_request.is_some() && !self.history_latest_pending))
+            {
+                // Paint a subtle 1-row older-history boundary cue on the clear
+                // gap row directly above scrollback (zero content occlusion).
+                let top_gap_clear = layout.scrollback.y > layout.status_bar.bottom()
+                    && layout.startup_warnings.height == 0
+                    && layout.tasks.height == 0
+                    && layout.catalog.height == 0;
+                if top_gap_clear && layout.scrollback.width > 12 {
+                    let gap_row = layout.scrollback.y - 1;
+                    let text = if self.history_page_request.is_some() {
+                        let spinner = crate::motion::spinner_glyph(
+                            frame_stamp,
+                            crate::glyphs::braille_spinner_frames(),
+                        );
+                        format!("{spinner} Loading older turns…")
+                    } else {
+                        "↑ Scroll up for older turns".to_owned()
+                    };
+                    let line = Line::from(Span::styled(
+                        text,
+                        Style::default().fg(theme.gray).bg(theme.bg_base),
+                    ))
+                    .alignment(ratatui::layout::Alignment::Center);
+                    ratatui::widgets::Paragraph::new(line).render(
+                        Rect {
+                            x: layout.scrollback.x,
+                            y: gap_row,
+                            width: layout.scrollback.width,
+                            height: 1,
+                        },
+                        buf,
                     );
                 }
             }
@@ -1859,6 +1857,7 @@ impl AgentView {
                 }
             }
         }
+        let mut deferred_follow_indicator: Option<(u16, u16, Style)> = None;
         if self.block_viewer.is_none() && !search_active {
             use crate::appearance::FollowIndicator;
             let gap_y = layout.scrollback.y + layout.scrollback.height;
@@ -1885,21 +1884,30 @@ impl AgentView {
                     }
                 }
             }
+            let has_below = (!self.scrollback.is_follow_mode()
+                && self.scrollback.has_content_below())
+                || self.history_window.has_newer;
             let show_indicator = appearance.scrollback.scroll.follow_indicator
                 != FollowIndicator::None
-                && !self.scrollback.is_follow_mode()
-                && self.scrollback.has_content_below()
+                && has_below
                 && content_line_y.is_none();
             if show_indicator {
                 let center_x = gap_x + gap_w / 2;
-                let indicator_style =
-                    ratatui::style::Style::default().fg(if self.hit_follow_indicator.hovered {
-                        theme.gray_bright
-                    } else {
-                        theme.gray
-                    });
-                if let Some(cell) = buf.cell_mut((center_x, gap_y)) {
-                    cell.set_symbol("▼");
+                let fg = if self.hit_follow_indicator.hovered {
+                    theme.text_primary
+                } else if self.history_window.has_newer || self.session.state.is_turn_running() {
+                    theme.accent_assistant
+                } else {
+                    theme.gray
+                };
+                let indicator_style = ratatui::style::Style::default().fg(fg).bg(theme.bg_base);
+                // When compact mode / zero prompt_gap places `gap_y` right on
+                // top of `layout.prompt.y`, defer painting until after the
+                // prompt border draws so `╭─╮` never erases `▼`.
+                if layout.prompt.height > 0 && gap_y == layout.prompt.y {
+                    deferred_follow_indicator = Some((center_x, gap_y, indicator_style));
+                } else if let Some(cell) = buf.cell_mut((center_x, gap_y)) {
+                    cell.set_symbol(crate::glyphs::down_triangle());
                     cell.set_style(indicator_style);
                 }
                 self.hit_follow_indicator.set(Some(Rect::new(
@@ -1914,19 +1922,18 @@ impl AgentView {
         }
         if let Some((tone, msg)) = self.active_toast() {
             let sb = layout.scrollback;
-            if let Some(toast_text) = fit_toast_text(msg, sb.width) {
-                let w = toast_text.chars().count() as u16;
+            let formatted = tone.format_toast_text(msg);
+            if let Some(toast_text) = fit_toast_text(&formatted, sb.width) {
+                let w = unicode_width::UnicodeWidthStr::width(toast_text.as_str())
+                    .min(sb.width as usize) as u16;
                 if sb.height > 0 {
                     let x = sb.right().saturating_sub(w + 1);
                     let y = sb.bottom().saturating_sub(1);
-                    for (i, ch) in toast_text.chars().enumerate() {
-                        if let Some(cell) = buf.cell_mut((x + i as u16, y)) {
-                            cell.set_char(ch);
-                            cell.fg = tone.color(&theme);
-                            cell.bg = theme.bg_base;
-                            cell.modifier = ratatui::prelude::Modifier::BOLD;
-                        }
-                    }
+                    let style = Style::default()
+                        .fg(tone.color(&theme))
+                        .bg(theme.bg_base)
+                        .add_modifier(ratatui::prelude::Modifier::BOLD);
+                    buf.set_stringn(x, y, &toast_text, w as usize, style);
                     self.frame_occluder_rects.push(Rect {
                         x,
                         y,
@@ -2209,8 +2216,6 @@ impl AgentView {
             self.hit_plan_approval_status.clear();
         }
         if let Some((ref msg, deadline)) = self.mode_switch_banner {
-            self.hit_announcement_hide.clear();
-            self.hit_announcement_cta.clear();
             if layout.banner.height > 0 && layout.banner.width > 4 {
                 let bg = theme.bg_base;
                 for col in 0..layout.banner.width {
@@ -2252,19 +2257,6 @@ impl AgentView {
         } else {
             let announcement_banner_owns_slot =
                 self.session_banner_active && layout.banner.height > 0;
-            let banner_hits = crate::views::announcements::render_banner(
-                layout.banner,
-                buf,
-                banner_announcements,
-                hidden_announcement_ids,
-                self.hit_announcement_hide.hovered,
-                self.hit_announcement_cta.hovered,
-                self.permission_queue.is_empty(),
-            );
-            self.hit_announcement_hide
-                .set_unless_dropdown(banner_hits.hide, dropdown_open);
-            self.hit_announcement_cta
-                .set_unless_dropdown(banner_hits.cta, dropdown_open);
             if !announcement_banner_owns_slot
                 && banner_height > 0
                 && let Some(tip_text) = tip
@@ -2278,7 +2270,6 @@ impl AgentView {
                 crate::tips::render::render_ephemeral_tip(layout.banner, buf, line);
             }
         }
-        self.draw_plugin_cta(buf, layout.plugin_cta, &theme, frame_stamp);
         self.follow_up_chips = match self.follow_ups.as_ref() {
             Some(fu) => agent::render_follow_ups(
                 layout.follow_ups,
@@ -2306,10 +2297,8 @@ impl AgentView {
                 Some("amending") => "plan · amending",
                 _ => "plan · drafting",
             }
-        } else if effective_behavior == tools::types::BehaviorId::Clarify {
-            "clarify"
-        } else if effective_behavior == tools::types::BehaviorId::Workflow {
-            "workflow"
+        } else if effective_behavior == tools::types::BehaviorId::Orchestrator {
+            "orchestrator"
         } else if effective_behavior == tools::types::BehaviorId::Goal {
             "goal"
         } else {
@@ -2351,21 +2340,6 @@ impl AgentView {
                 bold: false,
             });
         }
-        let active_workflow_runs = self
-            .session
-            .workflow_runs
-            .iter()
-            .filter(|run| !run.is_terminal())
-            .count();
-        let active_workflow_runs_label =
-            (active_workflow_runs > 0).then(|| format!("runs: {active_workflow_runs}"));
-        if let Some(label) = active_workflow_runs_label.as_deref() {
-            mode_flags_vec.push(PromptFlag {
-                text: label,
-                color: Some(theme.accent_system),
-                bold: false,
-            });
-        }
         if self.session.is_always_approve() {
             mode_flags_vec.push(PromptFlag {
                 text: "always-approve",
@@ -2387,13 +2361,19 @@ impl AgentView {
         }
         let mode_flags: &[PromptFlag] = &mode_flags_vec;
         let multiline = self.multiline_mode;
-        let agent_label = self.session.agent_name().unwrap_or("grow");
+        let agent_label = if effective_behavior.locks_primary_agent() {
+            "orchestrator"
+        } else {
+            self.session.agent_name().unwrap_or("grow")
+        };
+        let vim_mode = self.input_mode == crate::views::agent::InputMode::Vim;
         let info = match &self.prompt_mode {
             PromptMode::Normal => PromptInfo {
                 agent_name: agent_label,
                 model_name: &model_label,
                 flags: mode_flags,
                 multiline,
+                vim_mode,
                 usage_warning: None,
                 usage_warning_critical: false,
             },
@@ -2405,6 +2385,7 @@ impl AgentView {
                     model_name: &editing_label,
                     flags: mode_flags,
                     multiline,
+                    vim_mode,
                     usage_warning: None,
                     usage_warning_critical: false,
                 }
@@ -2416,6 +2397,7 @@ impl AgentView {
                 model_name: label,
                 flags: &[],
                 multiline: false,
+                vim_mode: false,
                 usage_warning: None,
                 usage_warning_critical: false,
             }
@@ -2436,6 +2418,7 @@ impl AgentView {
                     self.hovered_permission_item,
                     &theme,
                     prompt_focused,
+                    self.permission_queue.len(),
                 );
                 if let Some(ref iarea) = render_result.inline_prompt {
                     let row_bg = theme.bg_visual;
@@ -2868,35 +2851,90 @@ impl AgentView {
                 None
             };
             let prompt_area = if leader_active && layout.prompt.height > 1 {
-                let mut labels = Vec::new();
-                if !self.session.models.is_empty() {
-                    labels.push("M Model");
+                let display_models = self.session.models_for_display();
+                let mut config_items: Vec<(&str, &str, bool)> = Vec::new();
+                if !display_models.is_empty() {
+                    config_items.push(("M", "Model", false));
                 }
-                labels.push("A Agent");
-                if !self.session.models.reasoning_effort_options().is_empty() {
-                    labels.push("E Effort");
+                config_items.push(("A", "Agent", false));
+                if !display_models.reasoning_effort_options().is_empty() {
+                    config_items.push(("E", "Effort", false));
                 }
-                labels.push("P Permission");
+                config_items.push(("P", "Permission", false));
                 if !self.is_subagent_view {
-                    labels.push("B Behavior");
+                    config_items.push(("B", "Behavior", false));
                 }
-                let hint = labels.join("  ·  ");
-                let management = if self.is_subagent_view {
-                    "X Stop child work · Esc Cancel"
-                } else {
-                    "X Stop work · C Close session · D Delete history · Esc Cancel"
-                };
-                for (line, text) in [hint.as_str(), management].into_iter().enumerate() {
-                    let y = layout.prompt.y + line as u16;
-                    if y < layout.prompt.bottom() {
-                        buf.set_stringn(
-                            layout.prompt.x.saturating_add(2),
-                            y,
-                            text,
-                            layout.prompt.width.saturating_sub(4) as usize,
-                            Style::default().fg(theme.gray_dim).bg(theme.bg_base),
-                        );
+
+                let (action_items, group_split): (Vec<(&str, &str, bool)>, Option<usize>) =
+                    if self.is_subagent_view {
+                        (
+                            vec![
+                                ("/", "Find", false),
+                                ("X", "Stop child", false),
+                                ("Esc", "Cancel", false),
+                            ],
+                            Some(1),
+                        )
+                    } else {
+                        (
+                            vec![
+                                ("F", "Fork", false),
+                                ("T", "Trajectory", false),
+                                ("/", "Find", false),
+                                ("X", "Stop", false),
+                                ("C", "Close", false),
+                                ("D", "Delete", true),
+                                ("Esc", "Cancel", false),
+                            ],
+                            Some(3),
+                        )
+                    };
+
+                let key_style = Style::default()
+                    .fg(theme.text_primary)
+                    .bg(theme.bg_base)
+                    .add_modifier(ratatui::style::Modifier::BOLD);
+                let danger_key_style = Style::default()
+                    .fg(theme.accent_error)
+                    .bg(theme.bg_base)
+                    .add_modifier(ratatui::style::Modifier::BOLD);
+                let label_style = Style::default().fg(theme.gray).bg(theme.bg_base);
+                let sep_style = Style::default().fg(theme.gray_dim).bg(theme.bg_base);
+                let max_w = layout.prompt.width.saturating_sub(2);
+
+                for (row_idx, (items, split_at)) in [
+                    (config_items.as_slice(), None),
+                    (action_items.as_slice(), group_split),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let y = layout.prompt.y + row_idx as u16;
+                    if y >= layout.prompt.bottom() || max_w == 0 {
+                        continue;
                     }
+                    let mut spans: Vec<Span<'static>> = Vec::new();
+                    for (idx, &(k, label, is_danger)) in items.iter().enumerate() {
+                        if idx > 0 {
+                            let sep = if split_at == Some(idx) {
+                                " │ "
+                            } else {
+                                " · "
+                            };
+                            spans.push(Span::styled(sep, sep_style));
+                        }
+                        spans.push(Span::styled(
+                            k.to_string(),
+                            if is_danger {
+                                danger_key_style
+                            } else {
+                                key_style
+                            },
+                        ));
+                        spans.push(Span::styled(format!(" {label}"), label_style));
+                    }
+                    let line = Line::from(spans);
+                    buf.set_line_safe(layout.prompt.x.saturating_add(1), y, &line, max_w);
                 }
                 Rect {
                     x: layout.prompt.x,
@@ -2924,6 +2962,25 @@ impl AgentView {
             }
             if let Some(escapes) = prompt_result_inner.post_flush_escapes {
                 prompt_post_flush = Some(escapes.into());
+            }
+        }
+        if let Some((center_x, gap_y, indicator_style)) = deferred_follow_indicator {
+            let pad_style = Style::default().bg(theme.bg_base);
+            if center_x > layout.prompt.x
+                && let Some(cell) = buf.cell_mut((center_x - 1, gap_y))
+            {
+                cell.set_char(' ');
+                cell.set_style(pad_style);
+            }
+            if let Some(cell) = buf.cell_mut((center_x, gap_y)) {
+                cell.set_symbol(crate::glyphs::down_triangle());
+                cell.set_style(indicator_style);
+            }
+            if center_x + 1 < layout.prompt.right()
+                && let Some(cell) = buf.cell_mut((center_x + 1, gap_y))
+            {
+                cell.set_char(' ');
+                cell.set_style(pad_style);
             }
         }
         if self.behavior_switch_target.is_none() && self.prompt.file_search_visible() {
@@ -3428,6 +3485,14 @@ impl AgentView {
                 .render(layout.shortcuts, buf);
         } else {
             let mut hints = self.normal_pane_hints(registry, esc_owned_before_agent);
+            if !in_dashboard_overlay
+                && let Some(def) = registry.find(ActionId::OpenDashboard)
+            {
+                hints.insert(
+                    0,
+                    crate::views::shortcuts_bar::HintItem::new(def.default_key, "dashboard"),
+                );
+            }
             if let Some(def) = registry.find(ActionId::SessionCommands) {
                 hints.insert(
                     0,
@@ -3453,7 +3518,7 @@ impl AgentView {
                 .with_pending(pending_hint)
                 .render(layout.shortcuts, buf);
         }
-        let line_viewer_toast = self.active_toast_message().map(|s| s.to_string());
+        let line_viewer_toast = self.active_toast().map(|(tone, s)| (tone, s.to_string()));
         let is_plan_viewer = self.is_plan_viewer();
         let has_plan_comments = !self.plan_comments.is_empty();
         let casual_commenting = self.is_casual_commenting();
@@ -3463,7 +3528,8 @@ impl AgentView {
             let plan_prompt_focused = self
                 .plan_approval_view
                 .as_ref()
-                .is_some_and(|p| p.focus != PlanApprovalFocus::Preview);
+                .is_some_and(|p| p.focus != PlanApprovalFocus::Preview)
+                || casual_commenting;
             let overlay_bottom = if layout.turn_status.height > 0 {
                 layout.turn_status.y
             } else {
@@ -3497,26 +3563,28 @@ impl AgentView {
                 &self.session.cwd,
                 &theme,
                 effective_comment_count,
+                !plan_prompt_focused,
             );
             let toast_area = viewer
                 .last_popup_area
                 .or(viewer.last_modal_area)
                 .unwrap_or(overlay_area);
-            if let Some(ref msg) = line_viewer_toast
+            if let Some((tone, ref msg)) = line_viewer_toast
                 && toast_area.height > 0
-                && let Some(toast_text) = fit_toast_text(msg, toast_area.width.saturating_sub(1))
+                && let Some(toast_text) = fit_toast_text(
+                    &tone.format_toast_text(msg),
+                    toast_area.width.saturating_sub(1),
+                )
             {
-                let w = toast_text.chars().count() as u16;
+                let w = unicode_width::UnicodeWidthStr::width(toast_text.as_str())
+                    .min(toast_area.width as usize) as u16;
                 let tx = toast_area.right().saturating_sub(w + 1);
                 let ty = toast_area.bottom().saturating_sub(1);
-                for (i, ch) in toast_text.chars().enumerate() {
-                    if let Some(cell) = buf.cell_mut((tx + i as u16, ty)) {
-                        cell.set_char(ch);
-                        cell.fg = theme.accent_user;
-                        cell.bg = theme.bg_base;
-                        cell.modifier = ratatui::prelude::Modifier::BOLD;
-                    }
-                }
+                let style = Style::default()
+                    .fg(tone.color(&theme))
+                    .bg(theme.bg_base)
+                    .add_modifier(ratatui::prelude::Modifier::BOLD);
+                buf.set_stringn(tx, ty, &toast_text, w as usize, style);
             }
             let in_plan_approval = self.plan_approval_view.is_some();
             let on_comment = in_plan_approval
@@ -3816,7 +3884,7 @@ impl AgentView {
                 Style::default().fg(theme.accent_user).bg(theme.bg_base),
             );
         }
-        let block_viewer_toast = self.active_toast_message().map(|s| s.to_string());
+        let block_viewer_toast = self.active_toast().map(|(tone, s)| (tone, s.to_string()));
         if let Some(ref mut viewer) = self.block_viewer {
             use ratatui::style::Modifier;
             use ratatui::widgets::{Block as RBlock, BorderType, Borders, Clear, Widget};
@@ -3826,10 +3894,21 @@ impl AgentView {
                 width: area.width,
                 height: layout.shortcuts.y.saturating_sub(area.y),
             };
+            let bg_task_snapshot = (viewer.kind == crate::views::block_viewer::ViewerKind::BgTask)
+                .then(|| {
+                    viewer
+                        .bg_task_id
+                        .as_deref()
+                        .and_then(|tid| self.session.bg_tasks.get(tid))
+                        .cloned()
+                })
+                .flatten();
             let entry = if viewer.kind == crate::views::block_viewer::ViewerKind::PlainText {
                 Some(crate::scrollback::entry::ScrollbackEntry::new(
                     crate::scrollback::block::RenderBlock::notice(String::new()),
                 ))
+            } else if let Some(ref task) = bg_task_snapshot {
+                Some(task.to_scrollback_entry())
             } else {
                 self.scrollback.get_by_id(viewer.entry_id).cloned()
             };
@@ -3937,6 +4016,50 @@ impl AgentView {
                     )),
                 );
             }
+            if let Some(ref task) = bg_task_snapshot {
+                let elapsed = crate::util::format_duration(task.elapsed());
+                let (dot_color, status_label, detail) = match task.status {
+                    crate::app::session::BgTaskStatus::Running => {
+                        (theme.accent_running, "Running", String::new())
+                    }
+                    crate::app::session::BgTaskStatus::Done => (
+                        theme.accent_success,
+                        "Completed",
+                        match task.exit_code {
+                            Some(code) => format!(" · exit {code}"),
+                            None => String::new(),
+                        },
+                    ),
+                    crate::app::session::BgTaskStatus::Failed => {
+                        let is_killed = task.signal.as_deref().is_some_and(|s| {
+                            matches!(s, "killed" | "SIGTERM" | "SIGKILL" | "oom")
+                        });
+                        let label = if is_killed { "Killed" } else { "Failed" };
+                        let detail = match (task.exit_code, task.signal.as_deref()) {
+                            (_, Some(sig)) => format!(" · {sig}"),
+                            (Some(code), None) => format!(" · exit {code}"),
+                            (None, None) => String::new(),
+                        };
+                        (theme.accent_error, label, detail)
+                    }
+                };
+                let trunc = if task.truncated {
+                    " · showing tail"
+                } else {
+                    ""
+                };
+                prepend_lines.push(ratatui::text::Line::from(vec![
+                    ratatui::text::Span::styled("● ", Style::default().fg(dot_color)),
+                    ratatui::text::Span::styled(
+                        status_label,
+                        Style::default().fg(theme.text_secondary),
+                    ),
+                    ratatui::text::Span::styled(
+                        format!(" · {elapsed}{detail}{trunc}"),
+                        theme.muted(),
+                    ),
+                ]));
+            }
             if !prepend_lines.is_empty() {
                 prepend_lines.push(ratatui::text::Line::from(""));
             }
@@ -3981,21 +4104,22 @@ impl AgentView {
                     buf.set_string(content_x, status_y, &status, status_style);
                 }
             }
-            if let Some(ref msg) = block_viewer_toast
+            if let Some((tone, ref msg)) = block_viewer_toast
                 && popup_area.height > 2
-                && let Some(toast_text) = fit_toast_text(msg, popup_area.width.saturating_sub(1))
+                && let Some(toast_text) = fit_toast_text(
+                    &tone.format_toast_text(msg),
+                    popup_area.width.saturating_sub(1),
+                )
             {
-                let w = toast_text.chars().count() as u16;
+                let w = unicode_width::UnicodeWidthStr::width(toast_text.as_str())
+                    .min(popup_area.width as usize) as u16;
                 let tx = popup_area.right().saturating_sub(w + 2);
                 let ty = popup_area.bottom().saturating_sub(2);
-                for (i, ch) in toast_text.chars().enumerate() {
-                    if let Some(cell) = buf.cell_mut((tx + i as u16, ty)) {
-                        cell.set_char(ch);
-                        cell.fg = theme.accent_user;
-                        cell.bg = theme.bg_base;
-                        cell.modifier = ratatui::prelude::Modifier::BOLD;
-                    }
-                }
+                let style = Style::default()
+                    .fg(tone.color(&theme))
+                    .bg(theme.bg_base)
+                    .add_modifier(ratatui::prelude::Modifier::BOLD);
+                buf.set_stringn(tx, ty, &toast_text, w as usize, style);
             }
             let hints = viewer.shortcuts_hints();
             ShortcutsBar::new(&hints).render(layout.shortcuts, buf);
@@ -4277,46 +4401,38 @@ impl AgentView {
                 goal,
                 &mut self.goal_detail_renderer,
                 frame_stamp,
-                self.hit_goal_close.hovered,
+                crate::views::goal_detail::GoalDetailHover {
+                    close: self.hit_goal_close.hovered,
+                    copy_objective: self.hit_goal_copy_objective.hovered,
+                    copy_report: self.hit_goal_copy_report.hovered,
+                },
             )
         {
             self.hit_goal_close.rect = output.close;
+            self.hit_goal_copy_objective.rect = output.copy_objective;
+            self.hit_goal_copy_report.rect = output.copy_report;
             self.frame_occluder_rects.push(output.area);
-        }
-        if self.show_workflows {
-            let runs = self.workflow_runs_newest_first();
-            let mut view = self.workflows_view.clone();
-            view.normalize(&runs);
-            let live: crate::views::workflows::WorkflowAgentLiveMap = self
-                .session
-                .subagent_sessions
-                .iter()
-                .filter(|(_, info)| info.workflow_run_id.is_some() && info.is_running())
-                .map(|(id, info)| {
-                    (
-                        id.clone(),
-                        crate::views::workflows::WorkflowAgentLiveStatus {
-                            activity: info.activity_label.clone(),
-                            tokens_used: info.tokens_used,
-                            elapsed_ms: Some(
-                                info.display_elapsed_at(frame_stamp.now()).as_millis() as u64,
-                            ),
-                        },
-                    )
-                })
-                .collect();
-            let popup = crate::views::workflows::render_workflows(
-                buf,
-                area,
-                &runs,
-                &mut view,
-                frame_stamp,
-                &live,
-            );
-            self.workflows_view = view;
-            if let Some(popup) = popup {
-                self.frame_occluder_rects.push(popup);
+            if let Some((tone, msg)) = self.active_toast()
+                && output.area.height > 2
+                && let Some(toast_text) = fit_toast_text(
+                    &tone.format_toast_text(msg),
+                    output.area.width.saturating_sub(2),
+                )
+            {
+                let w = unicode_width::UnicodeWidthStr::width(toast_text.as_str())
+                    .min(output.area.width.saturating_sub(2) as usize) as u16;
+                let tx = output.area.right().saturating_sub(w + 2);
+                let ty = output.area.bottom().saturating_sub(1);
+                let style = Style::default()
+                    .fg(tone.color(&theme))
+                    .bg(theme.bg_base)
+                    .add_modifier(ratatui::prelude::Modifier::BOLD);
+                buf.set_stringn(tx, ty, &toast_text, w as usize, style);
             }
+        } else {
+            self.hit_goal_close.clear();
+            self.hit_goal_copy_objective.clear();
+            self.hit_goal_copy_report.clear();
         }
         self.pane_areas = layout.pane_areas();
         {
@@ -4361,24 +4477,43 @@ impl AgentView {
                         })
                     })
                     .collect();
-                self.push_promo_cta_link_span(
-                    link_spans_out,
-                    banner_announcements,
-                    hidden_announcement_ids,
-                );
-                self.push_header_promo_cta_link_span(
-                    link_spans_out,
-                    banner_announcements,
-                    hidden_announcement_ids,
-                );
             }
         }
-        let on_link = self.hovered_link_idx.is_some();
-        if supports_osc22() && on_link != self.last_pointer_on_link {
-            self.last_pointer_on_link = on_link;
+        let on_pointer = self.hovered_link_idx.is_some()
+            || self.hit_follow_indicator.hovered
+            || self.hit_bg_status.hovered
+            || self.hit_goal_status.hovered
+            || self.hit_usage_status.hovered
+            || self.hit_context.hovered
+            || self.hit_plan_button.hovered
+            || self.hit_queue_badge.hovered
+            || self.hit_badge.hovered
+            || self.hit_cwd.hovered
+            || self.hit_bg_close.hovered
+            || self.hit_catalog_close.hovered
+            || self.hit_todo_close.hovered
+            || self.hit_queue_close.hovered
+            || self.hit_goal_close.hovered
+            || self.hit_goal_copy_objective.hovered
+            || self.hit_goal_copy_report.hovered
+            || self.hit_subagent_frame_close.hovered
+            || self.hit_cancel_button.hovered
+            || self.hit_bg_button.hovered
+            || self.hit_watching_cue.hovered
+            || self.hit_plan_approval_status.hovered
+            || self.timeline_hover.is_some()
+            || self.hovered_follow_up_chip.is_some()
+            || self.hovered_permission_item.is_some()
+            || self.hovered_question_item.is_some()
+            || self.hovered_question_button.is_some()
+            || self.modal_hovered_key.is_some()
+            || self.prompt.slash_hovered().is_some()
+            || self.prompt.history_search.hovered().is_some();
+        if supports_osc22() && on_pointer != self.last_pointer_on_link {
+            self.last_pointer_on_link = on_pointer;
             use crossterm::Command;
             let mut seq = String::new();
-            if on_link {
+            if on_pointer {
                 let _ = crate::terminal::SetPointerCursor.write_ansi(&mut seq);
             } else {
                 let _ = crate::terminal::SetDefaultCursor.write_ansi(&mut seq);
@@ -4477,15 +4612,25 @@ fn pick_empty_logo(w: u16, h: u16) -> Option<LogoSize> {
 /// file paths — dropping the whole toast would hide the copy feedback
 /// entirely). Returns `None` only when the slot is too narrow for any text.
 fn fit_toast_text(msg: &str, avail_width: u16) -> Option<String> {
-    let max_msg_chars = (avail_width as usize).saturating_sub(4);
-    if max_msg_chars == 0 {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let max_msg_width = (avail_width as usize).saturating_sub(4);
+    if max_msg_width == 0 {
         return None;
     }
-    let msg_chars = msg.chars().count();
-    if msg_chars <= max_msg_chars {
+    if msg.width() <= max_msg_width {
         return Some(format!(" {msg} "));
     }
-    let truncated: String = msg.chars().take(max_msg_chars.saturating_sub(1)).collect();
+    let budget = max_msg_width.saturating_sub(1);
+    let mut truncated = String::new();
+    let mut used = 0usize;
+    for ch in msg.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        truncated.push(ch);
+        used += cw;
+    }
     Some(format!(" {}… ", truncated.trim_end()))
 }
 #[cfg(test)]
@@ -4560,10 +4705,12 @@ mod behavior_status_tests {
     #[test]
     fn prompt_status_places_behavior_before_permission() {
         let mut agent = make_agent();
-        agent.session.behavior_mode = tools::types::BehaviorId::Workflow;
-        agent.session.permission_mode = shell::util::config::PermissionMode::AlwaysApprove;
+        agent.session.behavior_mode = tools::types::BehaviorId::Orchestrator;
+        agent.session.permission_mode = grow_runtime::PermissionMode::AlwaysApprove;
         let text = draw_text(&mut agent);
-        let behavior = text.find("workflow").expect("workflow Behavior status");
+        let behavior = text
+            .find("orchestrator")
+            .expect("orchestrator Behavior status");
         let permission = text
             .find("always-approve")
             .expect("always-approve permission status");
@@ -4669,9 +4816,9 @@ mod usage_status_tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
 
-    fn usage() -> shell::extensions::notification::PromptUsage {
-        shell::extensions::notification::PromptUsage {
-            totals: shell::extensions::notification::PromptUsageModel {
+    fn usage() -> grow_runtime::types::PromptUsage {
+        grow_runtime::types::PromptUsage {
+            totals: grow_runtime::types::PromptUsageModel {
                 input_tokens: 900,
                 output_tokens: 100,
                 cached_read_tokens: 810,
@@ -4705,9 +4852,7 @@ mod usage_status_tests {
     #[test]
     fn plan_status_without_cached_body_opens_details_and_keeps_todos_separate() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(agent_client_protocol::schema::v1::SessionId::new(
-            "plan-session",
-        ));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("plan-session"));
         agent.session.plan_mode_active = true;
         assert!(agent.plan_artifact_preview.is_none());
         assert!(agent.plan_approval_view.is_none());
@@ -4738,12 +4883,14 @@ mod usage_status_tests {
                 InputOutcome::Action(Action::ShowPlan)
             ));
         }
-        agent.todo.update_todos(vec![shell::tools::todo::TodoItem {
-            content: "verify implementation".into(),
-            status: shell::tools::todo::TodoStatus::InProgress,
-            priority: shell::tools::todo::TodoPriority::Medium,
-            meta: None,
-        }]);
+        agent
+            .todo
+            .update_todos(vec![tools::implementations::grow_build::todo::TodoItem {
+                content: "verify implementation".into(),
+                status: tools::implementations::grow_build::todo::TodoStatus::InProgress,
+                priority: tools::implementations::grow_build::todo::TodoPriority::Medium,
+                meta: None,
+            }]);
         draw(&mut agent, 120);
         let todo_hit = agent.hit_badge.rect.expect("TODO keeps its own top entry");
         assert!(agent.hit_plan_button.rect.is_some());
@@ -4780,7 +4927,7 @@ mod usage_status_tests {
     #[test]
     fn ordinary_usage_hit_area_dispatches_show_usage() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(agent_client_protocol::schema::v1::SessionId::new("s1"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("s1"));
         agent.session.session_usage = Some(usage());
         draw(&mut agent, 100);
         let hit = agent.hit_usage_status.rect.expect("usage is visible");
@@ -4800,7 +4947,7 @@ mod usage_status_tests {
     #[test]
     fn goal_status_keeps_priority_over_session_usage() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(agent_client_protocol::schema::v1::SessionId::new("s1"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("s1"));
         agent.session.session_usage = Some(usage());
         agent.session.goal_state = Some(GoalDisplayState::test_stub());
 
@@ -4813,18 +4960,6 @@ mod usage_status_tests {
     #[test]
     fn done_goal_status_click_opens_archived_completion_detail() {
         let mut agent = make_agent();
-        let workflow = serde_json::from_value(serde_json::json!({
-            "sessionUpdate": "workflow_updated",
-            "run_id": "previous-workflow",
-            "revision": 1,
-            "name": "Previous workflow",
-            "objective": "previous work",
-            "status": "complete",
-            "elapsed_ms": 100
-        }))
-        .unwrap();
-        assert!(agent.ingest_workflow_update(workflow, false));
-        assert!(!agent.session.workflow_runs.is_empty());
         let mut goal = GoalDisplayState::test_stub();
         goal.status = crate::app::session::GoalDisplayStatus::Complete;
         goal.completion_report = Some("Evidence: all requested work verified.".into());
@@ -4842,10 +4977,6 @@ mod usage_status_tests {
             InputOutcome::Changed
         ));
         assert!(agent.show_goal_detail);
-        assert!(
-            !agent.show_workflows,
-            "Workflow history cannot intercept a Goal click"
-        );
         assert_eq!(
             agent
                 .session
@@ -4859,9 +4990,97 @@ mod usage_status_tests {
     }
 
     #[test]
+    fn completed_goal_detail_copy_buttons_and_keys_copy_and_show_toast() {
+        let mut agent = make_agent();
+        let registry = ActionRegistry::defaults();
+        let mut goal = GoalDisplayState::test_stub();
+        goal.status = crate::app::session::GoalDisplayStatus::Complete;
+        goal.objective = "Deliver deterministic Goal copy UX".into();
+        goal.completion_report = Some("Verified copy buttons and shortcuts.".into());
+        agent.session.goal_state = Some(goal);
+        agent.set_goal_detail_visible(true);
+
+        let _ = draw(&mut agent, 100);
+        let obj_rect = agent
+            .hit_goal_copy_objective
+            .rect
+            .expect("[Copy goal] hit area must be registered");
+        let rep_rect = agent
+            .hit_goal_copy_report
+            .rect
+            .expect("[Copy report] hit area must be registered");
+
+        // Click `[Copy goal]` -> copies objective, keeps overlay open, sets toast.
+        let click_obj = crossterm::event::Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: obj_rect.x,
+            row: obj_rect.y,
+            modifiers: KeyModifiers::empty(),
+        });
+        assert!(matches!(
+            agent.handle_input(&click_obj, &registry, &mut Vec::new()),
+            InputOutcome::Changed
+        ));
+        assert!(agent.show_goal_detail, "copy must keep Goal detail open");
+        assert!(agent.active_toast().is_some(), "copy must surface a toast");
+
+        // Re-render and verify the toast is visibly painted on the overlay itself.
+        let buf2 = draw(&mut agent, 100);
+        let (_, toast_msg) = agent.active_toast().unwrap();
+        let rendered_text: String = buf2.content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            rendered_text.contains(toast_msg) || rendered_text.contains("Copied"),
+            "copy toast should render visibly over Goal detail: {toast_msg:?}"
+        );
+
+        // Click `[Copy report]` -> triggers clipboard toast while keeping overlay open.
+        agent.toast = None;
+        let click_rep = crossterm::event::Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rep_rect.x,
+            row: rep_rect.y,
+            modifiers: KeyModifiers::empty(),
+        });
+        assert!(matches!(
+            agent.handle_input(&click_rep, &registry, &mut Vec::new()),
+            InputOutcome::Changed
+        ));
+        assert!(agent.show_goal_detail);
+        assert!(agent.active_toast().is_some());
+
+        // Keyboard `c` copies objective and `r` copies report.
+        agent.toast = None;
+        let key_c = crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('c'),
+            KeyModifiers::empty(),
+        ));
+        assert!(matches!(
+            agent.handle_input(&key_c, &registry, &mut Vec::new()),
+            InputOutcome::Changed
+        ));
+        assert!(agent.active_toast().is_some());
+
+        agent.toast = None;
+        let key_r = crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('r'),
+            KeyModifiers::empty(),
+        ));
+        assert!(matches!(
+            agent.handle_input(&key_r, &registry, &mut Vec::new()),
+            InputOutcome::Changed
+        ));
+        assert!(agent.active_toast().is_some());
+
+        // Closing resets copy hit areas.
+        agent.set_goal_detail_visible(false);
+        assert!(agent.hit_goal_copy_objective.rect.is_none());
+        assert!(agent.hit_goal_copy_report.rect.is_none());
+    }
+
+    #[test]
     fn child_view_does_not_offer_a_parent_usage_action() {
         let mut agent = make_agent();
-        agent.session.session_id = Some(agent_client_protocol::schema::v1::SessionId::new("child"));
+        agent.session.session_id = Some(crate::event_model::SessionId::new("child"));
         agent.is_subagent_view = true;
         draw(&mut agent, 100);
         assert!(agent.hit_usage_status.rect.is_none());
@@ -4986,12 +5205,12 @@ mod empty_state_logo_tests {
     use crate::app::bundle::BundleState;
     use crate::scrollback::render::ScratchBuffer;
 
-    /// Long `⣿` run present in the big art (`grow-big.txt`) but not in the
-    /// small art (its longest run is 8 `⣿`s) — presence proves the big logo.
-    const BIG_MOTIF: &str = "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣥";
-    /// Motif from the small art (`grow-small.txt`) — presence proves the
+    /// Distinctive Braille run present in the big art (`grow-big.txt`) only —
+    /// presence proves the big logo.
+    const BIG_MOTIF: &str = "⢻⣿⣿⣿⣿⣿⣿⣿⣿⣾⣿⣿";
+    /// Motif from the small art (`grow-small.txt`) only — presence proves the
     /// small logo.
-    const SMALL_MOTIF: &str = "⢿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠃";
+    const SMALL_MOTIF: &str = "⠉⡀⠀⠉⣿⣿⣿⣿⡟⠉⠀⠀⢣";
 
     fn draw(agent: &mut AgentView, area: Rect) -> Buffer {
         let mut buf = Buffer::empty(area);
@@ -5034,9 +5253,16 @@ mod empty_state_logo_tests {
         let buf = draw(&mut agent, Rect::new(0, 0, 80, 24));
         let rows = rendered_rows(&buf);
         assert!(
-            rows.iter()
-                .any(|row| row.contains("C Close session") && row.contains("D Delete history")),
-            "management commands must remain visible: {rows:?}"
+            rows.iter().any(|row| row.contains("F Fork")
+                && row.contains("T Trajectory")
+                && row.contains("/ Find")
+                && row.contains("C Close")
+                && row.contains("D Delete")),
+            "v3 actions and management commands must remain visible: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| !row.contains("L Timeline")),
+            "Timeline must not duplicate Trajectory inside Ctrl+X: {rows:?}"
         );
         assert!(
             rows.iter()
@@ -5134,5 +5360,174 @@ mod empty_state_logo_tests {
         );
         assert_eq!(pick_empty_logo(84, 39), Some(LogoSize::Big));
         assert_eq!(pick_empty_logo(150, 45), Some(LogoSize::Big));
+    }
+
+    #[test]
+    fn history_latest_pending_shows_loading_indicator_instead_of_logo() {
+        let mut agent = make_agent();
+        agent.history_latest_pending = true;
+        let buf = draw(&mut agent, Rect::new(0, 0, 120, 45));
+        let rows = rendered_rows(&buf);
+        assert!(
+            !shows_motif(&rows, BIG_MOTIF) && !shows_motif(&rows, SMALL_MOTIF),
+            "loading history must suppress empty-state logo"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("Loading session history")),
+            "loading history must show centered loading label: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn history_has_older_shows_top_boundary_hint() {
+        let mut agent = make_agent();
+        agent
+            .scrollback
+            .push_block(crate::scrollback::RenderBlock::notice("turn 1"));
+        agent.history_window.has_older = true;
+        let buf = draw(&mut agent, Rect::new(0, 0, 100, 30));
+        let rows = rendered_rows(&buf);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("Scroll up for older turns")),
+            "older-history boundary hint must appear above scrollback: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn compact_mode_follow_indicator_survives_prompt_border() {
+        let mut agent = make_agent();
+        for i in 0..40 {
+            agent
+                .scrollback
+                .push_block(crate::scrollback::RenderBlock::notice(format!("entry {i}")));
+        }
+        // Short terminal triggers auto-compact (`prompt_gap == 0`), placing
+        // gap_y right onto layout.prompt.y.
+        let area = Rect::new(0, 0, 80, 18);
+        let _ = draw(&mut agent, area);
+        agent.scrollback.scroll_up(10);
+        let buf = draw(&mut agent, area);
+        let rows = rendered_rows(&buf);
+        assert!(
+            rows.iter().any(|r| r.contains(crate::glyphs::down_triangle())),
+            "compact mode must keep ▼ visible on top of prompt border: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn double_clicking_scrollbackless_bg_task_keeps_viewer_open_with_cmd_and_output() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use std::io::Write;
+
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp output file");
+        writeln!(tmp, "Step 1/4 : FROM alpine").unwrap();
+        tmp.flush().unwrap();
+
+        let mut agent = make_agent();
+        agent.session.bg_tasks.insert(
+            "bg-poc".into(),
+            crate::app::session::BgTaskState {
+                task_id: "bg-poc".into(),
+                tool_call_id: "bg-poc".into(),
+                command: "docker build -t poc1 . && docker build -t poc2 .".into(),
+                description: Some("Build both PoC images in the background with logs".into()),
+                cwd: "/tmp".into(),
+                output_file: tmp.path().to_string_lossy().into_owned(),
+                status: crate::app::session::BgTaskStatus::Running,
+                start_time: std::time::SystemTime::now(),
+                end_time: None,
+                exit_code: None,
+                signal: None,
+                stdout: String::new(),
+                stdout_line_count: 0,
+                truncated: false,
+                pending_kill: false,
+                kill_requested_at: None,
+                scrollback_entry_id: None,
+                is_monitor: false,
+                restored_from_replay: false,
+            },
+        );
+        agent.tasks.sync(
+            &agent.session.bg_tasks,
+            &agent.session.subagent_sessions,
+            &agent.session.scheduled_tasks,
+        );
+        agent.tasks.overlay.show();
+
+        let area = Rect::new(0, 0, 110, 36);
+        let _ = draw(&mut agent, area);
+        assert!(
+            agent.pane_areas.tasks.height >= 2,
+            "tasks pane must be visible before double-click: {:?}",
+            agent.pane_areas.tasks
+        );
+
+        // Row 0 inside tasks pane is the group header (`▾ Tasks 1`), row 1 is the BgTask row.
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: agent.pane_areas.tasks.x + 6,
+            row: agent.pane_areas.tasks.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut effects = Vec::new();
+        agent.handle_mouse(&click, &mut effects);
+        agent.handle_mouse(&click, &mut effects);
+        assert!(
+            agent.block_viewer.is_some(),
+            "double-clicking a Tasks-pane BgTask must open BlockViewerPane"
+        );
+
+        // Drawing the next frame must NOT close the viewer when scrollback_entry_id is None.
+        let buf = draw(&mut agent, area);
+        assert!(
+            agent.block_viewer.is_some(),
+            "BlockViewerPane must survive AgentView::draw without a scrollback entry"
+        );
+        let rendered = rendered_rows(&buf).join("\n");
+        assert!(
+            rendered.contains("Build both PoC images in the background with logs"),
+            "modal must show task description:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("docker build -t poc1"),
+            "modal must show full command preamble:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Running"),
+            "modal must show running status:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Step 1/4 : FROM alpine"),
+            "modal must refresh and display output_file contents:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("copy cmd"),
+            "modal shortcuts bar must expose Y copy cmd:\n{rendered}"
+        );
+
+        // Pressing `Y` on a scrollback-less task viewer must resolve command copy cleanly.
+        let key_y = KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+        agent.handle_block_viewer_key(&key_y);
+        assert!(
+            agent
+                .block_viewer
+                .as_ref()
+                .is_some_and(|v| !v.copy_meta_pending),
+            "pending copy_meta flag must be consumed via synthetic BgTask entry"
+        );
+
+        // Transition to Failed with non-zero exit code and verify updated status rendering.
+        let task = agent.session.bg_tasks.get_mut("bg-poc").unwrap();
+        task.status = crate::app::session::BgTaskStatus::Failed;
+        task.exit_code = Some(2);
+        task.end_time = Some(std::time::SystemTime::now());
+        let buf_failed = draw(&mut agent, area);
+        let rendered_failed = rendered_rows(&buf_failed).join("\n");
+        assert!(
+            rendered_failed.contains("Failed") && rendered_failed.contains("exit 2"),
+            "modal must reflect failed exit code live:\n{rendered_failed}"
+        );
     }
 }

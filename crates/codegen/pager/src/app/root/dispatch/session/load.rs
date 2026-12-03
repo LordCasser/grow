@@ -21,7 +21,20 @@ use crate::app::session::{AgentCommand, AgentId, AgentSession};
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::state::ScrollbackState;
-use acp_transport::protocol as acp;
+use crate::event_model;
+
+fn resolve_local_session_cwd(
+    session_id: &str,
+    preferred_cwd: &std::path::Path,
+) -> Option<Option<std::path::PathBuf>> {
+    let meta = grow_runtime::storage::read_session_meta_in(&config::grow_home(), session_id).ok()?;
+    let meta_cwd = std::path::PathBuf::from(&meta.cwd);
+    if meta_cwd == preferred_cwd {
+        Some(None)
+    } else {
+        Some(Some(meta_cwd))
+    }
+}
 
 /// Reconcile and reissue each exact-session control domain after a replacement
 /// ACP transport has restored authoritative state. Descendants retain their
@@ -103,7 +116,7 @@ pub(in crate::app::root::dispatch) fn dispatch_load_session(
     dispatch_load_session_ungated(app, session_id, session_cwd)
 }
 /// Clear `session_id` from any existing agent that already owns the given
-/// session, then return a freshly constructed [`acp::SessionId`].
+/// session, then return a freshly constructed [`event_model::SessionId`].
 ///
 /// Without this, `find_session_match` finds the stale agent first (IndexMap
 /// insertion order) and routes all ACP notifications to it instead of the
@@ -111,8 +124,8 @@ pub(in crate::app::root::dispatch) fn dispatch_load_session(
 pub(in crate::app::root::dispatch) fn clear_stale_session_id(
     app: &mut AppView,
     session_id: &str,
-) -> acp::SessionId {
-    let sid = acp::SessionId::new(session_id);
+) -> event_model::SessionId {
+    let sid = event_model::SessionId::new(session_id);
     for agent in app.agents.values_mut() {
         if agent.session.session_id.as_ref() == Some(&sid) {
             agent.unbind_session_id();
@@ -184,7 +197,6 @@ fn dispatch_load_session_ungated(
         {
             let mut session = AgentSession::new(
                 agent_id,
-                app.acp_tx.clone(),
                 Some(acp_session_id),
                 app.models.clone(),
                 session_cwd.clone().unwrap_or_else(|| app.cwd.clone()),
@@ -194,7 +206,7 @@ fn dispatch_load_session_ungated(
                 session.restore_screen_mode_control_handoff(handoff);
             }
             session.begin_replay();
-            session.available_commands = app.bootstrap_acp_commands.clone();
+            session.available_commands = app.bootstrap_host_commands.clone();
             session.available_commands_generation = 1;
             session.deferred_model_switch = app.deferred_model_switch_from_cli();
             session
@@ -219,19 +231,12 @@ fn dispatch_load_session_ungated(
     agent_mut
         .prompt
         .set_contextual_hints(app.contextual_hints.undo, app.contextual_hints.plan_mode);
-    agent_mut.set_session_recap_available(app.session_recap_available);
     agent_mut.scrollback.begin_batch();
     if matches!(app.restore_code, Some(true)) {
         agent_mut.session.start_command(AgentCommand::RestoreCode);
         agent_mut.session.turn_started_at = Some(std::time::Instant::now());
     }
-    agent_mut.apply_app_scoped_gates(app.screen_mode, &app.active_announcements);
-
-    agent_mut
-        .prompt
-        .slash_controller
-        .registry_mut()
-        .set_plugins_visible(!app.appearance.disable_plugins);
+    agent_mut.apply_app_scoped_gates(app.screen_mode);
     app.mark_project_picker_done();
     switch_to_agent(app, agent_id, SwitchCause::Load);
     vec![Effect::LoadSession {
@@ -289,16 +294,8 @@ pub(in crate::app::root::dispatch) fn dispatch_pick_session(
             id
         }
     };
-    let local_cwd = app.cwd.to_string_lossy().to_string();
-    if shell::session::resolve_local_session(&session_id, &local_cwd).is_some() {
-        return dispatch_load_session(app, session_id, None);
-    }
-    if let Some(original_cwd) = shell::session::resolve_local_session_any_cwd(&session_id) {
-        return dispatch_load_session(
-            app,
-            session_id,
-            Some(std::path::PathBuf::from(original_cwd)),
-        );
+    if let Some(cwd_override) = resolve_local_session_cwd(&session_id, &app.cwd) {
+        return dispatch_load_session(app, session_id, cwd_override);
     }
     app.show_toast("Session not found locally");
     vec![]
@@ -538,16 +535,8 @@ pub(in crate::app::root::dispatch) fn dispatch_pick_content_session(
     app.session_picker_content_results = None;
     app.session_picker_content_loading = false;
     invalidate_picker_fetch_on_dismiss(app);
-    let local_cwd = app.cwd.to_string_lossy().to_string();
-    if shell::session::resolve_local_session(&session_id, &local_cwd).is_some() {
-        return dispatch_load_session(app, session_id, None);
-    }
-    if let Some(original_cwd) = shell::session::resolve_local_session_any_cwd(&session_id) {
-        return dispatch_load_session(
-            app,
-            session_id,
-            Some(std::path::PathBuf::from(original_cwd)),
-        );
+    if let Some(cwd_override) = resolve_local_session_cwd(&session_id, &app.cwd) {
+        return dispatch_load_session(app, session_id, cwd_override);
     }
     if focus_if_session_already_open(app, &session_id).is_some() {
         return vec![];
@@ -555,17 +544,16 @@ pub(in crate::app::root::dispatch) fn dispatch_pick_content_session(
     app.show_toast("Session not found locally");
     vec![]
 }
+#[allow(clippy::too_many_arguments)]
 pub(in crate::app::root::dispatch) fn handle_session_loaded(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
-    new_models: Option<shell::agent::models::SessionModelState>,
+    session_id: event_model::SessionId,
+    new_models: Option<grow_runtime::types::SessionModelState>,
     code_restored: bool,
     restore_summary: Option<String>,
-    foreground: Option<crate::app::prompt_queue::ForegroundSnapshot>,
-    descendant_ownership: Option<shell::session::storage::DescendantOwnership>,
-    history_cut: Option<String>,
-    behavior: Option<shell::extensions::notification::BehaviorProjection>,
+    behavior: Option<grow_runtime::BehaviorId>,
+    snapshot: Option<Box<grow_runtime::SessionRuntimeSnapshot>>,
 ) -> Vec<Effect> {
     tracing::info!(
         "Session loaded for agent {:?} session {:?}",
@@ -581,7 +569,11 @@ pub(in crate::app::root::dispatch) fn handle_session_loaded(
         agent.load_return_view = None;
         let hydrate_sid = session_id.clone();
         agent.bind_session_id(session_id);
-        agent.arm_history_load(history_cut);
+        if let Some(snap) = snapshot.as_deref() {
+            agent.arm_history_load_with_meta(snap.history.clone());
+        } else {
+            agent.arm_history_load(None);
+        }
         agent.session.clear_live_feedback("session-load");
         {
             let _timer = diagnostics::instrumentation::timer("pager.replay.end_batch");
@@ -589,16 +581,28 @@ pub(in crate::app::root::dispatch) fn handle_session_loaded(
         }
         agent.session.loading_replay = false;
         agent.session.replay_live_cursor_seen = false;
-        if let Some(behavior) = behavior {
-            crate::app::acp_handler::hydrate_behavior_projection(agent, behavior);
+        agent.session.clear_mcp_init_progress();
+        let (mcp_connected, mcp_total, _) = app.runtime.mcp_init_progress();
+        if mcp_total > 0 && mcp_connected < mcp_total {
+            agent
+                .session
+                .update_mcp_init_progress(mcp_total as u32, mcp_connected as u32);
         }
-        let preserve_recovery_prompt_id = foreground
-            .as_ref()
-            .map(|snapshot| snapshot.prompt_id.as_str())
-            .filter(|prompt_id| agent.should_adopt_running_prompt(prompt_id));
-        crate::app::acp_handler::settle_stale_image_recovery(
+        let snapshot_has_title = snapshot
+            .as_deref()
+            .is_some_and(|s| !s.title.trim().is_empty() && s.title != "Untitled session");
+        let snapshot_has_agent_name = snapshot
+            .as_deref()
+            .is_some_and(|s| !s.agent_name.trim().is_empty());
+        if let Some(snap) = snapshot.as_deref() {
+            crate::app::runtime_handler::apply_snapshot_to_agent(agent, snap, false);
+        }
+        if let Some(behavior) = behavior {
+            crate::app::runtime_handler::hydrate_behavior_projection(agent, behavior);
+        }
+        crate::app::runtime_handler::settle_stale_image_recovery(
             &mut agent.scrollback,
-            preserve_recovery_prompt_id,
+            None,
             "Image recovery interrupted",
         );
         agent.session.finish_turn(&mut agent.scrollback);
@@ -634,19 +638,10 @@ pub(in crate::app::root::dispatch) fn handle_session_loaded(
             );
             agent.scrollback.push_block(RenderBlock::notice(banner));
         }
-        let running_prompt_id = foreground.map(|snapshot| snapshot.prompt_id);
-        let adopting = running_prompt_id
-            .as_deref()
-            .is_some_and(|pid| agent.should_adopt_running_prompt(pid));
-        let preserve = running_prompt_id.as_deref().filter(|_| adopting);
-        agent.reset_follow_ups_for_reload_preserving(preserve);
-        if adopting && let Some(running_pid) = running_prompt_id {
-            agent.adopt_running_prompt(running_pid);
-        } else {
-            agent.scrollback.finish_all_running();
-            for child in agent.subagent_views.values_mut() {
-                child.scrollback.finish_all_running();
-            }
+        agent.reset_follow_ups_for_reload_preserving(None);
+        agent.scrollback.finish_all_running();
+        for child in agent.subagent_views.values_mut() {
+            child.scrollback.finish_all_running();
         }
         let control_effects =
             reconcile_controls_after_reconnect(agent_id, agent, app.cli_effort_token.as_deref());
@@ -661,27 +656,25 @@ pub(in crate::app::root::dispatch) fn handle_session_loaded(
         let page_flip_entry = drain.page_flip_entry;
         effects.extend(drain.effects);
         let cwd = agent.session.cwd.clone();
-        effects.push(Effect::HydrateSessionTitleFromDisk {
-            agent_id,
-            session_id: hydrate_sid.clone(),
-            cwd: cwd.clone(),
-        });
+        if !snapshot_has_title {
+            effects.push(Effect::HydrateSessionTitleFromDisk {
+                agent_id,
+                session_id: hydrate_sid.clone(),
+                cwd: cwd.clone(),
+            });
+        }
         agent.session.prompt_history_loading = true;
         effects.push(Effect::FetchPromptHistory {
             agent_id,
             cwd,
             session_id: hydrate_sid.to_string(),
         });
-        let revision = agent.session.begin_agent_metadata_read();
-        effects.push(Effect::FetchSessionAgentName {
-            agent_id,
-            session_id: hydrate_sid.clone(),
-            revision,
-        });
-        if app.plugin_cta_enabled {
-            effects.push(Effect::FetchPluginCtaCatalog {
+        if !snapshot_has_agent_name {
+            let revision = agent.session.begin_agent_metadata_read();
+            effects.push(Effect::FetchSessionAgentName {
                 agent_id,
                 session_id: hydrate_sid.clone(),
+                revision,
             });
         }
         effects.extend(control_effects);
@@ -705,12 +698,6 @@ pub(in crate::app::root::dispatch) fn handle_session_loaded(
             crate::memory_release::release_retained_memory_with("session-load-replay");
         }
         note_peek_page_flip(app, agent_id, page_flip_entry);
-        effects.extend(crate::app::subagent::schedule_descendant_state_restore(
-            app,
-            agent_id,
-            descendant_ownership,
-            None,
-        ));
         return effects;
     }
     vec![]
@@ -718,7 +705,7 @@ pub(in crate::app::root::dispatch) fn handle_session_loaded(
 pub(in crate::app::root::dispatch) fn handle_session_load_failed(
     app: &mut AppView,
     agent_id: AgentId,
-    session_id: acp::SessionId,
+    session_id: event_model::SessionId,
     error: String,
 ) -> Vec<Effect> {
     tracing::error!(agent = ?agent_id, session = ?session_id, error = %error, "Session load failed");
@@ -729,6 +716,7 @@ pub(in crate::app::root::dispatch) fn handle_session_load_failed(
         }
         agent.session.clear_pending_extensions_fetch();
         agent.session.clear_live_feedback("session-load");
+        agent.session.clear_mcp_init_progress();
         agent.session.prompt_history_loading = false;
         agent.session.finish_command();
         agent.mark_turn_finished();
@@ -839,7 +827,7 @@ pub(in crate::app::root::dispatch) fn handle_card_detail_loaded(
 }
 pub(in crate::app::root::dispatch) fn handle_deep_search_results(
     app: &mut AppView,
-    results: Vec<shell::extensions::session_search::SearchSessionHit>,
+    results: Vec<grow_runtime::types::SearchSessionHit>,
     seq: u64,
     error: Option<String>,
 ) -> Vec<Effect> {

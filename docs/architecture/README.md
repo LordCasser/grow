@@ -1,75 +1,48 @@
-# 架构阅读顺序
+# 架构总览（Grow v3）
 
-这里保留给开发者看的机制解释。行为要求与验收场景以 [OpenSpec](../../openspec/README.md) 为准；既有文章中的旧版本号和修复过程不能覆盖当前规范。
+Grow v3 采用清晰的**三层单进程本地架构**，行为契约以 [OpenSpec 规范索引](../../openspec/README.md) 为唯一权威：
 
-| 阅读材料 | 关注点 | 对应规范 |
-| --- | --- | --- |
-| [Agent Timeline](agent-core-timeline.md) | 事实、Surface 与请求投影 | [session-timeline](../../openspec/specs/session-timeline/spec.md) |
-| [输入路由](input-routing.md) | 输入接纳、FIFO 与前台所有权 | [input-admission](../../openspec/specs/input-admission/spec.md) |
-| [Behavior](behavior-state-overview.md)、[Goal](goal-continuation.md) | 协作协议与跨 turn 续跑 | [behavior-goal](../../openspec/specs/behavior-goal/spec.md) |
-| [压缩](compaction-pre-prune.md) | 冻结输入与边界提交 | [context-compaction](../../openspec/specs/context-compaction/spec.md) |
-| [Workflow](workflow-workspace.md) | Definition、Run 与持久化 | [workflow-execution](../../openspec/specs/workflow-execution/spec.md) |
-| [权限 Sideband](permission-sideband.md) | 主/子 Agent 来源、并行裁决、准入与重置 | [tool-authorization](../../openspec/specs/tool-authorization/spec.md) |
-| [本机协调](local-coordination.md) | peer、询问与取消 | [local-coordination](../../openspec/specs/local-coordination/spec.md) |
-| [Pager Motion](pager-motion.md)、[链接](pager-hyperlinks.md) | 展示层机制，具体细节尚未穷举为规范 | [client-surfaces](../../openspec/specs/client-surfaces/spec.md) |
-| [依赖 workaround](dependency-workarounds.md) | Cargo patch 保留原因 | [模块与覆盖范围](../../openspec/baseline.md) |
+```text
+cli (`grow` 组合根)
+ └── pager / pager-minimal / pager-render / headless (`grow -p`)
+      └── grow-runtime (薄本地 Coding 宿主编排层)
+           ├── agent / tools / mcp / hooks / sandbox / fast-worktree / hunk-tracker
+           └── solaris-agent v0.16.0 (PerSessionDir 存储、会话级锁、惰性前缀冷开、索引分页/摘要、无锁只读检视、单逻辑多协议 Per-Model 覆写、解耦式 L2 中转兼容 SSE 流解码与封闭枚举 invalid-stream 诊断、有界自动重试与结构化传输诊断、工具参数 256 KiB 完整保真与非破坏 Anthropic 回放、按模型窗口 10% 自适应工具输出配额、异步 ReAct、动态工具组/纯数据 Skills、TaskBoard、CompletionGate 与多对话树内核)
+```
 
-大致调用顺序是 `cli → pager/ACP → shell SessionActor → chat-state / sampler / tools`。`chat-state` 持有可重放事实，`shell` 决定何时接纳、运行和提交，`pager` 展示投影；具体依赖由各 crate 的 Cargo.toml 和实现确认。
+## 核心设计不变量
 
-历史审计与修复文章仍可通过原路径查阅，但新过程记录只写入 OpenSpec change。详情见 [历史资料登记](../../openspec/baseline.md#历史资料)。
+1. **进程内多会话池与强类型精确路由（无内部 RPC / 无守护进程）**：
+   - `cli`、`pager`、`pager-minimal` 与 `grow -p` 直接持有进程内 `Arc<grow_runtime::RuntimeController>`，不包含 `ACP` 服务或 `leader` 多进程守护进程；
+   - `RuntimeController` 维护多活跃会话池（`sessions: IndexMap<String, Arc<ActiveSessionState>>` + `focused_id`），前端所有会话级命令均携带显式 `session_id` 精确路由（缺失即报错、绝不静默回退到其他会话），后台广播统一封装为 `RuntimeEventEnvelope { session_id, event }` 精准送达所属 `AgentView`；
+   - 静止父会话执行 `/fork` 时原位调用 `parent_state.server.fork_session` 直接派生子会话，保留父会话句柄与易失 `SessionOverlay`，支持多视图并行切换与独立发问。
+2. **控制面优先、内容按需分页加载（Control-First, Content-Lazy）**：
+   - `SessionRuntimeSnapshot` 仅携带控制面权威状态与轻量 `history: HistoryMeta`（由 Solaris `v0.10.1` 零正文 `pread` 的 `message_summaries` 派生），不捆绑全量历史消息；`PromptCatalog` 按 `(cwd, config_revision, ...)` 缓存并随热更新失效；`SessionStart` Hooks 异步执行不阻塞会话打开；
+   - 历史读取收敛到 `RuntimeController` 窄接缝：`read_messages_page(Latest|Before|After|Around, max_bytes)`、`read_timeline_catalog`、`read_prompt_history` 与 `inspect_session`/`list_session_summaries`，全面接入 Solaris `v0.10.1` 原生 `O(working_set)` 惰性前缀冷开、`messages_page`、`message_summaries` 与 100% 无写锁 `SessionInspector`（彻底消除手写 `journal.jsonl` 离线解析与 `O(N)` 全量 `messages()` 扫描）；
+   - Pager 收到 `SessionLoaded` 后立即就绪控制面，在 `spawn_blocking` 后台线程异步完成 `TranscriptProjection` 与行宽预计算，经虚拟 `HistoryWindow`（保留 `ScrollAnchor` 与并发实时尾部）实现视口边界 `Before`/`After` 分页和全目录时间轴轨道 `Around` 跳转。
+3. **统一 `GrowPaths` 分层目录、纯净引擎卷与会话级锁（零守护进程多终端并发）**：
+   - `$GROW_HOME` 由纯值 `config::GrowPaths` 统一解析（一次规范化、零隐式写盘），按可信度与生命周期分层：根目录仅放用户配置/扩展与 `trust.toml`，`bin/` 放高信任可执行文件与发行版软链，`state/` 放持久机器状态，`cache/` 放可重建缓存，`logs/` 放诊断日志；
+   - 引擎会话卷位于 `$GROW_HOME/state/sessions/<grow_session_id>/`（`StorageLayout::PerSessionDir` + `StorageLockScope::Session` + `sessions_dir = ""`，100% 纯引擎所有、零宿主文件），独占写锁由 Solaris 内核全权负责；会话元数据全部收敛至 Solaris `session:meta.metadata`（经 `Session::update_metadata` 原子写入、无锁 `list_session_summaries()` / `inspect_session()` 读取，不再维护独立 `meta.json`）；宿主侧每会话辅助文件（`checkpoint.index`、`resources.json`、工具大输出/图片/日志）隔离在 `$GROW_HOME/state/session-files/<grow_session_id>/`，`/rewind` 检查点存放在按工作区隔离的裸 shadow git 仓库 `$GROW_HOME/state/checkpoints/<ws-hash>.git`（`refs/grow/<sid>/<point>`，单会话单写者）。多终端可并发运行不同会话，`/fork` 与删除直调 `AgentServer::fork_session` / `delete_session`。
+4. **Coding Agents 系统提示词组合与正交 Directive 控制**：
+   - 完整保留 `agents` 发现（内置 + `.grow/agents/**/*.md` + `~/.grow/agents/**/*.md` + `--agent`/`--agents`）与 `PromptContext` 分层提示词渲染（`PromptComposition::Extend | Full`、预加载 `skills`、`AGENTS.md`/`.grow/rules/` 开关、`tools`/`disallowedTools` 裁剪）；
+   - `Profile("grow")` 保持完整 `birth_tools` 与确定性指纹，运行期 `/agent`、`/model`、`/effort`、四种 `Behavior`（`Normal` / `Orchestrator` / `Plan` / `Goal`，其中 `Orchestrator` 锁定前台为内置协调角色、禁止切换前台 `/agent`、将主会话工具收窄为只读探查 + 宿主专用 `worktree_land`，通过 `conversation_spawn` / `conversation_observe(wait: true)` 调度任意子代理完成任务）与 `settlePolicy` 统一通过原子 Solaris `Directive` 生效；Skills 通过纯数据 `AgentServerOptions.skills` / `UpdateSurfacePatch::with_skills` 注入（零磁盘写入）。
+5. **异步 ReAct、Lane-1 `TaskBoard`、`CompletionGate` 与四类任务统合**：
+   - 普通工具由 Solaris `ToolScheduler`（`ConcurrentPool` / `ExclusiveSerial`）异步重叠调度；主会话与可写子代理原生启用 Lane-1 `TaskBoard`，Pager 只读聚合子代理任务树；
+   - `Stop`/`SubagentStop` Hooks 与轮内 `Goal` 验证在 `CompletionGate.on_before_settle` / `settle_presets` 内执行（无虚假 `Idle`；到达 `max_settle_bounces` 直接结算避免重复计数，基于真实 `session.usage()` 累计用量与根对话真实工具进展信号判定预算与连续阻塞，并支持可选 `[goal].verify_completion` 同模型有界超时 fail-open 单次 `ctx.probe()` 完成度审计，零 `SidebandCommit`）；
+   - 多步子代理经 `ConversationRegistry` 与 `AgentServerOptions.resolve_spawn` 绑定动态隔离 `cwd` / worktree（git 仓库创建失败 fail-closed，内置编辑工具硬拦截绝对路径越界写入 `403 worktree-escape-denied`），主对话通过 `worktree_land(diff | apply | discard)` 审阅并按 shadow-git 检查点保护落地变更；支持 `/tasks steer <id> <message>` 轻量纠偏与并发 `question_queue` / `permission_queue` 队列化审批；
+   - `Monitor`、`/loop` 定时任务与跨安全点 `Goal` 续跑经 `Session::post_event(...)` 注入非用户 `Inbox` 合成事件唤醒主循环。
+6. **非侵入式旁路（100% 共享前缀 KV Cache）**：
+   - `Auto` 权限安全分类器、`/btw` 侧问与 `/recap` 回顾统一走 Solaris `ConversationHandle::probe()`，零主时间线污染。
+7. **异步后台 MCP、三层配置模型与多会话热更新（[`live_config.rs`](../../crates/grow-runtime/src/live_config.rs)）**：
+   - 进程级 `McpPool` 后台非阻塞并发握手（取所有已打开会话的并集启用配置，单会话 MCP 与核心内置工具覆盖经 Solaris 分支级 `OverrideScope::Session` 持久隔离于会话日志中，跨 `--resume`/`/fork`/`/rewind` 自动回填并按需连接全局禁用但本会话启用的 MCP server）并通过动态工具组（`mcp:<server>`）热注入所有活跃会话，支持 `notifications/tools/list_changed` 增量刷新与顶部状态栏进度提示；
+   - 配置单一权威收口至 `$GROW_HOME/config.toml`（与已信任项目 `<cwd>/.grow/config.toml`），统一承载 `[pager]`、`[sandbox.profiles.<name>]`、`[mcp_servers.<name>]`、`[lsp.servers.<name>]` 与 `[hooks].disabled`，并按显式逐键分层策略阻止项目配置覆写用户安全与终端偏好（`sandbox.profile`、`permissions.mode`、`permissions.deny` 仅做并集、`hooks.disabled`、`folder_trust`、`ui`/`pager`/`dashboard`）；易失机器 UI 状态（`slash_mru`、`dashboard` 布局、`hints`）独占写入 `$GROW_HOME/state/ui.json`，不回写人类 `config.toml`；
+   - 配置在运行期分为磁盘快照（`DiskConfigSnapshot`）、会话覆盖（`SessionOverlay`：MCP/核心工具映射 Solaris `OverrideScope::Session` 分支持久化，Skills/Hooks 驻留会话内存并随 `/fork` 继承）与生效投影（`EffectiveConfig = Disk ⊕ SessionOverlay`）三层；TUI `/extensions` 内联作用域选择器区分当前会话（`Session`）与原子落盘（`GlobalDisk`），并额外提供 `/limits` 封装 Solaris 持久正整数硬上限 `Session::update_limits`（与可重置软性 Goal 预算解耦）；所有 TOML 写回受跨进程文件锁与语法校验保护；
+   - 子进程动态 OS 沙箱与宿主受保护路径门控：启动时仅校验并安装子进程沙箱策略（宿主保留自身 `$GROW_HOME/state/`、日志与 LLM 网络权限），对全部派生子进程（`bash`、命令型 Hooks、stdio MCP/LSP）按各自 `effective_cwd`（含分配的工作树及其链接 `git-common-dir`）动态施加内核隔离并强制 `$GROW_HOME` 内核只读；宿主内置文件工具经不可绕过的受保护路径门控：硬拒绝 `trust.toml`/`bin/`/`cache/`/`logs/`/`state/`，对 `config.toml`、`AGENTS.md`、扩展目录及 `<cwd>/.grow/` 强制交互式 Diff 审批，并对已批准的 `config.toml` 写入执行跨进程加锁、TOML 语法校验（异常自动回滚）与原子落盘热更新；
+   - 热更新监听器对自有配置文件使用 `blake3` 内容哈希（搭配 `ConfigEchoGuard` 自写回声抑制），对扩展目录树采用纯元数据指纹轮询，并同步广播/刷新池内全部活跃会话与失效 `PromptCatalog` 缓存；详细行为契约见 [OpenSpec 规范索引](../../openspec/README.md)。
 
-客户端授权缓存的标识映射与共享回退见 [tool-authorization](../../openspec/specs/tool-authorization/spec.md#requirement-stable-per-client-permission-cache-keys)。
+## 阅读入口
 
-权限缓存读取错误的默认状态与共享回退边界见 [tool-authorization](../../openspec/specs/tool-authorization/spec.md#requirement-permission-read-errors-do-not-import-shared-grants)。
-
-权限缓存的普通文件与 1 MiB 读写预算见 [tool-authorization](../../openspec/specs/tool-authorization/spec.md#requirement-permission-cache-io-is-bounded)。
-
-`search_replace` 空匹配创建只在明确 NotFound 后继续；读取失败的边界见 [tool-authorization](../../openspec/specs/tool-authorization/spec.md#requirement-search-replace-creation-requires-confirmed-absence)。
-
-调试 firehose 将所有进程和 session 的事件写入同一个带 `role`、`pid`、`sid` 的日志流；生产端最多排队 64 条完整记录，单条 64 KiB，单文件 32 MiB。后台 writer 在跨进程 inode 锁内追加和保留完整行，路径被替换时重开；退出 flush 最多等待 2 秒。旧的 per-session 文件只做按年龄清理。行为见 [有界流](../../openspec/specs/client-surfaces/spec.md#requirement-debug-firehose-is-a-bounded-attributed-stream) 与 [文件保留](../../openspec/specs/client-surfaces/spec.md#requirement-debug-firehose-retains-a-bounded-complete-line-tail)。
-
-统一日志裁剪的尾部读取预算见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-unified-log-trimming-reads-a-bounded-tail)，追加/裁剪锁协调见[统一日志写入契约](../../openspec/specs/client-surfaces/spec.md#requirement-unified-log-appends-coordinate-with-in-place-trimming)。
-
-统一日志单条 JSONL 记录上限为 64 KiB，超限时写入完整的省略诊断行，见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-unified-log-records-have-a-bounded-complete-encoding)。
-
-统一日志的磁盘追加由单个后台 writer 执行；生产端使用 64 条有界队列，队列满时丢弃诊断记录并汇总损失数。快照和正常退出最多等待 2 秒刷新，不能把超时或 OS 写入阻塞解释为已落盘。行为见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-unified-log-disk-writes-do-not-block-producers)。
-
-统一日志的每次追加会在跨进程 inode 锁内核对 5 MiB 文件上限；必要时先保留最近的完整 JSONL 行，再写入新记录。无法安全裁剪时拒绝本次追加，见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-unified-log-appends-enforce-the-shared-file-limit)。
-
-统一日志 writer 的句柄身份与路径恢复见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-unified-writer-identity-belongs-to-the-opened-handle)。
-
-Kitty 非 PNG 预览先检查源图片像素预算，macOS `sips` 子进程再限制输出文件大小，Rust 回退编码器限制 PNG 结果缓冲；转换超限时放弃预览，见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-kitty-overlay-conversion-bounds-created-output)。
-
-图片查看器对新增的来源副本、转换工作区估算量及保留的原图/显示缓冲使用进程级 896 MB 准入；许可随后台结果或 viewer 所有权移动，关闭与过期结果丢弃时释放。预算不足沿现有预览失败路径结算，不等待 UI；已有 composer 图片不重复计费，图像库额外的内部瞬时分配和 macOS `sips` 子进程内存无法精确计入。行为见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-image-viewer-loading-owns-an-aggregate-memory-reservation)。
-
-非 macOS 剪贴板图片的 arboard 读取与 PNG 编码共用单个进程级执行许可，超时的后台 worker 仍持有许可；编码前校验 1600 万像素并限制 PNG 输出为 5000 万字节，Linux 图片 helper 的 stdout 也按同一编码字节预算截断并报错。平台在 `get_image` 返回 RGBA 前的分配仍不受此限制。行为见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-non-macos-clipboard-image-work-has-an-in-process-allowance)。
-
-附件正规化的进程级计算并发与取消语义见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-image-normalization-workers-have-process-wide-admission)。
-
-Pager 的 macOS 剪贴板元数据探测在单个有界 worker 上执行，前台至多等待 10 ms；后台附件版本核对保留完整原生结果，见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-pager-clipboard-metadata-probes-have-a-caller-deadline)。
-
-图片资产批次失败的回收边界见 [input-admission](../../openspec/specs/input-admission/spec.md#requirement-failed-image-asset-batches-reclaim-completed-files)。
-
-图片资产重试通过有序内容批次目录复用；临时准备、校验和发布归属见 [input-admission](../../openspec/specs/input-admission/spec.md#requirement-image-asset-preparation-is-retry-safe)。
-
-图片资产孤儿由 Session writer 在后台对照已提交的物理 Timeline 回收；提交回执丢失时只按实际引用决定保留，见 [input-admission](../../openspec/specs/input-admission/spec.md#requirement-published-user-image-assets-follow-durable-timeline-references)。
-
-图片描述的 provider 请求使用绝对恢复截止时间；准备阶段消耗预算，持久化收尾仍保留原生命周期，见 [model-sampling](../../openspec/specs/model-sampling/spec.md#requirement-image-description-provider-work-respects-recovery-deadline)。
-
-图片描述的持久化复用按当前未缓存图片组批量查询，一轮只加载和校验一次历史；完整历史在 provider 请求前释放，见 [model-sampling](../../openspec/specs/model-sampling/spec.md#requirement-image-description-recovery-batches-durable-lookups)。
-
-自动命名失败时，备用标题保留前十个词并限制为 Timeline 接纳的 160 个 Unicode 字符；见 [session-timeline](../../openspec/specs/session-timeline/spec.md#requirement-fallback-session-titles-fit-canonical-title-bounds)。
-
-自动标题通过已接纳 prompt index 定位唯一真实用户消息的 SurfaceId，后续通知或控制事件不会替代其来源；见 [session-timeline](../../openspec/specs/session-timeline/spec.md#requirement-automatic-title-provenance-identifies-admitted-user-input)。
-
-直接终端命令没有 prompt index，其标题来源使用持久化输入提交返回的事件 ID；同样遵循上述标题来源契约。
-
-自动命名配置在 ready、claimed、closed 间转换，手动改名后的关闭状态不会被后台失败回调恢复；见 [session-timeline](../../openspec/specs/session-timeline/spec.md#requirement-manual-title-route-revocation-survives-background-failure)。
-
-新会话会记录模型路由基线；冷加载若发现当前 catalog 的 provider model 或 transport 与最后一条持久化路由不同，会在发布 actor 前写入精确过渡事实。路由指纹不含可重建的凭据，见 [session-timeline](../../openspec/specs/session-timeline/spec.md#requirement-cold-model-route-changes-continue-durable-selection)。
-
-会话重命名从查找到标题提交都持有同一生命周期锁，与加载、删除串行；持锁期间直接检查在线 actor，避免等待排在锁后的加载，见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-session-rename-participates-in-lifecycle-serialization)。
-
-会话 TTL 清理在配置无效或截止日期无法表示时停止，不把错误配置折算为更短保留期；未配置仍为 30 天，见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-session-cleanup-ttl-cannot-wrap-or-overflow)。
-
-TTL 清理在取得写入租约后重新读取并校验同一会话的活动时间，无法确认当前过期状态时保留会话；见 [client-surfaces](../../openspec/specs/client-surfaces/spec.md#requirement-session-cleanup-rechecks-activity-under-writer-ownership)。
+- 宿主编排层细节：[crates/grow-runtime/README.md](../../crates/grow-runtime/README.md)
+- 开发、构建与验证指南：[docs/development.md](../development.md)
+- 行为契约与变更记录：[openspec/README.md](../../openspec/README.md)
+- 既有专项设计资料（历史背景参考）：[Pager Motion](pager-motion.md)、[Pager Hyperlinks](pager-hyperlinks.md)、[依赖 Workarounds](dependency-workarounds.md)

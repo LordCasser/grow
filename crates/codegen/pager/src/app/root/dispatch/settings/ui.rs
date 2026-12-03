@@ -6,7 +6,8 @@ use super::setters::{
     set_auto_light_theme_inner, set_auto_update_inner, set_combine_queued_prompts_inner,
     set_compact_mode, set_compact_mode_inner, set_contextual_hint_inner, set_default_model_inner,
     set_default_selected_permission_inner, set_display_refresh_auto_cadence_inner,
-    set_fork_secondary_model_inner, set_group_tool_verbs_inner, set_hunk_tracker_mode_inner,
+    set_edit_expanded_by_default_inner, set_fork_secondary_model_inner, set_group_tool_verbs_inner,
+    set_hunk_tracker_mode_inner,
     set_invert_scroll_inner, set_keep_text_selection_inner, set_max_thoughts_width_inner,
     set_multiline_mode, set_page_flip_on_send_inner, set_prompt_suggestions_inner,
     set_remember_tool_approvals_inner, set_render_mermaid_inner, set_respect_manual_folds_inner,
@@ -46,6 +47,8 @@ pub(crate) fn refresh_open_settings_modals(app: &mut AppView) {
     let show_tips_from_app = app.show_tips;
     let auto_update_from_app = app.auto_update;
     let respect_manual_folds_from_app = app.appearance.scrollback.scroll.respect_manual_folds;
+    let edit_expanded_by_default_from_app =
+        app.appearance.scrollback.blocks.edit.expanded_by_default;
     let auto_mode_gate_from_app = app.auto_mode_gate;
     let ask_user_question_timeout_enabled_from_app = app.ask_user_question_timeout_enabled;
     let ask_user_question_allow_non_blocking_from_app = app.ask_user_question_allow_non_blocking;
@@ -57,7 +60,6 @@ pub(crate) fn refresh_open_settings_modals(app: &mut AppView) {
         .map(|(id, _info)| (id.0.to_string(), id.clone()))
         .collect();
     for agent in app.agents.values_mut() {
-        let workflows_available = agent.behavior_supported(tools::types::BehaviorId::Workflow);
         let goal_available = agent.behavior_supported(tools::types::BehaviorId::Goal);
         // Walk both `Settings` and `ResetSettingsConfirm` — the
         // confirm dialog embeds settings state that must stay fresh
@@ -79,13 +81,13 @@ pub(crate) fn refresh_open_settings_modals(app: &mut AppView) {
                 current_model_id: default_model_id.clone(),
                 available_models: default_model_catalog.clone(),
                 behavior_mode: agent.session.effective_behavior(),
-                workflows_available,
                 goal_available,
                 show_tips: show_tips_from_app,
                 auto_update: auto_update_from_app,
                 vim_mode: crate::appearance::cache::load_vim_mode(),
                 scroll_speed: crate::appearance::cache::load_scroll_speed(),
                 respect_manual_folds: respect_manual_folds_from_app,
+                edit_expanded_by_default: edit_expanded_by_default_from_app,
                 auto_mode_gate: auto_mode_gate_from_app,
                 ask_user_question_timeout_enabled: ask_user_question_timeout_enabled_from_app,
                 ask_user_question_allow_non_blocking: ask_user_question_allow_non_blocking_from_app,
@@ -188,6 +190,8 @@ pub(in crate::app::root::dispatch) fn dispatch_open_settings(
     let show_tips_from_app = app.show_tips;
     let auto_update_from_app = app.auto_update;
     let respect_manual_folds_from_app = app.appearance.scrollback.scroll.respect_manual_folds;
+    let edit_expanded_by_default_from_app =
+        app.appearance.scrollback.blocks.edit.expanded_by_default;
     let auto_mode_gate_from_app = app.auto_mode_gate;
     let ask_user_question_timeout_enabled_from_app = app.ask_user_question_timeout_enabled;
     let ask_user_question_allow_non_blocking_from_app = app.ask_user_question_allow_non_blocking;
@@ -228,13 +232,13 @@ pub(in crate::app::root::dispatch) fn dispatch_open_settings(
         current_model_id: default_model_id,
         available_models: default_model_catalog,
         behavior_mode: agent.session.effective_behavior(),
-        workflows_available: agent.behavior_supported(tools::types::BehaviorId::Workflow),
         goal_available: agent.behavior_supported(tools::types::BehaviorId::Goal),
         show_tips: show_tips_from_app,
         auto_update: auto_update_from_app,
         vim_mode: crate::appearance::cache::load_vim_mode(),
         scroll_speed: crate::appearance::cache::load_scroll_speed(),
         respect_manual_folds: respect_manual_folds_from_app,
+        edit_expanded_by_default: edit_expanded_by_default_from_app,
         auto_mode_gate: auto_mode_gate_from_app,
         ask_user_question_timeout_enabled: ask_user_question_timeout_enabled_from_app,
         ask_user_question_allow_non_blocking: ask_user_question_allow_non_blocking_from_app,
@@ -567,7 +571,7 @@ pub(in crate::app::root::dispatch) fn dispatch_toggle_mouse_capture(app: &mut Ap
             "active_view": format!("{:?}", app.active_view),
         })),
     );
-    shell::util::with_locked_stderr(|stderr| {
+    client_support::stderr::with_locked_stderr(|stderr| {
         let _ = if enable {
             crossterm::execute!(stderr, crossterm::event::EnableMouseCapture)
         } else {
@@ -631,13 +635,13 @@ fn agent_multiline_mode(app: &AppView) -> bool {
 }
 
 /// Helper to read the active agent's permission mode.
-fn agent_permission_mode(app: &AppView) -> shell::util::config::PermissionMode {
+fn agent_permission_mode(app: &AppView) -> grow_runtime::PermissionMode {
     if let ActiveView::Agent(id) = app.active_view
         && let Some(agent) = app.agents.get(&id)
     {
         return agent.session.permission_mode();
     }
-    shell::util::config::PermissionMode::Ask
+    grow_runtime::PermissionMode::Ask
 }
 
 fn agent_behavior_mode(app: &AppView) -> tools::types::BehaviorId {
@@ -647,15 +651,6 @@ fn agent_behavior_mode(app: &AppView) -> tools::types::BehaviorId {
         return agent.session.effective_behavior();
     }
     tools::types::BehaviorId::Normal
-}
-
-fn agent_workflows_available(app: &AppView) -> bool {
-    if let ActiveView::Agent(id) = app.active_view
-        && let Some(agent) = app.agents.get(&id)
-    {
-        return agent.behavior_supported(tools::types::BehaviorId::Workflow);
-    }
-    false
 }
 
 fn agent_behavior_available(app: &AppView, behavior: tools::types::BehaviorId) -> bool {
@@ -681,13 +676,13 @@ pub(crate) fn build_pager_snapshot(app: &AppView) -> crate::settings::PagerLocal
             .map(|(id, _info)| (id.0.to_string(), id.clone()))
             .collect(),
         behavior_mode: agent_behavior_mode(app),
-        workflows_available: agent_workflows_available(app),
         goal_available: agent_behavior_available(app, tools::types::BehaviorId::Goal),
         show_tips: app.show_tips,
         auto_update: app.auto_update,
         vim_mode: crate::appearance::cache::load_vim_mode(),
         scroll_speed: crate::appearance::cache::load_scroll_speed(),
         respect_manual_folds: app.appearance.scrollback.scroll.respect_manual_folds,
+        edit_expanded_by_default: app.appearance.scrollback.blocks.edit.expanded_by_default,
         auto_mode_gate: app.auto_mode_gate,
         ask_user_question_timeout_enabled: app.ask_user_question_timeout_enabled,
         ask_user_question_allow_non_blocking: app.ask_user_question_allow_non_blocking,
@@ -760,6 +755,9 @@ pub(in crate::app::root::dispatch) fn action_for_reset(
         ("group_tool_verbs", SettingValue::Bool(b)) => Some(Action::SetGroupToolVerbs(*b)),
         ("prompt_suggestions", SettingValue::Bool(b)) => Some(Action::SetPromptSuggestions(*b)),
         ("respect_manual_folds", SettingValue::Bool(b)) => Some(Action::SetRespectManualFolds(*b)),
+        ("edit_expanded_by_default", SettingValue::Bool(b)) => {
+            Some(Action::SetEditExpandedByDefault(*b))
+        }
         ("default_selected_permission", SettingValue::Enum(s)) => {
             Some(Action::SetDefaultSelectedPermission((*s).to_owned()))
         }
@@ -911,6 +909,9 @@ pub(in crate::app::root::dispatch) fn apply_setting_rollback(
             set_contextual_hint_inner(app, |h, v| h.ssh_wrap = v, *b)
         }
         ("respect_manual_folds", SettingValue::Bool(b)) => set_respect_manual_folds_inner(app, *b),
+        ("edit_expanded_by_default", SettingValue::Bool(b)) => {
+            set_edit_expanded_by_default_inner(app, *b)
+        }
         ("theme", SettingValue::Enum(s)) => set_theme_inner(app, s),
         ("default_selected_permission", SettingValue::Enum(s)) => {
             set_default_selected_permission_inner(

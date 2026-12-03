@@ -1,4 +1,4 @@
-//! `/behavior` and the direct Normal/Clarify Behavior shortcuts.
+//! `/behavior` — choose how the primary Agent advances the task.
 
 use crate::app::actions::Action;
 use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
@@ -12,9 +12,9 @@ pub(crate) fn available_modes(ctx: &AppCtx<'_>) -> Vec<(BehaviorId, &'static str
             "Direct execution without a specialized collaboration protocol",
         ),
         (
-            BehaviorId::Clarify,
-            "Clarify",
-            "Keep asking until requirements and constraints are sufficient",
+            BehaviorId::Orchestrator,
+            "Orchestrator",
+            "Built-in coordinator that delegates work to subagents and lands isolated worktrees",
         ),
         (
             BehaviorId::Plan,
@@ -22,13 +22,6 @@ pub(crate) fn available_modes(ctx: &AppCtx<'_>) -> Vec<(BehaviorId, &'static str
             "Draft a complete plan, wait for approval, then execute it",
         ),
     ];
-    if ctx.workflows_available {
-        modes.push((
-            BehaviorId::Workflow,
-            "Workflow",
-            "Author and run one deterministic scripted workflow per phase, without approval",
-        ));
-    }
     if ctx.goal_available {
         modes.push((
             BehaviorId::Goal,
@@ -86,7 +79,7 @@ impl SlashCommand for BehaviorCommand {
         "Choose how the primary Agent advances the task"
     }
     fn usage(&self) -> &str {
-        "/behavior [normal|clarify|plan|workflow|goal]"
+        "/behavior [normal|orchestrator|plan|goal]"
     }
     fn takes_args(&self) -> bool {
         true
@@ -116,16 +109,12 @@ impl SlashCommand for BehaviorCommand {
         let normalized = id.to_ascii_lowercase();
         let mode = match normalized.as_str() {
             "normal" => BehaviorId::Normal,
-            // `clarify` is the documented command word for Ask (wire id:
-            // `ask`) and stays accepted so the usage string remains accurate.
-            "ask" | "clarify" => BehaviorId::Clarify,
+            "orchestrator" => BehaviorId::Orchestrator,
             "plan" => BehaviorId::Plan,
-            "workflow" => BehaviorId::Workflow,
             "goal" => BehaviorId::Goal,
             _ => return CommandResult::Error(format!("Unknown or unavailable Behavior: {id}")),
         };
         let unavailable = match mode {
-            BehaviorId::Workflow => !ctx.pager_state.workflows_available,
             BehaviorId::Goal => !ctx.pager_state.goal_available,
             _ => false,
         };
@@ -136,54 +125,10 @@ impl SlashCommand for BehaviorCommand {
     }
 }
 
-pub struct BehaviorShortcutCommand {
-    name: &'static str,
-    mode: BehaviorId,
-    description: &'static str,
-}
-
-impl BehaviorShortcutCommand {
-    pub const fn normal() -> Self {
-        Self {
-            name: "normal",
-            mode: BehaviorId::Normal,
-            description: "[behavior] Switch to Normal",
-        }
-    }
-    pub const fn clarify() -> Self {
-        Self {
-            name: "clarify",
-            mode: BehaviorId::Clarify,
-            description: "[behavior] Switch to Clarify",
-        }
-    }
-}
-
-impl SlashCommand for BehaviorShortcutCommand {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn description(&self) -> &str {
-        self.description
-    }
-    fn usage(&self) -> &str {
-        self.name
-    }
-    fn session_scoped(&self) -> bool {
-        true
-    }
-    fn offered_when_session_less(&self) -> bool {
-        true
-    }
-    fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
-        CommandResult::Action(Action::SetBehaviorMode(self.mode))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
 
     fn ctx_with_all_behaviors(models: &ModelState) -> AppCtx<'_> {
         AppCtx {
@@ -196,14 +141,12 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Inline,
         }
     }
 
     #[test]
-    fn behavior_items_labels_workflow_as_workflow() {
+    fn behavior_items_lists_all_v3_behaviors() {
         let state = ModelState::default();
         let ctx = ctx_with_all_behaviors(&state);
         let items = behavior_items(&ctx, None, false);
@@ -215,35 +158,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing behavior item with wire id {id}"))
         };
 
-        // Workflow display and wire id intentionally use the same product name.
-        let workflow = by_wire_id("workflow");
-        assert_eq!(workflow.display, "Workflow");
-        assert!(workflow.insert_text.ends_with("workflow"));
-
-        // Other behavior labels are untouched.
         assert_eq!(by_wire_id("normal").display, "Normal (current)");
-        assert_eq!(by_wire_id("ask").display, "Clarify");
+        assert_eq!(by_wire_id("orchestrator").display, "Orchestrator");
         assert_eq!(by_wire_id("plan").display, "Plan");
         assert_eq!(by_wire_id("goal").display, "Goal");
-        assert_eq!(items.len(), 5);
-    }
-
-    #[test]
-    fn workflow_item_absent_when_workflows_unavailable() {
-        let state = ModelState::default();
-        let mut ctx = ctx_with_all_behaviors(&state);
-        ctx.workflows_available = false;
-        let items = behavior_items(&ctx, None, false);
-        assert!(
-            !items.iter().any(|i| i.insert_text == "workflow"),
-            "workflow item must be hidden when workflows_available is false"
-        );
+        assert_eq!(items.len(), 4);
     }
 
     fn exec_ctx<'a>(
         models: &'a ModelState,
         bundle: &'a crate::app::bundle::BundleState,
-        workflows_available: bool,
         goal_available: bool,
     ) -> CommandExecCtx<'a> {
         CommandExecCtx {
@@ -252,7 +176,6 @@ mod tests {
             bundle_state: bundle,
             screen_mode: crate::app::ScreenMode::Inline,
             pager_state: crate::settings::PagerLocalSnapshot {
-                workflows_available,
                 goal_available,
                 ..crate::settings::PagerLocalSnapshot::default()
             },
@@ -264,7 +187,7 @@ mod tests {
         bundle: &crate::app::bundle::BundleState,
         args: &str,
     ) -> CommandResult {
-        let mut ctx = exec_ctx(models, bundle, true, true);
+        let mut ctx = exec_ctx(models, bundle, true);
         BehaviorCommand.run(&mut ctx, args)
     }
 
@@ -277,20 +200,28 @@ mod tests {
             CommandResult::Action(Action::SetBehaviorMode(BehaviorId::Normal))
         ));
         assert!(matches!(
-            run_in_ctx(&state, &bundle, "ask"),
-            CommandResult::Action(Action::SetBehaviorMode(BehaviorId::Clarify))
+            run_in_ctx(&state, &bundle, "orchestrator"),
+            CommandResult::Action(Action::SetBehaviorMode(BehaviorId::Orchestrator))
         ));
         assert!(matches!(
-            run_in_ctx(&state, &bundle, "clarify"), // documented command word
-            CommandResult::Action(Action::SetBehaviorMode(BehaviorId::Clarify))
+            run_in_ctx(&state, &bundle, "ORCHESTRATOR"),
+            CommandResult::Action(Action::SetBehaviorMode(BehaviorId::Orchestrator))
+        ));
+        assert!(matches!(
+            run_in_ctx(&state, &bundle, "clarify"),
+            CommandResult::Error(_)
+        ));
+        assert!(matches!(
+            run_in_ctx(&state, &bundle, "ask"),
+            CommandResult::Error(_)
+        ));
+        assert!(matches!(
+            run_in_ctx(&state, &bundle, "workflow"),
+            CommandResult::Error(_)
         ));
         assert!(matches!(
             run_in_ctx(&state, &bundle, "PLAN"), // case-insensitive, as before
             CommandResult::Action(Action::SetBehaviorMode(BehaviorId::Plan))
-        ));
-        assert!(matches!(
-            run_in_ctx(&state, &bundle, "workflow"),
-            CommandResult::Action(Action::SetBehaviorMode(BehaviorId::Workflow))
         ));
         assert!(matches!(
             run_in_ctx(&state, &bundle, "goal"),
@@ -312,16 +243,10 @@ mod tests {
     fn behavior_run_rejects_unavailable_modes() {
         let state = ModelState::default();
         let bundle = crate::app::bundle::BundleState::default();
-        let mut ctx = exec_ctx(&state, &bundle, false, false);
-        for arg in ["workflow", "goal"] {
-            assert!(
-                matches!(
-                    BehaviorCommand.run(&mut ctx, arg),
-                    CommandResult::Error(msg) if msg.contains("Unknown or unavailable Behavior")
-                ),
-                "unavailable mode {arg} must be rejected"
-            );
-        }
-        // Available-modes still resolve when other modes are gated off.
+        let mut ctx = exec_ctx(&state, &bundle, false);
+        assert!(matches!(
+            BehaviorCommand.run(&mut ctx, "goal"),
+            CommandResult::Error(msg) if msg.contains("Unknown or unavailable Behavior")
+        ));
     }
 }

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use workspace::file_system::{
+use super::fuzzy::{
     FuzzyFileMatcher, FuzzyFileMatcherDaemon, FuzzyMatchResult, FuzzyMatcherDaemonResults,
 };
 
@@ -598,7 +598,7 @@ mod tests {
         let stale = FuzzyMatcherDaemonResults {
             topk: Arc::from(vec![dir_result("old-result")]),
             num_items: 1,
-            status: workspace::file_system::FuzzyMatcherStatus {
+            status: crate::views::file_search::fuzzy::FuzzyMatcherStatus {
                 changed: true,
                 done: true,
             },
@@ -612,7 +612,7 @@ mod tests {
         let current = FuzzyMatcherDaemonResults {
             topk: Arc::from(vec![dir_result("new-result")]),
             num_items: 1,
-            status: workspace::file_system::FuzzyMatcherStatus {
+            status: crate::views::file_search::fuzzy::FuzzyMatcherStatus {
                 changed: true,
                 done: true,
             },

@@ -2,7 +2,7 @@
 //!
 //! Each block type represents a different kind of content in the scrollback.
 
-mod agent;
+pub(crate) mod agent;
 mod bg_task;
 mod btw;
 pub(crate) mod communication;
@@ -18,7 +18,6 @@ mod subagent_permission;
 mod thinking;
 pub mod tool;
 mod user;
-mod workflow;
 
 pub use agent::AgentMessageBlock;
 pub use bg_task::{BgTaskBlock, BgTaskKind};
@@ -26,9 +25,11 @@ pub use btw::BtwBlock;
 pub use context_info::ContextInfoBlock;
 pub use image_recovery::ImageRecoveryBlock;
 pub use notice::{NoticeBlock, NoticeCategory, NoticeTone, UiFeedback};
-pub use session_event::{SessionEvent, SessionEventBlock};
+pub use session_event::{AutoCompactCancelReason, SessionEvent, SessionEventBlock};
 pub use subagent::{SubagentBlock, SubagentBlockKind};
-pub use subagent_permission::{SubagentPermissionBlock, SubagentPermissionEvent};
+pub use subagent_permission::{
+    SubagentPermissionBlock, SubagentPermissionEvent, SubagentPermissionOutcome,
+};
 pub use thinking::ThinkingBlock;
 pub use tool::{
     DiffLineOutput, DiffRenderConfig, DiscoveredTool, EditToolCallBlock, ExecuteToolCallBlock,
@@ -38,7 +39,6 @@ pub use tool::{
     render_diff_hunks_highlighted,
 };
 pub use user::UserPromptBlock;
-pub use workflow::{WorkflowBlock, WorkflowBlockPhase, WorkflowBlockStatus};
 
 #[cfg(test)]
 mod replay_media_tests;

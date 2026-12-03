@@ -1,0 +1,9 @@
+## Tasks
+
+- [x] Fix Markdown prose path reference scanning in `crates/codegen/markdown/src/parse.rs` (preceding-char boundary, CJK punctuation boundary, >=2 path segments) and add unit tests.
+- [x] Preserve `BehaviorId::Orchestrator` (plus `get_goal`/`update_goal` tools and `settlePolicy = "goal"`) across `/goal set`, `/goal resume`, and `GoalCommand::Create`; add `GoalUsageTotals` + `created_at`/`updated_at` to `GoalState`, emit live step-level usage/context/goal updates in `grow-runtime`, and project them in `GoalDisplayState::from_runtime_goal` and `runtime_handler.rs`.
+- [x] Fix child conversation history paging (`history_conversation_id`), scrollbar boundary paging when `after == before`, automatic viewport-fill chaining for underfilled folded `Latest` pages, and `parts`-aware text extraction in `convert_raw_positions_to_transcript`.
+- [x] Fix `Edit` `summary_untrusted` sticky expansion in `tracker.rs` and `scrollback/state/mod.rs`, and wire live `edit_expanded_by_default` setting across `pager-render` and `pager` Settings UI/persistence.
+- [x] Preserve Solaris `read_artifact` structured payload & `text` with `artifact_ref -> source_label` attribution and `"not-executed"`/`"backgrounded"` lifecycle mapping in `grow-runtime`; rework `read_artifact` into `VerbGroupKind::Artifact` with byte-range display and expandable slice text in `pager`.
+- [x] Add `Title:` prompt convention in `presets.rs` / `subagent_description_from_prompt` and non-blocking sideband child title summarization (`sideband.rs` + `controller.rs` + `GrowSessionMeta.child_titles`).
+- [x] Run targeted and crate-wide test suites (`markdown`, `pager-render`, `grow-runtime --lib`, `pager --lib`, and `verb_group_fold_expand_collapse_pty`), rebuild `./target/release/grow`, record `verification.md`, strictly validate, and archive.

@@ -7,11 +7,11 @@ fn attached_ctrl_x_m_opens_current_session_model_selector() {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new("prefix/configured");
+    let model_id = grow_runtime::types::ModelId::new("prefix/configured");
     let models = &mut app.agents.get_mut(&id).unwrap().session.models;
     models.available.insert(
         model_id.clone(),
-        shell::agent::models::ModelInfo::new(model_id.clone(), "Configured"),
+        grow_runtime::types::ModelInfo::new(model_id.clone(), "Configured"),
     );
     models.current = Some(model_id.clone());
     open_dashboard(&mut app);
@@ -242,32 +242,6 @@ fn switch_agent_catalog_result_requires_open_picker_and_current_binding() {
             .iter()
             .any(|item| item.insert_text == "plugin-reviewer")
     );
-}
-
-#[test]
-fn workflow_agent_picker_uses_snapshot_without_discovery_effect() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .session
-        .workflow_agent_names = Some(vec!["reviewer".into()]);
-    let effects = dispatch(
-        Action::OpenCommandPicker {
-            command: "agent".into(),
-            args_query: String::new(),
-        },
-        &mut app,
-    );
-    assert!(effects.is_empty());
-    let Some(crate::views::modal::ActiveModal::ArgPicker { items, .. }) =
-        app.agents[&id].active_modal.as_ref()
-    else {
-        panic!("workflow picker should open");
-    };
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].insert_text, "reviewer");
 }
 
 #[test]
@@ -586,106 +560,6 @@ fn open_block_viewer_opens_image_only_blocks_natively() {
     let agent = app.agents.get(&id).unwrap();
     assert!(agent.block_viewer.is_none());
     assert!(agent.image_viewer.is_none());
-}
-
-// -- Plugins tab: group-collapse seeding on PluginsListLoaded --------------
-
-fn plugins_list_response() -> extension_types::PluginsListResponse {
-    use crate::views::extensions_modal::test_plugin_info;
-    extension_types::PluginsListResponse {
-        plugins: vec![
-            test_plugin_info("user-tool", extension_types::PluginOrigin::UserGrow),
-            test_plugin_info("custom-tool", extension_types::PluginOrigin::ConfigPath),
-        ],
-    }
-}
-
-fn open_plugins_modal(app: &mut AppView, id: AgentId) {
-    app.agents.get_mut(&id).unwrap().extensions_modal =
-        Some(crate::views::extensions_modal::ExtensionsModalState::new(
-            crate::views::extensions_modal::ExtensionsTab::Plugins,
-        ));
-}
-
-fn deliver_plugins_list(app: &mut AppView, id: AgentId) {
-    dispatch(
-        Action::TaskComplete(TaskResult::PluginsListLoaded {
-            agent_id: id,
-            result: Ok(plugins_list_response()),
-        }),
-        app,
-    );
-}
-
-fn plugins_collapsed_keys(app: &AppView, id: AgentId) -> Vec<String> {
-    let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
-    let mut keys: Vec<String> = modal.plugins_collapsed_groups.iter().cloned().collect();
-    keys.sort();
-    keys
-}
-
-#[test]
-fn plugins_list_loaded_seeds_all_groups_collapsed_on_first_load() {
-    use crate::views::extensions_modal::TabDataState;
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    open_plugins_modal(&mut app, id);
-
-    deliver_plugins_list(&mut app, id);
-
-    assert_eq!(
-        plugins_collapsed_keys(&app, id),
-        vec!["origin:config".to_string(), "origin:user".to_string()]
-    );
-    let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
-    match &modal.plugins_data {
-        TabDataState::Loaded(response) => assert_eq!(response.plugins.len(), 2),
-        other => panic!("expected Loaded plugins data, got {other:?}"),
-    }
-}
-
-#[test]
-fn plugins_list_delivery_seeds_once_then_always_preserves() {
-    use crate::views::extensions_modal::TabDataState;
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    open_plugins_modal(&mut app, id);
-    deliver_plugins_list(&mut app, id);
-
-    // User expands a group, then the post-action refetch arrives.
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .extensions_modal
-        .as_mut()
-        .unwrap()
-        .plugins_collapsed_groups
-        .remove("origin:user");
-    deliver_plugins_list(&mut app, id);
-
-    assert_eq!(
-        plugins_collapsed_keys(&app, id),
-        vec!["origin:config".to_string()],
-        "post-action refetch must not re-collapse an expanded group"
-    );
-
-    // Reload sets Loading, but seeding is once-per-modal: still preserves.
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .extensions_modal
-        .as_mut()
-        .unwrap()
-        .plugins_data = TabDataState::Loading;
-    deliver_plugins_list(&mut app, id);
-
-    assert_eq!(
-        plugins_collapsed_keys(&app, id),
-        vec!["origin:config".to_string()],
-        "reload must not re-collapse groups the user expanded"
-    );
 }
 
 #[test]
@@ -1153,7 +1027,7 @@ fn paged_transcript_actions_read_full_history_after_the_older_cursor_is_exhauste
     app.screen_mode = crate::app::ScreenMode::Fullscreen;
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
     agent.session.cwd = dir.path().to_path_buf();
-    agent.session.session_id = Some(acp::SessionId::new("paged-session"));
+    agent.session.session_id = Some(event_model::SessionId::new("paged-session"));
     agent.history_is_partial = true;
     agent.history_page_cursor = None;
     agent
@@ -1248,7 +1122,7 @@ fn paged_copy_reads_older_assistant_and_discards_a_rebound_result() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     let agent = app.agents.get_mut(&id).unwrap();
-    agent.bind_session_id(acp::SessionId::new("paged-copy"));
+    agent.bind_session_id(event_model::SessionId::new("paged-copy"));
     agent.history_is_partial = true;
     agent
         .scrollback
@@ -1300,7 +1174,7 @@ fn paged_copy_reads_older_assistant_and_discards_a_rebound_result() {
     std::fs::remove_file(&path).unwrap();
 
     let agent = app.agents.get_mut(&id).unwrap();
-    agent.bind_session_id(acp::SessionId::new("replacement"));
+    agent.bind_session_id(event_model::SessionId::new("replacement"));
     agent.bind_session_id(session_id.clone());
     assert!(dispatch_task_result(completion(), &mut app).is_empty());
     assert!(!path.exists());
@@ -1444,7 +1318,7 @@ fn file_writes_are_deferred_ordered_and_ignore_rebound_session_feedback() {
         .is_empty()
     );
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-    agent.session.session_id = Some(acp::SessionId::from("different-session".to_string()));
+    agent.session.session_id = Some(event_model::SessionId::from("different-session".to_string()));
     let visible = agent.scrollback.len();
     let mut second = complete_file_effect(first.pop().unwrap(), &mut app);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "## User\n\nfirst");

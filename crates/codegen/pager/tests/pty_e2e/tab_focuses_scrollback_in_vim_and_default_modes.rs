@@ -3,9 +3,9 @@
 use super::common::*;
 
 /// Drive a session to an idle turn, confirm the prompt owns keys, then Tab to
-/// the scrollback and confirm the footer's "Space:prompt" hint appears (the
+/// the scrollback and confirm the scrollback footer hint appears (the
 /// scrollback now owns keys). Shared by the vim-mode and default-config cases.
-async fn assert_tab_focuses_scrollback(content: &ContentController) {
+async fn assert_tab_focuses_scrollback(content: &ContentController, scrollback_hint: &str) {
     content.set_response(format!("{MOCK_RESPONSE_SENTINEL} tab focus turn."));
     let binary = pager_binary().expect("resolve pager binary");
     let mut harness =
@@ -24,7 +24,7 @@ async fn assert_tab_focuses_scrollback(content: &ContentController) {
 
     // Prompt owns keys before Tab.
     assert!(
-        !harness.contains_text("Space:prompt"),
+        !harness.contains_text(scrollback_hint),
         "precondition: prompt should be focused before Tab\nscreen:\n{}",
         harness.screen_contents()
     );
@@ -32,7 +32,7 @@ async fn assert_tab_focuses_scrollback(content: &ContentController) {
     // Tab is the leave-prompt / focus-scrollback key (in BOTH modes; Esc is not).
     harness.inject_keys(b"\t").expect("tab to scrollback");
     harness
-        .wait_for_text("Space:prompt", Duration::from_secs(5))
+        .wait_for_text(scrollback_hint, Duration::from_secs(5))
         .expect("Tab moves focus to the scrollback");
 
     assert!(
@@ -51,7 +51,7 @@ async fn assert_tab_focuses_scrollback(content: &ContentController) {
 async fn tab_focuses_scrollback_vim_mode() {
     let content = ContentController::start().await.expect("start content");
     seed_ui_config(&content, "vim_mode = true\nsimple_mode = false");
-    assert_tab_focuses_scrollback(&content).await;
+    assert_tab_focuses_scrollback(&content, "j/k:nav").await;
 }
 
 /// Tab focuses scrollback under the default config (no `[ui]` overrides) —
@@ -60,7 +60,7 @@ async fn tab_focuses_scrollback_vim_mode() {
 #[ignore]
 async fn tab_focuses_scrollback_default_config() {
     let content = ContentController::start().await.expect("start content");
-    assert_tab_focuses_scrollback(&content).await;
+    assert_tab_focuses_scrollback(&content, "Space:prompt").await;
 }
 
 /// `[ui].simple_mode = true` (non-vim prompt editor) must not change the Esc

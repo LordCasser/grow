@@ -1082,6 +1082,29 @@ impl AgentView {
 
     // -- Block viewer input handling ------------------------------------------
 
+    /// Refresh a background task's bounded output from disk and open it in
+    /// `BlockViewerPane`. Returns `true` if the task existed and was opened.
+    pub(super) fn open_bg_task_viewer(&mut self, task_id: &str) -> bool {
+        let Some(task) = self.session.bg_tasks.get_mut(task_id) else {
+            return false;
+        };
+        task.refresh_stdout_from_file();
+        let entry_id = task
+            .scrollback_entry_id
+            .unwrap_or_else(|| crate::scrollback::entry::EntryId::new(0));
+        let is_running = task.status == crate::app::session::BgTaskStatus::Running;
+        let mut viewer = crate::views::block_viewer::BlockViewerPane::for_bg_task(
+            entry_id,
+            task_id,
+            &task.stdout,
+            is_running,
+        );
+        let _ = viewer.should_poll_bg_task_file(&task.output_file, true);
+        self.block_viewer = Some(viewer);
+        self.force_active_pane(super::AgentPane::Scrollback);
+        true
+    }
+
     /// Handle a key event when the block viewer is open.
     ///
     /// Returns `Changed` if consumed, `Unchanged` if the key should bubble up.
@@ -1102,10 +1125,20 @@ impl AgentView {
         }
 
         let entry_id = viewer.entry_id;
-        let copy_text = self
-            .scrollback
-            .get_by_id_mut(entry_id)
-            .and_then(|entry| viewer.apply_pending_entry_actions(entry));
+        let bg_task_id = (viewer.kind == crate::views::block_viewer::ViewerKind::BgTask)
+            .then(|| viewer.bg_task_id.clone())
+            .flatten();
+        let copy_text = if let Some(entry) = self.scrollback.get_by_id_mut(entry_id) {
+            viewer.apply_pending_entry_actions(entry)
+        } else if let Some(mut entry) = bg_task_id
+            .as_deref()
+            .and_then(|tid| self.session.bg_tasks.get(tid))
+            .map(crate::app::session::BgTaskState::to_scrollback_entry)
+        {
+            viewer.apply_pending_entry_actions(&mut entry)
+        } else {
+            None
+        };
         if let Some(text) = copy_text {
             self.copy_to_clipboard(&text);
         }
@@ -1157,10 +1190,21 @@ impl AgentView {
         // scrollback finish_text_drag) or Y/y key handler copy.
         let drag_text = viewer.drag_copy_text.take();
         let entry_id = viewer.entry_id;
+        let bg_task_id = (viewer.kind == crate::views::block_viewer::ViewerKind::BgTask)
+            .then(|| viewer.bg_task_id.clone())
+            .flatten();
         let key_text = if drag_text.is_none() {
-            self.scrollback
-                .get_by_id(entry_id)
-                .and_then(|entry| viewer.process_pending_copy(entry))
+            if let Some(entry) = self.scrollback.get_by_id(entry_id) {
+                viewer.process_pending_copy(entry)
+            } else if let Some(entry) = bg_task_id
+                .as_deref()
+                .and_then(|tid| self.session.bg_tasks.get(tid))
+                .map(crate::app::session::BgTaskState::to_scrollback_entry)
+            {
+                viewer.process_pending_copy(&entry)
+            } else {
+                None
+            }
         } else {
             None
         };

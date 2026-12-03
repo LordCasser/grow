@@ -539,7 +539,7 @@ pub fn default_copy_fallback_path() -> Option<std::path::PathBuf> {
             ));
         }
     }
-    config::user_grow_home().map(|grow_home| grow_home.join("last-copy.txt"))
+    config::GrowPaths::resolve().map(|p| p.clipboard_file())
 }
 
 /// Render a backup-file path for user-facing messages using the codebase-wide
@@ -719,28 +719,26 @@ fn log_clipboard_copy_event(
     toast_kind: &'static str,
     started: std::time::Instant,
 ) {
-    diagnostics::session_ctx::log_event(diagnostics::events::ClipboardCopy {
-        terminal: crate::terminal::terminal_context().diagnostics_snapshot(),
-        source: "copy_text",
-        text_len: text.len() as u64,
-        route_native: route.native,
-        route_tmux: route.tmux_buffer,
-        route_osc52: route.osc52,
-        route_label: legs.route_label.clone(),
-        cli_tools_tried: legs.cli_tools_tried.clone(),
-        cli_ok_tools: legs.cli_ok_tools.clone(),
-        cli_ok: legs.cli_ok,
-        arboard_ok: legs.arboard_ok,
-        data_control: legs.data_control,
-        tmux_ok: legs.tmux_ok,
-        osc52_ok: legs.osc52_ok,
-        delivery: feedback.delivery().diagnostics_label(),
-        osc52_sink: osc52_sink_active(),
-        container_no_display: is_container_no_display(),
-        reported_success: feedback.delivery().reported_success(),
+    tracing::debug!(
+        source = "copy_text",
+        text_len = text.len() as u64,
+        route_native = route.native,
+        route_tmux = route.tmux_buffer,
+        route_osc52 = route.osc52,
+        route_label = %legs.route_label,
+        cli_ok = legs.cli_ok,
+        arboard_ok = legs.arboard_ok,
+        data_control = legs.data_control,
+        tmux_ok = legs.tmux_ok,
+        osc52_ok = legs.osc52_ok,
+        delivery = feedback.delivery().diagnostics_label(),
+        osc52_sink = osc52_sink_active(),
+        container_no_display = is_container_no_display(),
+        reported_success = feedback.delivery().reported_success(),
         toast_kind,
-        duration_ms: started.elapsed().as_millis() as u64,
-    });
+        duration_ms = started.elapsed().as_millis() as u64,
+        "clipboard_copy"
+    );
 }
 
 /// Return the parenthetical stats suffix used in clipboard success messages.
@@ -845,10 +843,6 @@ pub fn log_paste_key_empty_host_clipboard(surface: &str) {
         paste.surface = %surface,
         "paste_key_empty_host_clipboard"
     );
-    diagnostics::session_ctx::log_event(diagnostics::events::PasteKeyEmptyHostClipboard {
-        terminal,
-        surface: surface.to_owned(),
-    });
 }
 
 fn lone_http_url_trimmed(t: &str) -> bool {
@@ -1074,13 +1068,13 @@ fn log_clipboard_paste_event(
     image_mime: &str,
     started: std::time::Instant,
 ) {
-    diagnostics::session_ctx::log_event(diagnostics::events::ClipboardImagePaste {
-        terminal: crate::terminal::terminal_context().diagnostics_snapshot(),
-        probe: probe.to_owned(),
-        outcome: outcome.to_owned(),
-        image_mime: image_mime.to_owned(),
-        duration_ms: started.elapsed().as_millis() as u64,
-    });
+    tracing::debug!(
+        probe,
+        outcome,
+        image_mime,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "clipboard_image_paste"
+    );
 }
 
 /// Read file URLs and image from the system clipboard in one macOS `osascript`.
@@ -2482,9 +2476,7 @@ mod tests {
         }
         let path = default_copy_fallback_path();
         // Test envs always resolve a home (or set GROW_HOME).
-        let expected = config::user_grow_home()
-            .expect("home resolves in tests")
-            .join("last-copy.txt");
+        let expected = config::grow_paths().clipboard_file();
         assert_eq!(path, Some(expected));
     }
 
@@ -2496,8 +2488,8 @@ mod tests {
         if std::env::var_os("GROW_HOME").is_none() {
             let home = dirs::home_dir().expect("home resolves in tests");
             assert_eq!(
-                display_copy_path(&home.join(".grow").join("last-copy.txt")),
-                "~/.grow/last-copy.txt"
+                display_copy_path(&home.join(".grow").join("state").join("last-copy.txt")),
+                "~/.grow/state/last-copy.txt"
             );
         }
         // Non-home paths pass through untouched — including multi-byte

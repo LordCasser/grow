@@ -9,8 +9,7 @@ use crate::app::session::AgentId;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::NoticeBlock;
 use crate::scrollback::state::ScrollbackState;
-use crate::transcript_projection::TranscriptProjection;
-use shell::session::storage::transcript::TranscriptEvent;
+use crate::transcript_projection::{TranscriptProjection, TranscriptSnapshot};
 
 #[derive(Debug, Clone)]
 pub struct ChildSeedHistoryRequest {
@@ -18,10 +17,11 @@ pub struct ChildSeedHistoryRequest {
     root_binding: u32,
     child_binding: u32,
     id: uuid::Uuid,
+    pub(crate) root_session_id: Option<String>,
     pub(crate) child_session_id: String,
     pub(crate) bytes: u64,
     pub(crate) grow_home: PathBuf,
-    appearance: Arc<crate::appearance::AppearanceConfig>,
+    pub(crate) appearance: Arc<crate::appearance::AppearanceConfig>,
 }
 
 #[derive(Debug)]
@@ -49,6 +49,7 @@ pub(crate) fn start_child_seed_history(
     child_sid: &str,
     bytes: u64,
 ) -> Option<Effect> {
+    let root_session_id = parent.session.session_id.as_ref().map(|s| s.0.to_string());
     let child = parent.subagent_views.get_mut(child_sid)?;
     let id = uuid::Uuid::now_v7();
     child.child_seed_history = Some(ChildSeedHistory::Loading(id));
@@ -57,6 +58,7 @@ pub(crate) fn start_child_seed_history(
             root: parent.session.id,
             root_binding: parent.session_binding_epoch,
             child_binding: child.session_binding_epoch,
+            root_session_id,
             child_session_id: child_sid.to_owned(),
             bytes,
             id,
@@ -83,31 +85,31 @@ pub(crate) fn take_open_child_seed_retry(app: &mut AppView) -> Option<Effect> {
 pub(crate) fn read_child_seed_history(
     request: &ChildSeedHistoryRequest,
 ) -> Result<Box<ScrollbackState>, String> {
-    let (mut scrollback, emitted) = {
-        let mut projection = TranscriptProjection::default();
-        projection
-            .scrollback
-            .set_appearance((*request.appearance).clone());
-        let emitted = shell::session::storage::stream_child_seed_history_at(
-            &request.child_session_id,
-            &request.grow_home,
-            request.bytes,
-            |update| {
-                projection.apply(TranscriptEvent {
-                    update,
-                    timestamp_ms: None,
-                    simulated_source: false,
-                })
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        (projection.scrollback, emitted)
-    };
+    let volume_sid = request
+        .root_session_id
+        .as_deref()
+        .unwrap_or(request.child_session_id.as_str());
+    let mut projection = TranscriptProjection::default();
+    projection
+        .scrollback
+        .set_appearance((*request.appearance).clone());
+
+    let mut emitted = false;
+    if let Ok(mut snap) = TranscriptSnapshot::capture_in(&request.grow_home, volume_sid)
+        && let Ok(session) = snap.read_session(&request.child_session_id)
+    {
+        emitted = !session.events.is_empty();
+        for event in session.events {
+            projection.apply(event);
+        }
+    }
+    projection.finish_snapshot();
+    let mut scrollback = projection.scrollback;
     scrollback.finish_all_running();
     for (_, entry) in scrollback.iter_entries() {
         entry.prepare_source_line_widths();
     }
-    if emitted == shell::session::storage::ReplayEmission::Emitted {
+    if emitted {
         crate::memory_release::release_retained_memory_with("subagent-replay");
     }
     Ok(Box::new(scrollback))
@@ -132,8 +134,6 @@ pub(crate) fn apply_child_seed_history(
     if root.session_binding_epoch != request.root_binding
         || child.session_binding_epoch != request.child_binding
     {
-        // If the same child view survived rebinding, its old request no longer
-        // owns a merge. Keep the seed retryable for the new binding.
         child.child_seed_history = Some(
             if root.active_subagent.as_deref() == Some(&request.child_session_id) {
                 ChildSeedHistory::Retry(request.bytes)
@@ -175,6 +175,32 @@ fn install_prefix(
             });
             if let Some(id) = error_entry {
                 child.scrollback.remove_entry(id);
+            }
+            let prefix_prompt_ids: std::collections::HashSet<String> = prefix
+                .iter_entries()
+                .filter_map(|(_, entry)| match &entry.block {
+                    RenderBlock::UserPrompt(b) => b.message_id.clone(),
+                    _ => None,
+                })
+                .collect();
+            if !prefix_prompt_ids.is_empty() {
+                let duplicate_ids: Vec<_> = child
+                    .scrollback
+                    .iter_entries()
+                    .filter_map(|(id, entry)| match &entry.block {
+                        RenderBlock::UserPrompt(b)
+                            if b.message_id
+                                .as_deref()
+                                .is_some_and(|mid| prefix_prompt_ids.contains(mid)) =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for id in duplicate_ids {
+                    child.scrollback.remove_entry(id);
+                }
             }
             child.scrollback.prepend_child_seed_history(*prefix);
             child.child_seed_history = None;

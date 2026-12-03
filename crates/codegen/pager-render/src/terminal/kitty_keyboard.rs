@@ -31,8 +31,81 @@
 //!   counts toward paste coalescing again.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(unix)]
+use std::time::Duration;
 
 use crossterm::event::KeyboardEnhancementFlags;
+
+/// Bounded wait for the startup KKP + DA1 probe (`CSI ? u` + `CSI c`).
+/// Replaces `crossterm::terminal::supports_keyboard_enhancement()`, which
+/// hardcodes a 2,000 ms blocking poll on silent terminals/PTYs.
+#[cfg(unix)]
+const KKP_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
+const KKP_DA1_QUERY: &[u8] = b"\x1b[?u\x1b[c";
+
+/// True when `buf` ends with a Primary Device Attributes reply (`ESC [ ? <digits/;> c`).
+#[cfg(any(unix, test))]
+fn is_da1_reply_end(buf: &[u8], last_byte: u8) -> bool {
+    if last_byte != b'c' || buf.len() < 4 {
+        return false;
+    }
+    let mut i = buf.len() - 1;
+    while i > 0 {
+        i -= 1;
+        let b = buf[i];
+        if b.is_ascii_digit() || b == b';' {
+            continue;
+        }
+        return b == b'?' && i >= 2 && buf[i - 2] == 0x1b && buf[i - 1] == b'[';
+    }
+    false
+}
+
+/// True when `buf` contains a Kitty keyboard progressive-enhancement reply (`ESC [ ? <digits> u`).
+#[cfg(any(unix, test))]
+fn parse_keyboard_enhancement_reply(buf: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < buf.len() {
+        if buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 2] == b'?' {
+            let mut j = i + 3;
+            let digits_start = j;
+            while j < buf.len() && buf[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start && j < buf.len() && buf[j] == b'u' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Query Kitty keyboard enhancement support under a bounded 200 ms deadline on Unix.
+///
+/// Must run after `enable_raw_mode()` and before crossterm's `EventStream` exists,
+/// matching [`super::da2::probe_at_startup`]. Terminals that answer DA1 return in
+/// < 1 ms; silent terminals time out after 200 ms instead of crossterm's 2,000 ms,
+/// and in-flight ESC replies are drained by [`super::probe::read_tty_reply`].
+#[cfg(unix)]
+pub fn probe_keyboard_enhancement_support() -> bool {
+    use std::io::IsTerminal;
+
+    if !std::io::stdin().is_terminal() || !super::probe::write_query(KKP_DA1_QUERY) {
+        return false;
+    }
+    let Some(reply) = super::probe::read_tty_reply(KKP_PROBE_TIMEOUT, is_da1_reply_end) else {
+        return false;
+    };
+    parse_keyboard_enhancement_reply(&reply)
+}
+
+#[cfg(not(unix))]
+pub fn probe_keyboard_enhancement_support() -> bool {
+    crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+}
 
 /// Highest packed `alacritty_terminal` version that mis-encodes
 /// `REPORT_EVENT_TYPES`: the *release* of Backspace, Tab, Enter and Escape comes
@@ -163,5 +236,24 @@ mod tests {
                 "da2_packed={packed:?}"
             );
         }
+    }
+
+    #[test]
+    fn kkp_probe_parses_supported_and_da1_only_replies() {
+        let supported = b"\x1b[?0u\x1b[?62;22c";
+        assert!(is_da1_reply_end(supported, b'c'));
+        assert!(parse_keyboard_enhancement_reply(supported));
+
+        let supported_flags = b"\x1b[?31u\x1b[?1;2c";
+        assert!(is_da1_reply_end(supported_flags, b'c'));
+        assert!(parse_keyboard_enhancement_reply(supported_flags));
+
+        let da1_only = b"\x1b[?62;22c";
+        assert!(is_da1_reply_end(da1_only, b'c'));
+        assert!(!parse_keyboard_enhancement_reply(da1_only));
+
+        // Plain typed text containing 'c' must not terminate DA1 wait prematurely.
+        assert!(!is_da1_reply_end(b"abc", b'c'));
+        assert!(!parse_keyboard_enhancement_reply(b"\x1b[?u"));
     }
 }

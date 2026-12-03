@@ -4,8 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::scrollback::export::render_entries_to_full_markdown;
-use crate::transcript_projection::TranscriptProjection;
-use shell::session::storage::transcript::{TranscriptSnapshot, capture_tree_at};
+use crate::transcript_projection::{TranscriptProjection, TranscriptSnapshot};
 
 const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -64,7 +63,7 @@ pub struct ExportArgs {
 
 pub fn run(args: ExportArgs) -> Result<()> {
     tracing::info!(session_id = %args.session_id, "export_cmd: starting session export");
-    let mut snapshot = capture_tree_at(&args.session_id, &shell::util::grow_home::grow_home())?;
+    let mut snapshot = TranscriptSnapshot::capture_in(&config::grow_home(), &args.session_id)?;
     let nodes = snapshot.nodes.clone();
     let canonical = &nodes.first().context("empty transcript tree")?.session_id;
     let target = match args.output {
@@ -104,30 +103,22 @@ pub fn run(args: ExportArgs) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) struct TemporaryTranscriptTree {
     pub(crate) directory: tempfile::TempDir,
-    pub(crate) canonical_id: String,
     pub(crate) agents: usize,
 }
 
-/// Build the same tree in a private temporary directory for trajectory download.
-pub(crate) fn temporary_tree(session_id: &str) -> Result<TemporaryTranscriptTree> {
-    temporary_tree_at(session_id, &shell::util::grow_home::grow_home())
-}
-
+#[cfg(test)]
 fn temporary_tree_at(session_id: &str, grow_home: &Path) -> Result<TemporaryTranscriptTree> {
-    let mut snapshot = capture_tree_at(session_id, grow_home)?;
+    let mut snapshot = TranscriptSnapshot::capture_in(grow_home, session_id)?;
     let nodes = snapshot.nodes.clone();
     let directory = tempfile::Builder::new()
         .prefix("grow-transcript-")
         .tempdir()?;
     write_tree(directory.path(), &mut snapshot)?;
+    let _ = nodes.first().context("empty transcript tree")?;
     Ok(TemporaryTranscriptTree {
-        canonical_id: nodes
-            .first()
-            .context("empty transcript tree")?
-            .session_id
-            .clone(),
         agents: nodes.len(),
         directory,
     })
@@ -188,13 +179,22 @@ fn write_tree(root: &Path, snapshot: &mut TranscriptSnapshot) -> Result<()> {
             markdown.push_str(&body);
             markdown.push('\n');
         }
+        let json_doc = serde_json::to_vec_pretty(&serde_json::json!({
+            "sessionId": node.session_id,
+            "title": node.title,
+            "parentId": node.parent_id,
+            "children": node.children,
+            "messages": session.messages,
+        }))?;
         output_bytes = output_bytes
             .checked_add(markdown.len() as u64)
+            .and_then(|total| total.checked_add(json_doc.len() as u64))
             .context("output byte count overflow")?;
         if output_bytes > MAX_OUTPUT_BYTES {
             bail!("transcript output exceeds 512 MiB limit");
         }
         write_private_file(&directory.join("transcript.md"), markdown.as_bytes())?;
+        write_private_file(&directory.join("transcript.json"), &json_doc)?;
         paths.insert(node.session_id.clone(), relative);
     }
     sync_tree(root)?;
@@ -291,59 +291,11 @@ fn write_export_file_with(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use acp_transport::protocol as acp;
-    use chat_state::{SubagentEvent, SubagentSeedEvent, Timeline, TimelineEventKind};
-    use sampling_types::ModelImageInputKey;
-
-    fn write_fixture_session(
-        home: &Path,
-        id: &str,
-        timeline: &Timeline,
-        parent: Option<&str>,
-        message: &str,
-    ) {
-        let cwd = "/a/different/worktree";
-        let directory = home
-            .join("sessions")
-            .join(shell::util::grow_home::encode_cwd_dirname(cwd))
-            .join(id);
-        std::fs::create_dir_all(&directory).unwrap();
-        let info = shell::session::info::Info {
-            id: acp::SessionId::new(id.to_owned()),
-            cwd: cwd.into(),
-        };
-        let mut summary = shell::session::persistence::Summary::new(
-            &info,
-            shell::agent::models::ModelId::new("model"),
-        )
-        .unwrap();
-        if let Some(parent) = parent {
-            summary.parent_session_id = Some(parent.into());
-            summary.session_kind = Some("subagent".into());
-        }
-        std::fs::write(
-            directory.join("summary.json"),
-            serde_json::to_vec(&summary).unwrap(),
-        )
-        .unwrap();
-        let notification = acp::SessionNotification::new(
-            acp::SessionId::new(id.to_owned()),
-            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
-                acp::TextContent::new(message),
-            ))),
-        );
-        shell::session::testkit::write_timeline_history_fixture(
-            &directory,
-            timeline.events(),
-            &[shell::session::storage::SessionUpdate::Acp(Box::new(
-                notification,
-            ))],
-        )
-        .unwrap();
-    }
+    use grow_runtime::storage::{GrowSessionMeta, session_volume_dir_in};
 
     #[tokio::test(flavor = "current_thread")]
     async fn blocked_minimal_snapshot_write_keeps_runtime_responsive() {
@@ -405,83 +357,74 @@ mod tests {
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
-    use super::*;
-
     #[test]
     fn tree_export_keeps_parent_and_child_conversations_separate() {
         let home = tempfile::Builder::new()
             .prefix("grow-导出-")
             .tempdir()
             .unwrap();
-        let mut parent = Timeline::default();
-        let spawn = chat_state::SubagentSpawnEvent {
-            subagent_id: "agent-child".into(),
-            child_session_id: "子会话".into(),
-            origin_tool_call_id: None,
-            security_parent_session_id: "根会话".into(),
-            parent_step_id: None,
-            subagent_type: "explore".into(),
-            description: "inspect".into(),
-            prompt: "inspect".into(),
-            execution_recipe: serde_json::json!({}),
-            context_source: chat_state::SubagentContextSource::New,
-            source_ref: None,
-            context_normalized: false,
-            resumed_from: None,
-            parent_prompt_id: None,
-            parent_prompt_owner: None,
-            capability_mode: None,
-            birth_mcp_servers: Some(Default::default()),
-            permission_mode: None,
-            effective_permission_mode: None,
-            workflow_run_id: None,
-            goal_id: None,
-            goal_definition_revision: None,
-            surface_completion: true,
-            child_cwd: "/a/different/worktree".into(),
-            worktree_path: None,
-            effective_model_id: "model".into(),
-            model_transport_key: ModelImageInputKey::new("model", "responses", "test"),
-            reasoning_effort: None,
-        };
-        parent
-            .record(TimelineEventKind::Subagent(SubagentEvent::Spawned(
-                Box::new(spawn.clone()),
-            )))
-            .unwrap();
-        let spawn_seq = parent.events().last().unwrap().seq.get();
-        let mut child = Timeline::default();
-        child
-            .record(TimelineEventKind::SubagentSeed(SubagentSeedEvent {
-                parent_timeline_id: "根会话".into(),
-                parent_spawn_seq: spawn_seq,
-                subagent_id: spawn.subagent_id,
-                security_parent_session_id: "根会话".into(),
-                context_source: spawn.context_source,
-                source_ref: None,
-                normalized: false,
-            }))
-            .unwrap();
-        write_fixture_session(home.path(), "根会话", &parent, None, "parent-only-answer");
-        write_fixture_session(
-            home.path(),
-            "子会话",
-            &child,
-            Some("根会话"),
-            "child-only-answer",
-        );
+        let volume_dir = session_volume_dir_in(home.path(), "根会话").unwrap();
+        std::fs::create_dir_all(volume_dir.join("sessions")).unwrap();
+        let mut meta = GrowSessionMeta::new("根会话", Path::new("/a/different/worktree"));
+        meta.title = Some("根标题".into());
 
-        let mut snapshot = capture_tree_at("根会话", home.path()).unwrap();
+        let journal = [
+            serde_json::json!({
+                "changes": [{
+                    "id": "session:meta",
+                    "value": {
+                        "createdAt": "2026-12-02T00:00:00Z",
+                        "updatedAt": "2026-12-02T00:00:00Z",
+                        "metadata": meta.to_metadata_value()
+                    }
+                }]
+            }),
+            serde_json::json!({
+                "conversationId": "main",
+                "message": { "role": "assistant", "content": "parent-only-answer" }
+            }),
+            serde_json::json!({
+                "type": "conversation_created",
+                "conversationId": "子会话",
+                "parentId": "main",
+                "profileId": "explore",
+                "description": "inspect",
+                "timestampMs": 2000
+            }),
+            serde_json::json!({
+                "conversationId": "子会话",
+                "message": { "role": "assistant", "content": "child-only-answer" }
+            }),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+        std::fs::write(volume_dir.join("journal.jsonl"), journal).unwrap();
+
+        let mut snapshot = TranscriptSnapshot::capture_in(home.path(), "根会话").unwrap();
         let output = tempfile::tempdir().unwrap();
         write_tree(output.path(), &mut snapshot).unwrap();
         let parent_doc = std::fs::read_to_string(output.path().join("transcript.md")).unwrap();
+        let parent_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output.path().join("transcript.json")).unwrap(),
+        )
+        .unwrap();
         let child_doc =
             std::fs::read_to_string(output.path().join("subagents/子会话/transcript.md")).unwrap();
+        let child_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output.path().join("subagents/子会话/transcript.json")).unwrap(),
+        )
+        .unwrap();
+
         assert!(parent_doc.contains("parent-only-answer"));
         assert!(parent_doc.contains("subagents/子会话/transcript.md"));
         assert!(!parent_doc.contains("child-only-answer"));
         assert!(child_doc.contains("child-only-answer"));
         assert!(!child_doc.contains("parent-only-answer"));
+        assert_eq!(parent_json["sessionId"], "根会话");
+        assert_eq!(parent_json["messages"][0]["text"], "parent-only-answer");
+        assert_eq!(child_json["sessionId"], "子会话");
+        assert_eq!(child_json["messages"][0]["text"], "child-only-answer");
 
         let download_tree = temporary_tree_at("根会话", home.path()).unwrap();
         assert_eq!(download_tree.agents, 2);
@@ -495,24 +438,6 @@ mod tests {
                     .directory
                     .path()
                     .join("subagents/子会话/transcript.md")
-            )
-            .unwrap(),
-            child_doc
-        );
-        let archive = crate::trajectory_cmd::archive_tree(download_tree).unwrap();
-        let unpacked = tempfile::tempdir().unwrap();
-        tar::Archive::new(flate2::read::GzDecoder::new(archive.reopen().unwrap()))
-            .unpack(unpacked.path())
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(unpacked.path().join("根会话/transcript.md")).unwrap(),
-            parent_doc
-        );
-        assert_eq!(
-            std::fs::read_to_string(
-                unpacked
-                    .path()
-                    .join("根会话/subagents/子会话/transcript.md"),
             )
             .unwrap(),
             child_doc

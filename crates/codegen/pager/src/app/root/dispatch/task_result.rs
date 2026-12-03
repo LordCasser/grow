@@ -1,15 +1,10 @@
 //! Async task-result application: routes task results into state.
-use super::cta::{
-    handle_cta_plugin_install_done, handle_cta_plugin_reload_done,
-    handle_plugin_cta_catalog_loaded, handle_plugin_cta_debounce_expired,
-    handle_plugin_cta_mcps_loaded,
-};
 use super::ctx::{
     find_agent_by_session_id, find_agent_view_by_session_id, find_transcript_file_owner,
     get_active_agent_mut,
 };
 use super::dashboard::handle_dashboard_location_candidates_loaded;
-use super::notes::{handle_btw_response, handle_memory_note_saved};
+use super::notes::handle_btw_response;
 use super::prompt::{
     handle_compact_complete, handle_prompt_response, handle_suggestion_debounce_expired,
 };
@@ -40,8 +35,7 @@ use super::status::{
     handle_session_info_complete, handle_session_info_failed, scrub_error_for_toast,
 };
 use super::transcript::{
-    handle_hooks_list_loaded, handle_marketplace_list_loaded, handle_marketplace_updates_available,
-    handle_mcp_toggle_done, handle_plugins_list_loaded, handle_skills_toggle_done,
+    handle_hooks_list_loaded, handle_mcp_toggle_done, handle_skills_toggle_done,
 };
 use super::turn::handle_bg_task_killed;
 use crate::app::actions::{
@@ -51,9 +45,9 @@ use crate::app::actions::{
 };
 use crate::app::root::{ActiveView, AppView};
 use crate::app::session::AgentId;
+use crate::event_model;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{NoticeCategory, NoticeTone};
-use acp_transport::protocol as acp;
 
 fn queue_control_reason(reason: &str) -> &'static str {
     match reason {
@@ -69,11 +63,11 @@ fn queue_control_reason(reason: &str) -> &'static str {
     }
 }
 
-fn is_runtime_suspended_prompt_response(result: &Result<acp::PromptResponse, String>) -> bool {
+fn is_runtime_suspended_prompt_response(result: &Result<event_model::PromptResponse, String>) -> bool {
     let Ok(response) = result else {
         return false;
     };
-    if response.stop_reason != acp::StopReason::Cancelled {
+    if response.stop_reason != event_model::StopReason::Cancelled {
         return false;
     }
     response
@@ -93,7 +87,7 @@ fn is_runtime_suspended_prompt_response(result: &Result<acp::PromptResponse, Str
         })
 }
 
-pub(super) fn unregister_session_effect(session_id: Option<acp::SessionId>) -> Vec<Effect> {
+pub(super) fn unregister_session_effect(session_id: Option<event_model::SessionId>) -> Vec<Effect> {
     session_id
         .map(|sid| Effect::UnregisterActiveSession { session_id: sid })
         .into_iter()
@@ -330,6 +324,15 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         return vec![];
     }
     match result {
+        TaskResult::InteractionResolved {
+            interaction_id: _,
+            error,
+        } => {
+            if let Some(err) = error {
+                app.show_toast(&err);
+            }
+            vec![]
+        }
         TaskResult::ExitSuspensionResolved { exit_id, result } => {
             let Some(exit) = app.exit_suspension.as_ref() else {
                 return vec![];
@@ -502,7 +505,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             session_id,
             models: new_models,
             behavior,
-        } => handle_session_created(app, agent_id, session_id, new_models, behavior),
+            snapshot,
+        } => handle_session_created(app, agent_id, session_id, new_models, behavior, snapshot),
         TaskResult::SessionFailed { agent_id, error } => {
             handle_session_failed(app, agent_id, error)
         }
@@ -513,6 +517,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             session_cwd,
             models: new_models,
             behavior,
+            snapshot,
         } => handle_worktree_session_created(
             app,
             agent_id,
@@ -521,6 +526,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             session_cwd,
             new_models,
             behavior,
+            snapshot,
         ),
         TaskResult::WorktreeForked {
             agent_id,
@@ -555,13 +561,9 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             models: new_models,
             code_restored,
             restore_summary,
-            foreground,
-            descendant_ownership,
-            history_cut,
             behavior,
-            scheduler_snapshot,
+            snapshot,
         } => {
-            let snapshot_session_id = session_id.clone();
             let mut effects = handle_session_loaded(
                 app,
                 agent_id,
@@ -569,173 +571,70 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 new_models,
                 code_restored,
                 restore_summary,
-                foreground,
-                descendant_ownership,
-                history_cut,
                 behavior,
+                snapshot,
             );
-            if let Some(snapshot) = scheduler_snapshot {
-                crate::app::acp_handler::apply_scheduler_load_snapshot(
-                    app,
-                    &snapshot_session_id,
-                    snapshot,
-                );
-            }
             effects.extend(crate::app::agent_view::ensure_visible_history_timeline(app));
             effects
-        }
-        TaskResult::ChildSeedHistoryLoaded { request, result } => {
-            crate::app::subagent::apply_child_seed_history(app, request, result);
-            vec![]
-        }
-        TaskResult::DescendantStateRestored {
-            agent_id,
-            session_id,
-            binding_epoch,
-            request_id,
-            history_cut,
-            child_control_captures,
-            batch,
-        } => {
-            crate::app::subagent::apply_descendant_state_restore(
-                app,
-                agent_id,
-                &session_id,
-                binding_epoch,
-                request_id,
-                history_cut.as_deref(),
-                &child_control_captures,
-                batch,
-            );
-            vec![]
         }
         TaskResult::HistoryPageLoaded {
             agent_id,
             session_id,
-            binding_epoch,
-            request_id,
+            conversation_id,
             generation,
+            request_id,
             query,
             result,
         } => {
-            let visible = crate::app::agent_view::visible_history_session(app);
             let mut effects = Vec::new();
-            let mut page_ownership = None;
-            {
-                let Some(agent) = super::ctx::find_agent_view_by_session_id(
-                    &mut app.agents,
-                    session_id.0.as_ref(),
-                ) else {
-                    return vec![];
-                };
-                if agent.session.session_id.as_ref() != Some(&session_id)
-                    || agent.session_binding_epoch != binding_epoch
-                    || agent.history_page_request != Some(request_id)
-                    || agent.history_generation != generation
-                {
-                    return vec![];
-                }
-                agent.history_page_request = None;
-                let mut timer = diagnostics::instrumentation::timer("pager.history_page.apply");
-                timer.with_field(
-                    "rows",
-                    result.as_ref().map(|page| page.rows.len()).unwrap_or(0),
-                );
-                match result {
-                    Ok(mut response) => {
-                        if response.session_id != session_id {
-                            return vec![];
-                        }
-                        let target_source = response.target_source;
-                        let cut = response.cut.clone();
-                        let ownership = response.descendant_ownership.take();
-                        let forward = matches!(
-                            query,
-                            shell::session::storage::HistoryPageQuery::After { .. }
-                        );
-                        let around = matches!(
-                            query,
-                            shell::session::storage::HistoryPageQuery::Around { .. }
-                        );
-                        match agent.apply_history_page(generation, &query, response) {
-                            crate::app::agent_view::HistoryPageOutcome::Rejected(reason) => {
-                                timer.with_field("rejected", reason);
-                                agent.show_toast(&format!("Could not load history: {reason}"));
-                            }
-                            crate::app::agent_view::HistoryPageOutcome::Adopted => {
-                                page_ownership = ownership.map(|ownership| (ownership, cut));
-                                if around {
-                                    agent.reveal_adopted_timeline_target(target_source);
-                                } else if visible.as_ref() == Some(&session_id) {
-                                    agent.request_history_at_viewport_boundary(
-                                        forward,
-                                        &mut effects,
-                                    );
-                                }
-                            }
-                            crate::app::agent_view::HistoryPageOutcome::Discarded => {}
-                        }
+            let got_messages = result.as_ref().is_ok_and(|p| p.message_count > 0);
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                if conversation_id == "main" {
+                    agent.apply_history_page_loaded(
+                        &session_id,
+                        generation,
+                        request_id,
+                        query,
+                        result,
+                    );
+                    if got_messages {
+                        agent.autofill_older_history_if_underfilled(query, &mut effects);
                     }
-                    Err(error) => {
-                        timer.with_field("error", error.as_str());
-                        agent.show_toast(&format!(
-                            "Could not load history: {}",
-                            crate::app::root::effects::sanitize_user_error(&error)
-                        ));
+                } else if let Some(view) = agent.subagent_views.get_mut(&conversation_id) {
+                    view.apply_history_page_loaded(
+                        &session_id,
+                        generation,
+                        request_id,
+                        query,
+                        result,
+                    );
+                    crate::app::subagent::refresh_conversation_target_labels_in_scrollback(
+                        &mut view.scrollback,
+                        &agent.session.subagent_sessions,
+                        None,
+                    );
+                    if got_messages {
+                        view.autofill_older_history_if_underfilled(query, &mut effects);
                     }
                 }
             }
-            if let Some((ownership, cut)) = page_ownership
-                && ownership.belongs_to(session_id.0.as_ref())
-                && app
-                    .agents
-                    .get(&agent_id)
-                    .and_then(|root| root.session.session_id.as_ref())
-                    == Some(&session_id)
-            {
-                effects.extend(crate::app::subagent::schedule_descendant_state_restore(
-                    app,
-                    agent_id,
-                    Some(ownership),
-                    Some(cut),
-                ));
-            }
-            effects.extend(crate::app::agent_view::ensure_visible_history_timeline(app));
             effects
         }
         TaskResult::HistoryTimelineLoaded {
-            agent_id: _,
+            agent_id,
             session_id,
-            binding_epoch,
-            request_id,
+            conversation_id: _,
             generation,
-            jump_ordinal,
-            jump_seq,
             result,
         } => {
-            let show_timeline = app.appearance.show_timeline;
-            let mut effects = Vec::new();
-            {
-                let Some(agent) = super::ctx::find_agent_view_by_session_id(
-                    &mut app.agents,
-                    session_id.0.as_ref(),
-                ) else {
-                    return vec![];
-                };
-                agent.admit_history_timeline(
-                    show_timeline,
-                    binding_epoch,
-                    request_id,
-                    generation,
-                    &session_id,
-                    jump_ordinal,
-                    jump_seq,
-                    result,
-                    &mut effects,
-                );
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                agent.apply_history_timeline_loaded(&session_id, generation, result);
             }
-            effects.extend(crate::app::agent_view::ensure_visible_history_timeline(app));
-            effects
+            vec![]
+        }
+        TaskResult::ChildSeedHistoryLoaded { request, result } => {
+            crate::app::subagent::apply_child_seed_history(app, request, result);
+            vec![]
         }
         TaskResult::CompleteTranscriptBuilt {
             agent_id,
@@ -775,11 +674,9 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             agent_id,
             session_id,
             generation,
-            result,
             models,
-            descendant_ownership,
             behavior,
-            scheduler_snapshot,
+            snapshot,
         } => {
             let Some(agent) = app.agents.get_mut(&agent_id) else {
                 return vec![];
@@ -787,34 +684,23 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             if agent.session.session_id.as_ref() != Some(&session_id) {
                 return vec![];
             }
-            let ok = result.is_ok();
-            let foreground = result
-                .as_ref()
-                .ok()
-                .and_then(|value| value.as_ref())
-                .map(|snapshot| snapshot.prompt_id.clone());
-            if !agent.finalize_reload_and_maybe_adopt(generation, ok, foreground) {
+            let ok = snapshot.is_some();
+            if !agent.finalize_reload_and_maybe_adopt(generation, ok, None) {
                 return vec![];
             }
-            if ok && let Some(behavior) = behavior {
-                crate::app::acp_handler::hydrate_behavior_projection(agent, behavior);
-            }
-            if let Err(error) = result {
-                agent.show_toast(&format!("Session resync failed: {error}. Reload to retry."));
+            if let Some(snap) = snapshot {
+                crate::app::runtime_handler::apply_snapshot_to_agent(agent, &snap, true);
+            } else {
+                agent.show_toast("Session resync failed. Reload to retry.");
                 return vec![];
+            }
+            if let Some(behavior) = behavior {
+                crate::app::runtime_handler::hydrate_behavior_projection(agent, behavior);
             }
             if let Some(models) = models {
                 agent.session.models = Some(models).into();
             }
-            if let Some(snapshot) = scheduler_snapshot {
-                crate::app::acp_handler::apply_scheduler_load_snapshot(app, &session_id, snapshot);
-            }
-            let mut effects = crate::app::subagent::schedule_descendant_state_restore(
-                app,
-                agent_id,
-                descendant_ownership,
-                None,
-            );
+            let mut effects = Vec::new();
             if let Some(agent) = app.agents.get_mut(&agent_id) {
                 effects.extend(super::reconcile_controls_after_reconnect(
                     agent_id,
@@ -1081,7 +967,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     };
                 if !identity_valid {
                     agent.session.prompt_status_waiting_reason =
-                        Some(crate::acp::tracker::WaitingReason::ObservationUnknown);
+                        Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
                     agent
                         .session
                         .defer_prompt_status_retry(std::time::Instant::now());
@@ -1108,7 +994,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     }
                     Ok(PromptStatusWire::Settling) => {
                         agent.session.prompt_status_waiting_reason =
-                            Some(crate::acp::tracker::WaitingReason::Settling);
+                            Some(crate::stream::tracker::WaitingReason::Settling);
                         agent.session.last_status_observed_at = Some(std::time::Instant::now());
                     }
                     Ok(PromptStatusWire::Terminal { .. }) => {
@@ -1116,7 +1002,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                         // can confirm that the child runtime observed activity,
                         // but cannot safely finalize a Pager turn.
                         agent.session.prompt_status_waiting_reason =
-                            Some(crate::acp::tracker::WaitingReason::DeliveryPending);
+                            Some(crate::stream::tracker::WaitingReason::DeliveryPending);
                         agent.session.last_status_observed_at = Some(std::time::Instant::now());
                     }
                     Ok(
@@ -1127,7 +1013,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                         | PromptStatusWire::InvalidEvidence { .. },
                     ) => {
                         agent.session.prompt_status_waiting_reason =
-                            Some(crate::acp::tracker::WaitingReason::ObservationUnknown);
+                            Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
                         agent
                             .session
                             .defer_prompt_status_retry(std::time::Instant::now());
@@ -1135,7 +1021,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     }
                     Err(error) => {
                         agent.session.prompt_status_waiting_reason =
-                            Some(crate::acp::tracker::WaitingReason::ObservationUnknown);
+                            Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
                         agent
                             .session
                             .defer_prompt_status_retry(std::time::Instant::now());
@@ -1171,12 +1057,15 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     } else {
                         None
                     };
-                    let turn_start_ms = i64::try_from(turn_start_ms).unwrap_or(i64::MAX);
+                    let raw_turn_start_ms = turn_start_ms;
+                    let turn_start_ms = i64::try_from(raw_turn_start_ms).unwrap_or(i64::MAX);
                     agent.session.turn_start_ms = Some(turn_start_ms);
                     agent.session.turn_start_ms_prompt = Some(prompt_id);
                     if agent.session.turn_started_at.is_none() {
                         agent.session.turn_started_at = Some(
-                            crate::app::acp_handler::viewer_turn_anchor(Some(turn_start_ms)),
+                            crate::app::runtime_handler::viewer_turn_anchor(Some(
+                                raw_turn_start_ms,
+                            )),
                         );
                     }
                     agent.session.last_status_observed_at = Some(observed_at);
@@ -1241,7 +1130,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     | PromptStatusWire::InvalidEvidence { .. },
                 ) => {
                     agent.session.prompt_status_waiting_reason =
-                        Some(crate::acp::tracker::WaitingReason::ObservationUnknown);
+                        Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
                     agent
                         .session
                         .defer_prompt_status_retry(std::time::Instant::now());
@@ -1250,13 +1139,13 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 }
                 Ok(PromptStatusWire::Settling) => {
                     agent.session.prompt_status_waiting_reason =
-                        Some(crate::acp::tracker::WaitingReason::Settling);
+                        Some(crate::stream::tracker::WaitingReason::Settling);
                     agent.session.last_status_observed_at = Some(std::time::Instant::now());
                     vec![]
                 }
                 Err(error) => {
                     agent.session.prompt_status_waiting_reason =
-                        Some(crate::acp::tracker::WaitingReason::ObservationUnknown);
+                        Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
                     agent
                         .session
                         .defer_prompt_status_retry(std::time::Instant::now());
@@ -1266,119 +1155,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     vec![]
                 }
             }
-        }
-        TaskResult::InputAdmissionStatusResolved {
-            agent_id,
-            session_id,
-            binding_epoch,
-            prompt_id,
-            response_session_id,
-            response_prompt_id,
-            response_source,
-            status,
-        } => {
-            let advisory_identity = app.advisory_reply_card_identity(agent_id, &prompt_id);
-            let Some(agent) = find_agent_view_by_session_id(&mut app.agents, session_id.0.as_ref())
-            else {
-                return vec![];
-            };
-            if agent.session.id != agent_id
-                || agent.session.session_id.as_ref() != Some(&session_id)
-                || agent.session_binding_epoch != binding_epoch
-            {
-                return vec![];
-            }
-            let matches_inflight = agent
-                .session
-                .in_flight_prompt
-                .as_ref()
-                .and_then(|prompt| prompt.prompt_id.as_deref())
-                == Some(prompt_id.as_str());
-            let matches_queued = agent
-                .session
-                .pending_prompts
-                .iter()
-                .any(|prompt| prompt.prompt_id.as_deref() == Some(prompt_id.as_str()));
-            if !matches_inflight && !matches_queued && advisory_identity.is_none() {
-                return vec![];
-            }
-            // Transport failures have no response evidence. They can only
-            // freeze this already-bound card, never release a send/editor.
-            if status.is_err()
-                && response_session_id.is_none()
-                && response_prompt_id.is_none()
-                && response_source.is_none()
-                && let Some((source, call)) = advisory_identity.as_ref()
-            {
-                return super::prompt::reconcile_advisory_reply(
-                    app, agent_id, &prompt_id, source, call, &status,
-                );
-            }
-            if response_session_id.as_deref() != Some(session_id.0.as_ref())
-                || response_prompt_id.as_deref() != Some(prompt_id.as_str())
-                || response_source.as_deref() != Some("durable")
-            {
-                tracing::warn!(session_id = %session_id.0, %prompt_id, "input admission observation identity mismatch");
-                return vec![];
-            }
-            if let Some((source, call)) = advisory_identity {
-                return super::prompt::reconcile_advisory_reply(
-                    app, agent_id, &prompt_id, &source, &call, &status,
-                );
-            }
-            let query_error = status.as_ref().err().cloned();
-            let disposition = match status {
-                Ok(
-                    crate::app::actions::InputAdmissionStatusWire::Allowed { .. }
-                    | crate::app::actions::InputAdmissionStatusWire::Consumed { .. }
-                    | crate::app::actions::InputAdmissionStatusWire::Handled,
-                ) => Some(true),
-                Ok(
-                    crate::app::actions::InputAdmissionStatusWire::Blocked { .. }
-                    | crate::app::actions::InputAdmissionStatusWire::Dismissed { .. },
-                ) => Some(false),
-                Ok(
-                    crate::app::actions::InputAdmissionStatusWire::UnknownUnconfirmed
-                    | crate::app::actions::InputAdmissionStatusWire::Submitted
-                    | crate::app::actions::InputAdmissionStatusWire::Unavailable { .. }
-                    | crate::app::actions::InputAdmissionStatusWire::TimedOut
-                    | crate::app::actions::InputAdmissionStatusWire::InvalidEvidence { .. }
-                    | crate::app::actions::InputAdmissionStatusWire::Absent,
-                )
-                | Err(_) => None,
-            };
-            if let Some(prompt) = agent.session.in_flight_prompt.as_mut()
-                && prompt.prompt_id.as_deref() == Some(prompt_id.as_str())
-            {
-                prompt.admission_resolved = disposition;
-            }
-            if disposition == Some(true) {
-                // The validated durable input is already owned by Shell's
-                // queue or conversation. Remove only the duplicate local retry
-                // row; any newer composer draft remains untouched.
-                agent
-                    .session
-                    .pending_prompts
-                    .retain(|prompt| prompt.prompt_id.as_deref() != Some(prompt_id.as_str()));
-            }
-            match disposition {
-                Some(true) => agent.show_toast(
-                    "The original input was admitted. Its draft remains available for editing.",
-                ),
-                Some(false) => agent.show_toast(
-                    "The original input was rejected. An explicit resend will use a new identity.",
-                ),
-                None => {
-                    if let Some(error) = query_error {
-                        tracing::warn!(%error, session_id = %session_id.0, %prompt_id, "input admission observation unavailable");
-                    }
-                }
-            }
-            if disposition == Some(true) {
-                app.local_drafts
-                    .transfer_input_identity(agent_id, &session_id.0, &prompt_id);
-            }
-            vec![]
         }
         TaskResult::InputIntentCheckpointed {
             agent_id,
@@ -1548,12 +1324,59 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         } => {
             if let SubagentKillOutcome::NothingLive { status } = outcome {
                 let status = status.as_deref().unwrap_or("cancelled");
-                crate::app::acp_handler::finalize_killed_subagent(
+                crate::app::runtime_handler::finalize_killed_subagent(
                     app,
                     &session_id,
                     &subagent_id,
-                    status,
+                    Some(status),
                 );
+            }
+            vec![]
+        }
+        TaskResult::SteerSubagentComplete {
+            agent_id,
+            subagent_id,
+            error,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                let msg = match error {
+                    None => format!("Steered subagent `{subagent_id}`."),
+                    Some(err) => format!("Failed to steer subagent `{subagent_id}`: {err}"),
+                };
+                agent
+                    .scrollback
+                    .push_block(crate::scrollback::block::RenderBlock::notice(msg));
+            }
+            vec![]
+        }
+        TaskResult::SessionLimitsComplete {
+            agent_id,
+            updated,
+            result,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                let msg = match result {
+                    Err(err) => format!("Session limits error: {err}"),
+                    Ok(limits) if limits.is_empty() => format!(
+                        "No durable session hard limit overrides set (using engine defaults).\nUsage: /limits <key>=<positive-int>  Keys: {}",
+                        grow_runtime::SessionLimitsPatch::KNOWN_KEYS.join(", ")
+                    ),
+                    Ok(limits) => {
+                        let header = if updated {
+                            "Updated durable session hard limits (positive integers, independent of Goal soft budgets):"
+                        } else {
+                            "Active durable session hard limits (positive integers, independent of Goal soft budgets):"
+                        };
+                        let rows: Vec<String> = limits
+                            .iter()
+                            .map(|(k, v)| format!("  {k} = {v}"))
+                            .collect();
+                        format!("{header}\n{}", rows.join("\n"))
+                    }
+                };
+                agent
+                    .scrollback
+                    .push_block(crate::scrollback::block::RenderBlock::notice(msg));
             }
             vec![]
         }
@@ -1621,17 +1444,14 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     }
                     Err(_) => {}
                 }
-                crate::app::acp_handler::apply_deferred_authoritative_controls(
-                    agent,
-                    session_id.0.as_ref(),
-                );
+                crate::app::runtime_handler::apply_deferred_authoritative_controls(agent);
                 let drain = maybe_drain_queue(agent);
                 page_flip_entry = drain.page_flip_entry;
                 effects.extend(drain.effects);
             }
-            crate::app::acp_handler::sync_child_control_projection_by_session_id(
+            crate::app::runtime_handler::sync_child_control_projection_by_session_id(
                 app,
-                session_id.0.as_ref(),
+                &session_id,
             );
             super::queue::note_peek_page_flip(app, agent_id, page_flip_entry);
             effects
@@ -1643,10 +1463,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             mode,
             result,
         } => {
-            // Success is intentionally not a completion: only the shell's
-            // CurrentModeUpdate commits a Behavior transition. This prevents a
-            // successful transport response from releasing a first prompt when
-            // the shell subsequently reports rejected/confirmation_required.
             if result == Ok(crate::app::actions::ControlRpcOutcome::AuthoritativeUpdatePending) {
                 return vec![];
             }
@@ -1677,21 +1493,15 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     ));
                 }
                 if completion == crate::app::session::SessionControlCompletion::Drained {
-                    crate::app::acp_handler::apply_deferred_authoritative_controls(
-                        agent,
-                        session_id.0.as_ref(),
-                    );
+                    crate::app::runtime_handler::apply_deferred_authoritative_controls(agent);
                     let drain = maybe_drain_queue(agent);
                     page_flip_entry = drain.page_flip_entry;
                     effects.extend(drain.effects);
                 }
-                // On a terminal transport failure the deferred admission latch
-                // deliberately remains: its prompt stays in the local FIFO and
-                // cannot be accidentally sent under the old server mode.
             }
-            crate::app::acp_handler::sync_child_control_projection_by_session_id(
+            crate::app::runtime_handler::sync_child_control_projection_by_session_id(
                 app,
-                session_id.0.as_ref(),
+                &session_id,
             );
             super::queue::note_peek_page_flip(app, agent_id, page_flip_entry);
             effects
@@ -1713,11 +1523,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 task.pending_kill = false;
                 task.kill_requested_at = None;
             }
-            vec![]
-        }
-        TaskResult::ChangelogFetched { markdown, entries } => {
-            app.changelog_markdown = markdown;
-            app.changelog_bullets = shell::util::changelog::bullets_from_entries(&entries, 3);
             vec![]
         }
         TaskResult::ClipboardAttachmentProbed {
@@ -1878,12 +1683,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             deliver_doctor_message(app, target.agent_id, tone, message);
             vec![]
         }
-        TaskResult::AnnouncementsHiddenPersisted { result } => {
-            if let Err(e) = result {
-                tracing::warn!("Failed to persist announcements hidden state: {}", e);
-            }
-            app.finish_announcement_persistence().into_iter().collect()
-        }
         TaskResult::PromptHistoryLoaded { agent_id, prompts } => {
             use tools::implementations::skills::skill::extract_skill_display_text;
             if let Some(agent) = app.agents.get_mut(&agent_id) {
@@ -1933,53 +1732,11 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         TaskResult::HooksListLoaded { agent_id, result } => {
             handle_hooks_list_loaded(app, agent_id, result)
         }
-        TaskResult::PluginsListLoaded { agent_id, result } => {
-            handle_plugins_list_loaded(app, agent_id, result)
-        }
-        TaskResult::HooksActionResult { agent_id, result }
-        | TaskResult::PluginsActionResult { agent_id, result }
-        | TaskResult::MarketplaceActionResult { agent_id, result } => {
+        TaskResult::HooksActionResult { agent_id, result } => {
             dispatch_action_result(app, agent_id, result)
-        }
-        TaskResult::CtaPluginInstallDone {
-            agent_id,
-            plugin_name,
-            result,
-        } => handle_cta_plugin_install_done(app, agent_id, plugin_name, result),
-        TaskResult::CtaPluginReloadDone {
-            agent_id,
-            plugin_name,
-            result,
-        } => handle_cta_plugin_reload_done(app, agent_id, plugin_name, result),
-        TaskResult::PluginCtaMcpsLoaded {
-            agent_id,
-            plugin_name,
-            result,
-        } => handle_plugin_cta_mcps_loaded(app, agent_id, plugin_name, result),
-        TaskResult::CtaInstalledDismissTimeout {
-            agent_id,
-            plugin_name,
-        } => {
-            use crate::app::agent_view::CtaPhase;
-            if let Some(agent) = app.agents.get_mut(&agent_id)
-                && let CtaPhase::Installed { name } = &agent.plugin_cta.phase
-                && *name == plugin_name
-            {
-                agent.plugin_cta.phase = CtaPhase::Hidden;
-            }
-            vec![]
         }
         TaskResult::McpToggleDone { agent_id, result } => {
             handle_mcp_toggle_done(app, agent_id, result)
-        }
-        TaskResult::MarketplaceUpdatesAvailable { agent_id, updates } => {
-            handle_marketplace_updates_available(app, agent_id, updates)
-        }
-        TaskResult::MarketplaceListLoaded { agent_id, result } => {
-            handle_marketplace_list_loaded(app, agent_id, result)
-        }
-        TaskResult::PluginCtaCatalogLoaded { agent_id, result } => {
-            handle_plugin_cta_catalog_loaded(app, agent_id, result)
         }
         TaskResult::SkillsListLoaded {
             agent_id,
@@ -1999,23 +1756,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 };
                 modal.pending_action = None;
                 modal.pending_entry_index = None;
-            }
-            vec![]
-        }
-        TaskResult::WorkflowsListLoaded {
-            agent_id,
-            session_id,
-            result,
-        } => {
-            use crate::views::extensions_modal::TabDataState;
-            if let Some(agent) = app.agents.get_mut(&agent_id)
-                && agent.session.session_id.as_ref() == Some(&session_id)
-                && let Some(ref mut modal) = agent.extensions_modal
-            {
-                modal.workflows_data = match result {
-                    Ok(workflows) => TabDataState::Loaded(workflows),
-                    Err(e) => TabDataState::Error(e),
-                };
             }
             vec![]
         }
@@ -2159,7 +1899,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         } => {
             use crate::app::actions::AfterSessionDelete;
             remove_session_from_pickers(app, &session_id);
-            let sid = acp::SessionId::new(session_id.clone());
+            let sid = event_model::SessionId::new(session_id.clone());
             let to_remove: Vec<_> = bindings
                 .into_iter()
                 .filter(|(id, epoch)| {
@@ -2244,7 +1984,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             tracing::warn!(session_id = %session_id, error = %error, "session delete failed");
             let mut effects = vec![];
             if runtime_invalidated != Some(false) {
-                let sid = acp::SessionId::new(session_id.clone());
+                let sid = event_model::SessionId::new(session_id.clone());
                 let stale: Vec<_> = bindings
                     .into_iter()
                     .filter(|(id, epoch)| {
@@ -2313,29 +2053,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             error,
             nonce,
         } => apply_session_usage_result(app, agent_id, &session_id, Err(error), nonce),
-        TaskResult::MemoryNoteSaved { agent_id, result } => {
-            handle_memory_note_saved(app, agent_id, result)
-        }
-        TaskResult::MemoryNoteRewritten {
-            agent_id,
-            result,
-            nonce,
-        } => {
-            if let Some(agent) = app.agents.get_mut(&agent_id)
-                && let Ok(markdown) = result
-                && let Some(crate::views::modal::ActiveModal::RememberNoteReview {
-                    ref mut enhanced_content,
-                    ref mut cached_lines,
-                    rewrite_nonce,
-                    ..
-                }) = agent.active_modal
-                && rewrite_nonce == nonce
-            {
-                *enhanced_content = Some(markdown);
-                *cached_lines = None;
-            }
-            vec![]
-        }
         TaskResult::BundleStatusReady {
             has_cache,
             version,
@@ -2407,6 +2124,65 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
+        TaskResult::RecapComplete {
+            session_id,
+            auto,
+            away_period_id,
+            result,
+        } => {
+            if auto
+                && !app
+                    .notification_service
+                    .focus_tracker
+                    .accepts_auto_recap(away_period_id)
+            {
+                return vec![];
+            }
+            match result {
+                Ok(Some(summary)) if !summary.trim().is_empty() => {
+                    if let Some(agent) = find_agent_by_session_id(&mut app.agents, &session_id.0) {
+                        if auto {
+                            let last_is_recap = agent.scrollback.len().checked_sub(1).and_then(
+                                |idx| agent.scrollback.entry(idx),
+                            ).is_some_and(|entry| {
+                                matches!(
+                                    &entry.block,
+                                    RenderBlock::SessionEvent(ev)
+                                        if matches!(
+                                            ev.event,
+                                            crate::scrollback::blocks::SessionEvent::Recap { .. }
+                                        )
+                                )
+                            });
+                            if !agent.session.state.is_idle() || last_is_recap {
+                                return vec![];
+                            }
+                        }
+                        app.notification_service
+                            .focus_tracker
+                            .mark_recap_shown(&session_id.0);
+                        if !auto {
+                            agent.session.clear_live_feedback("recap");
+                        }
+                        agent.scrollback.push_block(RenderBlock::session_event(
+                            crate::scrollback::blocks::SessionEvent::Recap { summary, auto },
+                        ));
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    if !auto
+                        && let Some(agent) =
+                            find_agent_by_session_id(&mut app.agents, &session_id.0)
+                    {
+                        agent.session.clear_live_feedback("recap");
+                        agent.show_toast(super::recap_unavailable_toast(
+                            super::scrollback_has_user_messages(&agent.scrollback),
+                        ));
+                    }
+                }
+            }
+            vec![]
+        }
         TaskResult::InterjectFailed {
             agent_id,
             error,
@@ -2417,13 +2193,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             images,
         } => {
             app.restore_input_draft_ownership(agent_id, &interjection_id);
-            let mut query = None;
             if let Some(agent) = app.agents.get_mut(&agent_id) {
                 let has_images = !images.is_empty();
-                // The failed effect owns explicit attachments, but interject
-                // producers do not carry textarea elements. Bind only those
-                // attachments to chips so editing the retry cannot drop them.
-                // Placeholder text alone never creates an attachment.
                 let mut text = text;
                 let chip_elements = images
                     .iter()
@@ -2451,7 +2222,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     .pending_prompts
                     .push_front(crate::app::session::QueuedPrompt {
                         id,
-                        prompt_id: Some(interjection_id.clone()),
+                        prompt_id: Some(interjection_id),
                         expected_turn_id: Some(expected_turn_id),
                         text,
                         kind: crate::app::session::QueueEntryKind::Prompt,
@@ -2472,63 +2243,72 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                         "Interjection failed — draft held in queue for review: {error}"
                     ));
                 }
-                query =
-                    agent.session.session_id.clone().map(|session_id| {
-                        (session_id, agent.session_binding_epoch, interjection_id)
-                    });
             }
-            query
-                .map(|(session_id, binding_epoch, prompt_id)| {
-                    vec![Effect::QueryInputAdmissionStatus {
-                        agent_id,
-                        session_id,
-                        binding_epoch,
-                        prompt_id,
-                    }]
-                })
-                .unwrap_or_default()
+            vec![]
         }
         TaskResult::SlashCommandExecuted {
             agent_id: _,
             session_id,
             request,
+            receipt,
             error,
         } => {
-            if let Some(error) = error
-                && let Some(agent) =
-                    find_agent_view_by_session_id(&mut app.agents, session_id.0.as_ref())
+            if let Some(agent) =
+                find_agent_view_by_session_id(&mut app.agents, session_id.0.as_ref())
             {
-                if shell::session::control_terminal_was_published(&error)
-                    || agent.scrollback.has_command_result(&request.invocation_id)
+                if let Some(error) = error {
+                    if agent.scrollback.has_command_result(&request.invocation_id) {
+                        return vec![];
+                    }
+                    let rejected = matches!(
+                        error.code,
+                        event_model::ErrorCode::InvalidRequest
+                            | event_model::ErrorCode::InvalidParams
+                            | event_model::ErrorCode::MethodNotFound
+                    );
+                    let raw_reason = error
+                        .data
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| error.to_string());
+                    let reason = crate::app::root::effects::sanitize_user_error(&raw_reason);
+                    if !rejected {
+                        agent.session.set_live_feedback(
+                            request.invocation_id,
+                            NoticeTone::Warning,
+                            format!(
+                                "{}: outcome unknown. Reconnect and check session state before retrying. {reason}",
+                                request.command
+                            ),
+                        );
+                        return vec![];
+                    }
+                    agent.session.clear_live_feedback(&request.invocation_id);
+                    agent.scrollback.push_block(RenderBlock::terminal_notice(
+                        format!("command:{}:rejected", request.invocation_id),
+                        NoticeTone::Error,
+                        NoticeCategory::Command,
+                        format!(
+                            "{} was rejected: {reason}\nCheck the command arguments and session state before retrying.",
+                            request.command
+                        ),
+                        Some(request.description),
+                    ));
+                } else if let Some(msg) = receipt
+                    && !msg.trim().is_empty()
+                    && !agent.scrollback.has_command_result(&request.invocation_id)
                 {
-                    return vec![];
+                    agent.session.clear_live_feedback(&request.invocation_id);
+                    agent.scrollback.push_block(RenderBlock::terminal_notice(
+                        format!("command:{}:ok", request.invocation_id),
+                        NoticeTone::Success,
+                        NoticeCategory::Command,
+                        msg,
+                        None,
+                    ));
                 }
-                if agent.session.pending_memory_browse.as_deref() == Some(&request.invocation_id) {
-                    agent.session.pending_memory_browse = None;
-                }
-                let rejected = matches!(
-                    error.code,
-                    acp::ErrorCode::InvalidRequest
-                        | acp::ErrorCode::InvalidParams
-                        | acp::ErrorCode::MethodNotFound
-                );
-                let reason = crate::app::root::effects::sanitize_user_error(&error.to_string());
-                if !rejected {
-                    // An absent acknowledgement is not proof of execution
-                    // failure. Never append a competing terminal or retry a
-                    // state mutation automatically after a transport loss.
-                    agent.session.set_live_feedback(request.invocation_id, NoticeTone::Warning,
-                        format!("{}: outcome unknown. Reconnect and check session state before retrying. {reason}", request.command));
-                    return vec![];
-                }
-                agent.session.clear_live_feedback(&request.invocation_id);
-                agent.scrollback.push_block(RenderBlock::terminal_notice(
-                    format!("command:{}:rejected", request.invocation_id),
-                    NoticeTone::Error,
-                    NoticeCategory::Command,
-                    format!("{} was rejected: {reason}\nCheck the command arguments and session state before retrying.", request.command),
-                    Some(request.description),
-                ));
             }
             vec![]
         }
@@ -2550,13 +2330,21 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
-        TaskResult::AvailableCommandsRefreshed { agent_id, commands } => {
-            if !commands.is_empty()
-                && let Some(agent) = app.agents.get_mut(&agent_id)
-            {
-                agent.session.available_commands = commands;
-                agent.session.available_commands_generation += 1;
-                super::super::super::acp_handler::refresh_workflow_run_capabilities(agent);
+        TaskResult::AvailableCommandsRefreshed {
+            agent_id,
+            commands,
+            tools,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                let commands_changed =
+                    !commands.is_empty() || !agent.session.available_commands.is_empty();
+                if commands_changed {
+                    agent.session.available_commands = commands;
+                    agent.session.available_commands_generation += 1;
+                }
+                if let Some(tool_names) = tools {
+                    agent.session.available_tools = Some(tool_names.into_iter().collect());
+                }
             }
             vec![]
         }
@@ -2644,10 +2432,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             agent_id,
             generation,
         } => handle_suggestion_debounce_expired(app, agent_id, generation),
-        TaskResult::PluginCtaDebounceExpired {
-            agent_id,
-            generation,
-        } => handle_plugin_cta_debounce_expired(app, agent_id, generation),
         TaskResult::ShellSuggestionsLoaded {
             agent_id,
             response,

@@ -45,6 +45,38 @@ fn is_anchored_local_reference(value: &str) -> bool {
         || is_windows_drive_reference(value)
 }
 
+fn has_multiple_path_segments(value: &str) -> bool {
+    let trimmed = value.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix(r"~\")) {
+        r
+    } else if let Some(r) = trimmed
+        .strip_prefix("../")
+        .or_else(|| trimmed.strip_prefix("./"))
+    {
+        r
+    } else if is_windows_drive_reference(trimmed) {
+        &trimmed[3..]
+    } else {
+        trimmed.trim_start_matches(['/', '\\'])
+    };
+    let rest = rest.trim_end_matches(['/', '\\']);
+    rest.split(['/', '\\']).filter(|seg| !seg.is_empty()).count() >= 2
+}
+
+fn contains_prose_sentence_punctuation(value: &str) -> bool {
+    value.chars().any(|ch| {
+        matches!(
+            ch,
+            '。' | '！' | '？' | '（' | '）' | '，' | '、' | '；' | '：' | '“' | '”' | '‘'
+                | '’' | '「' | '」' | '『' | '』' | '《' | '》'
+        )
+    })
+}
+
+fn is_prose_path_preceding_barrier(ch: char) -> bool {
+    ch == '`' || ch == ')' || ch == '）' || ch == ']' || ch == '}' || ch.is_alphanumeric()
+}
+
 fn is_local_reference(value: &str) -> bool {
     let value = value.trim();
     if value.to_ascii_lowercase().starts_with("file://") {
@@ -73,6 +105,9 @@ fn reference_display_name(value: &str) -> Option<String> {
             })
         })
     } else if is_local_reference(value) {
+        if !has_multiple_path_segments(value) {
+            return None;
+        }
         // Local paths must win over generic URL parsing. `url` accepts a
         // Windows drive letter as a scheme (`C:\\...` => scheme `c`), which
         // otherwise makes a valid native path impossible to compact.
@@ -188,7 +223,11 @@ fn trim_reference_token(token: &str) -> (usize, &str) {
 /// markdown links have their own structural path; this covers bare web URLs
 /// and anchored local paths without teaching the pager to mutate text after
 /// wrapping (which would invalidate selection and hyperlink coordinates).
-fn prose_reference_candidates(text: &str, base: usize) -> Vec<(Range<usize>, String, String)> {
+fn prose_reference_candidates(
+    text: &str,
+    base: usize,
+    preceding_char: Option<char>,
+) -> Vec<(Range<usize>, String, String)> {
     let mut candidates = Vec::new();
     for range in crate::plain_url_ranges(text) {
         let raw = &text[range.clone()];
@@ -233,13 +272,26 @@ fn prose_reference_candidates(text: &str, base: usize) -> Vec<(Range<usize>, Str
             continue;
         }
         let (trimmed_start, value) = trim_reference_token(token);
-        if value.contains("://") || !is_anchored_local_reference(value) {
+        if value.contains("://")
+            || !is_anchored_local_reference(value)
+            || !has_multiple_path_segments(value)
+            || contains_prose_sentence_punctuation(value)
+        {
+            continue;
+        }
+        let local_start = token_start + trimmed_start;
+        let prev = if local_start > 0 {
+            text[..local_start].chars().next_back()
+        } else {
+            preceding_char
+        };
+        if prev.is_some_and(is_prose_path_preceding_barrier) {
             continue;
         }
         let Some(display) = reference_display_name(value) else {
             continue;
         };
-        let start = base + token_start + trimmed_start;
+        let start = base + local_start;
         let range = start..(start + value.len());
         if candidates
             .iter()
@@ -860,7 +912,7 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                         // bare long references through the table's existing
                         // CellSpan/TableHyperlink path so the display can stay
                         // compact without losing the complete destination.
-                        let candidates = prose_reference_candidates(&text, 0);
+                        let candidates = prose_reference_candidates(&text, 0, None);
                         let mut cursor = 0usize;
                         for (source_range, target, display_name) in candidates {
                             if cursor < source_range.start {
@@ -1793,7 +1845,9 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
     }
 
     fn scan_long_prose_references(&mut self, range: &Range<usize>) {
-        let candidates = prose_reference_candidates(&self.text[range.clone()], range.start);
+        let preceding_char = self.text[..range.start].chars().next_back();
+        let candidates =
+            prose_reference_candidates(&self.text[range.clone()], range.start, preceding_char);
         for (source_range, target, display_name) in candidates {
             self.push_highlight(Some(self.ms.link_text), &source_range);
             self.buffers.transforms.push(Transform {
@@ -2452,5 +2506,49 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
             last_checkpoint,
             next_link_id,
         }
+    }
+}
+
+#[cfg(test)]
+mod prose_reference_tests {
+    use crate::{MarkdownBuffers, MarkdownParser, MarkdownStyle};
+
+    #[test]
+    fn slash_after_inline_code_in_chinese_prose_does_not_become_link() {
+        let md = "我原本准备从 `2b.6`（循环测试里的 `arraylength`/数组读取）开始，它是其中最小且依赖已满足的一项。你希望我先补上述 OpenSpec 文档缺口，还是直接推进 `2b.6`？";
+        let mut buffers = MarkdownBuffers::new();
+        let parsed = MarkdownParser::new(md, MarkdownStyle::default(), &mut buffers, None).parse();
+        assert!(
+            parsed.buffers.link_targets.is_empty(),
+            "prose slash after inline code must not produce a file:// hyperlink: {:?}",
+            parsed.buffers.link_targets
+        );
+        assert!(
+            parsed.buffers.transforms.is_empty(),
+            "prose slash after inline code must not drop `/` via compaction transform: {:?}",
+            parsed.buffers.transforms
+        );
+    }
+
+    #[test]
+    fn single_segment_leading_slash_does_not_compact() {
+        let md = "Check /this_is_a_single_segment_token_longer_than_forty_eight_columns_without_dirs now.";
+        let mut buffers = MarkdownBuffers::new();
+        let parsed = MarkdownParser::new(md, MarkdownStyle::default(), &mut buffers, None).parse();
+        assert!(parsed.buffers.link_targets.is_empty());
+        assert!(parsed.buffers.transforms.is_empty());
+    }
+
+    #[test]
+    fn multi_segment_long_local_path_still_compacts_to_basename() {
+        let path = "/Users/example/workspace/projects/grow/crates/codegen/markdown/src/parse.rs";
+        let md = format!("See {path} for details.");
+        let mut buffers = MarkdownBuffers::new();
+        let parsed =
+            MarkdownParser::new(&md, MarkdownStyle::default(), &mut buffers, None).parse();
+        assert_eq!(parsed.buffers.link_targets.len(), 1);
+        assert_eq!(parsed.buffers.link_targets[0].url, path);
+        assert_eq!(parsed.buffers.transforms.len(), 1);
+        assert_eq!(parsed.buffers.transforms[0].to, "parse.rs");
     }
 }

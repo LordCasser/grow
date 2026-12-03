@@ -9,8 +9,6 @@ mod flags;
 pub use flags::*;
 mod client;
 pub use client::*;
-mod memory;
-pub use memory::*;
 mod mcp;
 pub use mcp::*;
 mod permission;
@@ -449,47 +447,6 @@ pub struct RemoteSettings {
     /// Fallback when no local `[cli] channel` or `--alpha`/`--stable` flag is set.
     #[serde(default)]
     pub release_channel: Option<String>,
-    /// Enable the experimental memory system remotely.
-    #[serde(default)]
-    pub memory_enabled: Option<bool>,
-    #[serde(default)]
-    pub memory_search_max_results: Option<u32>,
-    #[serde(default)]
-    pub memory_search_min_score: Option<f32>,
-    #[serde(default)]
-    pub memory_initial_injection_enabled: Option<bool>,
-    #[serde(default)]
-    pub memory_initial_injection_min_score: Option<f32>,
-    #[serde(default)]
-    pub memory_embedding_model: Option<String>,
-    #[serde(default)]
-    pub memory_embedding_dimensions: Option<u32>,
-    #[serde(default)]
-    pub flush_enabled: Option<bool>,
-    #[serde(default)]
-    pub flush_soft_threshold_tokens: Option<u64>,
-    #[serde(default)]
-    pub flush_idle_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub flush_semantic_dedup_threshold: Option<f64>,
-    #[serde(default)]
-    pub memory_temporal_decay_enabled: Option<bool>,
-    #[serde(default)]
-    pub memory_temporal_decay_half_life_days: Option<f64>,
-    #[serde(default)]
-    pub memory_mmr_enabled: Option<bool>,
-    #[serde(default)]
-    pub memory_mmr_lambda: Option<f64>,
-    #[serde(default)]
-    pub memory_watcher_enabled: Option<bool>,
-    #[serde(default)]
-    pub dream_enabled: Option<bool>,
-    #[serde(default)]
-    pub dream_min_hours: Option<u64>,
-    #[serde(default)]
-    pub dream_min_sessions: Option<u64>,
-    #[serde(default)]
-    pub dream_check_interval_secs: Option<u64>,
     #[serde(default)]
     pub lsp_tools_enabled: Option<bool>,
     /// Folder-trust gate kill-switch / remote default. Gates whether repo-local
@@ -538,8 +495,6 @@ pub struct RemoteSettings {
     /// Absent ⇒ client default (enabled).
     #[serde(default)]
     pub goal_enabled: Option<bool>,
-    #[serde(default)]
-    pub workflows_enabled: Option<bool>,
     /// Dynamic tip list from remote settings. When present with non-empty entries,
     /// one tip is shown at startup (rotated daily by UTC day).
     /// `None` or `[]` = no tips shown.
@@ -873,22 +828,8 @@ mod tests {
         assert_eq!(settings.inference_idle_timeout_secs, Some(180));
     }
     #[test]
-    fn remote_settings_initial_injection_deserialize_present() {
-        let json = r#"{"memory_initial_injection_enabled": false, "memory_initial_injection_min_score": 0.66}"#;
-        let settings: RemoteSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(settings.memory_initial_injection_enabled, Some(false));
-        assert_eq!(settings.memory_initial_injection_min_score, Some(0.66));
-    }
-    #[test]
-    fn remote_settings_initial_injection_deserialize_absent() {
-        let json = r#"{"memory_enabled": true}"#;
-        let settings: RemoteSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(settings.memory_initial_injection_enabled, None);
-        assert_eq!(settings.memory_initial_injection_min_score, None);
-    }
-    #[test]
     fn remote_settings_inference_idle_timeout_absent() {
-        let json = r#"{"memory_enabled": true}"#;
+        let json = r#"{}"#;
         let settings: RemoteSettings = serde_json::from_str(json).unwrap();
         assert_eq!(settings.inference_idle_timeout_secs, None);
     }
@@ -1006,15 +947,6 @@ mod tests {
         let json = r#"{}"#;
         let s: RemoteSettings = serde_json::from_str(json).unwrap();
         assert_eq!(s.contextual_hints, None);
-    }
-    #[test]
-    fn remote_settings_workflows_flag_round_trips() {
-        let settings: RemoteSettings =
-            serde_json::from_str(r#"{"workflows_enabled": true}"#).unwrap();
-        assert_eq!(settings.workflows_enabled, Some(true));
-        let round: RemoteSettings =
-            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
-        assert_eq!(round.workflows_enabled, Some(true));
     }
     #[test]
     fn remote_settings_folder_trust_enabled_present() {

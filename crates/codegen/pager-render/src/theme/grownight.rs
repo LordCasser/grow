@@ -34,10 +34,10 @@ mod palette {
     // ── Text / grays ────────────────────────────────────────────────────
     pub const FG: Color = rgb(225, 225, 225); // #e1e1e1 — primary text
     pub const FG_DARK: Color = rgb(200, 200, 200); // #c8c8c8 — secondary text
-    pub const FG_GUTTER: Color = rgb(65, 65, 65); //  #414141 — dim
-    pub const COMMENT: Color = rgb(108, 108, 108); //  #6c6c6c — muted
-    pub const DARK3: Color = rgb(90, 90, 90); //  #5a5a5a — medium gray
-    pub const DARK5: Color = rgb(120, 120, 120); // #787878 — bright gray
+    pub const FG_GUTTER: Color = rgb(88, 88, 94); //  #58585e — dim gutter
+    pub const COMMENT: Color = rgb(134, 134, 142); // #86868e — muted
+    pub const DARK3: Color = rgb(104, 104, 112); // #686870 — medium gray
+    pub const DARK5: Color = rgb(162, 162, 170); // #a2a2aa — bright gray
 
     // ── Accent colors (TokyoNight Night) ─────────────────────────────────
     pub const BLUE: Color = rgb(122, 162, 247); // #7aa2f7
@@ -86,7 +86,7 @@ impl Theme {
             text_primary: FG,
             text_secondary: FG_DARK,
 
-            gray_dim: rgb(88, 88, 88), // #585858 — slightly brighter than FG_GUTTER
+            gray_dim: rgb(104, 104, 112), // #686870 — calibrated dim gray on #141414
             gray: COMMENT,
             gray_bright: DARK5,
 
@@ -105,10 +105,10 @@ impl Theme {
 
             accent_remember: Color::Rgb(139, 195, 74), // #8BC34A — Material Design light green
 
-            selection_border: rgb(60, 60, 65),
-            prompt_border: rgb(50, 50, 55), // #323237 — dimmer prompt chrome
-            prompt_border_active: rgb(80, 80, 88), // #505058 — brighter when focused
-            hover_border: rgb(30, 30, 34),
+            selection_border: rgb(66, 66, 72),
+            prompt_border: rgb(54, 54, 60), // #36363c — neutral unfocused prompt chrome
+            prompt_border_active: rgb(122, 122, 130), // #7a7a82 — crisp neutral focus border
+            hover_border: rgb(34, 34, 38),
 
             accent_model: TEAL,
 
@@ -126,7 +126,7 @@ impl Theme {
 
             paste_bg: BG_STORM_DARK,
             paste_fg: FG_DARK,
-            paste_dim: FG_GUTTER,
+            paste_dim: rgb(108, 108, 116), // #6c6c74 — legible paste metadata on #111111
 
             md_heading_h1: TEAL,
             md_heading_h1_mod: Modifier::BOLD,

@@ -205,8 +205,7 @@ impl tool_runtime::Tool for MonitorTool {
             .await;
         });
 
-        let kill_tool_display =
-            kill_tool_name.unwrap_or_else(|| "kill_command_or_subagent".to_string());
+        let kill_tool_display = kill_tool_name.unwrap_or_else(|| "kill_task".to_string());
         let result_message = if resolved_timeout == 0 {
             format!(
                 "Monitor started (task {task_id}, persistent -- runs until {kill_tool_display} or session end).\n\
@@ -260,9 +259,8 @@ pub(crate) async fn run_monitor_pipeline(
     start_offset: u64,
 ) {
     let rate_limiter = Arc::new(Mutex::new(
-        MonitorRateLimiter::new(RATE_LIMIT_CAPACITY, RATE_LIMIT_REFILL_MS).with_kill_tool_name(
-            kill_tool_name.unwrap_or_else(|| "kill_command_or_subagent".to_string()),
-        ),
+        MonitorRateLimiter::new(RATE_LIMIT_CAPACITY, RATE_LIMIT_REFILL_MS)
+            .with_kill_tool_name(kill_tool_name.unwrap_or_else(|| "kill_task".to_string())),
     ));
     let mut line_processor = LineProcessor::new();
     let mut last_read_offset: u64 = start_offset;

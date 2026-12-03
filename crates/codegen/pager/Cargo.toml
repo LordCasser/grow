@@ -6,22 +6,20 @@ license = "Apache-2.0"
 authors = ["Grow contributors"]
 
 [dependencies]
-chat-state = { path = "../chat-state" }
-memory = { workspace = true }
 # TTY safety — detach subprocesses from the controlling terminal
 dunce = { workspace = true }
 tty-utils = { workspace = true }
 version = { workspace = true }
 
-# Shared prompt-queue wire types
-prompt-queue = { workspace = true }
-
 # Presentation-primitives layer (extracted)
 pager-render = { path = "../pager-render" }
+grow-runtime = { workspace = true }
+client-support = { workspace = true }
+config-types = { workspace = true }
+mcp = { workspace = true }
 
 # Rendering
 ratatui = { workspace = true, features = ["crossterm", "unstable-widget-ref"] }
-announcements = { workspace = true }
 crossterm = { workspace = true, features = ["event-stream", "bracketed-paste"] }
 textwrap = { workspace = true }
 regex = { workspace = true }
@@ -42,6 +40,7 @@ syntect = { workspace = true }
 similar = { workspace = true }
 indexmap = { workspace = true }
 blake3 = { workspace = true }
+sha2 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 toml = { workspace = true }
@@ -78,6 +77,7 @@ tracing-subscriber = { workspace = true }
 
 # Fuzzy matching (history search daemon)
 nucleo = { workspace = true }
+ignore = { workspace = true }
 
 # Prompt text input
 ratatui-textarea = { workspace = true }
@@ -86,15 +86,9 @@ ratatui-inline = { workspace = true }
 # Update
 update = { path = "../update" }
 
-# ACP
-agent-client-protocol = { workspace = true }
-acp-transport = { workspace = true }
+# Core & Host Runtime
 tool-protocol = { workspace = true }
 config = { workspace = true }
-shell = { workspace = true }
-workspace = { workspace = true }
-workspace-types = { workspace = true }
-token-estimation = { workspace = true }
 diagnostics = { workspace = true }
 fast-worktree = { path = "../fast-worktree", features = ["metadata"] }
 chrono = { workspace = true }
@@ -103,8 +97,8 @@ tar = { workspace = true }
 tools = { workspace = true }
 tool-types = { workspace = true }
 agent = { workspace = true }
-plugin-marketplace = { path = "../plugin-marketplace" }
-extension-types = { path = "../extension-types" }
+hooks = { path = "../hooks" }
+solaris-agent = { workspace = true }
 wait-timeout = { workspace = true }
 sandbox = { path = "../sandbox", default-features = false }
 
@@ -163,20 +157,14 @@ tokio = { workspace = true, features = ["test-util"] }
 async-trait = { workspace = true }
 # Enable the render crate's test-only helpers for the pager's test build.
 pager-render = { path = "../pager-render", features = ["test-support"] }
-shell = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true }
-sampling-types = { path = "../sampling-types" }
 pretty_assertions = { workspace = true }
 insta = { workspace = true }
 criterion = { workspace = true }
 serial_test = { workspace = true }
 agent = { workspace = true }
 pager-pty-harness = { path = "../pager-pty-harness" }
-# In-process leader-cluster harness (mock inference server; no cycle:
-# test-support depends on neither the pager nor the shell).
-test-support = { workspace = true, features = [] }
-# Ring provider install for the in-process leader-cluster tests now lives in
-# `diagnostics::tls::install_ring_provider_once` (dev-only rustls removed here).
+test-support = { workspace = true }
 
 [[bench]]
 name = "render"
@@ -230,16 +218,6 @@ path = "tests/pty_e2e_persistence.rs"
 name = "pty_e2e_clipboard"
 path = "tests/pty_e2e_clipboard.rs"
 
-[[test]]
-name = "pty_e2e_auxiliary_commands"
-path = "tests/pty_e2e_auxiliary_image_commands.rs"
-
-# Leader-mode PTY e2e — split from ordinary PTY families so multi-process
-# cluster bring-up never contends with their bounded pools.
-[[test]]
-name = "leader_pty_e2e"
-path = "tests/leader_pty_e2e/mod.rs"
-
 # Settings modal regression tests — keyboard/mouse dispatch + registry
 # contracts. Not gated by `--ignored`; runs on every `cargo test`.
 [[test]]
@@ -274,7 +252,7 @@ path = "src/bin/todo_pane_playground.rs"
 workspace = true
 
 [features]
-default = ["jemalloc", "sandbox-enforce"]
+default = ["sandbox-enforce"]
 default-bazel = [
     "jemalloc",
     "sandbox-enforce",

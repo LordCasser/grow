@@ -1,4 +1,4 @@
-//! `/agents` — open the Agent Dashboard view.
+//! `/dashboard` — open the Agent Dashboard view.
 //!
 //! Centralised overview of every running session (top-level + subagents)
 //! with peek, attach, and dispatch from one screen. The dashboard reuses
@@ -23,7 +23,7 @@ pub struct DashboardCommand;
 
 impl SlashCommand for DashboardCommand {
     fn name(&self) -> &str {
-        "agents"
+        "dashboard"
     }
 
     fn description(&self) -> &str {
@@ -31,7 +31,7 @@ impl SlashCommand for DashboardCommand {
     }
 
     fn usage(&self) -> &str {
-        "/agents"
+        "/dashboard"
     }
 
     /// The agent dashboard is intentionally out of scope in minimal mode
@@ -50,7 +50,7 @@ impl SlashCommand for DashboardCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
     use crate::slash::command::{AppCtx, CommandExecCtx, CommandResult};
 
@@ -65,7 +65,7 @@ mod tests {
             screen_mode: crate::app::ScreenMode::Inline,
             pager_state: crate::settings::PagerLocalSnapshot {
                 multiline_mode: false,
-                permission_mode: shell::util::config::PermissionMode::Ask,
+                permission_mode: grow_runtime::PermissionMode::Ask,
                 ..crate::settings::PagerLocalSnapshot::default()
             },
         };
@@ -95,8 +95,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode,
         };
         assert!(cmd.visible(&ctx(crate::app::ScreenMode::Fullscreen)));
@@ -114,14 +112,8 @@ mod tests {
     }
 
     #[test]
-    fn name_is_agents() {
+    fn name_is_dashboard() {
         let cmd = DashboardCommand;
-        assert_eq!(cmd.name(), "agents");
-    }
-
-    #[test]
-    fn canonical_name_is_agents() {
-        let cmd = DashboardCommand;
-        assert_eq!(cmd.name(), "agents");
+        assert_eq!(cmd.name(), "dashboard");
     }
 }

@@ -19,7 +19,6 @@ async fn plan_revise_empty_enter_does_not_approve() {
             "--permission-mode",
             "always-approve",
             "--trust",
-            "--no-leader",
         ],
         &[],
         Some(content.home()),
@@ -45,7 +44,7 @@ async fn plan_revise_empty_enter_does_not_approve() {
     inject_keys_paced(&mut harness, b"/plan present the plan\r");
     expectation.wait_received().await;
     harness
-        .wait_for_text("request changes", Duration::from_secs(60))
+        .wait_for_text("Waiting on plan approval", Duration::from_secs(60))
         .unwrap_or_else(|e| {
             panic!(
                 "plan approval never parked: {e}\nscreen:\n{}",
@@ -53,7 +52,7 @@ async fn plan_revise_empty_enter_does_not_approve() {
             )
         });
 
-    harness.inject_keys(b"s").expect("focus revise prompt");
+    harness.inject_keys(b"\t").expect("focus feedback prompt");
     for _ in 0..5 {
         harness.update(Duration::from_millis(100));
     }
@@ -69,7 +68,7 @@ async fn plan_revise_empty_enter_does_not_approve() {
         "empty Enter must toast a nudge, not approve; screen:\n{screen}"
     );
     assert!(
-        screen.contains("request changes") && screen.contains("Waiting on plan approval"),
+        screen.contains("Waiting on plan approval"),
         "empty Enter must leave plan approval open; screen:\n{screen}"
     );
     assert!(

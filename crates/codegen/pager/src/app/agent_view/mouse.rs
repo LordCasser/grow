@@ -7,9 +7,9 @@
 //!
 //! Hit-tests here assume the cached rects come from the last rendered frame.
 use super::{
-    AgentPane, AgentView, CONTEXT_CLICK_DEBOUNCE_MS, CtaPhase, MULTI_CLICK_TIMEOUT_MS,
-    PromptInputMode, TextClickState, app_should_open_link_on_click, has_native_link_hover,
-    is_link_modifier_held, is_text_selection_on_double_click,
+    AgentPane, AgentView, CONTEXT_CLICK_DEBOUNCE_MS, MULTI_CLICK_TIMEOUT_MS, PromptInputMode,
+    TextClickState, app_should_open_link_on_click, has_native_link_hover, is_link_modifier_held,
+    is_text_selection_on_double_click,
 };
 use crate::app::actions::Action;
 use crate::app::root::InputOutcome;
@@ -117,12 +117,6 @@ impl AgentView {
                 if self.hit_goal_status.contains(mouse.column, mouse.row) {
                     if self.session.goal_state.is_some() {
                         self.toggle_goal_detail();
-                    } else if !self.session.workflow_runs.is_empty() {
-                        self.show_workflows = !self.show_workflows;
-                        if self.show_workflows {
-                            self.workflows_view.reset();
-                            self.set_goal_detail_visible(false);
-                        }
                     }
                     return InputOutcome::Changed;
                 }
@@ -203,53 +197,6 @@ impl AgentView {
                     }
                     return InputOutcome::Changed;
                 }
-                if self.hit_announcement_hide.contains(mouse.column, mouse.row)
-                    && !self.pos_occluded(mouse.column, mouse.row)
-                {
-                    return InputOutcome::Action(Action::AnnouncementsHide);
-                }
-                if self.hit_announcement_cta.contains(mouse.column, mouse.row)
-                    && !self.pos_occluded(mouse.column, mouse.row)
-                {
-                    return InputOutcome::Action(Action::AnnouncementsOpenCta);
-                }
-                if self
-                    .plugin_cta
-                    .hit_dismiss
-                    .contains(mouse.column, mouse.row)
-                    && let CtaPhase::Matched { name, .. } | CtaPhase::Error { name, .. } =
-                        &self.plugin_cta.phase
-                {
-                    let plugin_id = name.clone();
-                    // Disk persistence is deferred to the effect executor; the
-                    // local hide below is intentional so a write failure only
-                    // costs a warning (same semantics as the old inline write).
-                    effects.push(crate::app::actions::Effect::PersistDismissedPluginCta {
-                        plugin_id: plugin_id.clone(),
-                    });
-                    self.plugin_cta.dismissed.insert(plugin_id.clone());
-                    diagnostics::session_ctx::log_event(diagnostics::events::PluginCtaDismissed {
-                        plugin_name: plugin_id,
-                    });
-                    self.plugin_cta.phase = CtaPhase::Hidden;
-                    self.plugin_cta.hit_connect.clear();
-                    self.plugin_cta.hit_dismiss.clear();
-                    return InputOutcome::Changed;
-                }
-                if self
-                    .plugin_cta
-                    .hit_connect
-                    .contains(mouse.column, mouse.row)
-                    && matches!(
-                        self.plugin_cta.phase,
-                        CtaPhase::Matched { .. } | CtaPhase::Error { .. }
-                    )
-                {
-                    if let Some(effect) = self.connect_matched_plugin() {
-                        effects.push(effect);
-                    }
-                    return InputOutcome::Changed;
-                }
                 if let Some(idx) = self.follow_up_chip_at(mouse.column, mouse.row)
                     && let Some(text) = self
                         .follow_ups
@@ -258,11 +205,6 @@ impl AgentView {
                         .cloned()
                 {
                     return InputOutcome::Action(Action::SubmitFollowUp(text));
-                }
-                if self.hit_promo_cta.contains(mouse.column, mouse.row)
-                    && !self.pos_occluded(mouse.column, mouse.row)
-                {
-                    return InputOutcome::Action(Action::AnnouncementsOpenCta);
                 }
                 if self.hit_cwd.contains(mouse.column, mouse.row) {
                     let path = self.session.cwd.display().to_string();
@@ -280,6 +222,14 @@ impl AgentView {
                     return InputOutcome::Changed;
                 }
                 if self.hit_follow_indicator.contains(mouse.column, mouse.row) {
+                    if self.history_window.has_newer {
+                        let _ = self.request_history_page(
+                            grow_runtime::events::HistoryPageQuery::Latest {
+                                limit: grow_runtime::events::DEFAULT_HISTORY_PAGE_LIMIT,
+                            },
+                            effects,
+                        );
+                    }
                     self.scrollback.goto_bottom();
                     return InputOutcome::Changed;
                 }
@@ -305,9 +255,7 @@ impl AgentView {
                             .map(str::to_owned)
                     {
                         self.prompt.history_search.deactivate();
-                        if self.prompt_input_mode != PromptInputMode::Remember
-                            && let Some(cmd) = text.strip_prefix("! ")
-                        {
+                        if let Some(cmd) = text.strip_prefix("! ") {
                             self.prompt_input_mode = PromptInputMode::Bash;
                             self.prompt.set_text(cmd);
                         } else if self.prompt_input_mode == PromptInputMode::Bash {
@@ -547,50 +495,51 @@ impl AgentView {
                                             tid.clone(),
                                         ));
                                     }
-                                    TaskEntryId::Workflow(name) => {
-                                        return InputOutcome::Action(
-                                            Action::SendSlashCommandPreservingDraft(format!(
-                                                "/workflow-run stop {name}"
-                                            )),
-                                        );
-                                    }
                                 }
                             }
                         }
-                        for (entry_id, rect) in &self.tasks.view_button_rects {
-                            if rect.contains((mouse.column, mouse.row).into()) {
-                                match entry_id {
-                                    TaskEntryId::BgTask(tid) => {
-                                        let already_open = self
-                                            .block_viewer
-                                            .as_ref()
-                                            .and_then(|v| v.bg_task_id.as_deref())
-                                            == Some(tid);
-                                        if already_open {
-                                            self.block_viewer = None;
-                                            return InputOutcome::Changed;
-                                        }
-                                        if let Some(task) = self.session.bg_tasks.get(tid) {
-                                            let entry_id =
-                                                task.scrollback_entry_id.unwrap_or_else(|| {
-                                                    crate::scrollback::entry::EntryId::new(0)
-                                                });
-                                            let is_running = task.status
-                                                == crate::app::session::BgTaskStatus::Running;
-                                            self.block_viewer = Some(
-                                                crate::views::block_viewer::BlockViewerPane::for_bg_task(
-                                                    entry_id,
-                                                    tid,
-                                                    &task.stdout,
-                                                    is_running,
-                                                ),
-                                            );
-                                            self.force_active_pane(AgentPane::Scrollback);
-                                            return InputOutcome::Changed;
-                                        }
+                        let clicked_view = self
+                            .tasks
+                            .view_button_rects
+                            .iter()
+                            .find(|(_, rect)| rect.contains((mouse.column, mouse.row).into()))
+                            .map(|(entry_id, _)| entry_id.clone());
+                        if let Some(entry_id) = clicked_view {
+                            match entry_id {
+                                TaskEntryId::BgTask(tid) => {
+                                    let already_open = self
+                                        .block_viewer
+                                        .as_ref()
+                                        .and_then(|v| v.bg_task_id.as_deref())
+                                        == Some(tid.as_str());
+                                    if already_open {
+                                        self.block_viewer = None;
+                                        return InputOutcome::Changed;
                                     }
-                                    TaskEntryId::Agent(sid) => {
-                                        if let Some(child_sid) = self
+                                    if self.open_bg_task_viewer(&tid) {
+                                        return InputOutcome::Changed;
+                                    }
+                                }
+                                TaskEntryId::Agent(sid) => {
+                                    if let Some(child_sid) = self
+                                        .session
+                                        .subagent_sessions
+                                        .iter()
+                                        .find(|(_, info)| info.subagent_id.as_ref() == sid.as_str())
+                                        .map(|(k, _)| k.clone())
+                                        && self.subagent_views.contains_key(&child_sid)
+                                    {
+                                        self.open_subagent_fullscreen(child_sid);
+                                        return InputOutcome::Changed;
+                                    }
+                                }
+                                TaskEntryId::Scheduled(tid) => {
+                                    if let Some(sid) = self
+                                        .session
+                                        .scheduled_tasks
+                                        .get(&tid)
+                                        .and_then(|info| info.last_subagent_id.clone())
+                                        && let Some(child_sid) = self
                                             .session
                                             .subagent_sessions
                                             .iter()
@@ -598,33 +547,11 @@ impl AgentView {
                                                 info.subagent_id.as_ref() == sid.as_str()
                                             })
                                             .map(|(k, _)| k.clone())
-                                            && self.subagent_views.contains_key(&child_sid)
-                                        {
-                                            self.open_subagent_fullscreen(child_sid);
-                                            return InputOutcome::Changed;
-                                        }
+                                        && self.subagent_views.contains_key(&child_sid)
+                                    {
+                                        self.open_subagent_fullscreen(child_sid);
+                                        return InputOutcome::Changed;
                                     }
-                                    TaskEntryId::Scheduled(tid) => {
-                                        if let Some(sid) = self
-                                            .session
-                                            .scheduled_tasks
-                                            .get(tid)
-                                            .and_then(|info| info.last_subagent_id.clone())
-                                            && let Some(child_sid) = self
-                                                .session
-                                                .subagent_sessions
-                                                .iter()
-                                                .find(|(_, info)| {
-                                                    info.subagent_id.as_ref() == sid.as_str()
-                                                })
-                                                .map(|(k, _)| k.clone())
-                                            && self.subagent_views.contains_key(&child_sid)
-                                        {
-                                            self.open_subagent_fullscreen(child_sid);
-                                            return InputOutcome::Changed;
-                                        }
-                                    }
-                                    TaskEntryId::Workflow(_) => {}
                                 }
                             }
                         }
@@ -644,21 +571,8 @@ impl AgentView {
                         {
                             if let Some(task_id) =
                                 self.tasks.selected_task_id().map(|s| s.to_string())
-                                && let Some(task) = self.session.bg_tasks.get(&task_id)
+                                && self.open_bg_task_viewer(&task_id)
                             {
-                                let entry_id = task
-                                    .scrollback_entry_id
-                                    .unwrap_or_else(|| crate::scrollback::entry::EntryId::new(0));
-                                let is_running =
-                                    task.status == crate::app::session::BgTaskStatus::Running;
-                                self.block_viewer =
-                                    Some(crate::views::block_viewer::BlockViewerPane::for_bg_task(
-                                        entry_id,
-                                        &task_id,
-                                        &task.stdout,
-                                        is_running,
-                                    ));
-                                self.force_active_pane(AgentPane::Scrollback);
                                 self.last_bg_click = None;
                                 return InputOutcome::Changed;
                             }
@@ -666,16 +580,6 @@ impl AgentView {
                                 && self.subagent_views.contains_key(child_sid)
                             {
                                 self.open_subagent_fullscreen(child_sid.to_string());
-                                self.last_bg_click = None;
-                                return InputOutcome::Changed;
-                            }
-                            if let Some(crate::views::tasks_pane::TaskEntry::Workflow {
-                                name,
-                                ..
-                            }) = self.tasks.selected_entry()
-                            {
-                                let name = name.clone();
-                                self.open_workflow_detail(&name);
                                 self.last_bg_click = None;
                                 return InputOutcome::Changed;
                             }
@@ -1116,27 +1020,12 @@ impl AgentView {
                 changed |= self.hit_cancel_button.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_bg_button.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_watching_cue.update_hover(mouse.column, mouse.row);
-                changed |= self
-                    .hit_announcement_hide
-                    .update_hover(mouse.column, mouse.row);
-                changed |= self
-                    .hit_announcement_cta
-                    .update_hover(mouse.column, mouse.row);
-                changed |= self
-                    .plugin_cta
-                    .hit_connect
-                    .update_hover(mouse.column, mouse.row);
-                changed |= self
-                    .plugin_cta
-                    .hit_dismiss
-                    .update_hover(mouse.column, mouse.row);
                 changed |= self.hit_bg_status.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_goal_status.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_usage_status.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_bg_close.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_catalog_close.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_cwd.update_hover(mouse.column, mouse.row);
-                changed |= self.hit_promo_cta.update_hover(mouse.column, mouse.row);
                 {
                     let new_kill = self
                         .tasks
@@ -1293,6 +1182,10 @@ impl AgentView {
         let after = self.scrollback.scroll_offset();
         if after != before {
             self.request_history_at_viewport_boundary(after > before, effects);
+        } else if after == 0 {
+            self.request_history_at_viewport_boundary(false, effects);
+        } else if !self.scrollback.has_content_below() {
+            self.request_history_at_viewport_boundary(true, effects);
         }
     }
 

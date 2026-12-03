@@ -6,7 +6,7 @@ use crate::app::root::InputOutcome;
 fn trajectory_launch_uses_the_exact_active_session_id() {
     let mut app = test_app_with_agent();
     app.agents.get_mut(&AgentId(0)).unwrap().session.session_id =
-        Some(acp::SessionId::new("trajectory-session"));
+        Some(event_model::SessionId::new("trajectory-session"));
 
     let effects = dispatch(Action::OpenTrajectory, &mut app);
 
@@ -95,73 +95,6 @@ fn viewer_only_quit_still_asks_runtime_for_ownership() {
 }
 
 #[test]
-fn notification_turn_viewer_still_suspends_on_double_ctrl_d() {
-    use acp_transport::{AcpArgs, AcpClientMessage};
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-
-    let mut app = test_app_with_agent();
-    let agent_id = AgentId(0);
-    let agent = app.agents.get_mut(&agent_id).unwrap();
-    agent.note_self_originated_prompt("user-prompt");
-    agent.session.current_prompt_id = Some("user-prompt".into());
-    assert!(!agent.session.attached_as_viewer);
-
-    let notification_prompt = "notifications-child-completed";
-    let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
-    crate::app::acp_handler::handle(
-        AcpClientMessage::SessionNotification(AcpArgs {
-            request: acp::SessionNotification::new(
-                acp::SessionId::new("test-session"),
-                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                    acp::ContentBlock::Text(acp::TextContent::new("Review the child result")),
-                )),
-            )
-            .meta(
-                serde_json::json!({ "promptId": notification_prompt })
-                    .as_object()
-                    .cloned(),
-            ),
-            response_tx,
-        }),
-        &mut app,
-    );
-    let agent = &app.agents[&agent_id];
-    assert!(agent.session.attached_as_viewer);
-    assert_eq!(
-        agent.session.current_prompt_id.as_deref(),
-        Some(notification_prompt)
-    );
-
-    let quit_key = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
-    assert!(!matches!(
-        app.handle_input(&quit_key),
-        InputOutcome::Action(Action::Quit | Action::QuitConfirmed)
-    ));
-    let InputOutcome::Action(action @ (Action::Quit | Action::QuitConfirmed)) =
-        app.handle_input(&quit_key)
-    else {
-        panic!("second Ctrl+D must confirm quit");
-    };
-    let effects = dispatch(action, &mut app);
-    let [Effect::SuspendForExit { exit_id }] = effects.as_slice() else {
-        panic!("notification viewer must suspend its runtime before quit, got {effects:?}");
-    };
-    let effects = dispatch_task_result(
-        TaskResult::ExitSuspensionResolved {
-            exit_id: exit_id.clone(),
-            result: Ok(()),
-        },
-        &mut app,
-    );
-    assert!(effects.iter().any(|effect| matches!(effect, Effect::Quit)));
-    assert!(
-        !effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::CancelTurn { .. }))
-    );
-}
-
-#[test]
 fn startup_exit_retains_owner_and_can_retry_after_identity_is_confirmed() {
     for replaying in [false, true] {
         let mut app = test_app_with_agent();
@@ -178,7 +111,7 @@ fn startup_exit_retains_owner_and_can_retry_after_identity_is_confirmed() {
         assert!(matches!(&app.exit_suspension.as_ref().unwrap().phase,
             crate::app::root::ExitSuspensionPhase::Unconfirmed { error } if error.contains("startup")));
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.bind_session_id(acp::SessionId::new("startup-completed"));
+        agent.bind_session_id(event_model::SessionId::new("startup-completed"));
         agent.session.loading_replay = false;
         agent.session.prompt_history_loading = false;
         let effects = dispatch(Action::RetryExitSuspension, &mut app);
@@ -193,7 +126,7 @@ fn startup_exit_retains_owner_and_can_retry_after_identity_is_confirmed() {
 fn exit_does_not_wait_for_read_only_prompt_history() {
     let mut app = test_app_with_agent();
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-    agent.bind_session_id(acp::SessionId::new("started"));
+    agent.bind_session_id(event_model::SessionId::new("started"));
     agent.session.prompt_history_loading = true;
 
     let effects = dispatch(Action::Quit, &mut app);
@@ -273,7 +206,7 @@ fn screen_mode_relaunch_transports_a_pending_control_in_a_child_session() {
     child
         .session
         .enqueue_control(crate::app::session::PendingSessionControl::Model {
-            model_id: shell::agent::models::ModelId::new("provider/model"),
+            model_id: grow_runtime::types::ModelId::new("provider/model"),
             effort: None,
             effort_patch: false,
         });
@@ -297,11 +230,7 @@ fn screen_mode_relaunch_transports_a_pending_control_in_a_child_session() {
 #[test]
 fn external_prompt_editor_arms_typed_request_and_preserves_composer_modes() {
     use crate::app::agent_view::PromptInputMode;
-    for mode in [
-        PromptInputMode::Normal,
-        PromptInputMode::Bash,
-        PromptInputMode::Remember,
-    ] {
+    for mode in [PromptInputMode::Normal, PromptInputMode::Bash] {
         let mut app = test_app_with_agent();
         let id = AgentId(0);
         app.screen_mode = crate::app::ScreenMode::Minimal;
@@ -549,23 +478,6 @@ fn config_editor_action_still_uses_typed_request() {
         }) if queued == &path
     ));
 }
-/// Sending a remember note is a submit: it retires the active ephemeral tip.
-#[test]
-fn send_remember_note_clears_active_ephemeral_tip() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let agent = app.agents.get_mut(&id).unwrap();
-    let _ = agent.ephemeral_tip.show(
-        crate::tips::EphemeralTip::new("t", ratatui::text::Line::from("hint")),
-        &mut std::collections::HashMap::new(),
-    );
-    assert!(agent.ephemeral_tip.is_active());
-    let _ = dispatch(Action::SendRememberNote("remember this".into()), &mut app);
-    assert!(
-        !app.agents.get(&id).unwrap().ephemeral_tip.is_active(),
-        "remember-note submit must clear the tip"
-    );
-}
 #[test]
 fn quit_from_empty_surface_waits_for_runtime_confirmation() {
     let mut app = test_app();
@@ -676,273 +588,11 @@ fn mark_turn_finished_clears_start_and_stamps_active() {
         "last_active_at must be stamped"
     );
 }
-fn critical_announcement(id: &str) -> announcements::Announcement {
-    announcements::Announcement {
-        id: Some(id.into()),
-        title: Some(format!("{id} title")),
-        message: Some(format!("{id} message")),
-        severity: Some("critical".into()),
-        ..Default::default()
-    }
-}
-fn promo_announcement(id: &str) -> announcements::Announcement {
-    announcements::Announcement {
-        id: Some(id.into()),
-        message: Some(format!("{id} message")),
-        severity: Some("promo".into()),
-        cta: Some(announcements::AnnouncementCta {
-            label: Some("Go".into()),
-            url: Some(format!("https://example.com/{id}")),
-            caption: None,
-        }),
-        ..Default::default()
-    }
-}
-/// Id of the item the banner slot currently selects (None = banner closed).
-fn shown_banner_id(app: &AppView) -> Option<String> {
-    crate::views::announcements::first_session_announcement(
-        &app.active_announcements,
-        &app.hidden_announcement_ids,
-    )
-    .and_then(|a| a.id.clone())
-}
-/// `AnnouncementsOpenCta` re-resolves through the slot gate and opens the
-/// promo url (observed via the `GROW_TEST_OPEN_URL_FILE` seam); a critical
-/// owning the slot — or no usable cta — makes it a silent
-/// no-op (no open, so a stale prior-frame click can't leak the promo url).
-#[serial_test::serial(GROW_TEST_OPEN_URL_FILE)]
-#[test]
-fn announcements_open_cta_opens_promo_and_noops_under_critical() {
-    let url_file = std::env::temp_dir().join(format!("grow-cta-open-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&url_file);
-    unsafe { std::env::set_var("GROW_TEST_OPEN_URL_FILE", &url_file) };
-    let opened = || std::fs::read_to_string(&url_file).unwrap_or_default();
-    let mut app = test_app_with_agent();
-    app.active_announcements = vec![promo_announcement("promo-open")];
-    let effects = dispatch(Action::AnnouncementsOpenCta, &mut app);
-    assert!(effects.is_empty(), "open is a side effect, not an Effect");
-    assert!(
-        opened()
-            .lines()
-            .any(|l| l == "https://example.com/promo-open"),
-        "must open the promo url; got {:?}",
-        opened()
-    );
-    let _ = std::fs::write(&url_file, "");
-    app.active_announcements = vec![
-        critical_announcement("crit-a"),
-        promo_announcement("promo-open"),
-    ];
-    let _ = dispatch(Action::AnnouncementsOpenCta, &mut app);
-    assert!(
-        opened().trim().is_empty(),
-        "a critical slot owner must make the open a no-op; got {:?}",
-        opened()
-    );
-    let _ = std::fs::write(&url_file, "");
-    app.active_announcements = vec![];
-    let _ = dispatch(Action::AnnouncementsOpenCta, &mut app);
-    assert!(opened().trim().is_empty(), "no cta → no open");
-    unsafe { std::env::remove_var("GROW_TEST_OPEN_URL_FILE") };
-    let _ = std::fs::remove_file(&url_file);
-}
-#[test]
-fn dispatch_send_prompt_announcements_via_registry() {
-    let mut app = test_app_with_agent();
-    let agent_id = AgentId(0);
-    switch_to_agent(&mut app, agent_id, SwitchCause::New);
-    app.active_announcements = vec![critical_announcement("crit-a")];
-    let effects = dispatch(Action::SendPrompt("/announcements hide".into()), &mut app);
-    assert!(
-            effects.iter().any(
-                |e| matches!(e, Effect::PersistAnnouncementsHidden { hidden_ids } if hidden_ids.contains("crit-a"))
-            ),
-            "expected persist effect carrying the hidden id, got {effects:?}"
-        );
-    assert!(app.hidden_announcement_ids.contains("crit-a"));
-    assert_eq!(shown_banner_id(&app), None, "hidden critical closes banner");
-    assert!(app.agents[&agent_id].prompt.text().is_empty());
-    let initial_scrollback_len = app.agents[&agent_id].scrollback.len();
-    let initial_queue_len = app.agents[&agent_id].session.queue_len();
-    let effects = dispatch(Action::SendPrompt("/announcements foo".into()), &mut app);
-    assert!(effects.is_empty(), "expected no effects, got {effects:?}");
-    assert_eq!(app.agents[&agent_id].session.queue_len(), initial_queue_len);
-    assert_eq!(
-        app.agents[&agent_id].scrollback.len(),
-        initial_scrollback_len + 1,
-        "expected usage message in scrollback"
-    );
-}
-/// Hide records only the currently-SHOWN critical's id: with `[A, B]`,
-/// hiding A reveals B, hiding B closes the banner, and a later push with a
-/// new id (C) re-arms it without any user action.
-#[test]
-fn announcements_hide_is_per_id_so_new_critical_reappears() {
-    let mut app = test_app();
-    app.active_announcements = vec![
-        critical_announcement("outage-a"),
-        critical_announcement("outage-b"),
-    ];
-    assert_eq!(shown_banner_id(&app).as_deref(), Some("outage-a"));
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert_eq!(effects.len(), 1);
-    assert!(app.hidden_announcement_ids.contains("outage-a"));
-    assert_eq!(
-        shown_banner_id(&app).as_deref(),
-        Some("outage-b"),
-        "hiding the shown critical must reveal the next one"
-    );
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert!(
-        effects.is_empty(),
-        "second snapshot waits for the first write"
-    );
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AnnouncementsHiddenPersisted { result: Ok(()) }),
-        &mut app,
-    );
-    assert!(
-        matches!(effects.as_slice(), [Effect::PersistAnnouncementsHidden { hidden_ids }]
-        if hidden_ids.contains("outage-a") && hidden_ids.contains("outage-b"))
-    );
-    assert_eq!(shown_banner_id(&app), None, "all hidden closes the banner");
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert!(effects.is_empty(), "expected no effects, got {effects:?}");
-    app.active_announcements
-        .push(critical_announcement("outage-c"));
-    assert_eq!(
-        shown_banner_id(&app).as_deref(),
-        Some("outage-c"),
-        "new critical id must re-arm the banner"
-    );
-}
-/// Show clears the hide keys of every live critical (stacked hides
-/// un-hide in one step) and leaves unrelated ids alone.
-#[test]
-fn announcements_show_clears_visible_critical_ids_only() {
-    let mut app = test_app();
-    app.hidden_announcement_ids = ["outage-a".to_string(), "unrelated".to_string()]
-        .into_iter()
-        .collect();
-    app.active_announcements = vec![critical_announcement("outage-a")];
-    assert_eq!(shown_banner_id(&app), None);
-    let effects = dispatch(Action::AnnouncementsShow, &mut app);
-    assert!(
-            effects.iter().any(
-                |e| matches!(e, Effect::PersistAnnouncementsHidden { hidden_ids } if !hidden_ids.contains("outage-a"))
-            ),
-            "expected persist effect without the un-hidden id, got {effects:?}"
-        );
-    assert_eq!(shown_banner_id(&app).as_deref(), Some("outage-a"));
-    assert!(
-        app.hidden_announcement_ids.contains("unrelated"),
-        "ids not currently visible must survive show (prune owns cleanup)"
-    );
-    let effects = dispatch(Action::AnnouncementsShow, &mut app);
-    assert!(effects.is_empty(), "expected no effects, got {effects:?}");
-    app.active_announcements.clear();
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert!(effects.is_empty(), "expected no effects, got {effects:?}");
-}
-/// Hide targets the banner-slot item: the critical while one owns the slot,
-/// then the promo the slot reveals — each per-ID with serialized persistence.
-#[test]
-fn announcements_hide_targets_slot_owner_critical_then_promo() {
-    let mut app = test_app();
-    app.active_announcements = vec![
-        promo_announcement("promo-a"),
-        critical_announcement("outage-a"),
-    ];
-    assert_eq!(
-        shown_banner_id(&app).as_deref(),
-        Some("outage-a"),
-        "critical wins the slot regardless of list order"
-    );
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert_eq!(effects.len(), 1);
-    assert!(app.hidden_announcement_ids.contains("outage-a"));
-    assert!(
-        !app.hidden_announcement_ids.contains("promo-a"),
-        "hide must only record the shown item"
-    );
-    assert_eq!(
-        shown_banner_id(&app).as_deref(),
-        Some("promo-a"),
-        "hiding the critical hands the slot to the promo"
-    );
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert!(effects.is_empty(), "second hide waits for the first write");
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::AnnouncementsHiddenPersisted { result: Ok(()) }),
-        &mut app,
-    );
-    assert!(
-        matches!(effects.as_slice(), [Effect::PersistAnnouncementsHidden { hidden_ids }]
-        if hidden_ids.contains("outage-a") && hidden_ids.contains("promo-a"))
-    );
-    assert!(app.hidden_announcement_ids.contains("promo-a"));
-    assert_eq!(shown_banner_id(&app), None, "all hidden closes the banner");
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert!(effects.is_empty(), "expected no effects, got {effects:?}");
-}
-/// `dismissible: false` pins the slot owner: hide is a silent no-op (no key
-/// write, no persist effect, owner stays shown) — and a dismissible item
-/// owning the slot later still hides normally.
-#[test]
-fn announcements_hide_noops_for_non_dismissible_owner() {
-    let mut app = test_app();
-    let mut pinned = critical_announcement("pinned-crit");
-    pinned.dismissible = Some(false);
-    app.active_announcements = vec![pinned, promo_announcement("promo-a")];
-    assert_eq!(shown_banner_id(&app).as_deref(), Some("pinned-crit"));
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert!(
-        effects.is_empty(),
-        "non-dismissible hide must not persist, got {effects:?}"
-    );
-    assert!(
-        app.hidden_announcement_ids.is_empty(),
-        "non-dismissible hide must not write a hide key"
-    );
-    assert_eq!(
-        shown_banner_id(&app).as_deref(),
-        Some("pinned-crit"),
-        "pinned owner stays shown"
-    );
-    app.active_announcements.remove(0);
-    assert_eq!(shown_banner_id(&app).as_deref(), Some("promo-a"));
-    let effects = dispatch(Action::AnnouncementsHide, &mut app);
-    assert_eq!(effects.len(), 1);
-    assert!(app.hidden_announcement_ids.contains("promo-a"));
-    assert_eq!(shown_banner_id(&app), None);
-}
-/// Show also clears hidden promo keys (one show un-hides the whole slot).
-#[test]
-fn announcements_show_clears_hidden_promo_ids() {
-    let mut app = test_app();
-    app.hidden_announcement_ids = ["promo-a".to_string(), "unrelated".to_string()]
-        .into_iter()
-        .collect();
-    app.active_announcements = vec![promo_announcement("promo-a")];
-    assert_eq!(shown_banner_id(&app), None);
-    let effects = dispatch(Action::AnnouncementsShow, &mut app);
-    assert!(
-        effects.iter().any(
-            |e| matches!(e, Effect::PersistAnnouncementsHidden { hidden_ids } if !hidden_ids.contains("promo-a"))
-        ),
-        "expected persist effect without the un-hidden promo id, got {effects:?}"
-    );
-    assert_eq!(shown_banner_id(&app).as_deref(), Some("promo-a"));
-    assert!(
-        app.hidden_announcement_ids.contains("unrelated"),
-        "ids not currently visible must survive show (prune owns cleanup)"
-    );
-}
 #[test]
 fn switch_model_dispatch_produces_effect_and_sets_pending() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new(std::sync::Arc::from("grow-4.5"));
+    let model_id = grow_runtime::types::ModelId::new(std::sync::Arc::from("grow-4.5"));
     assert!(!app.agents[&id].session.model_switch_pending());
     let effects = dispatch(
         Action::SwitchModel {
@@ -961,7 +611,7 @@ fn switch_model_dispatch_produces_effect_and_sets_pending() {
 fn model_selected_during_reconnect_is_sent_once_after_restore() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new("reconnect-model");
+    let model_id = grow_runtime::types::ModelId::new("reconnect-model");
     app.reconnect_pending = true;
 
     let during_reconnect = dispatch(
@@ -994,7 +644,7 @@ fn model_selected_during_reconnect_is_sent_once_after_restore() {
 fn switch_agent_dispatch_preserves_model_and_emits_session_effect() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new("configured-model");
+    let model_id = grow_runtime::types::ModelId::new("configured-model");
     app.agents.get_mut(&id).unwrap().session.models.current = Some(model_id.clone());
 
     let effects = dispatch(
@@ -1129,7 +779,7 @@ fn model_and_agent_switches_target_the_visible_subagent_session() {
     root.insert_subagent_view(child_sid.into(), Box::new(child));
     root.active_subagent = Some(child_sid.into());
 
-    let model_id = shell::agent::models::ModelId::new("catalog/child-model");
+    let model_id = grow_runtime::types::ModelId::new("catalog/child-model");
     let model_effects = dispatch(
         Action::SwitchModel {
             model_id: model_id.clone(),
@@ -1214,7 +864,7 @@ fn behavior_selection_from_child_view_never_mutates_parent_session() {
 #[test]
 fn deferred_model_switch_still_works_for_cli_override() {
     let mut app = test_app();
-    let cli_model = shell::agent::models::ModelId::new(std::sync::Arc::from("cli-override"));
+    let cli_model = grow_runtime::types::ModelId::new(std::sync::Arc::from("cli-override"));
     app.cli_model_override = Some(cli_model.clone());
     dispatch(Action::NewSession, &mut app);
     let id = AgentId(0);
@@ -1321,10 +971,10 @@ fn slash_model_invalid_arg_produces_scrollback_error() {
 fn slash_model_no_args_opens_picker_without_scrollback_error() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = shell::agent::models::ModelId::new("grow-test");
+    let model_id = grow_runtime::types::ModelId::new("grow-test");
     app.agents[&id].session.models.available.insert(
         model_id.clone(),
-        shell::agent::models::ModelInfo::new(model_id, "Grow Test".to_string()),
+        grow_runtime::types::ModelInfo::new(model_id, "Grow Test".to_string()),
     );
     let initial_scrollback = app.agents[&id].scrollback.len();
     let effects = dispatch(Action::SendPrompt("/model".into()), &mut app);
@@ -1340,14 +990,14 @@ fn slash_hooks_opens_modal() {
     let mut app = test_app_with_agent();
     app.appearance.disable_plugins = false;
     let id = AgentId(0);
-    let effects = dispatch(Action::SendPrompt("/hooks".into()), &mut app);
+    let effects = dispatch(Action::SendPrompt("/extensions hooks".into()), &mut app);
     assert!(app.agents[&id].extensions_modal.is_some());
-    assert_eq!(effects.len(), 6);
+    assert_eq!(effects.len(), 3);
 }
 #[test]
 fn acp_bootstrap_command_appears_in_autocomplete() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "flush".to_string(),
         "Flush memory".to_string(),
     )];
@@ -1355,7 +1005,7 @@ fn acp_bootstrap_command_appears_in_autocomplete() {
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1384,7 +1034,7 @@ fn acp_bootstrap_command_appears_in_autocomplete() {
 #[test]
 fn non_goal_acp_bootstrap_command_uses_command_plane_while_idle() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "flush".to_string(),
         "Flush memory".to_string(),
     )];
@@ -1393,7 +1043,7 @@ fn non_goal_acp_bootstrap_command_uses_command_plane_while_idle() {
     app.agents.get_mut(&id).unwrap().session.session_id = Some("sess-1".into());
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1410,7 +1060,7 @@ fn non_goal_acp_bootstrap_command_uses_command_plane_while_idle() {
 #[test]
 fn goal_command_uses_control_plane_while_idle_without_user_echo() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "goal".to_string(),
         "Manage the active goal".to_string(),
     )];
@@ -1419,7 +1069,7 @@ fn goal_command_uses_control_plane_while_idle_without_user_echo() {
     app.agents.get_mut(&id).unwrap().session.session_id = Some("sess-1".into());
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1441,7 +1091,7 @@ fn goal_command_uses_control_plane_while_idle_without_user_echo() {
 #[test]
 fn first_prompt_after_selecting_goal_stays_an_ordinary_prompt() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "goal".to_string(),
         "Manage the active goal".to_string(),
     )];
@@ -1452,7 +1102,7 @@ fn first_prompt_after_selecting_goal_stays_an_ordinary_prompt() {
         agent.session.session_id = Some("sess-1".into());
         agent.session.behavior_mode = tools::types::BehaviorId::Goal;
         agent.session.goal_state = None;
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1481,7 +1131,7 @@ fn first_prompt_after_selecting_goal_stays_an_ordinary_prompt() {
 #[test]
 fn acp_bootstrap_command_uses_control_plane_while_running() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "goal".to_string(),
         "Manage the active goal".to_string(),
     )];
@@ -1490,7 +1140,7 @@ fn acp_bootstrap_command_uses_control_plane_while_running() {
     app.agents.get_mut(&id).unwrap().session.session_id = Some("sess-1".into());
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1518,7 +1168,7 @@ fn acp_bootstrap_command_uses_control_plane_while_running() {
 #[test]
 fn acp_runtime_update_replaces_commands_in_autocomplete() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "old-cmd".to_string(),
         "Old command".to_string(),
     )];
@@ -1526,13 +1176,13 @@ fn acp_runtime_update_replaces_commands_in_autocomplete() {
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
         );
     }
-    app.agents.get_mut(&id).unwrap().session.available_commands = vec![acp::AvailableCommand::new(
+    app.agents.get_mut(&id).unwrap().session.available_commands = vec![event_model::AvailableCommand::new(
         "new-cmd".to_string(),
         "New command".to_string(),
     )];
@@ -1543,7 +1193,7 @@ fn acp_runtime_update_replaces_commands_in_autocomplete() {
         .available_commands_generation += 1;
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1574,19 +1224,19 @@ fn acp_runtime_update_replaces_commands_in_autocomplete() {
 #[test]
 fn acp_command_colliding_with_builtin_skipped_in_autocomplete() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![
-        acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![
+        event_model::AvailableCommand::new(
             "quit".to_string(),
             "ACP quit (should be skipped)".to_string(),
         ),
-        acp::AvailableCommand::new("exit".to_string(), "ACP exit".to_string()),
-        acp::AvailableCommand::new("flush".to_string(), "Flush memory".to_string()),
+        event_model::AvailableCommand::new("exit".to_string(), "ACP exit".to_string()),
+        event_model::AvailableCommand::new("flush".to_string(), "Flush memory".to_string()),
     ];
     dispatch(Action::NewSession, &mut app);
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1605,10 +1255,10 @@ fn acp_command_colliding_with_builtin_skipped_in_autocomplete() {
 #[test]
 fn acp_command_with_arg_hint_shows_placeholder() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![
-        acp::AvailableCommand::new("search".to_string(), "Search codebase".to_string()).input(
-            Some(acp::AvailableCommandInput::Unstructured(
-                acp::UnstructuredCommandInput::new("<query>".to_string()),
+    app.bootstrap_host_commands = vec![
+        event_model::AvailableCommand::new("search".to_string(), "Search codebase".to_string()).input(
+            Some(event_model::AvailableCommandInput::Unstructured(
+                event_model::UnstructuredCommandInput::new("<query>".to_string()),
             )),
         ),
     ];
@@ -1616,7 +1266,7 @@ fn acp_command_with_arg_hint_shows_placeholder() {
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1631,10 +1281,10 @@ fn acp_command_with_arg_hint_shows_placeholder() {
 #[test]
 fn acp_command_with_args_preserves_args_on_idle_turn_path() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![
-        acp::AvailableCommand::new("search".to_string(), "Search codebase".to_string()).input(
-            Some(acp::AvailableCommandInput::Unstructured(
-                acp::UnstructuredCommandInput::new("<query>".to_string()),
+    app.bootstrap_host_commands = vec![
+        event_model::AvailableCommand::new("search".to_string(), "Search codebase".to_string()).input(
+            Some(event_model::AvailableCommandInput::Unstructured(
+                event_model::UnstructuredCommandInput::new("<query>".to_string()),
             )),
         ),
     ];
@@ -1643,7 +1293,7 @@ fn acp_command_with_args_preserves_args_on_idle_turn_path() {
     app.agents.get_mut(&id).unwrap().session.session_id = Some("sess-1".into());
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.prompt.sync_acp_commands(
+        agent.prompt.sync_host_commands(
             &agent.session.available_commands,
             agent.session.available_tools.as_ref(),
             &agent.session.models,
@@ -1659,7 +1309,7 @@ fn acp_command_with_args_preserves_args_on_idle_turn_path() {
 #[test]
 fn generation_lifecycle_bootstrap_through_runtime_update() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "initial".to_string(),
         "Initial command".to_string(),
     )];
@@ -1667,8 +1317,8 @@ fn generation_lifecycle_bootstrap_through_runtime_update() {
     let id = AgentId(0);
     assert_eq!(app.agents[&id].session.available_commands_generation, 1);
     assert_eq!(app.agents[&id].session.available_commands.len(), 1);
-    assert_eq!(app.agents[&id].acp_synced_generation, 0);
-    app.agents.get_mut(&id).unwrap().session.available_commands = vec![acp::AvailableCommand::new(
+    assert_eq!(app.agents[&id].host_commands_synced_generation, 0);
+    app.agents.get_mut(&id).unwrap().session.available_commands = vec![event_model::AvailableCommand::new(
         "updated".to_string(),
         "Updated command".to_string(),
     )];
@@ -1686,7 +1336,7 @@ fn generation_lifecycle_bootstrap_through_runtime_update() {
 #[test]
 fn tick_propagates_available_commands_to_bootstrap() {
     let mut app = test_app();
-    app.bootstrap_acp_commands = vec![acp::AvailableCommand::new(
+    app.bootstrap_host_commands = vec![event_model::AvailableCommand::new(
         "compact".to_string(),
         "Builtin only".to_string(),
     )];
@@ -1698,8 +1348,8 @@ fn tick_propagates_available_commands_to_bootstrap() {
         "path": "/home/user/.grow/skills/pick-best/SKILL.md",
     });
     app.agents.get_mut(&id).unwrap().session.available_commands = vec![
-        acp::AvailableCommand::new("compact".to_string(), "Builtin".to_string()),
-        acp::AvailableCommand::new("pick-best".to_string(), "Parallel tournament".to_string())
+        event_model::AvailableCommand::new("compact".to_string(), "Builtin".to_string()),
+        event_model::AvailableCommand::new("pick-best".to_string(), "Parallel tournament".to_string())
             .meta(skill_meta.as_object().cloned()),
     ];
     app.agents
@@ -1709,16 +1359,16 @@ fn tick_propagates_available_commands_to_bootstrap() {
         .available_commands_generation += 1;
     app.tick();
     assert_eq!(
-        app.bootstrap_acp_commands.len(),
+        app.bootstrap_host_commands.len(),
         2,
         "bootstrap should now include the skill"
     );
     assert!(
-        app.bootstrap_acp_commands
+        app.bootstrap_host_commands
             .iter()
             .any(|c| c.name == "pick-best"),
-        "pick-best should be in bootstrap_acp_commands, got: {:?}",
-        app.bootstrap_acp_commands
+        "pick-best should be in bootstrap_host_commands, got: {:?}",
+        app.bootstrap_host_commands
             .iter()
             .map(|c| &c.name)
             .collect::<Vec<_>>()
@@ -1775,8 +1425,8 @@ fn all_constructor_paths_initialize_slash_fields() {
 fn deferred_switch_overwritten_by_second_switch() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_a = shell::agent::models::ModelId::new(std::sync::Arc::from("model-a"));
-    let model_b = shell::agent::models::ModelId::new(std::sync::Arc::from("model-b"));
+    let model_a = grow_runtime::types::ModelId::new(std::sync::Arc::from("model-a"));
+    let model_b = grow_runtime::types::ModelId::new(std::sync::Arc::from("model-b"));
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     dispatch(
         Action::SwitchModel {
@@ -1981,14 +1631,14 @@ fn translate_local_submit_out_of_range_index_returns_changed_no_action() {
     assert!(matches!(outcome, crate::app::root::InputOutcome::Changed));
 }
 #[test]
-fn handle_ask_user_question_does_not_push_system_block_when_displaced_acp_modal() {
+fn handle_ask_user_question_queues_concurrent_runtime_modal_without_system_block() {
     use crate::views::question_view::QuestionViewState;
     use tools::implementations::grow_build::ask_user_question::{Question, QuestionOption};
     let mut app = fork_test_app();
     let id = AgentId(0);
     let stashed = app.agents.get_mut(&id).unwrap().prompt.stash();
     let q = Question {
-        question: "first ACP question?".into(),
+        question: "first runtime question?".into(),
         options: vec![QuestionOption {
             label: "ok".into(),
             description: "ok".into(),
@@ -2008,15 +1658,41 @@ fn handle_ask_user_question_does_not_push_system_block_when_displaced_acp_modal(
             stashed,
         )));
     let scrollback_len_before = app.agents[&id].scrollback.len();
-    let (args, _rx) = make_ask_user_question_args("second-acp");
-    let handled = crate::app::acp_handler::handle_ask_user_question(args, &mut app);
+    let handled = crate::app::runtime_handler::handle_runtime_event(
+        grow_runtime::RuntimeEventEnvelope::global(
+            grow_runtime::RuntimeEvent::InteractionRequested(
+                grow_runtime::events::InteractionPrompt::AskUser {
+                    interaction_id: "second-acp".into(),
+                    conversation_id: "test-session".into(),
+                    prompt: "runtime-driven question".into(),
+                    questions: serde_json::json!([{
+                        "question": "runtime-driven question",
+                        "options": [{
+                            "label": "ok",
+                            "description": "ok"
+                        }],
+                        "multi_select": false
+                    }]),
+                    expires_at: None,
+                },
+            ),
+        ),
+        &mut app,
+    );
     assert!(handled);
-    let qv = app.agents[&id].question_view.as_ref().unwrap();
-    assert_eq!(qv.tool_call_id, "second-acp");
+    let agent = &app.agents[&id];
+    let qv = agent.question_view.as_ref().unwrap();
     assert_eq!(
-        app.agents[&id].scrollback.len(),
+        qv.tool_call_id, "first-acp",
+        "active runtime AskUser must stay in front while concurrent question queues"
+    );
+    assert_eq!(agent.question_queue.len(), 1);
+    assert_eq!(agent.question_queue[0].tool_call_id, "second-acp");
+    assert!(agent.session.question_pending);
+    assert_eq!(
+        agent.scrollback.len(),
         scrollback_len_before,
-        "no system block when displaced modal was an ACP question, not a local one"
+        "no system block when a concurrent runtime AskUser queues behind another runtime AskUser"
     );
 }
 #[test]
@@ -2063,7 +1739,7 @@ fn find_agent_by_session_id_finds_inactive_agent() {
     assert!(found.is_some());
     assert_eq!(
         found.unwrap().session.session_id,
-        Some(acp::SessionId::new("sess-B"))
+        Some(event_model::SessionId::new("sess-B"))
     );
 }
 /// Cross-setting smoke test.
@@ -2139,6 +1815,22 @@ fn pager_registry_default_matches_agent_view_new_initializer() {
                          truth.",
                 );
             }
+            ("edit_expanded_by_default", SettingKind::Bool { default }) => {
+                let live = agent
+                    .scrollback
+                    .appearance()
+                    .scrollback
+                    .blocks
+                    .edit
+                    .expanded_by_default;
+                assert_eq!(
+                    *default, live,
+                    "registry default for `edit_expanded_by_default` ({default}) drifts \
+                         from the agent's default appearance config ({live}). Update one \
+                         to match the other — EditBlockConfig::default() is the source of \
+                         truth.",
+                );
+            }
             _ => {
                 panic!(
                     "PAGER setting `{}` has no arm in \
@@ -2162,7 +1854,7 @@ fn regular_allow_once_does_not_trigger_always_approve_persist() {
     let mut app = test_app_with_agent();
     let _response_rx = enqueue_permission_with_enable_always_approve(&mut app);
     let effects = dispatch(
-        Action::PermissionSelect(acp::PermissionOptionId::new(Arc::from("opt-allow-once"))),
+        Action::PermissionSelect(event_model::PermissionOptionId::new(Arc::from("opt-allow-once"))),
         &mut app,
     );
     assert!(
@@ -2216,7 +1908,7 @@ fn show_tasks_empty_commits_empty_message() {
     assert_eq!(agent_scrollback_len(&app), before + 1);
     assert_eq!(
         last_system_text(&app, AgentId(0)),
-        "No background tasks, workflows, or subagents."
+        "No background tasks or conversations."
     );
 }
 #[test]
@@ -2677,48 +2369,6 @@ fn toggle_scroll_log_flips_recorder_and_reports_path() {
 }
 
 #[test]
-fn announcements_writes_coalesce_until_completion_even_after_failure() {
-    for fail in [false, true] {
-        let mut app = test_app();
-        app.active_announcements = vec![critical_announcement("notice")];
-        let first = dispatch(Action::AnnouncementsHide, &mut app);
-        assert!(
-            matches!(first.as_slice(), [Effect::PersistAnnouncementsHidden { hidden_ids }]
-            if hidden_ids.contains("notice"))
-        );
-        for _ in 0..100 {
-            assert!(dispatch(Action::AnnouncementsShow, &mut app).is_empty());
-            assert!(dispatch(Action::AnnouncementsHide, &mut app).is_empty());
-        }
-        assert!(dispatch(Action::AnnouncementsShow, &mut app).is_empty());
-        assert!(app.hidden_announcement_ids.is_empty());
-        let next = dispatch(
-            Action::TaskComplete(TaskResult::AnnouncementsHiddenPersisted {
-                result: if fail {
-                    Err("write failed".into())
-                } else {
-                    Ok(())
-                },
-            }),
-            &mut app,
-        );
-        assert!(
-            matches!(next.as_slice(), [Effect::PersistAnnouncementsHidden { hidden_ids }] if hidden_ids.is_empty())
-        );
-        assert!(
-            dispatch(
-                Action::TaskComplete(TaskResult::AnnouncementsHiddenPersisted { result: Ok(()) }),
-                &mut app
-            )
-            .is_empty()
-        );
-        assert!(!app.announcement_write_in_flight);
-        assert!(!app.announcement_write_pending);
-        assert_eq!(dispatch(Action::AnnouncementsHide, &mut app).len(), 1);
-    }
-}
-
-#[test]
 fn pending_exit_blocks_new_input_and_startup_failure_keeps_retry_keys_live() {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let mut app = test_app_with_agent();
@@ -2753,4 +2403,87 @@ fn pending_exit_blocks_new_input_and_startup_failure_keeps_retry_keys_live() {
         ))),
         InputOutcome::Action(Action::ForceQuit)
     ));
+}
+
+#[test]
+fn runtime_event_envelope_routes_strictly_by_session_id_across_multiple_open_agents() {
+    use grow_runtime::{RuntimeEvent, RuntimeEventEnvelope};
+
+    let mut app = test_app();
+    let parent_id = AgentId(0);
+    let child_id = AgentId(1);
+    app.agents.insert(
+        parent_id,
+        AgentView::new(
+            make_test_agent_session(&app, parent_id, "sess-parent"),
+            ScrollbackState::new(),
+        ),
+    );
+    app.agents.insert(
+        child_id,
+        AgentView::new(
+            make_test_agent_session(&app, child_id, "sess-child"),
+            ScrollbackState::new(),
+        ),
+    );
+    app.next_agent_id = 2;
+    // Focus parent view while events arrive for child and unknown sessions.
+    app.active_view = ActiveView::Agent(parent_id);
+
+    crate::app::runtime_handler::handle_runtime_event(
+        RuntimeEventEnvelope::session(
+            "sess-child",
+            RuntimeEvent::MonitorEventLogged {
+                task_id: "mon-1".into(),
+                description: "watch".into(),
+                raw_text: "child-only notice".into(),
+            },
+        ),
+        &mut app,
+    );
+    crate::app::runtime_handler::handle_runtime_event(
+        RuntimeEventEnvelope::session(
+            "sess-unknown",
+            RuntimeEvent::MonitorEventLogged {
+                task_id: "mon-2".into(),
+                description: "watch".into(),
+                raw_text: "unknown-session notice".into(),
+            },
+        ),
+        &mut app,
+    );
+
+    let parent_notices: Vec<String> = app.agents[&parent_id]
+        .scrollback
+        .entries_in_range(0..app.agents[&parent_id].scrollback.len())
+        .iter()
+        .filter_map(|e| match &e.block {
+            RenderBlock::Notice(n) => Some(n.text.clone()),
+            _ => None,
+        })
+        .collect();
+    let child_notices: Vec<String> = app.agents[&child_id]
+        .scrollback
+        .entries_in_range(0..app.agents[&child_id].scrollback.len())
+        .iter()
+        .filter_map(|e| match &e.block {
+            RenderBlock::Notice(n) => Some(n.text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        parent_notices.is_empty(),
+        "parent view must not receive child or unknown session events: {parent_notices:?}"
+    );
+    assert!(
+        child_notices.iter().any(|t| t.contains("child-only notice")),
+        "child view must receive child-scoped events even while backgrounded: {child_notices:?}"
+    );
+    assert!(
+        !child_notices
+            .iter()
+            .any(|t| t.contains("unknown-session notice")),
+        "unknown session events must be dropped: {child_notices:?}"
+    );
 }

@@ -40,7 +40,7 @@ fn skill_names_extracts_only_skill_commands() {
     let commands = vec![
         builtin_command("clear"),
         skill_command("pdf"),
-        workflow_command("ship-it"),
+        other_meta_command("ship-it"),
         skill_command("brainstorm"),
     ];
     assert_eq!(skill_names(&commands), vec!["pdf", "brainstorm"]);

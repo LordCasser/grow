@@ -56,8 +56,6 @@ impl ToolKind {
             ToolKind::SubagentWait => "Wait for Subagents",
             ToolKind::KillTaskAction => "Kill Task",
             ToolKind::Skill => "Skill",
-            ToolKind::MemorySearch => "Memory Search",
-            ToolKind::MemoryGet => "Memory Read",
             ToolKind::ContextRecall => "Recall Context",
             ToolKind::Task => "Subagent",
             ToolKind::PlanControl => "Plan Control",
@@ -68,7 +66,6 @@ impl ToolKind {
             ToolKind::Monitor => "Monitor",
             ToolKind::GoalRead => "Read Goal",
             ToolKind::GoalLifecycleUpdate => "Update Goal Lifecycle",
-            ToolKind::Workflow => "Workflow",
             ToolKind::Other => "Tool",
         }
     }

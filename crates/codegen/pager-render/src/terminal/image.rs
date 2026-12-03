@@ -347,7 +347,7 @@ fn encode_rgba_png_bounded(rgba: &image::RgbaImage, limit: usize) -> Option<Vec<
 /// Admit source dimensions before either conversion backend allocates pixels.
 pub(crate) fn overlay_conversion_within_pixel_budget(image_data: &[u8]) -> bool {
     const MAX_SOURCE_PIXELS: u64 = 16_000_000;
-    tools::util::image_validate::validate_image_bytes_unrestricted(image_data, false).is_ok_and(
+    client_support::image_validate::validate_image_bytes_unrestricted(image_data, false).is_ok_and(
         |(width, height, _)| {
             width != 0 && height != 0 && u64::from(width) * u64::from(height) <= MAX_SOURCE_PIXELS
         },

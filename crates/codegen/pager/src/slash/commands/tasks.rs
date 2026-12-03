@@ -25,22 +25,58 @@ impl SlashCommand for TasksCommand {
         true
     }
 
-    fn usage(&self) -> &str {
-        "/tasks"
+    fn takes_args(&self) -> bool {
+        true
     }
 
-    fn run(&self, ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
+    fn usage(&self) -> &str {
+        "/tasks [steer <subagent-id> <message> | cancel <subagent-id>]"
+    }
+
+    fn run(&self, ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
         if ctx.session_id.is_none() {
             return CommandResult::Error("No active session".to_string());
         }
-        CommandResult::Action(Action::ShowTasks)
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            return CommandResult::Action(Action::ShowTasks);
+        }
+        let mut parts = trimmed.splitn(3, char::is_whitespace);
+        let sub = parts.next().unwrap_or("");
+        match sub.to_ascii_lowercase().as_str() {
+            "steer" => {
+                let Some(id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return CommandResult::Error(
+                        "Usage: /tasks steer <subagent-id> <message>".to_string(),
+                    );
+                };
+                let Some(msg) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return CommandResult::Error(
+                        "Usage: /tasks steer <subagent-id> <message>".to_string(),
+                    );
+                };
+                CommandResult::Action(Action::SteerSubagent {
+                    subagent_id: id.to_owned(),
+                    message: msg.to_owned(),
+                })
+            }
+            "cancel" | "stop" | "kill" => {
+                let Some(id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return CommandResult::Error("Usage: /tasks cancel <subagent-id>".to_string());
+                };
+                CommandResult::Action(Action::KillSubagent(id.to_owned()))
+            }
+            _ => CommandResult::Error(format!(
+                "Unknown /tasks subcommand `{sub}`. Usage: /tasks [steer <id> <message> | cancel <id>]"
+            )),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::bundle::BundleState;
     use crate::settings::PagerLocalSnapshot;
 
@@ -52,7 +88,7 @@ mod tests {
     };
 
     fn run_with_session(
-        sid: Option<&agent_client_protocol::schema::v1::SessionId>,
+        sid: Option<&crate::event_model::SessionId>,
     ) -> CommandResult {
         let models = ModelState::default();
         let mut ctx = CommandExecCtx {
@@ -75,10 +111,38 @@ mod tests {
 
     #[test]
     fn with_session_dispatches_show_tasks() {
-        let sid = agent_client_protocol::schema::v1::SessionId::from("s1".to_string());
+        let sid = crate::event_model::SessionId::from("s1".to_string());
         assert!(matches!(
             run_with_session(Some(&sid)),
             CommandResult::Action(Action::ShowTasks)
+        ));
+    }
+
+    #[test]
+    fn steer_and_cancel_subcommands_dispatch_actions() {
+        let models = ModelState::default();
+        let sid = crate::event_model::SessionId::from("s1".to_string());
+        let mut ctx = CommandExecCtx {
+            models: &models,
+            session_id: Some(&sid),
+            bundle_state: &DEFAULT_BUNDLE_STATE,
+            screen_mode: crate::app::ScreenMode::Minimal,
+            pager_state: PagerLocalSnapshot::default(),
+        };
+        assert!(matches!(
+            TasksCommand.run(&mut ctx, "steer sub-1 focus on tests"),
+            CommandResult::Action(Action::SteerSubagent {
+                subagent_id,
+                message,
+            }) if subagent_id == "sub-1" && message == "focus on tests"
+        ));
+        assert!(matches!(
+            TasksCommand.run(&mut ctx, "cancel sub-2"),
+            CommandResult::Action(Action::KillSubagent(id)) if id == "sub-2"
+        ));
+        assert!(matches!(
+            TasksCommand.run(&mut ctx, "steer sub-1"),
+            CommandResult::Error(_)
         ));
     }
 }

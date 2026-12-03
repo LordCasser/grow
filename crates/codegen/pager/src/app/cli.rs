@@ -2,31 +2,17 @@
 pub use crate::headless::OutputFormat;
 use clap::{ArgAction, Parser, Subcommand, ValueHint};
 use clap_complete::Shell;
-use std::net::SocketAddr;
 use std::path::PathBuf;
+
 /// Top-level commands for the pager binary.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Run Grow without the interactive UI
-    Agent(Box<AgentArgs>),
-    /// Show the configuration Grow discovers for this directory
-    Inspect {
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
     /// Check terminal, clipboard, color, and input support without starting Grow
     Doctor(crate::doctor_cmd::DoctorArgs),
     /// Show disk usage of the Grow home directory (~/.grow)
     Du(crate::du_cmd::DuArgs),
-    /// Manage running leader processes
-    Leader(LeaderMgmtArgs),
     /// Manage MCP server configurations
     Mcp(crate::mcp_cmd::McpArgs),
-    /// Manage plugins and marketplace sources
-    Plugin(crate::plugin_cmd::PluginArgs),
-    /// Manage cross-session memory
-    Memory(crate::memory_cmd::MemoryArgs),
     /// List available models and exit
     Models,
     /// List, search, or restore sessions
@@ -70,7 +56,7 @@ See ~/.grow/README.md for more information.
         /// Force re-download and install even if already up to date.
         #[arg(long)]
         force_reinstall: bool,
-        /// Install a specific version (e.g. 0.1.150 or 0.1.151-alpha.2).
+        /// Install a specific version (e.g. 3.0.0).
         #[arg(long)]
         version: Option<String>,
         /// Switch to the alpha release channel (faster updates, may have bugs).
@@ -105,6 +91,7 @@ See ~/.grow/README.md for more information.
     /// var is set.
     Dashboard,
 }
+
 /// Arguments for the `wrap` subcommand: the command to run, then its args.
 #[derive(Debug, clap::Args, Clone)]
 pub struct WrapArgs {
@@ -119,137 +106,7 @@ pub struct WrapArgs {
     )]
     pub command: Vec<String>,
 }
-/// Targets a running leader process by PID.
-#[derive(Debug, clap::Args, Clone, Default)]
-pub struct LeaderTargetArgs {
-    /// Leader process ID from `grow leader list`.
-    #[arg(long)]
-    pub pid: Option<u32>,
-}
-#[derive(Debug, clap::Args, Clone)]
-pub struct LeaderMgmtArgs {
-    #[command(subcommand)]
-    pub command: LeaderMgmtCommand,
-}
-#[derive(Debug, Subcommand, Clone)]
-pub enum LeaderMgmtCommand {
-    /// List running leader processes
-    List {
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show details for a leader process
-    Info {
-        #[command(flatten)]
-        target: LeaderTargetArgs,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Stop all running leader processes
-    Kill,
-}
-/// Arguments for the `agent` subcommand.
-#[derive(Debug, clap::Args, Clone)]
-pub struct AgentArgs {
-    /// Model ID to use
-    #[arg(short = 'm', long = "model", value_name = "MODEL")]
-    pub model: Option<String>,
-    /// Reasoning effort for reasoning models
-    #[clap(long = "reasoning-effort", value_name = "EFFORT")]
-    pub reasoning_effort: Option<String>,
-    /// Path to an agent profile file.
-    #[arg(long = "agent-profile", value_name = "PATH")]
-    pub agent_profile: Option<PathBuf>,
-    /// Load a plugin from this directory for this process only (repeatable).
-    /// Highest-priority plugin scope; always trusted — hooks and MCP servers
-    /// activate without a prompt. Used by the Agent SDKs to inject
-    /// per-connection plugins.
-    #[arg(long = "plugin-dir", value_name = "DIR", value_hint = ValueHint::DirPath)]
-    pub plugin_dirs: Vec<PathBuf>,
-    /// Connect to a shared leader process instead of starting a new agent.
-    /// Allows multiple clients to share one backend.
-    /// Defaults to [cli] use_leader in config.toml.
-    #[arg(long, conflicts_with = "no_leader")]
-    pub leader: bool,
-    /// Start a new agent even when config enables leader mode.
-    #[arg(long, conflicts_with = "leader")]
-    pub no_leader: bool,
-    /// Override the CLI chat proxy base URL.
-    #[arg(long = "cli-chat-proxy-base-url")]
-    pub cli_chat_proxy_base_url: Option<String>,
-    /// Agent runtime mode
-    #[command(subcommand)]
-    pub mode: Option<AgentCmd>,
-}
-impl AgentArgs {
-    /// Canonicalized `--plugin-dir` paths, warning to stderr and skipping
-    /// anything that isn't an existing directory (stderr is safe: JSON-RPC
-    /// rides stdout).
-    pub fn canonical_plugin_dirs(&self) -> Vec<PathBuf> {
-        self.plugin_dirs
-            .iter()
-            .filter_map(|p| match dunce::canonicalize(p) {
-                Ok(canonical) if canonical.is_dir() => Some(canonical),
-                Ok(_) => {
-                    eprintln!(
-                        "grow: --plugin-dir {}: not a directory; skipping",
-                        p.display()
-                    );
-                    None
-                }
-                Err(e) => {
-                    eprintln!("grow: --plugin-dir {}: {e}; skipping", p.display());
-                    None
-                }
-            })
-            .collect()
-    }
-}
-/// Agent sub-subcommands.
-#[derive(Debug, Subcommand, Clone)]
-pub enum AgentCmd {
-    /// Run the agent over stdio
-    Stdio,
-    /// Run the agent as a WebSocket server
-    Serve(ServeArgs),
-    /// Run as the shared leader process for other clients
-    Leader(LeaderArgs),
-}
-/// Arguments for the `agent serve` subcommand.
-#[derive(Debug, clap::Args, Clone)]
-pub struct ServeArgs {
-    /// Address for the server to listen on
-    #[arg(long, default_value = "127.0.0.1:2419")]
-    pub bind: SocketAddr,
-    /// Secret token for client authentication (auto-generated if not provided)
-    #[arg(long, env = "GROW_AGENT_SECRET")]
-    pub secret: Option<String>,
-}
-impl ServeArgs {
-    /// Get the secret, generating a random one if not provided.
-    pub fn get_secret(&self) -> String {
-        self.secret
-            .clone()
-            .unwrap_or_else(|| generate_random_key(12))
-    }
-}
-/// Generate a random alphanumeric key of the given length.
-fn generate_random_key(len: usize) -> String {
-    let raw = uuid::Uuid::new_v4().to_string().replace('-', "");
-    raw.chars().cycle().take(len).collect()
-}
-/// Arguments for the `agent leader` subcommand.
-#[derive(Debug, clap::Args, Clone)]
-pub struct LeaderArgs {
-    /// Keep the leader running after the last client disconnects.
-    #[arg(long)]
-    pub no_exit_on_disconnect: bool,
-    /// Disable periodic auto-update checks for the leader.
-    #[arg(long)]
-    pub no_auto_update: bool,
-}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "grow",
@@ -278,14 +135,6 @@ pub struct PagerArgs {
     /// Working directory.
     #[arg(long)]
     pub cwd: Option<PathBuf>,
-    /// Use a custom leader socket path instead of the default `~/.grow/leader.sock`.
-    #[arg(
-        long = "leader-socket",
-        value_name = "PATH",
-        global = true,
-        value_hint = ValueHint::FilePath
-    )]
-    pub leader_socket: Option<PathBuf>,
     /// Enable debug logging.
     #[arg(long = "debug", global = true)]
     pub debug: bool,
@@ -311,24 +160,21 @@ pub struct PagerArgs {
         short = 'p',
         long = "single",
         value_name = "PROMPT",
-        conflicts_with_all = &["prompt_json",
-        "prompt_file"]
+        conflicts_with_all = &["prompt_json", "prompt_file"]
     )]
     pub single: Option<String>,
     /// Single-turn prompt as JSON content blocks.
     #[clap(
         long = "prompt-json",
         value_name = "JSON",
-        conflicts_with_all = &["single",
-        "prompt_file"]
+        conflicts_with_all = &["single", "prompt_file"]
     )]
     pub prompt_json: Option<String>,
     /// Single-turn prompt from a file.
     #[clap(
         long = "prompt-file",
         value_name = "PATH",
-        conflicts_with_all = &["single",
-        "prompt_json"],
+        conflicts_with_all = &["single", "prompt_json"],
         value_hint = ValueHint::FilePath
     )]
     pub prompt_file: Option<PathBuf>,
@@ -364,7 +210,7 @@ pub struct PagerArgs {
         long = "resume",
         short = 'r',
         value_name = "SESSION_ID_OR_TITLE",
-        num_args = 0..= 1,
+        num_args = 0..=1,
         default_missing_value = "",
         conflicts_with_all = ["continue_last_session"]
     )]
@@ -375,9 +221,7 @@ pub struct PagerArgs {
     #[clap(skip)]
     pub resume_target_pinned: bool,
     /// Sandbox profile of the title-pinned session, captured at pin time from
-    /// the selected summary (outer `None` = no title pin happened). The
-    /// id-based peek cannot re-derive it: a legacy id duplicated across cwd
-    /// dirs makes that lookup ambiguous.
+    /// the selected summary (outer `None` = no title pin happened).
     #[clap(skip)]
     pub(crate) pinned_resume_profile: Option<Option<String>>,
     /// Continue the most recent session for the current working directory.
@@ -399,7 +243,7 @@ pub struct PagerArgs {
     #[arg(long = "fork-session")]
     pub fork_session: bool,
     /// Start the session in a new git worktree, optionally named.
-    #[arg(short = 'w', long = "worktree", num_args = 0..= 1, default_missing_value = "")]
+    #[arg(short = 'w', long = "worktree", num_args = 0..=1, default_missing_value = "")]
     pub worktree: Option<String>,
     /// Branch, tag, or commit to base the worktree on (with `--worktree`).
     /// Defaults to the current HEAD of the source checkout when omitted.
@@ -417,12 +261,6 @@ pub struct PagerArgs {
     /// Disable structured question prompts from the agent.
     #[arg(long = "no-ask-user", hide = true)]
     pub no_ask_user: bool,
-    /// Enable cross-session memory.
-    #[arg(long = "experimental-memory", conflicts_with = "no_memory")]
-    pub experimental_memory: bool,
-    /// Disable cross-session memory for this session.
-    #[arg(long = "no-memory", conflicts_with = "experimental_memory")]
-    pub no_memory: bool,
     /// Agent name or definition file path.
     #[arg(long = "agent", value_name = "NAME")]
     pub agent: Option<String>,
@@ -453,18 +291,9 @@ pub struct PagerArgs {
     pub permission_mode_flag: Option<String>,
     /// Exit as soon as the first agent turn ends, without waiting for pending
     /// background bash/monitor tasks or background subagents (headless only).
-    /// Default for all `grow -p` runs is to wait (up to `--background-wait-timeout`)
-    /// so eval harnesses see full task completion. Use this for fast scripts that
-    /// only need the first turn's text. Does not wait for server-side auto-wake
-    /// output or persistent monitors (those hit the timeout).
     #[arg(long = "no-wait-for-background", hide = true)]
     pub no_wait_for_background: bool,
-    /// Max seconds to wait for background work after the first turn ends
-    /// (headless only). Applies to bash/monitor `task_completed`, background
-    /// subagents (`SubagentFinished`), and any still-running non-persistent
-    /// work. Persistent `monitor(persistent:true)` never completes and always
-    /// waits the full timeout — use `--no-wait-for-background` or a lower
-    /// timeout for throughput. Conflicts with `--no-wait-for-background`.
+    /// Max seconds to wait for background work after the first turn ends (headless only).
     #[arg(
         long = "background-wait-timeout",
         value_name = "SECS",
@@ -501,40 +330,27 @@ pub struct PagerArgs {
     /// Run inline instead of using the terminal alternate screen.
     #[arg(long = "no-alt-screen")]
     pub no_alt_screen: bool,
-    /// Experimental: scrollback-native rendering. Finalized blocks are printed
-    /// into the terminal's native scrollback (use the terminal's own scroll /
-    /// selection); a small pinned region holds the prompt + running turn.
-    /// Session-scoped only — does not write config. To default plain `grow` to
-    /// minimal, set `[ui] screen_mode = "minimal"` in ~/.grow/config.toml.
+    /// Experimental: scrollback-native rendering.
     #[arg(long = "minimal")]
     pub minimal: bool,
     /// Open in the standard fullscreen TUI for this session, overriding a
-    /// config `[ui] screen_mode = "minimal"` preference. Session-scoped only —
-    /// does not write config. Fullscreen-vs-inline still follows the alt-screen
-    /// policy (--no-alt-screen, [terminal] alt_screen, terminal auto-detection).
+    /// config `[ui] screen_mode = "minimal"` preference.
     #[arg(long = "fullscreen", conflicts_with = "minimal")]
     pub fullscreen: bool,
     /// Write sampling events to ~/.grow/logs/sampling.jsonl.
     #[arg(long = "log-sampling", env = "GROW_LOG_SAMPLING", hide = true)]
     pub log_sampling: bool,
-    /// Connect to a shared leader process.
-    #[arg(long, conflicts_with = "no_leader", hide = true)]
-    pub leader: bool,
-    /// Run standalone even when leader mode is configured.
-    #[arg(long, conflicts_with = "leader", hide = true)]
-    pub no_leader: bool,
-    /// Initial prompt for the interactive session, e.g. `grow "fix the bug"` or `grow --worktree=feat "create this feature"`.
+    /// Initial prompt for the interactive session, e.g. `grow "fix the bug"`.
     #[arg(
         value_name = "PROMPT",
-        conflicts_with_all = &["single",
-        "prompt_json",
-        "prompt_file"]
+        conflicts_with_all = &["single", "prompt_json", "prompt_file"]
     )]
     pub prompt: Option<String>,
-    /// Subcommand (e.g., `agent`).
+    /// Subcommand (e.g., `models`, `sessions`, `mcp`).
     #[command(subcommand, next_display_order = 0)]
     pub command: Option<Command>,
 }
+
 /// Outcome of resolving the startup sandbox profile for a (possibly resumed)
 /// session. See [`PagerArgs::startup_sandbox_profile`].
 #[derive(Debug, PartialEq, Eq)]
@@ -545,8 +361,8 @@ pub enum SandboxStartup {
     /// created with. Refused so resuming can't silently change the sandbox.
     Conflict { requested: String, saved: String },
 }
+
 /// How resume-selection flags resolve for sandbox profile lookup.
-/// Derived from [`PagerArgs::session_startup_intent`]; new-with-id is not a resume.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResumeTarget {
     /// Resume (or fork-from) a specific session id.
@@ -556,6 +372,7 @@ pub enum ResumeTarget {
     /// Not resuming an existing session (new auto or new-with-id).
     None,
 }
+
 fn anchor_to_launch_dir(path: PathBuf, launch_dir: Option<&std::path::Path>) -> PathBuf {
     if path.is_absolute() {
         strip_cur_dir(path)
@@ -565,11 +382,13 @@ fn anchor_to_launch_dir(path: PathBuf, launch_dir: Option<&std::path::Path>) -> 
         strip_cur_dir(path)
     }
 }
+
 fn strip_cur_dir(path: PathBuf) -> PathBuf {
     path.components()
         .filter(|component| !matches!(component, std::path::Component::CurDir))
         .collect()
 }
+
 impl PagerArgs {
     /// Parse CLI arguments without applying side effects.
     pub fn parse_cli() -> Self {
@@ -579,21 +398,20 @@ impl PagerArgs {
             .map(std::path::Path::new)
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .filter(|n| *n == "grow" || *n == "agent")
+            .filter(|n| *n == "grow")
             .unwrap_or("grow")
             .to_owned();
         Self::parse_from(std::iter::once(bin_name).chain(std::env::args().skip(1)))
     }
+
     /// Apply launch-directory path anchoring and `--cwd` after early commands
     /// have been dispatched without filesystem or process initialization.
     pub fn apply_cwd(self) -> anyhow::Result<Self> {
         let launch_dir = std::env::current_dir().ok();
         self.apply_cwd_from(launch_dir.as_deref())
     }
+
     fn apply_cwd_from(mut self, launch_dir: Option<&std::path::Path>) -> anyhow::Result<Self> {
-        if let Some(socket) = self.leader_socket.take() {
-            self.leader_socket = Some(anchor_to_launch_dir(socket, launch_dir));
-        }
         if let Some(file) = self.debug_file.take() {
             self.debug_file = Some(anchor_to_launch_dir(file, launch_dir));
         }
@@ -604,21 +422,18 @@ impl PagerArgs {
         }
         Ok(self)
     }
+
     /// Get the explicit session ID passed to `--resume`.
-    ///
-    /// Returns `None` when `--resume` was used without a value (the empty-string
-    /// sentinel). Use [`resume_most_recent`] to detect that case.
     pub fn session_to_resume(&self) -> Option<&str> {
         self.resume_session.as_deref().filter(|s| !s.is_empty())
     }
+
     /// Whether `--resume` was used without a session ID (meaning "resume most recent").
     pub fn resume_most_recent(&self) -> bool {
         self.resume_session.as_deref() == Some("")
     }
+
     /// Classify flags for sandbox profile lookup on an existing session.
-    ///
-    /// Uses [`Self::session_startup_intent`]; invalid combos fall through to
-    /// `None` (caller should have rejected intent errors earlier at startup).
     pub fn resume_target(&self) -> ResumeTarget {
         use crate::app::session_startup::SessionStartupIntent;
         match self.session_startup_intent() {
@@ -641,35 +456,21 @@ impl PagerArgs {
             _ => ResumeTarget::None,
         }
     }
-    /// Resolve the sandbox profile to apply at startup, accounting for the
-    /// profile the resumed session was created with. `saved` is the resumed
-    /// session's persisted profile (read once via [`Self::saved_resume_profile`]).
-    ///
-    /// A session's profile is fixed at creation. Resuming restores it; passing an
-    /// explicit `--sandbox`/`GROW_SANDBOX` that differs from the saved profile is
-    /// refused (changing a session's sandbox on resume is a safety footgun). A
-    /// matching flag, or no flag, resumes with the saved profile.
+
+    /// Resolve the sandbox profile to apply at startup.
     pub fn startup_sandbox_profile(&self, saved: Option<&str>) -> SandboxStartup {
         let explicit = self.sandbox.as_deref().filter(|s| !s.is_empty());
         Self::resolve_startup_sandbox(explicit, saved.map(String::from))
     }
-    /// Pin an explicit non-UUID resume target to its canonical
-    /// local session id, before the (irreversible) OS sandbox is applied.
-    ///
-    /// Resolving once — recorded via `resume_target_pinned` so materialization
-    /// never re-runs local title selection — makes the saved-profile peek and
-    /// materialization consume the same immutable target; re-selecting after
-    /// the sandbox would race a concurrent rename/create. Listing failures
-    /// and ambiguity are hard errors here (fail closed / surfaced before the
-    /// sandbox); a definitive no-match keeps the raw arg for the legacy
-    /// remote/worktree id path.
+
+    /// Pin an explicit non-UUID resume target to its canonical local session id.
     pub fn pin_local_resume_target(&mut self) -> anyhow::Result<()> {
         let cwd_buf = std::env::current_dir().ok();
         let cwd_str = cwd_buf.as_deref().map(|p| p.to_string_lossy());
         self.pin_local_resume_target_for_cwd(cwd_str.as_deref())
     }
-    /// Same as [`Self::pin_local_resume_target`] with an explicit cwd, so
-    /// tests never mutate the process cwd.
+
+    /// Same as [`Self::pin_local_resume_target`] with an explicit cwd.
     pub fn pin_local_resume_target_for_cwd(&mut self, cwd: Option<&str>) -> anyhow::Result<()> {
         let Some(target) = self.session_to_resume().map(str::to_owned) else {
             return Ok(());
@@ -691,32 +492,36 @@ impl PagerArgs {
         self.resume_session = Some(id);
         Ok(())
     }
+
     /// The sandbox profile persisted with the session being resumed, if any.
-    /// Local, best-effort; `None` when not resuming or nothing is found. Read once
-    /// for the profile resume resolution.
     pub fn saved_resume_profile(&self) -> Option<String> {
         let cwd_buf = std::env::current_dir().ok();
         let cwd_str = cwd_buf.as_deref().map(|p| p.to_string_lossy());
         self.saved_resume_profile_for_cwd(cwd_str.as_deref())
     }
-    /// Same as [`Self::saved_resume_profile`] with an explicit cwd, so tests
-    /// never mutate the process cwd.
+
+    /// Same as [`Self::saved_resume_profile`] with an explicit cwd.
     pub fn saved_resume_profile_for_cwd(&self, cwd: Option<&str>) -> Option<String> {
         if let Some(pinned) = &self.pinned_resume_profile {
             return pinned.clone();
         }
+        let grow_home = config::grow_home();
         match self.resume_target() {
-            ResumeTarget::SessionId(id) => {
-                shell::session::persistence::resumed_session_sandbox_profile(Some(&id), cwd)
-            }
+            ResumeTarget::SessionId(id) => grow_runtime::storage::read_session_meta_in(&grow_home, &id)
+                .ok()
+                .and_then(|m| m.sandbox_profile),
             ResumeTarget::MostRecentForCwd => {
-                shell::session::persistence::resumed_session_sandbox_profile(None, cwd)
+                let dir = cwd.map(std::path::Path::new);
+                grow_runtime::storage::list_sessions_in(&grow_home, dir)
+                    .ok()?
+                    .into_iter()
+                    .next()
+                    .and_then(|e| e.meta.sandbox_profile)
             }
             ResumeTarget::None => None,
         }
     }
-    /// Pure resolution of the explicit flag against the resumed session's saved
-    /// profile. Separated from disk access so it can be unit-tested.
+
     fn resolve_startup_sandbox(explicit: Option<&str>, saved: Option<String>) -> SandboxStartup {
         match (explicit, saved) {
             (Some(x), Some(s))
@@ -732,11 +537,8 @@ impl PagerArgs {
             (None, saved) => SandboxStartup::Apply(saved),
         }
     }
+
     /// The initial interactive prompt from the positional argument, trimmed.
-    ///
-    /// Returns `None` when no positional prompt was given or it is only
-    /// whitespace. This is the `grow "<prompt>"` launch form; the headless
-    /// `-p`/`--single` path is handled separately.
     pub fn initial_prompt(&self) -> Option<&str> {
         self.prompt
             .as_deref()
@@ -744,9 +546,11 @@ impl PagerArgs {
             .filter(|s| !s.is_empty())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn version_flags_parse_as_early_intent_without_exiting() {
         for flag in ["--version", "-v"] {
@@ -755,6 +559,7 @@ mod tests {
             assert!(args.command.is_none());
         }
     }
+
     #[test]
     fn ordinary_and_doctor_parsing_do_not_set_version_intent() {
         assert!(!PagerArgs::try_parse_from(["grow"]).unwrap().version);
@@ -770,6 +575,7 @@ mod tests {
             Some(Command::Version { json: false })
         ));
     }
+
     #[test]
     fn doctor_accepts_report_and_explicit_fix_forms() {
         let bare = PagerArgs::try_parse_from(["grow", "doctor"]).expect("bare doctor parses");
@@ -833,6 +639,7 @@ mod tests {
             assert_eq!(error.exit_code(), 2);
         }
     }
+
     #[test]
     fn du_accepts_plain_and_json_forms() {
         let bare = PagerArgs::try_parse_from(["grow", "du"]).expect("bare du parses");
@@ -846,6 +653,7 @@ mod tests {
             Some(Command::Du(crate::du_cmd::DuArgs { json: true }))
         ));
     }
+
     #[test]
     fn resume_target_classifies_flags() {
         assert_eq!(
@@ -883,9 +691,7 @@ mod tests {
             ResumeTarget::SessionId("old".to_string())
         );
     }
-    /// The screen-mode flags are mutually exclusive: the pair exists so one
-    /// can override the other's sticky config value, so accepting both in one
-    /// invocation would be ambiguous.
+
     #[test]
     fn minimal_and_fullscreen_flags_conflict() {
         let args = PagerArgs::try_parse_from(["grow", "--minimal"]).unwrap();
@@ -895,38 +701,7 @@ mod tests {
         let err = PagerArgs::try_parse_from(["grow", "--minimal", "--fullscreen"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
-    #[test]
-    fn agent_plugin_dir_repeatable_and_canonicalized() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("plugin");
-        std::fs::create_dir(&dir).unwrap();
-        let file = tmp.path().join("file.txt");
-        std::fs::write(&file, "x").unwrap();
-        let missing = tmp.path().join("missing");
-        let args = PagerArgs::try_parse_from([
-            "grow".as_ref(),
-            "agent".as_ref(),
-            "--no-leader".as_ref(),
-            "--plugin-dir".as_ref(),
-            dir.as_os_str(),
-            "--plugin-dir".as_ref(),
-            file.as_os_str(),
-            "--plugin-dir".as_ref(),
-            missing.as_os_str(),
-            "stdio".as_ref(),
-        ])
-        .unwrap();
-        let Some(Command::Agent(agent)) = args.command else {
-            panic!("expected agent subcommand");
-        };
-        assert_eq!(agent.plugin_dirs, vec![dir.clone(), file, missing]);
-        assert!(matches!(agent.mode, Some(AgentCmd::Stdio)));
-        assert!(agent.no_leader);
-        assert_eq!(
-            agent.canonical_plugin_dirs(),
-            vec![dunce::canonicalize(&dir).unwrap()]
-        );
-    }
+
     #[test]
     fn resolve_startup_sandbox_cases() {
         use SandboxStartup::{Apply, Conflict};
@@ -959,6 +734,7 @@ mod tests {
             Apply(Some("none".to_string()))
         );
     }
+
     #[test]
     fn startup_sandbox_profile_no_resume() {
         assert_eq!(
@@ -980,33 +756,25 @@ mod tests {
             SandboxStartup::Apply(None)
         );
     }
+
     #[test]
     fn launch_directory_anchoring_precedes_cwd_change() {
-        let args = PagerArgs::try_parse_from([
-            "grow",
-            "--leader-socket",
-            "relative.sock",
-            "--debug-file",
-            "relative.log",
-        ])
-        .unwrap()
-        .apply_cwd_from(Some(std::path::Path::new("/launch")))
-        .unwrap();
-        assert_eq!(
-            args.leader_socket.as_deref(),
-            Some(std::path::Path::new("/launch/relative.sock"))
-        );
+        let args = PagerArgs::try_parse_from(["grow", "--debug-file", "relative.log"])
+            .unwrap()
+            .apply_cwd_from(Some(std::path::Path::new("/launch")))
+            .unwrap();
         assert_eq!(
             args.debug_file.as_deref(),
             Some(std::path::Path::new("/launch/relative.log"))
         );
     }
+
     #[test]
     fn launch_directory_anchoring_normalizes_dot_components() {
         for (input, expected) in [
-            ("./leader.sock", "/launch/leader.sock"),
+            ("./debug.log", "/launch/debug.log"),
             ("logs/../debug.log", "/launch/logs/../debug.log"),
-            ("../leader.sock", "/launch/../leader.sock"),
+            ("../debug.log", "/launch/../debug.log"),
         ] {
             assert_eq!(
                 anchor_to_launch_dir(PathBuf::from(input), Some(std::path::Path::new("/launch"))),
@@ -1015,65 +783,7 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn leader_socket_flag_parses_at_root() {
-        let args = PagerArgs::try_parse_from(["grow", "--leader-socket", "/tmp/leader-x.sock"])
-            .expect("--leader-socket parses at the root");
-        assert_eq!(
-            args.leader_socket.as_deref(),
-            Some(std::path::Path::new("/tmp/leader-x.sock"))
-        );
-    }
-    #[test]
-    fn leader_socket_flag_is_global_for_subcommands() {
-        let args = PagerArgs::try_parse_from([
-            "grow",
-            "agent",
-            "leader",
-            "--leader-socket",
-            "/tmp/leader-y.sock",
-        ])
-        .expect("--leader-socket parses after a subcommand (global)");
-        assert_eq!(
-            args.leader_socket.as_deref(),
-            Some(std::path::Path::new("/tmp/leader-y.sock"))
-        );
-    }
-    #[test]
-    fn leader_socket_flag_defaults_to_none() {
-        let args = PagerArgs::try_parse_from(["grow"]).expect("bare grow parses");
-        assert!(args.leader_socket.is_none());
-    }
-    #[test]
-    fn leader_mgmt_list_info_kill_parse() {
-        let list = PagerArgs::try_parse_from(["grow", "leader", "list", "--json"])
-            .expect("grow leader list --json");
-        assert!(matches!(
-            list.command,
-            Some(Command::Leader(LeaderMgmtArgs {
-                command: LeaderMgmtCommand::List { json: true },
-            }))
-        ));
-        let info = PagerArgs::try_parse_from(["grow", "leader", "info", "--pid", "42"])
-            .expect("grow leader info --pid");
-        assert!(matches!(
-            info.command,
-            Some(Command::Leader(LeaderMgmtArgs {
-                command: LeaderMgmtCommand::Info {
-                    target: LeaderTargetArgs { pid: Some(42) },
-                    json: false,
-                },
-            }))
-        ));
-        let kill = PagerArgs::try_parse_from(["grow", "leader", "kill"]).expect("grow leader kill");
-        assert!(matches!(
-            kill.command,
-            Some(Command::Leader(LeaderMgmtArgs {
-                command: LeaderMgmtCommand::Kill,
-            }))
-        ));
-        assert!(PagerArgs::try_parse_from(["grow", "leader", "profile"]).is_err());
-    }
+
     #[test]
     fn debug_file_flag_parses_and_is_global() {
         let root = PagerArgs::try_parse_from(["grow", "--debug-file", "/tmp/fire.txt"])
@@ -1082,19 +792,20 @@ mod tests {
             root.debug_file.as_deref(),
             Some(std::path::Path::new("/tmp/fire.txt"))
         );
-        let sub =
-            PagerArgs::try_parse_from(["grow", "agent", "stdio", "--debug-file", "/tmp/f.txt"])
-                .expect("--debug-file parses after a subcommand (global)");
+        let sub = PagerArgs::try_parse_from(["grow", "models", "--debug-file", "/tmp/f.txt"])
+            .expect("--debug-file parses after a subcommand (global)");
         assert_eq!(
             sub.debug_file.as_deref(),
             Some(std::path::Path::new("/tmp/f.txt"))
         );
     }
+
     #[test]
     fn debug_file_flag_defaults_to_none() {
         let args = PagerArgs::try_parse_from(["grow"]).expect("bare grow parses");
         assert!(args.debug_file.is_none());
     }
+
     #[test]
     fn positional_prompt_seeds_interactive_session() {
         let args =
@@ -1103,11 +814,13 @@ mod tests {
         assert!(args.command.is_none());
         assert!(args.single.is_none());
     }
+
     #[test]
     fn bare_grow_has_no_initial_prompt() {
         let args = PagerArgs::try_parse_from(["grow"]).expect("bare grow parses");
         assert_eq!(args.initial_prompt(), None);
     }
+
     #[test]
     fn initial_prompt_trims_and_ignores_whitespace_only() {
         let args = PagerArgs::try_parse_from(["grow", "  spaced  "]).expect("padded prompt parses");
@@ -1115,18 +828,21 @@ mod tests {
         let blank = PagerArgs::try_parse_from(["grow", "   "]).expect("blank prompt parses");
         assert_eq!(blank.initial_prompt(), None);
     }
+
     #[test]
     fn subcommand_takes_precedence_over_positional_prompt() {
         let args = PagerArgs::try_parse_from(["grow", "models"]).expect("subcommand parses");
         assert!(matches!(args.command, Some(Command::Models)));
         assert!(args.prompt.is_none());
     }
+
     #[test]
     fn positional_prompt_conflicts_with_headless_single() {
         let err = PagerArgs::try_parse_from(["grow", "-p", "headless", "interactive"])
             .expect_err("positional prompt + --single must conflict");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
+
     #[test]
     fn worktree_flag_and_initial_prompt_combine() {
         let a = PagerArgs::try_parse_from(["grow", "do the thing", "-w"])
@@ -1141,6 +857,7 @@ mod tests {
         assert_eq!(c.worktree.as_deref(), Some("x"));
         assert_eq!(c.initial_prompt(), None);
     }
+
     #[test]
     fn trust_flag_parses_on_pager() {
         let bare = PagerArgs::try_parse_from(["grow"]).expect("bare grow parses");
@@ -1148,12 +865,14 @@ mod tests {
         let long = PagerArgs::try_parse_from(["grow", "--trust"]).expect("--trust parses");
         assert!(long.trust);
     }
+
     #[test]
     fn reasoning_effort_parses() {
         let long = PagerArgs::try_parse_from(["grow", "--reasoning-effort", "high"])
             .expect("--reasoning-effort parses");
         assert_eq!(long.reasoning_effort.as_deref(), Some("high"));
     }
+
     #[test]
     fn reasoning_effort_accepts_max_and_remapped_ids() {
         let max =
@@ -1163,16 +882,7 @@ mod tests {
             PagerArgs::try_parse_from(["grow", "--reasoning-effort", "deep"]).expect("deep parses");
         assert_eq!(deep.reasoning_effort.as_deref(), Some("deep"));
     }
-    #[test]
-    fn agent_reasoning_effort_parses() {
-        let args =
-            PagerArgs::try_parse_from(["grow", "agent", "--reasoning-effort", "max", "stdio"])
-                .expect("agent --reasoning-effort parses");
-        let Command::Agent(agent) = args.command.expect("agent subcommand") else {
-            panic!("expected agent subcommand");
-        };
-        assert_eq!(agent.reasoning_effort.as_deref(), Some("max"));
-    }
+
     #[test]
     fn doctor_fix_accepts_explicit_config_path() {
         let args = PagerArgs::try_parse_from([

@@ -30,8 +30,8 @@ impl AgentView {
         let had_permissions = !permissions.is_empty();
         for permission in permissions {
             let _ = permission.request.response_tx.send(Ok(
-                agent_client_protocol::schema::v1::RequestPermissionResponse::new(
-                    agent_client_protocol::schema::v1::RequestPermissionOutcome::Cancelled,
+                crate::event_model::RequestPermissionResponse::new(
+                    crate::event_model::RequestPermissionOutcome::Cancelled,
                 ),
             ));
         }
@@ -58,6 +58,7 @@ impl AgentView {
 
     /// Remove every ephemeral interaction attributed to one terminal child,
     /// including permissions centralized on an ancestor view.
+    #[cfg(test)]
     pub(crate) fn clear_transport_interactions_for_session(&mut self, session_id: &str) -> bool {
         let original_front = self.permission_queue.front().map(|permission| {
             (
@@ -72,8 +73,8 @@ impl AgentView {
             if permission.request.request.session_id.0.as_ref() == session_id {
                 changed = true;
                 let _ = permission.request.response_tx.send(Ok(
-                    agent_client_protocol::schema::v1::RequestPermissionResponse::new(
-                        agent_client_protocol::schema::v1::RequestPermissionOutcome::Cancelled,
+                    crate::event_model::RequestPermissionResponse::new(
+                        crate::event_model::RequestPermissionOutcome::Cancelled,
                     ),
                 ));
             } else {
@@ -210,8 +211,23 @@ impl AgentView {
         self.session.question_pending = self
             .question_view
             .as_ref()
-            .is_some_and(|qv| !qv.is_advisory_reply_edit());
+            .is_some_and(|qv| !qv.is_advisory_reply_edit())
+            || !self.question_queue.is_empty();
         old
+    }
+
+    /// Promote the next queued `AskUser` interaction (transferring `stashed_prompt`)
+    /// or restore `stashed_prompt` when the queue is empty.
+    pub(crate) fn promote_next_question_or_restore(
+        &mut self,
+        stashed_prompt: crate::views::prompt_widget::StashedPrompt,
+    ) {
+        if let Some(mut next) = self.question_queue.pop_front() {
+            next.stashed_prompt = stashed_prompt;
+            self.replace_question_view(Some(next));
+        } else {
+            self.prompt.restore(stashed_prompt);
+        }
     }
 
     /// Take the question presentation and clear the session fact.
@@ -340,22 +356,22 @@ impl AgentView {
                     let on_scoped_row = perm.options.get(perm.active_idx).is_some_and(|o| {
                         matches!(
                             o.kind,
-                            agent_client_protocol::schema::v1::PermissionOptionKind::AllowAlways
-                                | agent_client_protocol::schema::v1::PermissionOptionKind::RejectAlways
+                            crate::event_model::PermissionOptionKind::AllowAlways
+                                | crate::event_model::PermissionOptionKind::RejectAlways
                         )
                     });
                     if !on_scoped_row
-                        && let Some(idx) = perm.options.iter().position(|o| {
-                            o.kind == agent_client_protocol::schema::v1::PermissionOptionKind::AllowAlways
-                        })
+                        && let Some(idx) = perm
+                            .options
+                            .iter()
+                            .position(|o| o.kind == crate::event_model::PermissionOptionKind::AllowAlways)
                     {
                         perm.active_idx = idx;
                     }
                     return InputOutcome::Changed;
                 }
                 if let Some(opt) = perm.options.get(perm.active_idx)
-                    && opt.kind
-                        == agent_client_protocol::schema::v1::PermissionOptionKind::RejectOnce
+                    && opt.kind == crate::event_model::PermissionOptionKind::RejectOnce
                     && crate::input::key::is_text_input_key(key)
                     && matches!(key.code, KeyCode::Char(c) if !c.is_ascii_digit())
                 {
@@ -1547,7 +1563,7 @@ impl AgentView {
                 // running); only blocking questions accrue pause on dismiss.
                 self.session.turn_paused_duration += qv.opened_at.elapsed();
             }
-            self.prompt.restore(qv.stashed_prompt);
+            self.promote_next_question_or_restore(qv.stashed_prompt);
         }
         self.cleanup_question_state();
         InputOutcome::Changed
@@ -1557,52 +1573,6 @@ impl AgentView {
     ///
     /// In a shared (leader-hosted) session the agent broadcasts the interactive
     /// reverse-request to every pane and resolves first-answer-wins; when any
-    /// pane answers, the agent broadcasts `InteractionResolved{tool_call_id}` and
-    /// every other pane calls this to drop its copy. Returns `true` if a modal
-    /// was dismissed (so the caller redraws). Idempotent: a `tool_call_id` this
-    /// pane isn't showing is a silent no-op — including on the pane that
-    /// answered, which already cleared its own modal locally. Dropping a
-    /// dismissed modal's `response_tx` is harmless: the agent has already
-    /// resolved, so any late response for that id is ignored by its gateway.
-    pub(crate) fn dismiss_resolved_interaction(
-        &mut self,
-        session_id: &str,
-        tool_call_id: &str,
-    ) -> bool {
-        if self.question_view.as_ref().is_some_and(|qv| {
-            qv.source_session_id.as_deref() == Some(session_id) && qv.tool_call_id == tool_call_id
-        }) {
-            let _ = self.dismiss_question_view();
-            return true;
-        }
-        if self.plan_approval_view.as_ref().is_some_and(|pav| {
-            pav.source_session_id == session_id && pav.tool_call_id == tool_call_id
-        }) {
-            let mut pav = self
-                .plan_approval_view
-                .take()
-                .expect("plan_approval_view is Some (just checked)");
-            pav.close_stale_waiter();
-            self.plan_next_comment_id = pav.next_comment_id;
-            self.prompt.restore(pav.stashed_prompt);
-            self.line_viewer = None;
-            self.casual_commenting_range = None;
-            self.casual_editing_comment_id = None;
-            return true;
-        }
-        if let Some(pos) = self.permission_queue.iter().position(|p| {
-            p.request.request.session_id.0.as_ref() == session_id
-                && p.request.request.tool_call.tool_call_id.0.as_ref() == tool_call_id
-        }) {
-            let was_front = pos == 0;
-            let _ = self.remove_permission(pos);
-            if was_front {
-                super::dispatch::resolve_permission_queue_transition(self);
-            }
-            return true;
-        }
-        false
-    }
     /// Test-only access to [`submit_question_answers`] so dispatch tests
     /// can verify the full submit/cancel pipeline (including
     /// `prompt.restore` and `cleanup_question_state`) for local
@@ -1648,7 +1618,7 @@ impl AgentView {
             ),
         };
         qv.send_ext_response(response);
-        self.prompt.restore(qv.stashed_prompt);
+        self.promote_next_question_or_restore(qv.stashed_prompt);
         self.cleanup_question_state();
         diagnostics::session_ctx::log_event(diagnostics::events::PlanSubmit {
             action: diagnostic_action.to_string(),
@@ -1677,7 +1647,7 @@ impl AgentView {
                 if skipped {
                     // Esc / dismiss: drop the local edit only. The suggestion
                     // card stays in history and stays replyable.
-                    self.prompt.restore(qv.stashed_prompt);
+                    self.promote_next_question_or_restore(qv.stashed_prompt);
                     self.cleanup_question_state();
                     return InputOutcome::Changed;
                 }
@@ -1690,7 +1660,7 @@ impl AgentView {
                     tool_call_id: tool_call_id.clone(),
                     text,
                 };
-                self.prompt.restore(qv.stashed_prompt);
+                self.promote_next_question_or_restore(qv.stashed_prompt);
                 self.cleanup_question_state();
                 return InputOutcome::Action(action);
             }
@@ -1721,7 +1691,7 @@ impl AgentView {
                 translate_local_submit(&qv, kind, skipped)
             };
             if !is_project_select {
-                self.prompt.restore(qv.stashed_prompt);
+                self.promote_next_question_or_restore(qv.stashed_prompt);
             }
             self.cleanup_question_state();
             return outcome;
@@ -1732,7 +1702,7 @@ impl AgentView {
             qv.build_accepted_response()
         };
         qv.send_ext_response(response);
-        self.prompt.restore(qv.stashed_prompt);
+        self.promote_next_question_or_restore(qv.stashed_prompt);
         self.cleanup_question_state();
         let action = if skipped {
             "interview_cancel"
@@ -1773,7 +1743,7 @@ impl AgentView {
     }
     /// Clean up question-related visual state after the question view is
     /// dismissed (submit, cancel, or replacement).
-    fn cleanup_question_state(&mut self) {
+    pub(crate) fn cleanup_question_state(&mut self) {
         self.hovered_question_item = None;
         self.question_scrollbar_dragging = false;
         self.hit_question_scrollbar.clear();
@@ -1786,7 +1756,6 @@ impl AgentView {
 #[cfg(test)]
 mod question_plan_action_tests {
     use super::super::test_fixtures::make_agent;
-    use crate::app::agent_view::AgentView;
     use crate::app::root::InputOutcome;
     use crate::views::prompt_widget::StashedPrompt;
     use crate::views::question_view::{PlanQuestionAction, QuestionFocus, QuestionViewState};
@@ -1795,59 +1764,56 @@ mod question_plan_action_tests {
         AskUserQuestionExtResponse, AskUserQuestionMode, Question, QuestionOption,
     };
 
-    fn open_plan_question(
-        agent: &mut AgentView,
-    ) -> tokio::sync::oneshot::Receiver<
-        acp_transport::AcpResult<agent_client_protocol::schema::v1::ExtResponse>,
-    > {
-        let question = Question {
-            question: "Which implementation?".into(),
-            options: vec![
-                QuestionOption {
-                    label: "Simple".into(),
-                    description: String::new(),
-                    preview: None,
-                    id: None,
-                },
-                QuestionOption {
-                    label: "Extensible".into(),
-                    description: String::new(),
-                    preview: None,
-                    id: None,
-                },
-            ],
-            multi_select: Some(false),
-            recommended_option: None,
-            id: None,
-        };
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        agent.replace_question_view(Some(QuestionViewState::with_response_tx(
-            Some("test-session".into()),
-            "call-plan-question".into(),
-            vec![question],
-            StashedPrompt::default(),
-            Some(tx),
-            AskUserQuestionMode::Plan,
-        )));
-        rx
+    macro_rules! open_plan_question {
+        ($agent:expr) => {{
+            let question = Question {
+                question: "Which implementation?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "Simple".into(),
+                        description: String::new(),
+                        preview: None,
+                        id: None,
+                    },
+                    QuestionOption {
+                        label: "Extensible".into(),
+                        description: String::new(),
+                        preview: None,
+                        id: None,
+                    },
+                ],
+                multi_select: Some(false),
+                recommended_option: None,
+                id: None,
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            $agent.replace_question_view(Some(QuestionViewState::with_response_tx(
+                Some("test-session".into()),
+                "call-plan-question".into(),
+                vec![question],
+                StashedPrompt::default(),
+                Some(tx),
+                AskUserQuestionMode::Plan,
+            )));
+            rx
+        }};
     }
 
-    fn receive_response(
-        rx: &mut tokio::sync::oneshot::Receiver<
-            acp_transport::AcpResult<agent_client_protocol::schema::v1::ExtResponse>,
-        >,
-    ) -> AskUserQuestionExtResponse {
-        let response = rx
-            .try_recv()
-            .expect("Plan interview response sent")
-            .expect("Plan interview response is valid");
-        serde_json::from_str(response.0.get()).expect("typed Plan interview response")
+    macro_rules! receive_response {
+        ($rx:expr) => {{
+            let response = $rx
+                .try_recv()
+                .expect("Plan interview response sent")
+                .expect("Plan interview response is valid");
+            serde_json::from_str::<AskUserQuestionExtResponse>(response.0.get())
+                .expect("typed Plan interview response")
+        }};
     }
 
     #[test]
     fn tab_arrows_and_escape_traverse_plan_actions() {
         let mut agent = make_agent();
-        let _rx = open_plan_question(&mut agent);
+        let _rx = open_plan_question!(agent);
         let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
@@ -1878,7 +1844,7 @@ mod question_plan_action_tests {
     #[test]
     fn enter_on_chat_about_this_sends_partial_answers() {
         let mut agent = make_agent();
-        let mut rx = open_plan_question(&mut agent);
+        let mut rx = open_plan_question!(agent);
         {
             let qv = agent.question_view.as_mut().unwrap();
             qv.select_option(0, 1);
@@ -1893,7 +1859,7 @@ mod question_plan_action_tests {
         let _ = agent.handle_question_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         let outcome = agent.handle_question_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(outcome, InputOutcome::Changed));
-        match receive_response(&mut rx) {
+        match receive_response!(rx) {
             AskUserQuestionExtResponse::ChatAboutThis {
                 partial_answers,
                 annotations,
@@ -1924,7 +1890,7 @@ mod question_plan_action_tests {
     #[test]
     fn enter_on_skip_interview_sends_current_freeform_as_other() {
         let mut agent = make_agent();
-        let mut rx = open_plan_question(&mut agent);
+        let mut rx = open_plan_question!(agent);
         {
             let qv = agent.question_view.as_mut().unwrap();
             qv.per_question_freeform[0] = "Keep the public API small".into();
@@ -1938,7 +1904,7 @@ mod question_plan_action_tests {
         let _ = agent.handle_question_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         let outcome = agent.handle_question_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(outcome, InputOutcome::Changed));
-        match receive_response(&mut rx) {
+        match receive_response!(rx) {
             AskUserQuestionExtResponse::SkipInterview {
                 partial_answers,
                 annotations,
@@ -1970,7 +1936,7 @@ mod question_plan_action_tests {
 #[cfg(test)]
 mod cancel_turn_mouse_tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::app::root::InputOutcome;
     use crate::app::session::{AgentId, AgentSession, AgentState};
     use crate::scrollback::state::ScrollbackState;
@@ -1978,16 +1944,14 @@ mod cancel_turn_mouse_tests {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use ratatui::layout::Rect;
     fn make_agent() -> AgentView {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AgentView::new(
             {
                 AgentSession::new(
                     AgentId(0),
-                    tx,
                     None,
                     ModelState::default(),
                     std::path::PathBuf::from("/tmp"),
-                    shell::util::config::PermissionMode::Ask,
+                    grow_runtime::PermissionMode::Ask,
                 )
             },
             ScrollbackState::new(),
@@ -2218,15 +2182,15 @@ mod permission_mouse_tests {
     use super::test_fixtures::make_agent;
     use super::*;
     use crate::app::root::InputOutcome;
-    use agent_client_protocol::schema::v1 as acp;
+    use crate::event_model;
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use ratatui::layout::Rect;
     use std::sync::Arc;
     use std::time::Duration;
     const OPTIONS_START_Y: u16 = 23;
-    fn option(id: &str, kind: acp::PermissionOptionKind) -> acp::PermissionOption {
-        acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from(id)),
+    fn option(id: &str, kind: event_model::PermissionOptionKind) -> event_model::PermissionOption {
+        event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from(id)),
             id.to_string(),
             kind,
         )
@@ -2235,9 +2199,9 @@ mod permission_mouse_tests {
         let mut perm = super::paste_key_tests::make_followup_permission_state();
         perm.focus = crate::views::permission_view::PermissionFocus::Options;
         perm.options = vec![
-            option("opt-allow-once", acp::PermissionOptionKind::AllowOnce),
-            option("opt-allow-always", acp::PermissionOptionKind::AllowAlways),
-            option("opt-reject-once", acp::PermissionOptionKind::RejectOnce),
+            option("opt-allow-once", event_model::PermissionOptionKind::AllowOnce),
+            option("opt-allow-always", event_model::PermissionOptionKind::AllowAlways),
+            option("opt-reject-once", event_model::PermissionOptionKind::RejectOnce),
         ];
         agent.push_permission(perm);
         agent.pane_areas.prompt = Rect::new(0, 20, 80, 10);
@@ -2348,11 +2312,11 @@ mod permission_mouse_tests {
 mod permission_scope_key_tests {
     use super::test_fixtures::make_agent;
     use super::*;
-    use agent_client_protocol::schema::v1 as acp;
+    use crate::event_model;
     use std::sync::Arc;
-    fn option(id: &str, kind: acp::PermissionOptionKind) -> acp::PermissionOption {
-        acp::PermissionOption::new(
-            acp::PermissionOptionId::new(Arc::from(id)),
+    fn option(id: &str, kind: event_model::PermissionOptionKind) -> event_model::PermissionOption {
+        event_model::PermissionOption::new(
+            event_model::PermissionOptionId::new(Arc::from(id)),
             id.to_string(),
             kind,
         )
@@ -2365,22 +2329,20 @@ mod permission_scope_key_tests {
         perm.options = vec![
             option(
                 "allow-always-command",
-                acp::PermissionOptionKind::AllowAlways,
+                event_model::PermissionOptionKind::AllowAlways,
             ),
-            option("allow-once", acp::PermissionOptionKind::AllowOnce),
-            option("reject-once", acp::PermissionOptionKind::RejectOnce),
+            option("allow-once", event_model::PermissionOptionKind::AllowOnce),
+            option("reject-once", event_model::PermissionOptionKind::RejectOnce),
             option(
                 "reject-always-command",
-                acp::PermissionOptionKind::RejectAlways,
+                event_model::PermissionOptionKind::RejectAlways,
             ),
         ];
-        perm.bash_highlights = Some(
-            workspace::permission::bash_command_splitting::BashCommandHighlights {
-                prefix: vec![],
-                highlighted_words: vec!["cargo".into(), "test".into(), "--workspace".into()],
-                suffix: vec![],
-            },
-        );
+        perm.bash_highlights = Some(grow_runtime::types::BashCommandHighlights {
+            prefix: vec![],
+            highlighted_words: vec!["cargo".into(), "test".into(), "--workspace".into()],
+            suffix: vec![],
+        });
         perm.bash_selection_count = 2;
         agent.push_permission(perm);
     }

@@ -93,7 +93,7 @@ impl SlashCommand for DebugCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::model_state::ModelState;
+    use crate::stream::model_state::ModelState;
     use crate::slash::commands::tests::make_ctx;
 
     fn app_ctx(models: &ModelState) -> AppCtx<'_> {
@@ -107,8 +107,6 @@ mod tests {
             auto_permission_available: false,
             current_permission: "ask",
             cwd: std::path::Path::new("."),
-            has_session_announcements: false,
-            workflows_available: true,
             screen_mode: crate::app::ScreenMode::Fullscreen,
         }
     }

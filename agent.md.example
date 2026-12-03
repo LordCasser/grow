@@ -50,7 +50,7 @@ inheritSkills: true
 # Discover and inject applicable AGENTS.md files.
 agentsMd: true
 
-# When true, Grow may add session capabilities such as memory, web_fetch, LSP,
+# When true, Grow may add session capabilities such as web_fetch, LSP,
 # the Grow write fallback, and plan-mode tools. Set false for an exact toolset.
 injectDefaultTools: true
 
@@ -122,12 +122,6 @@ hooks:
       hooks:
         - type: command
           command: ./scripts/format-changed-files.sh
-
-# Persistent memory scope used when this definition is spawned as a subagent:
-#   user    -> ~/.grow/agent-memory/<agent-id>/
-#   project -> <project>/.grow/agent-memory/<agent-id>/
-#   local   -> <project>/.grow/agent-memory-local/<agent-id>/
-memory: project
 
 # Require a tool call before a turn may finish. `recovery` is a harness policy
 # hint; all delay values are milliseconds.

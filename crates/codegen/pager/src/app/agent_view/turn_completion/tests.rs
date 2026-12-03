@@ -266,6 +266,7 @@ fn marker_push_consumes_matching_stop_hook_stash() {
     agent.push_turn_terminal_marker(
         Some(SessionEvent::TurnCompleted {
             elapsed: Some(std::time::Duration::from_secs(2)),
+            delivered_to: None,
         }),
         Some("p1"),
     );
@@ -292,6 +293,7 @@ fn marker_push_flushes_stale_stash_standalone() {
     agent.push_turn_terminal_marker(
         Some(SessionEvent::TurnCompleted {
             elapsed: Some(std::time::Duration::from_secs(2)),
+            delivered_to: None,
         }),
         Some("p2"),
     );
@@ -319,6 +321,7 @@ fn marker_without_ending_pid_flushes_stamped_stash_standalone() {
     agent.push_turn_terminal_marker(
         Some(SessionEvent::TurnCompleted {
             elapsed: Some(std::time::Duration::from_secs(2)),
+            delivered_to: None,
         }),
         None,
     );
@@ -487,6 +490,7 @@ fn real_end_marker_stays_plain_with_running_work() {
     agent.push_turn_terminal_marker(
         Some(SessionEvent::TurnCompleted {
             elapsed: Some(std::time::Duration::from_secs(2)),
+            delivered_to: None,
         }),
         Some("p1"),
     );
@@ -508,6 +512,7 @@ fn workless_marker_renders_legacy_text() {
     agent.push_turn_terminal_marker(
         Some(SessionEvent::TurnCompleted {
             elapsed: Some(std::time::Duration::from_secs(2)),
+            delivered_to: None,
         }),
         Some("p1"),
     );
@@ -529,6 +534,7 @@ fn turn_end_after_park_pushes_single_marker() {
     agent.push_turn_terminal_marker(
         Some(SessionEvent::TurnCompleted {
             elapsed: Some(std::time::Duration::from_secs(5)),
+            delivered_to: None,
         }),
         Some("p1"),
     );
@@ -548,25 +554,27 @@ fn turn_end_after_park_pushes_single_marker() {
 fn push_synthetic_permission(
     agent: &mut AgentView,
     id: usize,
-) -> tokio::sync::oneshot::Receiver<Result<acp::RequestPermissionResponse, acp::Error>> {
-    use crate::views::permission_view::{PermissionFocus, PermissionViewState};
+) -> tokio::sync::oneshot::Receiver<Result<event_model::RequestPermissionResponse, event_model::Error>> {
+    use crate::views::permission_view::{
+        PermissionFocus, PermissionRequestArgs, PermissionViewState,
+    };
     let (tx, rx) =
-        tokio::sync::oneshot::channel::<Result<acp::RequestPermissionResponse, acp::Error>>();
-    let request = acp_transport::AcpArgs {
-        request: acp::RequestPermissionRequest::new(
+        tokio::sync::oneshot::channel::<Result<event_model::RequestPermissionResponse, event_model::Error>>();
+    let request = PermissionRequestArgs {
+        request: event_model::RequestPermissionRequest::new(
             agent
                 .session
                 .session_id
                 .clone()
                 .expect("synthetic permission requires a session id"),
-            acp::ToolCallUpdate::new(
-                acp::ToolCallId::new(std::sync::Arc::from("tc-1")),
-                acp::ToolCallUpdateFields::default(),
+            event_model::ToolCallUpdate::new(
+                event_model::ToolCallId::new(std::sync::Arc::from("tc-1")),
+                event_model::ToolCallUpdateFields::default(),
             ),
-            vec![acp::PermissionOption::new(
-                acp::PermissionOptionId::new(std::sync::Arc::from("allow")),
+            vec![event_model::PermissionOption::new(
+                event_model::PermissionOptionId::new(std::sync::Arc::from("allow")),
                 "Allow",
-                acp::PermissionOptionKind::AllowOnce,
+                event_model::PermissionOptionKind::AllowOnce,
             )],
         ),
         response_tx: tx,
@@ -629,7 +637,7 @@ fn viewer_finalize_runs_full_teardown_once() {
         .push(ratatui::layout::Rect::default());
     agent.bash_turn = true;
     agent.session.activity_started_at = Some(Instant::now());
-    agent.session.last_activity = Some(crate::acp::tracker::TurnActivity::Thinking);
+    agent.session.last_activity = Some(crate::stream::tracker::TurnActivity::Thinking);
     let generation = agent.prompt.prompt_suggestion.begin_fetch();
     assert!(
         agent
@@ -646,7 +654,7 @@ fn viewer_finalize_runs_full_teardown_once() {
     assert!(
         matches!(
             perm_rx.try_recv(),
-            Ok(Ok(acp::RequestPermissionResponse { .. }))
+            Ok(Ok(event_model::RequestPermissionResponse { .. }))
         ),
         "drained permissions answered Cancelled"
     );
@@ -701,7 +709,7 @@ fn late_prompt_response_merges_usage_and_structured_output_only() {
         "usage".into(),
         serde_json::json!({"totalTokens": 42, "inputTokens": 10, "outputTokens": 32}),
     );
-    let pr = acp::PromptResponse::new(acp::StopReason::EndTurn).meta(meta);
+    let pr = event_model::PromptResponse::new(event_model::StopReason::EndTurn).meta(meta);
     agent.merge_finalized_pr_meta(&Ok(pr));
 
     let merged = agent
@@ -744,7 +752,7 @@ fn late_prompt_response_merges_usage_and_structured_output_only() {
         serde_json::json!("schema mismatch"),
     );
     agent2.merge_finalized_pr_meta(&Ok(
-        acp::PromptResponse::new(acp::StopReason::EndTurn).meta(meta)
+        event_model::PromptResponse::new(event_model::StopReason::EndTurn).meta(meta)
     ));
     assert!(
         matches!(

@@ -61,12 +61,9 @@ tracing = { workspace = true }
 ratatui-textarea = { workspace = true }
 ratatui-inline = { workspace = true }
 
-# ACP
-agent-client-protocol = { workspace = true }
+# Config & client leaf support
 config = { workspace = true }
 client-support = { workspace = true }
-diagnostics = { workspace = true }
-tools = { workspace = true }
 paths = { path = "../paths" }
 
 # Base64 encoding for image data

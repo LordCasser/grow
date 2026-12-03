@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-03
+skip_specs: true
+skip_specs_reason: Pure internal module, type, and identifier refactoring in pager/pager-minimal to remove legacy V2 ACP branding with zero behavior, wire format, or contract changes.

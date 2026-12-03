@@ -1,0 +1,12735 @@
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v0.16.0.
+//!
+//! Manages:
+//! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes
+//!   (`$GROW_HOME/state/sessions/<grow_session_id>/{journal.jsonl, artifacts/, index/, .lock}`),
+//!   Solaris-owned per-session lock exclusivity, crash recovery (`Session::recover`),
+//!   native `AgentServer::fork_session` & `AgentServer::delete_session`,
+//!   and synchronized conversation + shadow-git `/rewind`;
+//! - 3-protocol BYOK provider catalog (`chat-completions`, `openai-responses`, `anthropic-messages`);
+//! - Grow Coding Agent loading & live selection (`agents/` discovery, `PromptComposition::Extend|Full`,
+//!   `AGENTS.md`/`.grow/rules/`, preloaded `skills`, `tools`/`disallowedTools`, `--agent`/`--agents`,
+//!   `/agent` switch) composed cleanly with 4 Behaviors (`Normal`, `Orchestrator`, `Plan`, `Goal`);
+//! - Solaris v0.11.0 dynamic host surface (`AgentServer::update_surface`), `ToolPoolConfig::dynamic`
+//!   (`mcp:*` per-server dynamic tool groups), pure in-memory skills (`UpdateSurfacePatch::with_skills`,
+//!   zero disk writes, no `SkillLoader`), branch-scoped persistent `Session::set_overrides(..., OverrideScope::Session)`
+//!   for MCP & core built-in tools, and durable `Session::update_limits` hard ceilings;
+//! - Three-layer live config pipeline (`DiskConfigSnapshot` ⊕ `SessionOverlay` → Effective Runtime)
+//!   with self-write echo suppression and non-recursive live hot-reload;
+//! - Native Solaris Lane-1 `TaskBoard`, `CompletionGate.on_before_settle` + `settle_presets`
+//!   (`Stop`/`SubagentStop` hooks + `Goal` settle gate), and `resolve_spawn_metadata` child isolation;
+//! - Host-owned `DraftQueue` (with edit-hold) + `Goal` cross-safe-point idle continuation;
+//! - `WatchStream` live projection (with automatic `slow-observer` reconnect) + HITL `InteractionChannel`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use agent::AgentDefinition;
+use agent::prompt::context::PromptAudience;
+use hooks::result::HookDecision;
+use indexmap::IndexMap;
+use mcp::{McpPool, McpPoolEvent};
+use parking_lot::RwLock;
+use serde_json::{Value, json};
+use solaris_agent::{
+    AgentServer, AgentServerOptions, ArtifactSource, ArtifactSourceKind, CompactOptions,
+    CompactionOptions, CompletionPolicy, ContentPart, ContextOptions, CreateSessionOptions,
+    DelegationOptions, DirectiveOptions, ForkSessionOptions, HumanInteractionOptions,
+    InheritSkillsMode, MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
+    MessagesPageOptions, OverrideScope, PostEventOptions, ProfileDefinition, ProfileOptions,
+    Protocol, ResolveSpawnFn, RetentionPolicy, Session, SessionInspector, SessionOverridesPatch,
+    SessionSummary, SessionToolEntry, SettleCandidate, SettleDecision, SettlePolicyFn,
+    SpawnResolution, SpawnResolveContext, TaskBoardConfig, ToolFactsByRefsOptions,
+    ToolFactsByRefsResult, ToolOverrideState, ToolPoolConfig, ToolSchedulingOptions, ToolStatus,
+    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, create_agent_server,
+    define_profile,
+};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use tool_types::{BehaviorAvailability, BehaviorId, ReasoningEffort};
+use tools::computer::types::{TaskKind, TerminalRunRequest, TerminalRunResult};
+use tools::implementations::grow_build::scheduler::types::{SchedulerCommand, SchedulerHandle};
+use tools::implementations::grow_build::task::types::{
+    SessionIdResource, SubagentEvent, SubagentEventSender, SubagentResult,
+};
+use tools::implementations::grow_build::todo::{TodoItem, TodoPriority, TodoStatus};
+use tools::implementations::grow_build::update_goal::{
+    GoalCommand, GoalMutationAuthority, GoalMutationAuthorityResource, GoalRuntimeHandle,
+    GoalUpdateStatus, GoalView,
+};
+use tools::implementations::skills::types::SkillInfo;
+use tools::types::template_renderer::TemplateRenderer;
+
+use crate::config::{
+    PermissionMode, ProviderProtocol, ResolvedModelEntry, RuntimeConfig, is_folder_trusted,
+    is_loopback_base_url, parse_reasoning_effort,
+};
+use crate::events::{
+    HistoryMeta, HistoryPage, HistoryPageQuery, InteractionPrompt, InteractionResolution,
+    RuntimeEvent, RuntimeEventEnvelope, RuntimeEventSender, SafePointEntry, SessionRuntimeSnapshot,
+    SubagentEntry, TimelineCatalogEntry, ToolCallLifecycle, ToolCallSchedule, TranscriptMessage,
+    TranscriptToolCall,
+};
+use crate::goal::{
+    ContinuationDecision, GOAL_CRITIC_TIMEOUT, GoalCriticVerdict, GoalState, GoalStatus,
+    GoalUsageTotals, evaluate_goal_completion_critic, evaluate_idle_continuation,
+};
+use crate::hooks_bridge::RuntimeHooks;
+use crate::live_config::{
+    ConfigDomain, ConfigDomainHashes, ConfigEchoGuard, OverrideScopeKind, SessionOverlay,
+    TriStateOverride, WatchDiff, WatchedDiskFingerprint, mcp_tool_group_id, canonical_mcp_tool_name,
+};
+use crate::presets::{
+    ROOT_ONLY_CONTROL_TOOLS, SessionPromptCatalog, SubagentProfileSpec,
+    allow_ask_user_for_behavior, apply_cli_tool_clamps, build_behavior_availability,
+    build_session_prompt_catalog_in, build_skills_surface,
+    discover_available_skills_in_home, effective_tools_for_agent,
+    effective_tools_for_agent_and_behavior, parse_cli_agents_json, preset_key,
+    render_agent_system_prompt_with_rules, render_orchestrator_system_prompt,
+    resolve_agent_selector, resolve_initial_primary_agent, settle_preset_for_behavior,
+    tools_directive_value,
+};
+use crate::queue::{DraftAttachment, DraftQueue, DraftQueueItem};
+use crate::sideband::{
+    RECAP_MIN_IDLE_MS, extract_explicit_child_title, recap_gate, run_btw_probe,
+    run_child_conversation_title, run_session_recap, run_session_title,
+    should_suppress_auto_recap_display, title_fallback_from_user_text,
+};
+use crate::storage::{
+    GrowSessionMeta, SessionListEntry, ShadowGitCheckpoints, StorageError,
+    delete_session_via_server, fork_session_checkpoints, grow_storage_options, list_sessions_in,
+    map_runtime_storage_error, open_maintenance_server, read_session_meta_in, rename_session_in,
+    search_sessions_in, session_files_dir_in, session_volume_dir_in, sessions_root_in,
+};
+use crate::tools::{
+    LiveToolGateState, RetainedPlanState, build_initial_mcp_tool_groups,
+    build_mcp_tool_group_update, build_session_toolset, spawn_tool_notification_pump,
+};
+use crate::trajectory::{TrajectoryServerHandle, start_trajectory_server};
+use crate::types::{
+    ContextInfo, ModelInfo, PromptUsage, SessionModelState, SessionUsageResponse,
+    parse_prompt_usage, parse_total_tokens, parse_usage_response,
+};
+use crate::worktree::{
+    WorktreeCopyMode, WorktreeKind, WorktreeType, create_isolated_worktree,
+    find_git_root_from_path,
+};
+
+pub const DEFAULT_ROOT_PROFILE_ID: &str = "grow";
+
+#[derive(Debug, Clone, Default)]
+pub struct NewSessionParams {
+    pub session_id: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub model_override: Option<String>,
+    pub effort_override: Option<ReasoningEffort>,
+    pub behavior: Option<BehaviorId>,
+    pub permission_mode: Option<PermissionMode>,
+    pub output_schema: Option<Value>,
+    pub create_worktree: bool,
+    pub worktree_label: Option<String>,
+    /// Explicit `--agent <name|path>` selector for this session.
+    pub agent_override: Option<String>,
+    /// Explicit `--agents '<json>'` inline subagent definitions for this session.
+    pub cli_agents_json: Option<String>,
+    /// Optional session-wide CLI `--tools` allowlist clamp.
+    pub cli_tools: Option<Vec<String>>,
+    /// Optional session-wide CLI `--disallowed-tools` deny clamp.
+    pub cli_disallowed_tools: Option<Vec<String>>,
+    /// Optional session-wide CLI `--rules` text appended to system prompt.
+    pub extra_rules: Option<String>,
+    /// Optional session-wide CLI `--max-turns` limit applied to root profile.
+    pub max_turns: Option<u32>,
+    /// True in headless (`grow -p`) runs; suppresses TUI-only system prompt tips.
+    pub is_non_interactive: bool,
+}
+
+/// Per-session authoritative recap gate state shared between `RuntimeController`
+/// and the session `WatchStream` driver.
+struct RecapGateState {
+    last_recap_main_turn: AtomicUsize,
+    last_turn_completed_at_ms: AtomicI64,
+    recap_epoch: AtomicU64,
+    recap_in_flight: AtomicBool,
+}
+
+impl RecapGateState {
+    fn with_watermark(
+        initial_last_turn_completed_at_ms: i64,
+        initial_last_recap_main_turn: usize,
+    ) -> Self {
+        Self {
+            last_recap_main_turn: AtomicUsize::new(initial_last_recap_main_turn),
+            last_turn_completed_at_ms: AtomicI64::new(initial_last_turn_completed_at_ms),
+            recap_epoch: AtomicU64::new(0),
+            recap_in_flight: AtomicBool::new(false),
+        }
+    }
+
+    fn record_main_turn_completed(&self, now_ms: i64) {
+        self.last_turn_completed_at_ms
+            .store(now_ms, Ordering::Release);
+    }
+
+    fn bump_epoch(&self) {
+        self.recap_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn epoch(&self) -> u64 {
+        self.recap_epoch.load(Ordering::Acquire)
+    }
+
+    fn last_turn_completed_at_ms(&self) -> i64 {
+        self.last_turn_completed_at_ms.load(Ordering::Acquire)
+    }
+
+    fn healed_last_recap_turn(&self, main_turns: usize) -> usize {
+        let stored = self.last_recap_main_turn.load(Ordering::Acquire);
+        if stored > main_turns {
+            let healed = main_turns.saturating_sub(1);
+            self.last_recap_main_turn.store(healed, Ordering::Release);
+            healed
+        } else {
+            stored
+        }
+    }
+
+    fn commit_recap(&self, main_turns: usize) {
+        self.last_recap_main_turn
+            .store(main_turns, Ordering::Release);
+    }
+}
+
+struct RecapInFlightGuard<'a> {
+    gate: &'a RecapGateState,
+}
+
+impl<'a> RecapInFlightGuard<'a> {
+    fn try_acquire(gate: &'a RecapGateState) -> Option<Self> {
+        gate.recap_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { gate })
+    }
+}
+
+impl Drop for RecapInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.recap_in_flight.store(false, Ordering::Release);
+    }
+}
+
+/// Monotonic client-side ordering token for session control requests (`model`, `agent`, `behavior`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ControlWatermark {
+    pub generation: u64,
+    pub sequence: u64,
+    pub dispatch_generation: u64,
+}
+
+impl ControlWatermark {
+    pub const fn new(generation: u64, sequence: u64, dispatch_generation: u64) -> Self {
+        Self {
+            generation,
+            sequence,
+            dispatch_generation,
+        }
+    }
+}
+
+/// Outcome of submitting a serialized session control request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlApplyOutcome {
+    /// Request was committed immediately (idle) or staged for the next idle boundary.
+    AppliedOrStaged,
+    /// Request carried an older domain watermark than an already-accepted control.
+    Superseded,
+}
+
+/// Live in-process prompt/turn status snapshot returned to Pager's `QueryPromptStatus` watchdog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptStatusSnapshot {
+    Running {
+        turn_start_ms: u64,
+    },
+    Queued {
+        position: usize,
+    },
+    Terminal {
+        stop_reason: String,
+        agent_result: Option<String>,
+    },
+    Absent,
+}
+
+/// Requested scope for `/rewind` preview and execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindScope {
+    All,
+    ConversationOnly,
+    FilesOnly,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PendingControlUpdates {
+    model: Option<(String, Option<ReasoningEffort>)>,
+    agent: Option<AgentDefinition>,
+    behavior: Option<BehaviorId>,
+}
+
+impl PendingControlUpdates {
+    fn is_empty(&self) -> bool {
+        self.model.is_none() && self.agent.is_none() && self.behavior.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ControlDomain {
+    Sampling,
+    Agent,
+    Behavior,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ControlWatermarks {
+    sampling: Option<ControlWatermark>,
+    agent: Option<ControlWatermark>,
+    behavior: Option<ControlWatermark>,
+}
+
+impl ControlWatermarks {
+    fn accept(&mut self, domain: ControlDomain, watermark: Option<ControlWatermark>) -> bool {
+        let Some(seq) = watermark else {
+            return true;
+        };
+        let slot = match domain {
+            ControlDomain::Sampling => &mut self.sampling,
+            ControlDomain::Agent => &mut self.agent,
+            ControlDomain::Behavior => &mut self.behavior,
+        };
+        if slot.is_some_and(|prev| seq <= prev) {
+            return false;
+        }
+        *slot = Some(seq);
+        true
+    }
+}
+
+struct ActiveSessionState {
+    session_id: String,
+    /// Pure engine session directory (`$GROW_HOME/state/sessions/<id>/`).
+    volume_dir: PathBuf,
+    /// Separated Grow host/tool artifact directory (`$GROW_HOME/state/session-files/<id>/`).
+    session_files_dir: PathBuf,
+    cwd: PathBuf,
+    worktree_path: Option<PathBuf>,
+    meta: Arc<RwLock<GrowSessionMeta>>,
+    server: Arc<AgentServer>,
+    session: Arc<Session>,
+    gate: Arc<LiveToolGateState>,
+    hooks: Arc<RuntimeHooks>,
+    overlay: Arc<RwLock<SessionOverlay>>,
+    live_models: Arc<RwLock<IndexMap<String, ResolvedModelEntry>>>,
+    retained_models: RwLock<IndexMap<String, ResolvedModelEntry>>,
+    draft_queue: Arc<RwLock<DraftQueue>>,
+    goal: Arc<RwLock<Option<GoalState>>>,
+    behavior: Arc<RwLock<BehaviorId>>,
+    behavior_availability_revision: Arc<AtomicU64>,
+    plan_approved: RwLock<bool>,
+    current_model: RwLock<String>,
+    current_effort: RwLock<Option<ReasoningEffort>>,
+    active_agent: RwLock<AgentDefinition>,
+    agent_defs: RwLock<Vec<AgentDefinition>>,
+    primary_presets: RwLock<BTreeMap<String, String>>,
+    subagent_entries: RwLock<Vec<SubagentProfileSpec>>,
+    agents_md_section: RwLock<Option<String>>,
+    available_skills: RwLock<Vec<SkillInfo>>,
+    template_renderer: TemplateRenderer,
+    is_non_interactive: bool,
+    cli_agents: Vec<AgentDefinition>,
+    cli_tools: Option<Vec<String>>,
+    cli_disallowed_tools: Option<Vec<String>>,
+    extra_rules: Option<String>,
+    output_schema: Option<Value>,
+    max_turns_override: Option<u32>,
+    all_tool_names: Vec<String>,
+    core_tool_names_set: HashSet<String>,
+    read_only_tool_names: Vec<String>,
+    serial_tool_names: Vec<String>,
+    terminal_backend: Arc<dyn tools::computer::types::TerminalBackend>,
+    /// Keep the `Agent` (`FinalizedToolset` + its owned `SchedulerActor`) alive for the session lifetime.
+    _local_agent: agent::Agent,
+    scheduler_handle: Option<SchedulerHandle>,
+    scheduler_bridge_cancel: CancellationToken,
+    trajectory_server: AsyncMutex<Option<TrajectoryServerHandle>>,
+    title_generation_claimed: Arc<AtomicBool>,
+    recap_gate: Arc<RecapGateState>,
+    control_mutex: AsyncMutex<()>,
+    pending_controls: parking_lot::Mutex<PendingControlUpdates>,
+    control_watermarks: parking_lot::Mutex<ControlWatermarks>,
+    watch_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    interaction_task: tokio::task::JoinHandle<()>,
+    notif_task: tokio::task::JoinHandle<()>,
+    goal_task: tokio::task::JoinHandle<()>,
+    scheduler_bridge_task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptCatalogCacheKey {
+    cwd: PathBuf,
+    config_revision: u64,
+    is_non_interactive: bool,
+    selected_agent_identity: String,
+    extra_rules: Option<String>,
+}
+
+struct CachedPromptCatalog {
+    key: PromptCatalogCacheKey,
+    catalog: SessionPromptCatalog,
+}
+
+#[derive(Default)]
+struct SessionPoolState {
+    focused_id: Option<String>,
+    sessions: IndexMap<String, Arc<ActiveSessionState>>,
+}
+
+impl SessionPoolState {
+    fn focused(&self) -> Option<Arc<ActiveSessionState>> {
+        if let Some(ref fid) = self.focused_id
+            && let Some(state) = self.sessions.get(fid)
+        {
+            return Some(Arc::clone(state));
+        }
+        self.sessions.values().next_back().cloned()
+    }
+}
+
+pub struct RuntimeController {
+    grow_home: PathBuf,
+    base_cwd: RwLock<PathBuf>,
+    config: RwLock<RuntimeConfig>,
+    config_revision: AtomicU64,
+    prompt_catalog_cache: RwLock<Option<CachedPromptCatalog>>,
+    domain_hashes: RwLock<ConfigDomainHashes>,
+    echo_guard: Arc<ConfigEchoGuard>,
+    mcp_pool: McpPool,
+    protocol_override: Option<Arc<dyn Protocol>>,
+    event_tx: RuntimeEventSender,
+    pool: AsyncMutex<SessionPoolState>,
+    reconcile_lock: AsyncMutex<()>,
+    bg_cancel: CancellationToken,
+    bg_started: AtomicBool,
+}
+
+impl RuntimeController {
+    pub fn new(
+        cwd: PathBuf,
+        grow_home_override: Option<PathBuf>,
+        config: RuntimeConfig,
+        protocol_override: Option<Arc<dyn Protocol>>,
+    ) -> Arc<Self> {
+        let grow_home = grow_home_override.unwrap_or_else(config::grow_home);
+        let hashes = ConfigDomainHashes::from_config(&config);
+        let (raw_tx, _) = broadcast::channel(1024);
+        let event_tx = RuntimeEventSender::new(raw_tx);
+        let ctrl = Arc::new(Self {
+            grow_home,
+            base_cwd: RwLock::new(cwd),
+            config: RwLock::new(config),
+            config_revision: AtomicU64::new(1),
+            prompt_catalog_cache: RwLock::new(None),
+            domain_hashes: RwLock::new(hashes),
+            echo_guard: Arc::new(ConfigEchoGuard::default()),
+            mcp_pool: McpPool::new(),
+            protocol_override,
+            event_tx,
+            pool: AsyncMutex::new(SessionPoolState::default()),
+            reconcile_lock: AsyncMutex::new(()),
+            bg_cancel: CancellationToken::new(),
+            bg_started: AtomicBool::new(false),
+        });
+        ctrl.ensure_background_services();
+        ctrl
+    }
+
+    /// Idempotently spawn background MCP pool reconciliation and config/extension file watching
+    /// once a Tokio runtime is available.
+    pub fn ensure_background_services(self: &Arc<Self>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self.bg_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.spawn_mcp_pool_reconciler();
+        self.spawn_config_watcher();
+    }
+
+    fn spawn_mcp_pool_reconciler(self: &Arc<Self>) {
+        let ctrl = Arc::downgrade(self);
+        let cancel = self.bg_cancel.clone();
+        let mut rx = self.mcp_pool.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let first = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    ev = rx.recv() => match ev {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(c) = ctrl.upgrade() {
+                                c.reconcile_all_mcp_groups_into_active().await;
+                            }
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                };
+
+                let mut changed_servers: HashSet<String> = HashSet::new();
+                let mut removed_servers: HashSet<String> = HashSet::new();
+                let mut progress_only = true;
+
+                let mut absorb = |ev: McpPoolEvent| match ev {
+                    McpPoolEvent::Progress { .. } => {}
+                    McpPoolEvent::ServerUpdated(snap) => {
+                        progress_only = false;
+                        removed_servers.remove(&snap.name);
+                        changed_servers.insert(snap.name);
+                    }
+                    McpPoolEvent::ServerRemoved { server_name } => {
+                        progress_only = false;
+                        changed_servers.remove(&server_name);
+                        removed_servers.insert(server_name);
+                    }
+                    McpPoolEvent::ToolsListChanged { server_name, .. } => {
+                        progress_only = false;
+                        changed_servers.insert(server_name);
+                    }
+                };
+                absorb(first);
+
+                // Coalesce burst MCP status updates over a 50ms tumbling window.
+                let coalesce_deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep_until(coalesce_deadline) => break,
+                        ev = rx.recv() => match ev {
+                            Ok(ev) => absorb(ev),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                progress_only = false;
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+
+                let Some(c) = ctrl.upgrade() else {
+                    break;
+                };
+                if !progress_only {
+                    c.reconcile_mcp_servers_into_active(&changed_servers, &removed_servers)
+                        .await;
+                }
+                let (connected, total, ready) = c.mcp_pool.progress_snapshot();
+                let _ = c.event_tx.send(RuntimeEvent::McpInitProgress {
+                    connected,
+                    total,
+                    ready,
+                });
+                if !progress_only {
+                    let info = c.list_mcp_servers_info().await;
+                    let _ = c.event_tx.send(RuntimeEvent::McpServersUpdated(info));
+                }
+            }
+        });
+    }
+
+    fn spawn_config_watcher(self: &Arc<Self>) {
+        let ctrl = Arc::downgrade(self);
+        let cancel = self.bg_cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_fp: Option<(PathBuf, WatchedDiskFingerprint)> = None;
+            let mut tick_count: u64 = 0;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
+                let Some(c) = ctrl.upgrade() else {
+                    break;
+                };
+                let cwd = c.effective_watch_cwd().await;
+                let grow_home = c.grow_home.clone();
+                let trusted = is_folder_trusted(&cwd);
+                let prev_same_cwd = last_fp
+                    .as_ref()
+                    .filter(|(p, _)| *p == cwd)
+                    .map(|(_, fp)| fp.clone());
+                let scan_trees = prev_same_cwd.is_none() || tick_count.is_multiple_of(3);
+                tick_count = tick_count.wrapping_add(1);
+                let Ok(next_fp) = tokio::task::spawn_blocking(move || {
+                    WatchedDiskFingerprint::scan_selective(
+                        &grow_home,
+                        &cwd,
+                        trusted,
+                        scan_trees,
+                        prev_same_cwd.as_ref(),
+                    )
+                })
+                .await
+                else {
+                    continue;
+                };
+                let cwd_now = c.effective_watch_cwd().await;
+                match last_fp {
+                    Some((ref prev_cwd, ref prev_fp)) if *prev_cwd == cwd_now => {
+                        let diff = prev_fp.diff_against(&next_fp, &c.echo_guard);
+                        last_fp = Some((cwd_now, next_fp));
+                        if diff.any() {
+                            if let Err(err) = c.reconcile_from_disk_with_hint(diff).await {
+                                tracing::warn!(error = %err, "live config reload skipped");
+                                let _ = c.event_tx.send(RuntimeEvent::ConfigReloadWarning {
+                                    message: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        last_fp = Some((cwd_now, next_fp));
+                    }
+                }
+            }
+        });
+    }
+
+    async fn effective_watch_cwd(&self) -> PathBuf {
+        if let Some(state) = self.active_state().await {
+            state.cwd.clone()
+        } else {
+            self.base_cwd.read().clone()
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEventEnvelope> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn mcp_pool(&self) -> &McpPool {
+        &self.mcp_pool
+    }
+
+    pub fn echo_guard(&self) -> &Arc<ConfigEchoGuard> {
+        &self.echo_guard
+    }
+
+    pub fn mcp_init_progress(&self) -> (usize, usize, usize) {
+        self.mcp_pool.progress_snapshot()
+    }
+
+    pub fn config_snapshot(&self) -> RuntimeConfig {
+        self.config.read().clone()
+    }
+
+    fn invalidate_prompt_catalog_cache(&self) {
+        self.config_revision.fetch_add(1, Ordering::AcqRel);
+        *self.prompt_catalog_cache.write() = None;
+    }
+
+    pub fn reload_config(&self, cwd: Option<&Path>) -> Result<RuntimeConfig, String> {
+        let next = RuntimeConfig::load_in(&self.grow_home, cwd)?;
+        *self.domain_hashes.write() = ConfigDomainHashes::from_config(&next);
+        *self.config.write() = next.clone();
+        self.invalidate_prompt_catalog_cache();
+        Ok(next)
+    }
+
+    /// Compute the process-wide `McpPool` configs across all open sessions: an MCP server stays
+    /// connected if ANY open session resolves it as enabled (or disk config enables it when no
+    /// sessions are open). Individual sessions enforce their own visibility via Solaris
+    /// branch-scoped `OverrideScope::Session` group overrides.
+    async fn effective_mcp_configs_for_pool(
+        &self,
+        disk_servers: &IndexMap<String, config_types::McpServerConfig>,
+    ) -> IndexMap<String, config_types::McpServerConfig> {
+        let sessions = self.all_open_sessions().await;
+        if sessions.is_empty() {
+            return disk_servers.clone();
+        }
+        let overlays: Vec<SessionOverlay> =
+            sessions.iter().map(|s| s.overlay.read().clone()).collect();
+        let mut out = IndexMap::with_capacity(disk_servers.len());
+        for (name, cfg) in disk_servers {
+            let mut eff = cfg.clone();
+            eff.enabled = overlays
+                .iter()
+                .any(|ov| ov.resolve_mcp_server(name, cfg.enabled).0);
+            out.insert(name.clone(), eff);
+        }
+        out
+    }
+
+    /// Non-blocking background sync of `McpPool` respecting all open session overlays.
+    pub async fn sync_mcp_servers_background(self: &Arc<Self>, cwd: &Path) {
+        self.ensure_background_services();
+        let disk_servers = self.config.read().mcp_servers.clone();
+        let effective = self.effective_mcp_configs_for_pool(&disk_servers).await;
+        let _ = self.mcp_pool.sync_configs_background(effective, cwd);
+    }
+
+    pub async fn sync_mcp_servers(&self, cwd: &Path) {
+        let disk_servers = self.config.read().mcp_servers.clone();
+        let effective = self.effective_mcp_configs_for_pool(&disk_servers).await;
+        self.mcp_pool.sync_configs(effective, cwd).await;
+    }
+
+    /// Synchronize MCP servers in the background without blocking interactive startup;
+    /// `grace` is retained for backwards callers and only waits if non-zero.
+    pub async fn sync_mcp_servers_bounded(self: &Arc<Self>, cwd: &Path, grace: Duration) {
+        self.ensure_background_services();
+        let disk_servers = self.config.read().mcp_servers.clone();
+        if disk_servers.is_empty() {
+            return;
+        }
+        let effective = self.effective_mcp_configs_for_pool(&disk_servers).await;
+        let handles = self.mcp_pool.sync_configs_background(effective, cwd);
+        if !grace.is_zero() {
+            let _ = tokio::time::timeout(grace, async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            })
+            .await;
+        }
+    }
+
+    pub async fn list_agents(&self) -> Vec<AgentDefinition> {
+        if let Some(state) = self.active_state().await {
+            state.agent_defs.read().clone()
+        } else {
+            let cwd = self.base_cwd.read().clone();
+            crate::presets::discover_agent_catalog(&cwd, &[], None)
+        }
+    }
+
+    pub async fn list_hooks(&self) -> crate::types::HooksListResponse {
+        self.list_hooks_for(None).await
+    }
+
+    pub async fn list_hooks_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> crate::types::HooksListResponse {
+        if let Some(state) = self.resolve_optional_session(session_id).await {
+            state.hooks.list_hooks()
+        } else {
+            let cwd = self.base_cwd.read().clone();
+            RuntimeHooks::load_for_cwd_in(&cwd, &self.grow_home).list_hooks()
+        }
+    }
+
+    pub async fn apply_hooks_action(
+        &self,
+        action: crate::types::HooksAction,
+    ) -> crate::types::ActionOutcome {
+        self.apply_hooks_action_with_scope_for(None, action, OverrideScopeKind::GlobalDisk)
+            .await
+    }
+
+    pub async fn apply_hooks_action_with_scope(
+        &self,
+        action: crate::types::HooksAction,
+        scope: OverrideScopeKind,
+    ) -> crate::types::ActionOutcome {
+        self.apply_hooks_action_with_scope_for(None, action, scope)
+            .await
+    }
+
+    pub async fn apply_hooks_action_with_scope_for(
+        &self,
+        session_id: Option<&str>,
+        action: crate::types::HooksAction,
+        scope: OverrideScopeKind,
+    ) -> crate::types::ActionOutcome {
+        let outcome = match (action.clone(), scope) {
+            (crate::types::HooksAction::Enable { hook_name }, OverrideScopeKind::Session) => {
+                self.set_hook_session_override_for(session_id, &hook_name, TriStateOverride::Enabled)
+                    .await
+            }
+            (crate::types::HooksAction::Disable { hook_name }, OverrideScopeKind::Session) => {
+                self.set_hook_session_override_for(
+                    session_id,
+                    &hook_name,
+                    TriStateOverride::Disabled,
+                )
+                .await
+            }
+            (
+                crate::types::HooksAction::ToggleSource {
+                    hook_names,
+                    disable,
+                },
+                OverrideScopeKind::Session,
+            ) => {
+                let target = if disable {
+                    TriStateOverride::Disabled
+                } else {
+                    TriStateOverride::Enabled
+                };
+                if let Some(state) = self.resolve_optional_session(session_id).await {
+                    {
+                        let mut ov = state.overlay.write();
+                        for name in &hook_names {
+                            ov.set_hook(name, target);
+                        }
+                        state.hooks.apply_session_overlay(&ov);
+                    }
+                    crate::types::ActionOutcome {
+                        status: crate::types::OutcomeStatus::Success,
+                        message: format!(
+                            "{} {} hook(s) (this session)",
+                            if disable { "Disabled" } else { "Enabled" },
+                            hook_names.len()
+                        ),
+                        requires_reload: false,
+                        requires_restart: false,
+                    }
+                } else {
+                    crate::types::ActionOutcome {
+                        status: crate::types::OutcomeStatus::ValidationError,
+                        message: "No active session for session-scoped hook override".to_owned(),
+                        requires_reload: false,
+                        requires_restart: false,
+                    }
+                }
+            }
+            (act, _) => {
+                let is_trust_grant = matches!(act, crate::types::HooksAction::TrustProject);
+                // GlobalDisk (or Reload / Add / Remove / TrustProject): mutate disk & clear redundant session overlay keys.
+                let outcome = if let Some(state) = self.resolve_optional_session(session_id).await {
+                    let res = state.hooks.apply_action(act.clone());
+                    if res.status == crate::types::OutcomeStatus::Success {
+                        let mut ov = state.overlay.write();
+                        match &act {
+                            crate::types::HooksAction::Enable { hook_name }
+                            | crate::types::HooksAction::Disable { hook_name } => {
+                                ov.set_hook(hook_name, TriStateOverride::Inherit);
+                            }
+                            crate::types::HooksAction::ToggleSource { hook_names, .. } => {
+                                for name in hook_names {
+                                    ov.set_hook(name, TriStateOverride::Inherit);
+                                }
+                            }
+                            _ => {}
+                        }
+                        state.hooks.apply_session_overlay(&ov);
+                        // Reload peer open sessions from disk while preserving their overlays.
+                        for peer in self.all_open_sessions().await {
+                            if peer.session_id != state.session_id {
+                                peer.hooks.reload();
+                            }
+                        }
+                    }
+                    res
+                } else {
+                    let cwd = self.base_cwd.read().clone();
+                    RuntimeHooks::load_for_cwd_in(&cwd, &self.grow_home).apply_action(act)
+                };
+                if is_trust_grant && outcome.status == crate::types::OutcomeStatus::Success {
+                    // Project trust unlocks project-scoped `.grow/skills/`; refresh live skills immediately.
+                    for open in self.all_open_sessions().await {
+                        let _ = self.refresh_active_skills_surface(&open).await;
+                    }
+                }
+                let config_file = self.grow_home.join("config.toml");
+                if let Ok(bytes) = std::fs::read(&config_file) {
+                    self.echo_guard.record_write(&config_file, &bytes);
+                }
+                outcome
+            }
+        };
+        let list = self.list_hooks_for(session_id).await;
+        let _ = self.event_tx.send(RuntimeEvent::HooksUpdated(list));
+        outcome
+    }
+
+    pub async fn reset_hook_override(&self, hook_name: &str) -> crate::types::ActionOutcome {
+        self.reset_hook_override_for(None, hook_name).await
+    }
+
+    pub async fn reset_hook_override_for(
+        &self,
+        session_id: Option<&str>,
+        hook_name: &str,
+    ) -> crate::types::ActionOutcome {
+        let outcome = self
+            .set_hook_session_override_for(session_id, hook_name, TriStateOverride::Inherit)
+            .await;
+        let list = self.list_hooks_for(session_id).await;
+        let _ = self.event_tx.send(RuntimeEvent::HooksUpdated(list));
+        outcome
+    }
+
+    async fn set_hook_session_override_for(
+        &self,
+        session_id: Option<&str>,
+        hook_name: &str,
+        override_state: TriStateOverride,
+    ) -> crate::types::ActionOutcome {
+        let Some(state) = self.resolve_optional_session(session_id).await else {
+            return crate::types::ActionOutcome {
+                status: crate::types::OutcomeStatus::ValidationError,
+                message: "No active session for session-scoped hook override".to_owned(),
+                requires_reload: false,
+                requires_restart: false,
+            };
+        };
+        {
+            let mut ov = state.overlay.write();
+            ov.set_hook(hook_name, override_state);
+            state.hooks.apply_session_overlay(&ov);
+        }
+        let msg = match override_state {
+            TriStateOverride::Enabled => format!("Enabled hook '{hook_name}' (this session)"),
+            TriStateOverride::Disabled => format!("Disabled hook '{hook_name}' (this session)"),
+            TriStateOverride::Inherit => format!("Reset hook '{hook_name}' to global config"),
+        };
+        crate::types::ActionOutcome {
+            status: crate::types::OutcomeStatus::Success,
+            message: msg,
+            requires_reload: false,
+            requires_restart: false,
+        }
+    }
+
+    pub async fn list_mcp_servers_info(&self) -> crate::types::McpServersListResponse {
+        self.list_mcp_servers_info_for(None).await
+    }
+
+    pub async fn list_mcp_servers_info_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> crate::types::McpServersListResponse {
+        let cfg = self.config.read().clone();
+        let overlay = self
+            .resolve_optional_session(session_id)
+            .await
+            .map(|s| s.overlay.read().clone())
+            .unwrap_or_default();
+        let live_servers = self.mcp_pool.list_servers_now();
+        let mut servers = Vec::with_capacity(cfg.mcp_servers.len());
+        for (name, server_cfg) in &cfg.mcp_servers {
+            let (effective_enabled, provenance) = overlay.resolve_mcp_server(name, server_cfg.enabled);
+            let status_entry = live_servers.iter().find(|s| &s.name == name);
+            let status = if !effective_enabled {
+                Some(crate::types::McpSessionStatus::Unavailable)
+            } else {
+                status_entry.map(|s| match s.status {
+                    mcp::McpServerStatus::Ready { .. } => crate::types::McpSessionStatus::Ready,
+                    mcp::McpServerStatus::Connecting => crate::types::McpSessionStatus::Initializing,
+                    mcp::McpServerStatus::Failed { .. } | mcp::McpServerStatus::Disabled => {
+                        crate::types::McpSessionStatus::Unavailable
+                    }
+                })
+            };
+            let disk_disabled_tools = cfg
+                .mcp_disabled_tools
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let tools: Vec<crate::types::McpToolInfo> = status_entry
+                .map(|s| {
+                    s.tools
+                        .iter()
+                        .map(|t| {
+                            let canonical_name = canonical_mcp_tool_name(&t.server_name, &t.tool_name);
+                            let disk_tool_enabled = !disk_disabled_tools.iter().any(|d| {
+                                d == &t.tool_name || d == &t.qualified_name || d == &canonical_name
+                            });
+                            let (tool_enabled, tool_prov) =
+                                overlay.resolve_mcp_tool(name, &t.tool_name, disk_tool_enabled);
+                            crate::types::McpToolInfo {
+                                name: t.tool_name.clone(),
+                                description: if t.description.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.description.clone())
+                                },
+                                enabled: tool_enabled,
+                                disk_enabled: disk_tool_enabled,
+                                provenance: tool_prov,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            servers.push(crate::types::McpServerInfo {
+                name: name.clone(),
+                enabled: effective_enabled,
+                disk_enabled: server_cfg.enabled,
+                provenance,
+                status,
+                tool_count: tools.len(),
+                tools,
+                config_source: Some("config.toml".to_owned()),
+            });
+        }
+        crate::types::McpServersListResponse { servers }
+    }
+
+    pub async fn list_skills_with_overrides(
+        &self,
+    ) -> (Vec<SkillInfo>, BTreeMap<String, TriStateOverride>) {
+        self.list_skills_with_overrides_for(None).await
+    }
+
+    pub async fn list_skills_with_overrides_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> (Vec<SkillInfo>, BTreeMap<String, TriStateOverride>) {
+        if let Some(state) = self.resolve_optional_session(session_id).await {
+            let overlay = state.overlay.read().clone();
+            let mut skills = state.available_skills.read().clone();
+            apply_skill_overlay(&mut skills, &overlay);
+            return (skills, overlay.skills);
+        }
+        let cfg = self.config.read().clone();
+        let cwd = self.base_cwd.read().clone();
+        let skills = discover_available_skills_in_home(&self.grow_home, &cwd, &cfg).await;
+        (skills, BTreeMap::new())
+    }
+
+    pub async fn session_overlay_snapshot(&self) -> SessionOverlay {
+        self.session_overlay_snapshot_for(None).await
+    }
+
+    pub async fn session_overlay_snapshot_for(&self, session_id: Option<&str>) -> SessionOverlay {
+        self.resolve_optional_session(session_id)
+            .await
+            .map(|s| s.overlay.read().clone())
+            .unwrap_or_default()
+    }
+
+    /// Inspect resolved tools in the active Solaris v0.8.0 session (`session.list_tools`).
+    pub async fn active_session_tools(&self) -> anyhow::Result<Vec<SessionToolEntry>> {
+        self.active_session_tools_for(None).await
+    }
+
+    pub async fn active_session_tools_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<SessionToolEntry>> {
+        let state = self.session_state(session_id).await?;
+        state
+            .session
+            .list_tools(Some("main"), None)
+            .map_err(|e| anyhow::anyhow!("list_tools failed ({}): {e}", e.code))
+    }
+
+    /// Inspect server-registered Solaris v0.9.0 skills for the focused session.
+    pub async fn active_server_skills(&self) -> anyhow::Result<Vec<solaris_agent::SkillSummary>> {
+        let state = self.require_active().await?;
+        state
+            .server
+            .list_skills(None)
+            .map_err(|e| anyhow::anyhow!("list_skills failed ({}): {e}", e.code))
+    }
+
+    /// Toggle an MCP server with explicit scope (`Session` or `GlobalDisk`).
+    pub async fn set_mcp_server_enabled(
+        self: &Arc<Self>,
+        server_name: &str,
+        enabled: bool,
+        scope: OverrideScopeKind,
+    ) -> anyhow::Result<crate::types::McpServersListResponse> {
+        self.set_mcp_server_enabled_for(None, server_name, enabled, scope)
+            .await
+    }
+
+    pub async fn set_mcp_server_enabled_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        server_name: &str,
+        enabled: bool,
+        scope: OverrideScopeKind,
+    ) -> anyhow::Result<crate::types::McpServersListResponse> {
+        let cwd = self.effective_watch_cwd().await;
+        let group_id = mcp_tool_group_id(server_name);
+        match scope {
+            OverrideScopeKind::Session => {
+                let state = self.session_state(session_id).await?;
+                let target = TriStateOverride::from_enabled(enabled);
+                state.overlay.write().set_mcp_server(server_name, target);
+                state
+                    .session
+                    .set_overrides(
+                        SessionOverridesPatch::new().with_group(&group_id, target.to_tool_override_state()),
+                        OverrideScope::Session,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("set_overrides failed ({}): {e}", e.code))?;
+                let _ = state
+                    .session
+                    .set_overrides(
+                        SessionOverridesPatch::new()
+                            .with_group(&group_id, ToolOverrideState::Inherit),
+                        OverrideScope::Memory,
+                    )
+                    .await;
+                // Demand-driven background sync in McpPool (respecting union across all open sessions).
+                self.sync_mcp_servers_background(&cwd).await;
+                let changed: HashSet<String> = [server_name.to_owned()].into_iter().collect();
+                self.reconcile_mcp_servers_into_active(&changed, &HashSet::new())
+                    .await;
+            }
+            OverrideScopeKind::GlobalDisk => {
+                crate::config::save_mcp_server_enabled_in_home(
+                    &self.grow_home,
+                    server_name,
+                    enabled,
+                    &cwd,
+                    Some(&self.echo_guard),
+                )
+                .await?;
+                // Clear redundant session overrides on the targeted session so provenance returns to Disk.
+                if let Some(state) = self.resolve_optional_session(session_id).await {
+                    state
+                        .overlay
+                        .write()
+                        .set_mcp_server(server_name, TriStateOverride::Inherit);
+                    let clear_patch = SessionOverridesPatch::new()
+                        .with_group(&group_id, ToolOverrideState::Inherit);
+                    let _ = state
+                        .session
+                        .set_overrides(clear_patch.clone(), OverrideScope::Session)
+                        .await;
+                    let _ = state
+                        .session
+                        .set_overrides(clear_patch, OverrideScope::Memory)
+                        .await;
+                }
+                let _ = self.reload_config(Some(&cwd));
+                self.sync_mcp_servers_background(&cwd).await;
+                let changed: HashSet<String> = [server_name.to_owned()].into_iter().collect();
+                self.reconcile_mcp_servers_into_active(&changed, &HashSet::new())
+                    .await;
+            }
+        }
+        let resp = self.list_mcp_servers_info_for(session_id).await;
+        let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(resp.clone()));
+        Ok(resp)
+    }
+
+    /// Clear a session-only override for an MCP server, returning it to `Disk` authority.
+    pub async fn reset_mcp_server_override(
+        self: &Arc<Self>,
+        server_name: &str,
+    ) -> anyhow::Result<crate::types::McpServersListResponse> {
+        self.reset_mcp_server_override_for(None, server_name).await
+    }
+
+    pub async fn reset_mcp_server_override_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        server_name: &str,
+    ) -> anyhow::Result<crate::types::McpServersListResponse> {
+        let state = self.session_state(session_id).await?;
+        let cwd = state.cwd.clone();
+        let group_id = mcp_tool_group_id(server_name);
+        state
+            .overlay
+            .write()
+            .set_mcp_server(server_name, TriStateOverride::Inherit);
+        let clear_patch =
+            SessionOverridesPatch::new().with_group(&group_id, ToolOverrideState::Inherit);
+        state
+            .session
+            .set_overrides(clear_patch.clone(), OverrideScope::Session)
+            .await
+            .map_err(|e| anyhow::anyhow!("reset override failed ({}): {e}", e.code))?;
+        let _ = state
+            .session
+            .set_overrides(clear_patch, OverrideScope::Memory)
+            .await;
+        self.sync_mcp_servers_background(&cwd).await;
+        let changed: HashSet<String> = [server_name.to_owned()].into_iter().collect();
+        self.reconcile_mcp_servers_into_active(&changed, &HashSet::new())
+            .await;
+        let resp = self.list_mcp_servers_info_for(session_id).await;
+        let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(resp.clone()));
+        Ok(resp)
+    }
+
+    /// Toggle an individual MCP tool with explicit scope (`Session` or `GlobalDisk`).
+    pub async fn set_mcp_tool_enabled(
+        self: &Arc<Self>,
+        server_name: &str,
+        tool_name: &str,
+        enabled: bool,
+        scope: OverrideScopeKind,
+    ) -> anyhow::Result<crate::types::McpServersListResponse> {
+        self.set_mcp_tool_enabled_for(None, server_name, tool_name, enabled, scope)
+            .await
+    }
+
+    pub async fn set_mcp_tool_enabled_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        server_name: &str,
+        tool_name: &str,
+        enabled: bool,
+        scope: OverrideScopeKind,
+    ) -> anyhow::Result<crate::types::McpServersListResponse> {
+        let cwd = self.effective_watch_cwd().await;
+        let canonical_name = canonical_mcp_tool_name(server_name, tool_name);
+        match scope {
+            OverrideScopeKind::Session => {
+                let state = self.session_state(session_id).await?;
+                let target = TriStateOverride::from_enabled(enabled);
+                state
+                    .overlay
+                    .write()
+                    .set_mcp_tool(server_name, tool_name, target);
+                // Rebuild server group so a disk-disabled tool overridden to Enabled enters the group.
+                let changed: HashSet<String> = [server_name.to_owned()].into_iter().collect();
+                self.reconcile_mcp_servers_into_active(&changed, &HashSet::new())
+                    .await;
+                state
+                    .session
+                    .set_overrides(
+                        SessionOverridesPatch::new().with_tool(&canonical_name, target.to_tool_override_state()),
+                        OverrideScope::Session,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("set_overrides tool failed ({}): {e}", e.code))?;
+                let _ = state
+                    .session
+                    .set_overrides(
+                        SessionOverridesPatch::new()
+                            .with_tool(&canonical_name, ToolOverrideState::Inherit),
+                        OverrideScope::Memory,
+                    )
+                    .await;
+            }
+            OverrideScopeKind::GlobalDisk => {
+                crate::config::save_mcp_tool_toggle_in_home(
+                    &self.grow_home,
+                    server_name,
+                    tool_name,
+                    enabled,
+                    &cwd,
+                    Some(&self.echo_guard),
+                )
+                .await?;
+                if let Some(state) = self.resolve_optional_session(session_id).await {
+                    state
+                        .overlay
+                        .write()
+                        .set_mcp_tool(server_name, tool_name, TriStateOverride::Inherit);
+                    let clear_patch = SessionOverridesPatch::new()
+                        .with_tool(&canonical_name, ToolOverrideState::Inherit);
+                    let _ = state
+                        .session
+                        .set_overrides(clear_patch.clone(), OverrideScope::Session)
+                        .await;
+                    let _ = state
+                        .session
+                        .set_overrides(clear_patch, OverrideScope::Memory)
+                        .await;
+                }
+                let _ = self.reload_config(Some(&cwd));
+                let changed: HashSet<String> = [server_name.to_owned()].into_iter().collect();
+                self.reconcile_mcp_servers_into_active(&changed, &HashSet::new())
+                    .await;
+            }
+        }
+        let resp = self.list_mcp_servers_info_for(session_id).await;
+        let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(resp.clone()));
+        Ok(resp)
+    }
+
+    pub async fn reset_mcp_tool_override(
+        self: &Arc<Self>,
+        server_name: &str,
+        tool_name: &str,
+    ) -> anyhow::Result<crate::types::McpServersListResponse> {
+        self.reset_mcp_tool_override_for(None, server_name, tool_name)
+            .await
+    }
+
+    pub async fn reset_mcp_tool_override_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        server_name: &str,
+        tool_name: &str,
+    ) -> anyhow::Result<crate::types::McpServersListResponse> {
+        let state = self.session_state(session_id).await?;
+        let canonical_name = canonical_mcp_tool_name(server_name, tool_name);
+        state
+            .overlay
+            .write()
+            .set_mcp_tool(server_name, tool_name, TriStateOverride::Inherit);
+        let clear_patch =
+            SessionOverridesPatch::new().with_tool(&canonical_name, ToolOverrideState::Inherit);
+        state
+            .session
+            .set_overrides(clear_patch.clone(), OverrideScope::Session)
+            .await
+            .map_err(|e| anyhow::anyhow!("reset tool override failed ({}): {e}", e.code))?;
+        let _ = state
+            .session
+            .set_overrides(clear_patch, OverrideScope::Memory)
+            .await;
+        let changed: HashSet<String> = [server_name.to_owned()].into_iter().collect();
+        self.reconcile_mcp_servers_into_active(&changed, &HashSet::new())
+            .await;
+        let resp = self.list_mcp_servers_info_for(session_id).await;
+        let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(resp.clone()));
+        Ok(resp)
+    }
+
+    /// Enable, disable, or reset (`Inherit`) a built-in core tool for the target session via
+    /// Solaris branch-scoped `OverrideScope::Session` (survives `--resume`, `/fork`, and `/rewind`).
+    pub async fn set_tool_override_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        tool_name: &str,
+        override_state: TriStateOverride,
+    ) -> anyhow::Result<solaris_agent::SessionOverridesView> {
+        let state = self.session_state(session_id).await?;
+        let view = state
+            .session
+            .set_overrides(
+                SessionOverridesPatch::new().with_tool(tool_name, override_state.to_tool_override_state()),
+                OverrideScope::Session,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("set_tool_override failed ({}): {e}", e.code))?;
+        let _ = state
+            .session
+            .set_overrides(
+                SessionOverridesPatch::new().with_tool(tool_name, ToolOverrideState::Inherit),
+                OverrideScope::Memory,
+            )
+            .await;
+        state.overlay.write().set_core_tool(tool_name, override_state);
+        Ok(view)
+    }
+
+    /// Inspect the current Solaris 3-layer tool override state for a session.
+    pub async fn session_overrides_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<solaris_agent::SessionOverridesView> {
+        let state = self.session_state(session_id).await?;
+        state
+            .session
+            .overrides()
+            .map_err(|e| anyhow::anyhow!("read session overrides failed ({}): {e}", e.code))
+    }
+
+    /// Update durable positive-integer (`>= 1`) session hard limits via Solaris `Session::update_limits`.
+    ///
+    /// Explicitly decoupled from Goal's resettable soft budgets: keys cannot be deleted via `null`,
+    /// only raised or lowered to another positive integer.
+    pub async fn update_session_limits_for(
+        &self,
+        session_id: Option<&str>,
+        patch: crate::types::SessionLimitsPatch,
+    ) -> anyhow::Result<BTreeMap<String, u64>> {
+        patch.validate().map_err(|e| anyhow::anyhow!(e))?;
+        let state = self.session_state(session_id).await?;
+        if patch.is_empty() {
+            return Ok(state.meta.read().limit_overrides.clone());
+        }
+        let updated = state
+            .session
+            .update_limits(patch.to_runtime_json())
+            .await
+            .map_err(|e| anyhow::anyhow!("update_limits failed ({}): {e}", e.code))?;
+        let mut merged = BTreeMap::new();
+        if let Some(obj) = updated.as_object() {
+            for (k, v) in obj {
+                if let Some(n) = v.as_u64() {
+                    merged.insert(k.clone(), n);
+                }
+            }
+        }
+        let meta_snap = {
+            let mut m = state.meta.write();
+            m.limit_overrides = merged.clone();
+            m.updated_at_ms = chrono::Utc::now().timestamp_millis();
+            m.clone()
+        };
+        persist_session_metadata(&state.session, &meta_snap).await;
+        Ok(merged)
+    }
+
+    /// Return the currently mirrored durable session hard limit overrides (without writing to the journal).
+    pub async fn session_limits_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<BTreeMap<String, u64>> {
+        let state = self.session_state(session_id).await?;
+        Ok(state.meta.read().limit_overrides.clone())
+    }
+
+    /// Add or update an MCP server on disk, suppress watcher echo, reload config, and sync in background.
+    pub async fn upsert_mcp_server(
+        self: &Arc<Self>,
+        name: &str,
+        server_cfg: &config_types::McpServerConfig,
+    ) -> anyhow::Result<()> {
+        let cwd = self.effective_watch_cwd().await;
+        let path = self.grow_home.join("config.toml");
+        crate::config::save_mcp_server_config_at_with_guard(
+            &path,
+            name,
+            server_cfg,
+            Some(&self.echo_guard),
+        )
+        .await?;
+        let _ = self.reload_config(Some(&cwd));
+        self.sync_mcp_servers_background(&cwd).await;
+        let resp = self.list_mcp_servers_info().await;
+        let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(resp));
+        Ok(())
+    }
+
+    /// Delete an MCP server from disk, clear session overrides across open sessions, remove its
+    /// dynamic tool group, and sync `McpPool` in background.
+    pub async fn delete_mcp_server(self: &Arc<Self>, server_name: &str) -> anyhow::Result<()> {
+        let cwd = self.effective_watch_cwd().await;
+        let path = self.grow_home.join("config.toml");
+        crate::config::delete_mcp_server_config_at_with_guard(
+            &path,
+            server_name,
+            Some(&self.echo_guard),
+        )
+        .await?;
+        let gid = mcp_tool_group_id(server_name);
+        for state in self.all_open_sessions().await {
+            state
+                .overlay
+                .write()
+                .set_mcp_server(server_name, TriStateOverride::Inherit);
+            let clear_patch =
+                SessionOverridesPatch::new().with_group(&gid, ToolOverrideState::Inherit);
+            let _ = state
+                .session
+                .set_overrides(clear_patch.clone(), OverrideScope::Session)
+                .await;
+            let _ = state
+                .session
+                .set_overrides(clear_patch, OverrideScope::Memory)
+                .await;
+        }
+        let _ = self.reload_config(Some(&cwd));
+        self.sync_mcp_servers_background(&cwd).await;
+        let removed: HashSet<String> = [server_name.to_owned()].into_iter().collect();
+        self.reconcile_mcp_servers_into_active(&HashSet::new(), &removed)
+            .await;
+        let resp = self.list_mcp_servers_info().await;
+        let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(resp));
+        Ok(())
+    }
+
+    /// Toggle a skill with explicit scope (`Session` or `GlobalDisk`) and atomically
+    /// refresh open session skills via Solaris pure in-memory `UpdateSurfacePatch::with_skills`.
+    pub async fn set_skill_enabled(
+        self: &Arc<Self>,
+        skill_name: &str,
+        enabled: bool,
+        scope: OverrideScopeKind,
+    ) -> anyhow::Result<Vec<SkillInfo>> {
+        self.set_skill_enabled_for(None, skill_name, enabled, scope)
+            .await
+    }
+
+    pub async fn set_skill_enabled_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        skill_name: &str,
+        enabled: bool,
+        scope: OverrideScopeKind,
+    ) -> anyhow::Result<Vec<SkillInfo>> {
+        let cwd = self.effective_watch_cwd().await;
+        match scope {
+            OverrideScopeKind::Session => {
+                let state = self.session_state(session_id).await?;
+                state
+                    .overlay
+                    .write()
+                    .set_skill(skill_name, TriStateOverride::from_enabled(enabled));
+                self.refresh_active_skills_surface(&state).await?;
+            }
+            OverrideScopeKind::GlobalDisk => {
+                crate::config::save_skill_toggle_in_home(
+                    &self.grow_home,
+                    skill_name,
+                    enabled,
+                    Some(&self.echo_guard),
+                )
+                .await?;
+                if let Some(state) = self.resolve_optional_session(session_id).await {
+                    state
+                        .overlay
+                        .write()
+                        .set_skill(skill_name, TriStateOverride::Inherit);
+                }
+                let _ = self.reload_config(Some(&cwd));
+                for state in self.all_open_sessions().await {
+                    let _ = self.refresh_active_skills_surface(&state).await;
+                }
+            }
+        }
+        let (skills, overrides) = self.list_skills_with_overrides_for(session_id).await;
+        let _ = self.event_tx.send(RuntimeEvent::SkillsUpdated {
+            skills: skills.clone(),
+            session_overrides: overrides,
+        });
+        Ok(skills)
+    }
+
+    pub async fn reset_skill_override(
+        self: &Arc<Self>,
+        skill_name: &str,
+    ) -> anyhow::Result<Vec<SkillInfo>> {
+        self.reset_skill_override_for(None, skill_name).await
+    }
+
+    pub async fn reset_skill_override_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        skill_name: &str,
+    ) -> anyhow::Result<Vec<SkillInfo>> {
+        let state = self.session_state(session_id).await?;
+        state
+            .overlay
+            .write()
+            .set_skill(skill_name, TriStateOverride::Inherit);
+        self.refresh_active_skills_surface(&state).await?;
+        let (skills, overrides) = self.list_skills_with_overrides_for(session_id).await;
+        let _ = self.event_tx.send(RuntimeEvent::SkillsUpdated {
+            skills: skills.clone(),
+            session_overrides: overrides,
+        });
+        Ok(skills)
+    }
+
+    async fn reconcile_all_mcp_groups_into_active(&self) {
+        let names: HashSet<String> = self
+            .config
+            .read()
+            .mcp_servers
+            .keys()
+            .cloned()
+            .collect();
+        self.reconcile_mcp_servers_into_active(&names, &HashSet::new())
+            .await;
+    }
+
+    async fn reconcile_mcp_servers_into_active(
+        &self,
+        changed_servers: &HashSet<String>,
+        removed_servers: &HashSet<String>,
+    ) {
+        let _guard = self.reconcile_lock.lock().await;
+        let open_sessions = self.all_open_sessions().await;
+        if open_sessions.is_empty() || (changed_servers.is_empty() && removed_servers.is_empty()) {
+            return;
+        }
+        let cfg = self.config.read().clone();
+        let live_snaps = self.mcp_pool.list_servers_now();
+
+        for state in open_sessions {
+            let overlay = state.overlay.read().clone();
+            let mut patch = UpdateSurfacePatch::new();
+            let mut has_changes = false;
+
+            for removed in removed_servers {
+                let gid = mcp_tool_group_id(removed);
+                patch = patch.remove_tool_group(gid);
+                has_changes = true;
+            }
+
+            for server_name in changed_servers {
+                let gid = mcp_tool_group_id(server_name);
+                let Some(server_cfg) = cfg.mcp_servers.get(server_name) else {
+                    patch = patch.remove_tool_group(gid);
+                    has_changes = true;
+                    continue;
+                };
+                let snap_opt = live_snaps.iter().find(|s| &s.name == server_name);
+                let tools: &[mcp::McpToolDescriptor] = snap_opt
+                    .filter(|s| matches!(s.status, mcp::McpServerStatus::Ready { .. }))
+                    .map(|s| s.tools.as_slice())
+                    .unwrap_or(&[]);
+                if tools.is_empty() {
+                    // Only remove the group if the server is disabled or failed/disconnected;
+                    // while Connecting we keep whatever was previously mounted (if any).
+                    if snap_opt.is_none_or(|s| {
+                        matches!(
+                            s.status,
+                            mcp::McpServerStatus::Disabled | mcp::McpServerStatus::Failed { .. }
+                        )
+                    }) {
+                        patch = patch.remove_tool_group(gid);
+                        has_changes = true;
+                    }
+                    continue;
+                }
+                let disabled_tools = cfg
+                    .mcp_disabled_tools
+                    .get(server_name)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let upd = build_mcp_tool_group_update(
+                    server_name,
+                    tools,
+                    server_cfg.enabled,
+                    disabled_tools,
+                    &overlay,
+                    &self.mcp_pool,
+                    &state.cwd,
+                    &state.hooks,
+                    &state.gate,
+                    &state.core_tool_names_set,
+                );
+                patch = patch.with_tool_group(gid, upd);
+                has_changes = true;
+            }
+
+            if has_changes
+                && let Err(err) = state.server.update_surface(patch).await
+            {
+                tracing::warn!(
+                    session_id = %state.session_id,
+                    error = %err,
+                    "update_surface for dynamic MCP tool groups failed"
+                );
+            }
+        }
+    }
+
+    /// Re-discover effective skills (`Disk ⊕ SessionOverlay`, respecting workspace trust) and
+    /// apply pure in-memory `AgentServer::update_surface(UpdateSurfacePatch::with_skills)`.
+    async fn refresh_active_skills_surface(&self, state: &Arc<ActiveSessionState>) -> anyhow::Result<()> {
+        let _guard = self.reconcile_lock.lock().await;
+        let cfg = self.config.read().clone();
+        let overlay = state.overlay.read().clone();
+        let mut skills =
+            discover_available_skills_in_home(&self.grow_home, &state.cwd, &cfg).await;
+        apply_skill_overlay(&mut skills, &overlay);
+        let (skill_defs, skills_knowledge) = build_skills_surface(&skills);
+        *state.available_skills.write() = skills;
+
+        let merged_models = effective_models_for_surface(&cfg, &state.retained_models.read());
+        let profile_default_model = resolve_profile_default_model(&cfg, &merged_models);
+        let default_root_agent = state
+            .agent_defs
+            .read()
+            .iter()
+            .find(|d| d.name == "grow")
+            .cloned()
+            .unwrap_or_else(AgentDefinition::default_grow_build);
+
+        let profiles = build_runtime_profiles(
+            &default_root_agent.name,
+            state.primary_presets.read().clone(),
+            &state.subagent_entries.read(),
+            &profile_default_model,
+            &cfg,
+            &merged_models,
+            &state.all_tool_names,
+            &state.read_only_tool_names,
+            &state.serial_tool_names,
+            state.cli_tools.as_deref(),
+            state.cli_disallowed_tools.as_deref(),
+            state.output_schema.clone(),
+            skills_knowledge,
+            state.max_turns_override,
+            Arc::clone(&state.hooks),
+            Arc::clone(&state.draft_queue),
+            Arc::clone(&state.goal),
+            Arc::clone(&state.meta),
+            Arc::clone(&state.gate),
+            self.event_tx.scoped(&state.session_id),
+        )?;
+
+        let patch = UpdateSurfacePatch::new()
+            .with_skills(skill_defs)
+            .with_profiles(profiles);
+        state
+            .server
+            .update_surface(patch)
+            .await
+            .map_err(|e| anyhow::anyhow!("update_surface(skills) failed ({}): {e}", e.code))?;
+        Ok(())
+    }
+
+    /// Reconcile live runtime state against all disk config, MCP, skills, hooks, and agents
+    /// without disturbing active conversation history or ephemeral `SessionOverlay` overrides.
+    pub async fn reconcile_from_disk(self: &Arc<Self>) -> anyhow::Result<Vec<ConfigDomain>> {
+        self.reconcile_from_disk_with_hint(WatchDiff {
+            config_changed: true,
+            skills_changed: true,
+            hooks_changed: true,
+            agents_changed: true,
+        })
+        .await
+    }
+
+    async fn reconcile_from_disk_with_hint(
+        self: &Arc<Self>,
+        hint: WatchDiff,
+    ) -> anyhow::Result<Vec<ConfigDomain>> {
+        let cwd = self.effective_watch_cwd().await;
+        let mut changed_domains: Vec<ConfigDomain> = Vec::new();
+
+        let prev_cfg = self.config.read().clone();
+        let prev_hashes = self.domain_hashes.read().clone();
+
+        let next_cfg = if hint.config_changed {
+            match RuntimeConfig::load_in(&self.grow_home, Some(&cwd)) {
+                Ok(parsed) => {
+                    let next_hashes = ConfigDomainHashes::from_config(&parsed);
+                    changed_domains.extend(prev_hashes.diff_domains(&next_hashes));
+                    *self.domain_hashes.write() = next_hashes;
+                    *self.config.write() = parsed.clone();
+                    parsed
+                }
+                Err(err) => {
+                    anyhow::bail!("config reload parse error (keeping previous snapshot): {err}");
+                }
+            }
+        } else {
+            prev_cfg.clone()
+        };
+
+        if hint.skills_changed && !changed_domains.contains(&ConfigDomain::Skills) {
+            changed_domains.push(ConfigDomain::Skills);
+        }
+        if hint.hooks_changed && !changed_domains.contains(&ConfigDomain::Hooks) {
+            changed_domains.push(ConfigDomain::Hooks);
+        }
+        if hint.agents_changed && !changed_domains.contains(&ConfigDomain::Agents) {
+            changed_domains.push(ConfigDomain::Agents);
+        }
+
+        if changed_domains.is_empty() {
+            return Ok(changed_domains);
+        }
+
+        self.invalidate_prompt_catalog_cache();
+
+        let open_sessions = self.all_open_sessions().await;
+        let active_state = self.active_state().await;
+
+        // 1. Permissions domain -> update live gate rules, subagent mode & classifier in-place across all open sessions.
+        if changed_domains.contains(&ConfigDomain::Permissions) {
+            for state in &open_sessions {
+                *state.gate.permission_rules.write() = next_cfg.permission_rules.clone();
+                *state.gate.subagent_permission_mode.write() = next_cfg.subagent_permission_mode;
+                *state.gate.classifier_model.write() = next_cfg.classifier_model.clone();
+                state.gate.bump_permission_mode_epoch();
+            }
+        }
+
+        // 2. Hooks domain -> reload disk hooks across all open sessions while preserving each SessionOverlay.
+        if changed_domains.contains(&ConfigDomain::Hooks) {
+            for state in &open_sessions {
+                state.hooks.reload();
+            }
+            let hooks_list = self.list_hooks().await;
+            let _ = self.event_tx.send(RuntimeEvent::HooksUpdated(hooks_list));
+        }
+
+        // 3. MCP domain -> sync pool in background + update dynamic tool groups across all open sessions.
+        if changed_domains.contains(&ConfigDomain::Mcp) {
+            self.sync_mcp_servers_background(&cwd).await;
+            let mut changed_names: HashSet<String> = next_cfg.mcp_servers.keys().cloned().collect();
+            let mut removed_names: HashSet<String> = HashSet::new();
+            for old_name in prev_cfg.mcp_servers.keys() {
+                if !next_cfg.mcp_servers.contains_key(old_name) {
+                    removed_names.insert(old_name.clone());
+                    changed_names.remove(old_name);
+                }
+            }
+            self.reconcile_mcp_servers_into_active(&changed_names, &removed_names)
+                .await;
+            let mcp_info = self.list_mcp_servers_info().await;
+            let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(mcp_info));
+        }
+
+        // 4. Models / Skills / Agents -> atomic `AgentServer::update_surface` across all open sessions.
+        let needs_surface_update = changed_domains.iter().any(|d| {
+            matches!(
+                d,
+                ConfigDomain::Models | ConfigDomain::Skills | ConfigDomain::Agents
+            )
+        });
+        if needs_surface_update {
+            let skills_changed = changed_domains.contains(&ConfigDomain::Skills);
+            let agents_changed = changed_domains.contains(&ConfigDomain::Agents);
+            for state in &open_sessions {
+                let _guard = self.reconcile_lock.lock().await;
+                let overlay = state.overlay.read().clone();
+                state
+                    .gate
+                    .set_goal_verify_completion(next_cfg.goal_verify_completion);
+
+                // Merge active retained models so removing a model still referenced on this
+                // open session's live branch never triggers Solaris `409 model-in-use`.
+                let merged_models =
+                    effective_models_for_surface(&next_cfg, &state.retained_models.read());
+                *state.live_models.write() = merged_models.clone();
+                let provider_defaults = next_cfg.provider_default_groups();
+                let providers = build_runtime_providers(&merged_models, &provider_defaults);
+
+                if agents_changed || skills_changed {
+                    let active_agent_snap = state.active_agent.read().clone();
+                    let catalog = build_session_prompt_catalog_in(
+                        &self.grow_home,
+                        &state.cwd,
+                        &next_cfg,
+                        state.template_renderer.clone(),
+                        state.is_non_interactive,
+                        &state.cli_agents,
+                        Some(&active_agent_snap),
+                        state.extra_rules.as_deref(),
+                    )
+                    .await;
+                    let mut skills = catalog.available_skills;
+                    apply_skill_overlay(&mut skills, &overlay);
+                    *state.agent_defs.write() = catalog.agent_defs;
+                    *state.primary_presets.write() = catalog.primary_presets;
+                    *state.subagent_entries.write() = catalog.subagent_entries;
+                    *state.agents_md_section.write() = catalog.agents_md_section;
+                    *state.available_skills.write() = skills;
+                }
+
+                let (skill_defs, skills_knowledge) =
+                    build_skills_surface(&state.available_skills.read());
+                let profile_default_model = resolve_profile_default_model(&next_cfg, &merged_models);
+                let default_root_agent = state
+                    .agent_defs
+                    .read()
+                    .iter()
+                    .find(|d| d.name == "grow")
+                    .cloned()
+                    .unwrap_or_else(AgentDefinition::default_grow_build);
+
+                let profiles = build_runtime_profiles(
+                    &default_root_agent.name,
+                    state.primary_presets.read().clone(),
+                    &state.subagent_entries.read(),
+                    &profile_default_model,
+                    &next_cfg,
+                    &merged_models,
+                    &state.all_tool_names,
+                    &state.read_only_tool_names,
+                    &state.serial_tool_names,
+                    state.cli_tools.as_deref(),
+                    state.cli_disallowed_tools.as_deref(),
+                    state.output_schema.clone(),
+                    skills_knowledge,
+                    state.max_turns_override,
+                    Arc::clone(&state.hooks),
+                    Arc::clone(&state.draft_queue),
+                    Arc::clone(&state.goal),
+                    Arc::clone(&state.meta),
+                    Arc::clone(&state.gate),
+                    self.event_tx.scoped(&state.session_id),
+                )?;
+
+                let mut patch = UpdateSurfacePatch::new().with_profiles(profiles);
+                if changed_domains.contains(&ConfigDomain::Models) {
+                    patch = patch.with_providers(providers);
+                }
+                if agents_changed {
+                    patch = patch.with_workspace_instructions(state.agents_md_section.read().clone());
+                }
+                if skills_changed {
+                    patch = patch.with_skills(skill_defs);
+                }
+                state
+                    .server
+                    .update_surface(patch)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("update_surface failed ({}): {e}", e.code))?;
+            }
+
+            if changed_domains.contains(&ConfigDomain::Models) {
+                let cur_model = active_state
+                    .as_ref()
+                    .map(|s| s.current_model.read().clone())
+                    .or_else(|| next_cfg.default_model.clone())
+                    .or_else(|| next_cfg.models.keys().next().cloned())
+                    .unwrap_or_default();
+                let available_models: Vec<ModelInfo> = next_cfg
+                    .models
+                    .values()
+                    .map(ModelInfo::from_resolved)
+                    .collect();
+                let mut model_state = SessionModelState::new(cur_model, available_models);
+                model_state.current_effort = active_state
+                    .as_ref()
+                    .and_then(|s| *s.current_effort.read());
+                let _ = self.event_tx.send(RuntimeEvent::ModelsUpdated(model_state));
+            }
+            if changed_domains.contains(&ConfigDomain::Skills) {
+                let (skills, overrides) = self.list_skills_with_overrides().await;
+                let _ = self.event_tx.send(RuntimeEvent::SkillsUpdated {
+                    skills,
+                    session_overrides: overrides,
+                });
+            }
+        }
+
+        let _ = self.event_tx.send(RuntimeEvent::ConfigReloaded {
+            domains: changed_domains.clone(),
+        });
+        Ok(changed_domains)
+    }
+
+    /// Create and open a brand-new v3 Solaris `PerSessionDir` session without closing other open
+    /// sessions in the controller pool, and switch focus to the newly created session.
+    pub async fn new_session(
+        self: &Arc<Self>,
+        params: NewSessionParams,
+    ) -> anyhow::Result<SessionRuntimeSnapshot> {
+        let sid = params
+            .session_id
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let base_cwd = params.cwd.unwrap_or_else(|| self.base_cwd.read().clone());
+
+        let cli_agents = match params.cli_agents_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => parse_cli_agents_json(raw)?,
+            _ => Vec::new(),
+        };
+
+        let (effective_cwd, worktree_path) = if params.create_worktree {
+            let base_clone = base_cwd.clone();
+            let sid_clone = sid.clone();
+            let lbl = params.worktree_label.clone();
+            let wt = tokio::task::spawn_blocking(move || {
+                create_isolated_worktree(
+                    &base_clone,
+                    &sid_clone,
+                    WorktreeKind::Session,
+                    WorktreeCopyMode::Dirty,
+                    WorktreeType::Linked,
+                    None,
+                    lbl.as_deref(),
+                )
+            })
+            .await??;
+            (wt.effective_cwd, Some(wt.worktree_path))
+        } else {
+            (base_cwd, None)
+        };
+
+        let volume_dir = session_volume_dir_in(&self.grow_home, &sid)?;
+        if volume_dir.join(crate::storage::SESSION_JOURNAL_FILENAME).exists() {
+            anyhow::bail!("session '{sid}' already exists");
+        }
+
+        let mut meta = GrowSessionMeta::new(&sid, &effective_cwd);
+        meta.git_head = read_git_head(&effective_cwd);
+        meta.worktree_branch = params.worktree_label;
+        meta.worktree_path = worktree_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let behavior = params.behavior.unwrap_or(BehaviorId::Normal);
+        meta.behavior = behavior;
+
+        let state = self
+            .open_or_create_volume(
+                sid,
+                volume_dir,
+                effective_cwd,
+                worktree_path,
+                meta,
+                true,
+                params.model_override,
+                params.effort_override,
+                params.permission_mode,
+                params.output_schema,
+                params.agent_override,
+                cli_agents,
+                params.cli_tools,
+                params.cli_disallowed_tools,
+                params.extra_rules,
+                params.max_turns,
+                params.is_non_interactive,
+            )
+            .await?;
+
+        let snap = build_runtime_snapshot(&state, &self.config.read());
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::Snapshot(Box::new(snap.clone())));
+        Ok(snap)
+    }
+
+    /// Open and recover an existing v3 Solaris session (`StorageError::VolumeLocked` on `409`)
+    /// without closing other open sessions in the controller pool.
+    ///
+    /// If `session_id` is already open and healthy in the session pool, switch focus to it and
+    /// return a fresh lightweight snapshot while preserving its live state and ephemeral
+    /// `SessionOverlay`.
+    pub async fn load_session(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> anyhow::Result<SessionRuntimeSnapshot> {
+        let existing = {
+            let guard = self.pool.lock().await;
+            guard.sessions.get(session_id).cloned()
+        };
+        if let Some(state) = existing {
+            if state.session.view().is_ok() {
+                self.pool.lock().await.focused_id = Some(session_id.to_owned());
+                let snap = build_runtime_snapshot(&state, &self.config.read());
+                let _ = self.event_tx.send_for(
+                    &state.session_id,
+                    RuntimeEvent::Snapshot(Box::new(snap.clone())),
+                );
+                return Ok(snap);
+            }
+            // Existing handle is no longer healthy; close only this session and reopen cleanly.
+            self.close_session(session_id, "reopen_unhealthy").await;
+        }
+
+        let volume_dir = session_volume_dir_in(&self.grow_home, session_id)?;
+        if !volume_dir.is_dir() {
+            return Err(StorageError::NotFound(session_id.to_owned()).into());
+        }
+        let meta = self.read_session_meta_lockfree(session_id).await?;
+        let cwd = PathBuf::from(&meta.cwd);
+        let model_hint = meta.model.clone();
+        let worktree_path = meta.worktree_path.as_deref().map(PathBuf::from);
+        let effort_hint = meta.reasoning_effort;
+
+        let state = self
+            .open_or_create_volume(
+                session_id.to_owned(),
+                volume_dir,
+                cwd,
+                worktree_path,
+                meta,
+                false,
+                model_hint,
+                effort_hint,
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await?;
+
+        let snap = build_runtime_snapshot(&state, &self.config.read());
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::Snapshot(Box::new(snap.clone())));
+        Ok(snap)
+    }
+
+    /// Fork the currently focused session (or `parent_id`) at its current head via Solaris
+    /// `AgentServer::fork_session` and optionally create an isolated Git worktree.
+    pub async fn fork_session(
+        self: &Arc<Self>,
+        parent_id_override: Option<&str>,
+        new_id: Option<&str>,
+        create_worktree: bool,
+        worktree_label: Option<String>,
+    ) -> anyhow::Result<SessionRuntimeSnapshot> {
+        self.fork_session_at_point(
+            parent_id_override,
+            None,
+            new_id,
+            create_worktree,
+            worktree_label,
+        )
+        .await
+    }
+
+    /// Fork `parent_id` (at head when `point_id` is `None`, or at a historical safe-point
+    /// `point_id` — which works across processes even while `parent_id` is actively running!)
+    /// using Solaris `AgentServer::fork_session`.
+    ///
+    /// When `parent_id` is already open in this controller's session pool, fork runs directly
+    /// through the parent's own `AgentServer` without closing the parent session or losing its
+    /// ephemeral `SessionOverlay`.
+    pub async fn fork_session_at_point(
+        self: &Arc<Self>,
+        parent_id_override: Option<&str>,
+        point_id: Option<&str>,
+        new_id: Option<&str>,
+        create_worktree: bool,
+        worktree_label: Option<String>,
+    ) -> anyhow::Result<SessionRuntimeSnapshot> {
+        let (parent_id, parent_cwd, parent_meta, open_parent, inherited_overlay, inherited_memory) = {
+            let guard = self.pool.lock().await;
+            if let Some(id) = parent_id_override {
+                if let Some(cur) = guard.sessions.get(id) {
+                    (
+                        cur.session_id.clone(),
+                        cur.cwd.clone(),
+                        cur.meta.read().clone(),
+                        Some(Arc::clone(cur)),
+                        cur.overlay.read().clone(),
+                        cur.session.overrides().ok().map(|v| v.memory),
+                    )
+                } else {
+                    let m = read_session_meta_in(&self.grow_home, id)?;
+                    (
+                        id.to_owned(),
+                        PathBuf::from(&m.cwd),
+                        m,
+                        None,
+                        SessionOverlay::default(),
+                        None,
+                    )
+                }
+            } else if let Some(cur) = guard.focused() {
+                let sid = cur.session_id.clone();
+                let cwd = cur.cwd.clone();
+                let meta = cur.meta.read().clone();
+                let ov = cur.overlay.read().clone();
+                let mem = cur.session.overrides().ok().map(|v| v.memory);
+                (sid, cwd, meta, Some(cur), ov, mem)
+            } else {
+                anyhow::bail!("no active session to fork");
+            }
+        };
+
+        let child_id = new_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+
+        let override_cwd = if create_worktree {
+            let cid = child_id.clone();
+            let lbl = worktree_label.clone();
+            let base = parent_cwd.clone();
+            let wt = tokio::task::spawn_blocking(move || {
+                create_isolated_worktree(
+                    &base,
+                    &cid,
+                    WorktreeKind::Session,
+                    WorktreeCopyMode::Dirty,
+                    WorktreeType::Linked,
+                    None,
+                    lbl.as_deref(),
+                )
+            })
+            .await??;
+            Some(wt.effective_cwd)
+        } else {
+            None
+        };
+
+        let effective_child_cwd = override_cwd.clone().unwrap_or_else(|| parent_cwd.clone());
+        let parent_ws = PathBuf::from(&parent_meta.cwd);
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut child_meta = parent_meta;
+        child_meta.id = child_id.clone();
+        child_meta.forked_from = Some(parent_id.clone());
+        child_meta.created_at_ms = now;
+        child_meta.updated_at_ms = now;
+        child_meta.cwd = effective_child_cwd.to_string_lossy().into_owned();
+        if let Some(lbl) = worktree_label {
+            child_meta.worktree_branch = Some(lbl);
+        }
+        if let Some(ref wt_cwd) = override_cwd {
+            child_meta.worktree_path = Some(wt_cwd.to_string_lossy().into_owned());
+        }
+
+        let fork_opts = ForkSessionOptions {
+            point_id: point_id.map(str::to_owned),
+            new_session_id: Some(child_id.clone()),
+            metadata: Some(child_meta.to_metadata_value()),
+        };
+
+        if let Some(ref parent_state) = open_parent {
+            // In-place quiescent fork via parent's live AgentServer: parent stays open & live!
+            let forked_session = parent_state
+                .server
+                .fork_session(&parent_id, fork_opts)
+                .await
+                .map_err(|err| map_runtime_storage_error(&parent_id, err))?;
+            // Release only the temporary forked child handle so `load_session(&child_id)` opens
+            // the child with its own dedicated server, gate, hooks, and overlay.
+            forked_session.close().await;
+        } else {
+            let maint_server = open_maintenance_server(&self.grow_home)?;
+            let fork_res = maint_server.fork_session(&parent_id, fork_opts).await;
+            match fork_res {
+                Ok(forked_session) => {
+                    forked_session.close().await;
+                    maint_server.close().await;
+                }
+                Err(err) => {
+                    maint_server.close().await;
+                    return Err(map_runtime_storage_error(&parent_id, err).into());
+                }
+            }
+        }
+
+        // Share shadow-git `/rewind` checkpoint refs with the forked child session.
+        if let Err(err) = fork_session_checkpoints(
+            &self.grow_home,
+            &parent_ws,
+            &parent_id,
+            &effective_child_cwd,
+            &child_id,
+        ) {
+            tracing::warn!(
+                parent_id = %parent_id,
+                child_id = %child_id,
+                error = %err,
+                "failed to share shadow-git checkpoints on fork"
+            );
+        }
+
+        let snap = self.load_session(&child_id).await?;
+
+        // Inherit parent's host-only `SessionOverlay` entries (`skills`, `hooks`) AND any
+        // remaining `OverrideScope::Memory` entries into the forked child session.
+        // Note: `OverrideScope::Session` entries (MCP servers/tools & core tools) are already
+        // preserved natively inside the forked Solaris journal and rehydrated by `load_session`.
+        let has_mem_overrides = inherited_memory.as_ref().is_some_and(|m| {
+            !m.tool_groups.is_empty() || !m.tools.is_empty()
+        });
+        if (!inherited_overlay.skills.is_empty()
+            || !inherited_overlay.hooks.is_empty()
+            || has_mem_overrides)
+            && let Ok(child_state) = self.session_state(Some(&child_id)).await
+        {
+            {
+                let mut child_ov = child_state.overlay.write();
+                child_ov.skills = inherited_overlay.skills.clone();
+                child_ov.hooks = inherited_overlay.hooks.clone();
+                child_state.hooks.apply_session_overlay(&child_ov);
+            }
+
+            if let Some(mem) = inherited_memory {
+                let mut mem_patch = SessionOverridesPatch::new();
+                for (g, st) in mem.tool_groups {
+                    mem_patch = mem_patch.with_group(g, st);
+                }
+                for (t, st) in mem.tools {
+                    mem_patch = mem_patch.with_tool(t, st);
+                }
+                if !mem_patch.tool_groups.is_empty() || !mem_patch.tools.is_empty() {
+                    let _ = child_state
+                        .session
+                        .set_overrides(mem_patch, OverrideScope::Memory)
+                        .await;
+                }
+            }
+            if !inherited_overlay.skills.is_empty() {
+                let _ = self.refresh_active_skills_surface(&child_state).await;
+            }
+        }
+
+        Ok(snap)
+    }
+
+    /// Synchronously rewind both the Solaris conversation timeline and edited workspace files
+    /// back to `point_id`.
+    pub async fn rewind_session(
+        self: &Arc<Self>,
+        point_id: &str,
+    ) -> anyhow::Result<(SessionRuntimeSnapshot, Vec<PathBuf>)> {
+        self.rewind_session_with_mode_for(None, point_id, RewindScope::All)
+            .await
+    }
+
+    pub async fn rewind_session_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        point_id: &str,
+    ) -> anyhow::Result<(SessionRuntimeSnapshot, Vec<PathBuf>)> {
+        self.rewind_session_with_mode_for(session_id, point_id, RewindScope::All)
+            .await
+    }
+
+    /// Preview which workspace files would be affected by rewinding to `point_id` under `scope`
+    /// without modifying conversation history or workspace files on disk.
+    pub async fn preview_rewind_for(
+        &self,
+        session_id: Option<&str>,
+        point_id: &str,
+        scope: RewindScope,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        if scope == RewindScope::ConversationOnly {
+            return Ok(Vec::new());
+        }
+        let state = self.session_state(session_id).await?;
+        let files = state
+            .gate
+            .file_snapshots
+            .lock()
+            .preview_rewind_to_point(point_id)?;
+        Ok(files)
+    }
+
+    /// Rewind conversation history, workspace files, or both back to `point_id` according to `scope`.
+    pub async fn rewind_session_with_mode_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        point_id: &str,
+        scope: RewindScope,
+    ) -> anyhow::Result<(SessionRuntimeSnapshot, Vec<PathBuf>)> {
+        let state = self.session_state(session_id).await?;
+        if is_root_conversation_active(&state.session) {
+            anyhow::bail!("Cannot rewind while a turn is active; cancel the active turn first.");
+        }
+
+        let rewind_conversation = matches!(scope, RewindScope::All | RewindScope::ConversationOnly);
+        let rewind_files = matches!(scope, RewindScope::All | RewindScope::FilesOnly);
+
+        if rewind_conversation {
+            state
+                .session
+                .rewind(point_id, None, None)
+                .await
+                .map_err(|e| anyhow::anyhow!("rewind failed ({}): {e}", e.code))?;
+            state.recap_gate.bump_epoch();
+        }
+
+        let restored_files = if rewind_files {
+            state
+                .gate
+                .file_snapshots
+                .lock()
+                .rewind_to_point(point_id)?
+        } else {
+            Vec::new()
+        };
+
+        // Rehydrate branch-scoped `OverrideScope::Session` overrides after conversation rewind and
+        // reconcile `McpPool` connections so re-enabled/disabled servers match the target branch state.
+        if rewind_conversation && let Ok(ov_view) = state.session.overrides() {
+            let known_tools: Vec<(String, String)> = self
+                .mcp_pool
+                .list_servers_now()
+                .into_iter()
+                .flat_map(|s| s.tools.into_iter().map(|t| (t.server_name, t.tool_name)))
+                .collect();
+            let disk_mcp = self.config.read().mcp_servers.clone();
+            state
+                .overlay
+                .write()
+                .rehydrate_from_session_overrides(&ov_view.session, &disk_mcp, &known_tools);
+            self.sync_mcp_servers_background(&state.cwd).await;
+            self.reconcile_all_mcp_groups_into_active().await;
+        }
+
+        let snap = build_runtime_snapshot(&state, &self.config.read());
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::Snapshot(Box::new(snap.clone())));
+        Ok((snap, restored_files))
+    }
+
+    /// Submit a user prompt (multimodal `ContentPart`s) to the focused session.
+    pub async fn submit_prompt(
+        self: &Arc<Self>,
+        parts: Vec<ContentPart>,
+        force_steer: bool,
+    ) -> anyhow::Result<()> {
+        self.submit_prompt_for(None, parts, force_steer).await
+    }
+
+    /// Submit a user prompt (multimodal `ContentPart`s) to an explicit `session_id` (or the
+    /// focused session when `session_id` is `None`).
+    /// - If `force_steer` is true while a turn is active, injects immediately via `Directive("steer")`.
+    /// - If a turn is active and `force_steer` is false, queues in `DraftQueue` (editable/holdable).
+    /// - Otherwise starts a new turn via `Session::submit_parts`.
+    pub async fn submit_prompt_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        parts: Vec<ContentPart>,
+        force_steer: bool,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let plain_text: String = parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if let HookDecision::Deny { reason, .. } = state
+            .hooks
+            .check_user_prompt(&state.session_id, &plain_text)
+            .await
+        {
+            anyhow::bail!("Prompt blocked by UserPromptSubmit hook: {reason}");
+        }
+
+        // Bump recap epoch immediately so any in-flight recap from an earlier
+        // idle window is cancelled instead of landing beneath this newer prompt.
+        state.recap_gate.bump_epoch();
+
+        // Update session metadata (`last_prompt`, immediate fallback title, `updated_at_ms`)
+        // inside Solaris engine.
+        let mut emitted_fallback_title: Option<String> = None;
+        let mut spawn_llm_title = false;
+        let meta_snapshot = {
+            let mut meta = state.meta.write();
+            meta.updated_at_ms = chrono::Utc::now().timestamp_millis();
+            if !plain_text.trim().is_empty() {
+                meta.last_prompt = Some(plain_text.chars().take(240).collect());
+                if !meta.manual_title
+                    && meta.title.is_none()
+                    && !state.title_generation_claimed.swap(true, Ordering::AcqRel)
+                {
+                    let fallback = title_fallback_from_user_text(&plain_text);
+                    meta.title = Some(fallback.clone());
+                    emitted_fallback_title = Some(fallback);
+                    spawn_llm_title = true;
+                }
+            }
+            meta.clone()
+        };
+        persist_session_metadata(&state.session, &meta_snapshot).await;
+
+        if let Some(title) = emitted_fallback_title {
+            let _ = self.event_tx.send_for(
+                &state.session_id,
+                RuntimeEvent::SessionTitleUpdated {
+                    session_id: state.session_id.clone(),
+                    title,
+                    is_manual: false,
+                },
+            );
+        }
+
+        if spawn_llm_title {
+            let bg_session = Arc::clone(&state.session);
+            let bg_meta = Arc::clone(&state.meta);
+            let bg_event_tx = self.event_tx.clone();
+            let bg_sid = state.session_id.clone();
+            let bg_prompt = plain_text.clone();
+            let bg_title_model = self.config.read().session_title_model.clone();
+            tokio::spawn(async move {
+                match run_session_title(&bg_session, "main", &bg_prompt, bg_title_model).await {
+                    Ok(generated) => {
+                        let updated_meta = {
+                            let mut meta = bg_meta.write();
+                            if meta.manual_title {
+                                None
+                            } else {
+                                meta.title = Some(generated.clone());
+                                Some(meta.clone())
+                            }
+                        };
+                        if let Some(meta_snap) = updated_meta {
+                            persist_session_metadata(&bg_session, &meta_snap).await;
+                            let _ = bg_event_tx.send_for(
+                                &bg_sid,
+                                RuntimeEvent::SessionTitleUpdated {
+                                    session_id: bg_sid.clone(),
+                                    title: generated,
+                                    is_manual: false,
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(session_id = %bg_sid, error = %err, "async session title generation skipped; keeping fallback title");
+                    }
+                }
+            });
+        }
+
+        let display_text = format_prompt_display_text(&parts);
+        let is_active = is_root_conversation_active(&state.session);
+        if is_active {
+            if force_steer {
+                let parts_json: Vec<Value> = parts.iter().map(ContentPart::to_json).collect();
+                let mut opts = DirectiveOptions::new();
+                opts.conversation_id = Some("main".to_owned());
+                opts.cancel_running_tools = false;
+                opts.cascade_children = false;
+                match state
+                    .session
+                    .directive(
+                        "interrupt",
+                        vec![json!({"type": "message", "content": parts_json})],
+                        opts,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        if let Some(text) = display_text {
+                            let _ = self.event_tx.send_for(
+                                &state.session_id,
+                                RuntimeEvent::UserPromptAccepted {
+                                    conversation_id: "main".to_owned(),
+                                    message_id: None,
+                                    text,
+                                    is_interjection: true,
+                                },
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        // Guard against active->idle TOCTOU: if the turn settled right before
+                        // `interrupt` landed, fall through and submit directly as the next turn.
+                        if is_root_conversation_active(&state.session) {
+                            return Err(anyhow::anyhow!("interrupt failed: {e}"));
+                        }
+                    }
+                }
+            } else {
+                let attachments = content_parts_to_draft_attachments(&parts);
+                let items = {
+                    let mut q = state.draft_queue.write();
+                    q.enqueue(plain_text, attachments);
+                    q.snapshot().items
+                };
+                let _ = self
+                    .event_tx
+                    .send_for(&state.session_id, RuntimeEvent::QueueUpdated(items));
+                // Guard against active->idle TOCTOU: if the turn settled while enqueueing,
+                // immediately drain the ready draft so it never strands in `QueuePane`.
+                if !is_root_conversation_active(&state.session) {
+                    let _ = drain_next_ready_draft_if_idle(&state, &self.event_tx).await;
+                }
+                return Ok(());
+            }
+        }
+
+        flush_pending_controls_if_idle(&state, &self.event_tx).await?;
+        maybe_bootstrap_goal_from_user_prompt(&state, &self.event_tx, &parts).await;
+
+        state
+            .session
+            .submit_parts(parts, Some("main"), None)
+            .await
+            .map_err(|e| anyhow::anyhow!("submit failed ({}): {e}", e.code))?;
+        if force_steer && let Some(text) = display_text {
+            let _ = self.event_tx.send_for(
+                &state.session_id,
+                RuntimeEvent::UserPromptAccepted {
+                    conversation_id: "main".to_owned(),
+                    message_id: None,
+                    text,
+                    is_interjection: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn cancel_turn(&self, cascade_children: bool) -> anyhow::Result<()> {
+        self.cancel_turn_for(None, cascade_children).await
+    }
+
+    pub async fn cancel_turn_for(
+        &self,
+        session_id: Option<&str>,
+        cascade_children: bool,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let mut opts = DirectiveOptions::new();
+        opts.conversation_id = Some("main".to_owned());
+        opts.cancel_running_tools = true;
+        opts.cascade_children = cascade_children;
+        state
+            .session
+            .directive("cancel", Vec::new(), opts)
+            .await
+            .map_err(|e| anyhow::anyhow!("cancel failed: {e}"))?;
+        let _ = flush_pending_controls_if_idle(&state, &self.event_tx).await;
+        Ok(())
+    }
+
+    pub async fn switch_model(
+        &self,
+        model_key: &str,
+        effort: Option<ReasoningEffort>,
+    ) -> anyhow::Result<()> {
+        self.switch_model_for(None, model_key, effort).await
+    }
+
+    pub async fn switch_model_for(
+        &self,
+        session_id: Option<&str>,
+        model_key: &str,
+        effort: Option<ReasoningEffort>,
+    ) -> anyhow::Result<()> {
+        let _ = self
+            .switch_model_with_watermark(session_id, model_key, effort, None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn switch_model_with_watermark(
+        &self,
+        session_id: Option<&str>,
+        model_key: &str,
+        effort: Option<ReasoningEffort>,
+        watermark: Option<ControlWatermark>,
+    ) -> anyhow::Result<ControlApplyOutcome> {
+        let state = self.session_state(session_id).await?;
+        let _guard = state.control_mutex.lock().await;
+        if !state
+            .control_watermarks
+            .lock()
+            .accept(ControlDomain::Sampling, watermark)
+        {
+            return Ok(ControlApplyOutcome::Superseded);
+        }
+
+        // Write staged target BEFORE inspecting active state to close the idle-transition race.
+        state.pending_controls.lock().model = Some((model_key.to_owned(), effort));
+
+        if !is_root_conversation_active(&state.session) {
+            let staged = std::mem::take(&mut *state.pending_controls.lock());
+            if let Err(err) =
+                commit_control_updates_locked(&state, &self.event_tx, staged, None, false).await
+            {
+                return Err(err);
+            }
+        }
+        Ok(ControlApplyOutcome::AppliedOrStaged)
+    }
+
+    /// Switch the active primary coding Agent (`--agent` / `/agent <name|path>`), re-composing
+    /// the system prompt (`PromptComposition::Extend|Full`, `AGENTS.md`, preloaded `skills`)
+    /// and applying the Agent's declared `tools` / `disallowedTools` / `effort` via Solaris `Directive`.
+    pub async fn switch_agent(&self, agent_selector: &str) -> anyhow::Result<String> {
+        self.switch_agent_for(None, agent_selector).await
+    }
+
+    pub async fn switch_agent_for(
+        &self,
+        session_id: Option<&str>,
+        agent_selector: &str,
+    ) -> anyhow::Result<String> {
+        let (selected_name, _) = self
+            .switch_agent_with_watermark(session_id, agent_selector, None)
+            .await?;
+        Ok(selected_name)
+    }
+
+    pub async fn switch_agent_with_watermark(
+        &self,
+        session_id: Option<&str>,
+        agent_selector: &str,
+        watermark: Option<ControlWatermark>,
+    ) -> anyhow::Result<(String, ControlApplyOutcome)> {
+        let state = self.session_state(session_id).await?;
+        let _guard = state.control_mutex.lock().await;
+        if !state
+            .control_watermarks
+            .lock()
+            .accept(ControlDomain::Agent, watermark)
+        {
+            let cur = state.active_agent.read().selector_identity();
+            return Ok((cur, ControlApplyOutcome::Superseded));
+        }
+
+        let effective_behavior = state
+            .pending_controls
+            .lock()
+            .behavior
+            .unwrap_or_else(|| *state.behavior.read());
+        if effective_behavior.locks_primary_agent() {
+            anyhow::bail!(
+                "Cannot switch foreground agent while {} behavior is active (switch to another behavior first)",
+                effective_behavior.display_label()
+            );
+        }
+        let trimmed = agent_selector.trim();
+        let def = resolve_agent_selector(trimmed, &state.cwd).or_else(|err| {
+            state
+                .agent_defs
+                .read()
+                .iter()
+                .find(|d| d.name == trimmed || d.selector_identity() == trimmed)
+                .cloned()
+                .ok_or(err)
+        })?;
+
+        let issues = def.primary_agent_issues();
+        if !issues.is_empty() {
+            let reasons: Vec<&str> = issues.into_iter().map(|i| i.message()).collect();
+            anyhow::bail!(
+                "agent '{}' cannot be selected as primary agent: {}",
+                def.name,
+                reasons.join(", ")
+            );
+        }
+
+        let selected_name = def.selector_identity();
+        // Stage BEFORE checking active state so an idle boundary racing with us sees it.
+        state.pending_controls.lock().agent = Some(def);
+
+        if !is_root_conversation_active(&state.session) {
+            let staged = std::mem::take(&mut *state.pending_controls.lock());
+            commit_control_updates_locked(&state, &self.event_tx, staged, None, false).await?;
+        }
+        Ok((selected_name, ControlApplyOutcome::AppliedOrStaged))
+    }
+
+    pub async fn switch_behavior(&self, behavior: BehaviorId) -> anyhow::Result<()> {
+        self.switch_behavior_for(None, behavior).await
+    }
+
+    pub async fn switch_behavior_for(
+        &self,
+        session_id: Option<&str>,
+        behavior: BehaviorId,
+    ) -> anyhow::Result<()> {
+        let _ = self
+            .switch_behavior_with_watermark(session_id, behavior, None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn switch_behavior_with_watermark(
+        &self,
+        session_id: Option<&str>,
+        behavior: BehaviorId,
+        watermark: Option<ControlWatermark>,
+    ) -> anyhow::Result<ControlApplyOutcome> {
+        let state = self.session_state(session_id).await?;
+        let _guard = state.control_mutex.lock().await;
+        if !state
+            .control_watermarks
+            .lock()
+            .accept(ControlDomain::Behavior, watermark)
+        {
+            return Ok(ControlApplyOutcome::Superseded);
+        }
+        validate_behavior_transition(&state, behavior)?;
+
+        state.pending_controls.lock().behavior = Some(behavior);
+
+        if !is_root_conversation_active(&state.session) {
+            let staged = std::mem::take(&mut *state.pending_controls.lock());
+            commit_control_updates_locked(&state, &self.event_tx, staged, None, false).await?;
+        }
+        Ok(ControlApplyOutcome::AppliedOrStaged)
+    }
+
+    async fn apply_behavior_transition(
+        &self,
+        state: &ActiveSessionState,
+        behavior: BehaviorId,
+        plan_approved: bool,
+        prefer_steer_if_active: bool,
+    ) -> anyhow::Result<()> {
+        let _guard = state.control_mutex.lock().await;
+        // Clear any conflicting staged behavior when applying an authoritative transition
+        // (such as immediate Plan approval unlock via Solaris `steer`).
+        state.pending_controls.lock().behavior = None;
+        commit_control_updates_locked(
+            state,
+            &self.event_tx,
+            PendingControlUpdates {
+                behavior: Some(behavior),
+                ..Default::default()
+            },
+            Some(plan_approved),
+            prefer_steer_if_active,
+        )
+        .await
+    }
+
+    pub async fn set_permission_mode(&self, mode: PermissionMode) -> anyhow::Result<()> {
+        self.set_permission_mode_for(None, mode).await
+    }
+
+    pub async fn set_permission_mode_for(
+        &self,
+        session_id: Option<&str>,
+        mode: PermissionMode,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        *state.gate.permission_mode.write() = mode;
+        state.gate.bump_permission_mode_epoch();
+        if mode != PermissionMode::AlwaysApprove {
+            *state.gate.allow_all_edits_in_session.write() = false;
+        }
+        let meta_snapshot = {
+            let mut meta = state.meta.write();
+            meta.permission_mode = mode;
+            meta.clone()
+        };
+        persist_session_metadata(&state.session, &meta_snapshot).await;
+        let _ = self.event_tx.send_for(
+            &state.session_id,
+            RuntimeEvent::PermissionModeChanged {
+                session_id: state.session_id.clone(),
+                mode,
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn resolve_interaction(
+        &self,
+        interaction_id: &str,
+        resolution: InteractionResolution,
+    ) -> anyhow::Result<()> {
+        self.resolve_interaction_for(None, interaction_id, resolution)
+            .await
+    }
+
+    pub async fn resolve_interaction_for(
+        &self,
+        session_id: Option<&str>,
+        interaction_id: &str,
+        resolution: InteractionResolution,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let interaction_is_main = state
+            .session
+            .interactions()
+            .list_pending(None)
+            .ok()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|item| {
+                        item.get("interactionId").and_then(Value::as_str) == Some(interaction_id)
+                    })
+                    .and_then(|item| {
+                        item.get("conversationId")
+                            .and_then(Value::as_str)
+                            .map(|cid| cid == "main")
+                    })
+            })
+            .unwrap_or(true);
+        let mut switched_root_mode: Option<PermissionMode> = None;
+        let payload = match resolution {
+            InteractionResolution::ToolApproval {
+                approved,
+                remember_rule,
+                switch_mode,
+                feedback,
+            } => {
+                if let Some(rule) = remember_rule {
+                    if rule == crate::permission::ALLOW_EDITS_SESSION_OPTION_ID {
+                        if interaction_is_main {
+                            *state.gate.allow_all_edits_in_session.write() = true;
+                        }
+                    } else {
+                        state.gate.permission_rules.write().allow.push(rule);
+                    }
+                }
+                if interaction_is_main
+                    && let Some(next_mode) = switch_mode
+                {
+                    *state.gate.permission_mode.write() = next_mode;
+                    state.gate.bump_permission_mode_epoch();
+                    if next_mode != PermissionMode::AlwaysApprove {
+                        *state.gate.allow_all_edits_in_session.write() = false;
+                    }
+                    switched_root_mode = Some(next_mode);
+                }
+                if approved {
+                    json!({ "approved": true })
+                } else {
+                    json!({ "approved": false, "reason": feedback.unwrap_or_else(|| "User rejected tool call".into()) })
+                }
+            }
+            InteractionResolution::AskUser { answer } => json!({ "answer": answer }),
+            InteractionResolution::PlanApproval { approved, feedback } => {
+                if let Some(ref mut retained) = *state.gate.retained_plan.write() {
+                    retained.approved = Some(approved);
+                    retained.feedback = feedback.clone();
+                }
+                if approved {
+                    *state.plan_approved.write() = true;
+                    // Unlock write tools immediately on the active turn via Solaris `steer`
+                    // directive while transitioning out of read-only Plan gating.
+                    let _ = self
+                        .apply_behavior_transition(&state, BehaviorId::Normal, true, true)
+                        .await;
+                    json!({ "approved": true })
+                } else {
+                    json!({ "approved": false, "reason": feedback.unwrap_or_else(|| "Revise plan".into()) })
+                }
+            }
+        };
+        state
+            .session
+            .interactions()
+            .resolve(interaction_id, payload)
+            .await
+            .map_err(|e| anyhow::anyhow!("resolve interaction failed: {e}"))?;
+        if let Some(next_mode) = switched_root_mode {
+            let meta_snapshot = {
+                let mut meta = state.meta.write();
+                meta.permission_mode = next_mode;
+                meta.clone()
+            };
+            persist_session_metadata(&state.session, &meta_snapshot).await;
+            let _ = self.event_tx.send_for(
+                &state.session_id,
+                RuntimeEvent::PermissionModeChanged {
+                    session_id: state.session_id.clone(),
+                    mode: next_mode,
+                },
+            );
+        }
+        publish_behavior_availability(&state, &self.event_tx);
+        Ok(())
+    }
+
+    pub async fn compact_session(&self, focus: Option<String>) -> anyhow::Result<()> {
+        self.compact_session_for(None, focus).await
+    }
+
+    pub async fn compact_session_for(
+        &self,
+        session_id: Option<&str>,
+        focus: Option<String>,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let compaction_model = self.config.read().compaction_model.clone();
+        let opts = CompactOptions {
+            focus,
+            model: compaction_model,
+            tools_mode: None,
+        };
+        state
+            .session
+            .compact(Some("main"), Some(opts))
+            .await
+            .map_err(|e| anyhow::anyhow!("compact failed: {e}"))?;
+        Ok(())
+    }
+
+    pub async fn ask_btw(&self, question: &str) -> anyhow::Result<String> {
+        self.ask_btw_for(None, question).await
+    }
+
+    pub async fn ask_btw_for(
+        &self,
+        session_id: Option<&str>,
+        question: &str,
+    ) -> anyhow::Result<String> {
+        let state = self.session_state(session_id).await?;
+        run_btw_probe(&state.session, "main", question, None, None)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    pub async fn session_recap(&self) -> anyhow::Result<String> {
+        self.session_recap_for(None).await
+    }
+
+    pub async fn session_recap_for(&self, session_id: Option<&str>) -> anyhow::Result<String> {
+        Ok(self
+            .session_recap_with_options(session_id, false)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Generate a session recap with authoritative gating:
+    /// - Manual (`auto == false`): requires at least 1 main user turn; single-flight serialized;
+    ///   commits the recap turn watermark so a subsequent auto-recap does not immediately duplicate it.
+    /// - Automatic (`auto == true`): requires >=3 main turns, strictly more turns than the last
+    ///   committed recap, >=3 minutes elapsed since the last completed main turn, single-flight
+    ///   serialization, epoch stability across the sideband call, and short-output display check.
+    /// Returns `Ok(None)` when suppressed by gates or cancelled by newer user input.
+    pub async fn session_recap_with_options(
+        &self,
+        session_id: Option<&str>,
+        auto: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let state = self.session_state(session_id).await?;
+        let recap_epoch = state.recap_gate.epoch();
+
+        let main_turns =
+            collect_message_summaries(&*state.session, "main", &["user"], 0)
+                .map(|v| v.len())
+                .unwrap_or(0);
+        let last = state.recap_gate.healed_last_recap_turn(main_turns);
+        let last_completed_ms = state.recap_gate.last_turn_completed_at_ms();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let idle_ok = last_completed_ms != 0 && now_ms.saturating_sub(last_completed_ms) >= RECAP_MIN_IDLE_MS;
+
+        if let Err(reason) = recap_gate(main_turns, last, auto, idle_ok) {
+            tracing::debug!(auto, main_turns, last, reason, "skipping session recap");
+            return Ok(None);
+        }
+
+        let Some(_in_flight_guard) = RecapInFlightGuard::try_acquire(&state.recap_gate) else {
+            tracing::debug!(auto, main_turns, "skipping session recap: another recap in flight");
+            return Ok(None);
+        };
+
+        let out = run_session_recap(&state.session, "main", None)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if out.summary.is_empty() {
+            return Ok(None);
+        }
+
+        // New user prompt arrived while generating — drop without advancing the watermark.
+        if state.recap_gate.epoch() != recap_epoch {
+            tracing::debug!(
+                auto,
+                recap_epoch,
+                current_epoch = state.recap_gate.epoch(),
+                "dropping stale session recap after newer user prompt"
+            );
+            return Ok(None);
+        }
+
+        state.recap_gate.commit_recap(main_turns);
+        let meta_snap = {
+            let mut m = state.meta.write();
+            m.last_recap_main_turn = main_turns;
+            m.clone()
+        };
+        persist_session_metadata(&state.session, &meta_snap).await;
+        if auto && should_suppress_auto_recap_display(&out.raw, &out.summary) {
+            tracing::debug!(
+                raw_bytes = out.raw.len(),
+                summary_bytes = out.summary.len(),
+                "suppressing overly verbose auto recap"
+            );
+            return Ok(None);
+        }
+        Ok(Some(out.summary))
+    }
+
+    /// Execute a host `/goal` command directly against the addressed session's `GoalState`.
+    ///
+    /// Supports `set <objective>`, `edit <objective>`, `budget <tokens|none>`,
+    /// `pause`, `resume`/`restart`, `clear`, and `status`.
+    pub async fn execute_goal_slash_for(
+        &self,
+        session_id: Option<&str>,
+        args: &str,
+    ) -> anyhow::Result<String> {
+        let state = self.session_state(session_id).await?;
+        let trimmed = args.trim();
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or_default().to_ascii_lowercase();
+        let rest = parts.next().map(str::trim).unwrap_or_default();
+
+        match sub.as_str() {
+            "" | "status" => {
+                let current = state.goal.read().clone();
+                match current {
+                    Some(g) => {
+                        let status = match g.status {
+                            GoalStatus::Active => "active",
+                            GoalStatus::Paused => "paused",
+                            GoalStatus::Completed => "completed",
+                            GoalStatus::Blocked => "blocked",
+                        };
+                        let budget = g
+                            .token_budget
+                            .map(|b| format!(" · budget {b} tokens"))
+                            .unwrap_or_default();
+                        Ok(format!("Goal ({status}): {}{budget}", g.objective))
+                    }
+                    None => Ok("No active Goal in this session.".to_owned()),
+                }
+            }
+            "set" => {
+                if rest.is_empty() {
+                    anyhow::bail!("Goal objective must not be empty. Usage: /goal set <objective>");
+                }
+                let cur_behavior = *state.behavior.read();
+                if cur_behavior == BehaviorId::Orchestrator {
+                    // Preserve Orchestrator coordinator prompt and restricted toolset while
+                    // layering Goal autonomous continuation (`settlePolicy = "goal"`).
+                    validate_behavior_transition(&state, BehaviorId::Goal)?;
+                } else if cur_behavior != BehaviorId::Goal {
+                    self.switch_behavior_for(session_id, BehaviorId::Goal)
+                        .await?;
+                } else {
+                    validate_behavior_transition(&state, BehaviorId::Goal)?;
+                }
+                let baseline_usage = read_goal_usage_totals(&state.session);
+                let next = GoalState::new_with_baseline_usage(rest.to_owned(), None, baseline_usage);
+                self.set_goal_for(session_id, Some(next)).await?;
+                if !is_root_conversation_active(&state.session)
+                    && !has_pending_main_interaction(&state.session)
+                {
+                    let start_prompt = format!(
+                        "[Goal Started]\nObjective: {rest}\n\
+                         Begin working toward this objective now. Execute concrete steps and verify your results before calling `update_goal` with `status = \"completed\"`."
+                    );
+                    let mut post_opts = PostEventOptions::new("goal", start_prompt);
+                    post_opts.conversation_id = Some("main".to_owned());
+                    post_opts.coalesce_key = Some("goal:start".to_owned());
+                    post_opts.wake = Some("always".to_owned());
+                    let _ = state.session.post_event(post_opts).await;
+                }
+                Ok(format!("Goal set: {rest}"))
+            }
+            "edit" => {
+                if rest.is_empty() {
+                    anyhow::bail!(
+                        "Goal objective must not be empty. Usage: /goal edit <objective>"
+                    );
+                }
+                let mut current = state
+                    .goal
+                    .read()
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("No Goal exists. Use /goal set to create one."))?;
+                current.objective = rest.to_owned();
+                self.set_goal_for(session_id, Some(current)).await?;
+                Ok(format!("Goal updated: {rest}"))
+            }
+            "budget" => {
+                if rest.is_empty() {
+                    anyhow::bail!("Usage: /goal budget <tokens|none>");
+                }
+                let mut current = state
+                    .goal
+                    .read()
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("No Goal exists. Use /goal set to create one."))?;
+                let next_budget = if rest.eq_ignore_ascii_case("none")
+                    || rest.eq_ignore_ascii_case("unlimited")
+                {
+                    None
+                } else {
+                    let tokens = rest
+                        .replace([',', '_'], "")
+                        .parse::<u64>()
+                        .map_err(|_| anyhow::anyhow!("Invalid token budget: {rest}"))?;
+                    if tokens == 0 {
+                        anyhow::bail!("Token budget must be greater than zero (or 'none').");
+                    }
+                    Some(tokens)
+                };
+                current.token_budget = next_budget;
+                self.set_goal_for(session_id, Some(current)).await?;
+                Ok(match next_budget {
+                    Some(b) => format!("Goal token budget set to {b} tokens."),
+                    None => "Goal token budget cleared (unlimited).".to_owned(),
+                })
+            }
+            "pause" => {
+                let mut current = state
+                    .goal
+                    .read()
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("No active Goal to pause."))?;
+                current.pause("Paused by user");
+                self.set_goal_for(session_id, Some(current)).await?;
+                Ok("Goal paused.".to_owned())
+            }
+            "resume" | "restart" => {
+                let mut current = state
+                    .goal
+                    .read()
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("No Goal to resume. Use /goal set first."))?;
+                let cur_behavior = *state.behavior.read();
+                if cur_behavior == BehaviorId::Orchestrator {
+                    validate_behavior_transition(&state, BehaviorId::Goal)?;
+                } else if cur_behavior != BehaviorId::Goal {
+                    self.switch_behavior_for(session_id, BehaviorId::Goal)
+                        .await?;
+                } else {
+                    validate_behavior_transition(&state, BehaviorId::Goal)?;
+                }
+                current.status = GoalStatus::Active;
+                current.blocker = None;
+                current.consecutive_stalls = 0;
+                current.record_session_usage(&read_goal_usage_totals(&state.session));
+                current.touch();
+                let objective = current.objective.clone();
+                self.set_goal_for(session_id, Some(current)).await?;
+                if !is_root_conversation_active(&state.session)
+                    && !has_pending_main_interaction(&state.session)
+                {
+                    let resume_prompt = format!(
+                        "[Goal Resumed]\nObjective: {objective}\n\
+                         Resume pursuing this objective from current workspace evidence. Execute the next concrete step and verify before calling `update_goal` with `status = \"completed\"`."
+                    );
+                    let mut post_opts = PostEventOptions::new("goal", resume_prompt);
+                    post_opts.conversation_id = Some("main".to_owned());
+                    post_opts.coalesce_key = Some("goal:resume".to_owned());
+                    post_opts.wake = Some("always".to_owned());
+                    let _ = state.session.post_event(post_opts).await;
+                }
+                Ok("Goal resumed.".to_owned())
+            }
+            "clear" => {
+                self.set_goal_for(session_id, None).await?;
+                Ok("Goal cleared.".to_owned())
+            }
+            other => anyhow::bail!(
+                "Unknown /goal subcommand: {other}. Use set, edit, budget, pause, resume, status, or clear."
+            ),
+        }
+    }
+
+    pub async fn start_trajectory_viewer(&self) -> anyhow::Result<String> {
+        self.start_trajectory_viewer_for(None).await
+    }
+
+    pub async fn start_trajectory_viewer_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let state = self.session_state(session_id).await?;
+        let mut guard = state.trajectory_server.lock().await;
+        if let Some(ref existing) = *guard {
+            return Ok(existing.url.clone());
+        }
+        let handle = start_trajectory_server(&state.session_id, &state.volume_dir).await?;
+        let url = handle.url.clone();
+        *guard = Some(handle);
+        Ok(url)
+    }
+
+    pub fn list_sessions(
+        &self,
+        filter_cwd: Option<&Path>,
+    ) -> Result<Vec<SessionListEntry>, StorageError> {
+        list_sessions_in(&self.grow_home, filter_cwd)
+    }
+
+    pub fn search_sessions(&self, query: &str) -> Result<Vec<SessionListEntry>, StorageError> {
+        search_sessions_in(&self.grow_home, query)
+    }
+
+    /// Lock-free session metadata lookup via Solaris `inspect_session`.
+    pub async fn read_session_meta_lockfree(
+        &self,
+        session_id: &str,
+    ) -> Result<GrowSessionMeta, StorageError> {
+        {
+            let guard = self.pool.lock().await;
+            if let Some(state) = guard.sessions.get(session_id) {
+                return Ok(state.meta.read().clone());
+            }
+        }
+        let inspector = self
+            .inspect_session(session_id)
+            .await
+            .map_err(|_| StorageError::NotFound(session_id.to_owned()))?;
+        let view_res = inspector
+            .view()
+            .map_err(|e| map_runtime_storage_error(session_id, e));
+        inspector.close();
+        let view = view_res?;
+        GrowSessionMeta::from_session_metadata(
+            &view.session_id,
+            view.created_at.as_deref(),
+            view.updated_at.as_deref(),
+            view.metadata.as_ref(),
+        )
+        .ok_or_else(|| StorageError::NotFound(session_id.to_owned()))
+    }
+
+    /// Rename any session (online via `Session::update_metadata` if open in this controller's pool,
+    /// or offline under Solaris per-session `.lock` returning `StorageError::VolumeLocked` if held
+    /// by another process).
+    pub async fn rename_session(&self, session_id: &str, title: &str) -> Result<(), StorageError> {
+        let open_state = {
+            let guard = self.pool.lock().await;
+            guard.sessions.get(session_id).cloned()
+        };
+        if let Some(state) = open_state {
+            let meta_snapshot = {
+                let mut meta = state.meta.write();
+                meta.title = Some(title.to_owned());
+                meta.manual_title = true;
+                meta.updated_at_ms = chrono::Utc::now().timestamp_millis();
+                meta.clone()
+            };
+            state
+                .title_generation_claimed
+                .store(true, Ordering::Release);
+            state
+                .session
+                .update_metadata(
+                    meta_snapshot.to_update_patch(),
+                    UpdateMetadataOptions::default(),
+                )
+                .await
+                .map_err(|e| map_runtime_storage_error(session_id, e))?;
+            let _ = self.event_tx.send_for(
+                session_id,
+                RuntimeEvent::SessionTitleUpdated {
+                    session_id: session_id.to_owned(),
+                    title: title.to_owned(),
+                    is_manual: true,
+                },
+            );
+            return Ok(());
+        }
+        rename_session_in(&self.grow_home, session_id, title)
+    }
+
+    /// Return full five-dimensional session usage (totals, per-model, per-conversation, per-purpose)
+    /// directly from Solaris's zero-pread `Session::usage`.
+    pub async fn session_usage_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<SessionUsageResponse> {
+        let state = self.session_state(session_id).await?;
+        let raw = state
+            .session
+            .usage(None, None)
+            .unwrap_or_else(|_| json!({}));
+        Ok(parse_usage_response(&raw))
+    }
+
+    /// Atomically delete a session on disk via Solaris `AgentServer::delete_session`
+    /// (`StorageLockScope::Session` enforces exclusive ownership without host `.lock` probing).
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), StorageError> {
+        let other_server = {
+            let guard = self.pool.lock().await;
+            if guard.sessions.contains_key(session_id) {
+                return Err(StorageError::VolumeLocked(session_id.to_owned()));
+            }
+            guard.sessions.values().next().map(|s| Arc::clone(&s.server))
+        };
+        if let Some(server) = other_server {
+            return delete_session_via_server(&server, &self.grow_home, session_id).await;
+        }
+        let server = open_maintenance_server(&self.grow_home)?;
+        let res = delete_session_via_server(&server, &self.grow_home, session_id).await;
+        server.close().await;
+        res
+    }
+
+    pub async fn active_session_id(&self) -> Option<String> {
+        self.active_state().await.map(|s| s.session_id.clone())
+    }
+
+    pub async fn is_session_open(&self, session_id: &str) -> bool {
+        self.pool.lock().await.sessions.contains_key(session_id)
+    }
+
+    pub async fn is_session_busy(&self, session_id: &str) -> bool {
+        let state = {
+            let guard = self.pool.lock().await;
+            guard.sessions.get(session_id).cloned()
+        };
+        state.is_some_and(|s| is_root_conversation_active(&s.session))
+    }
+
+    /// Resolve either an open root session ID (yielding `conversation_id = "main"`) or a child
+    /// `conversation_id` belonging to any open session in the pool.
+    async fn resolve_session_and_conversation(
+        &self,
+        session_id: Option<&str>,
+    ) -> Option<(Arc<ActiveSessionState>, String)> {
+        if let Ok(state) = self.session_state(session_id).await {
+            return Some((state, "main".to_owned()));
+        }
+        let cid = session_id?;
+        let states: Vec<Arc<ActiveSessionState>> = {
+            let guard = self.pool.lock().await;
+            guard.sessions.values().cloned().collect()
+        };
+        for state in states {
+            if let Ok(convs) = state.session.conversations().list()
+                && convs
+                    .iter()
+                    .any(|c| c.get("conversationId").and_then(Value::as_str) == Some(cid))
+            {
+                return Some((state, cid.to_owned()));
+            }
+        }
+        None
+    }
+
+    /// Query authoritative in-process turn/prompt lifecycle status for Pager's prompt watchdog.
+    /// Accepts either a root session ID (checking `"main"`) or an open child `conversation_id`.
+    pub async fn query_prompt_status_for(
+        &self,
+        session_id: Option<&str>,
+        prompt_id: Option<&str>,
+    ) -> Option<PromptStatusSnapshot> {
+        let (state, target_cid) = self.resolve_session_and_conversation(session_id).await?;
+        let turns = state.session.turns(Some(&target_cid)).unwrap_or_default();
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let parse_turn_start_ms = |turn: &Value| -> u64 {
+            turn.get("createdAt")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis().max(0) as u64)
+                .unwrap_or(now_ms)
+        };
+        let classify_turn = |turn: &Value| -> Option<PromptStatusSnapshot> {
+            match turn.get("status").and_then(Value::as_str) {
+                Some("running" | "pending" | "paused") => Some(PromptStatusSnapshot::Running {
+                    turn_start_ms: parse_turn_start_ms(turn),
+                }),
+                Some("completed" | "succeeded") => Some(PromptStatusSnapshot::Terminal {
+                    stop_reason: "end_turn".to_owned(),
+                    agent_result: None,
+                }),
+                Some("cancelled") => Some(PromptStatusSnapshot::Terminal {
+                    stop_reason: "cancelled".to_owned(),
+                    agent_result: None,
+                }),
+                Some("failed" | "error") => Some(PromptStatusSnapshot::Terminal {
+                    stop_reason: "error".to_owned(),
+                    agent_result: turn
+                        .pointer("/error/message")
+                        .or_else(|| turn.get("error"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                }),
+                _ => None,
+            }
+        };
+
+        if let Some(pid) = prompt_id {
+            if let Some(matched) = turns.iter().rev().find(|t| {
+                t.get("turnId").and_then(Value::as_str) == Some(pid)
+                    || t.get("requestId").and_then(Value::as_str) == Some(pid)
+            }) && let Some(status) = classify_turn(matched)
+            {
+                return Some(status);
+            }
+            if target_cid == "main"
+                && let Some(pos) = state
+                    .draft_queue
+                    .read()
+                    .snapshot()
+                    .items
+                    .iter()
+                    .position(|item| item.id == pid)
+            {
+                return Some(PromptStatusSnapshot::Queued { position: pos });
+            }
+        }
+
+        if is_conversation_active(&state.session, &target_cid) {
+            let turn_start_ms = turns
+                .iter()
+                .rev()
+                .find(|t| t.get("status").and_then(Value::as_str) == Some("running"))
+                .or_else(|| turns.last())
+                .map(parse_turn_start_ms)
+                .unwrap_or(now_ms);
+            return Some(PromptStatusSnapshot::Running { turn_start_ms });
+        }
+
+        if let Some(last) = turns.last()
+            && let Some(status) = classify_turn(last)
+        {
+            return Some(status);
+        }
+
+        Some(PromptStatusSnapshot::Absent)
+    }
+
+    /// Return all session IDs currently open in the multi-session pool.
+    pub async fn open_session_ids(&self) -> Vec<String> {
+        self.pool.lock().await.sessions.keys().cloned().collect()
+    }
+
+    /// Switch focus to an already-open session in the controller pool without closing others.
+    pub async fn focus_session(&self, session_id: &str) -> anyhow::Result<()> {
+        let mut guard = self.pool.lock().await;
+        if !guard.sessions.contains_key(session_id) {
+            anyhow::bail!("session '{session_id}' is not open in runtime");
+        }
+        guard.focused_id = Some(session_id.to_owned());
+        Ok(())
+    }
+
+    pub async fn queue_hold_for_edit(&self, id: &str, edit_id: String) -> anyhow::Result<bool> {
+        self.queue_hold_for_edit_for(None, id, edit_id).await
+    }
+
+    pub async fn queue_hold_for_edit_for(
+        &self,
+        session_id: Option<&str>,
+        id: &str,
+        edit_id: String,
+    ) -> anyhow::Result<bool> {
+        let state = self.session_state(session_id).await?;
+        let (ok, items) = {
+            let mut q = state.draft_queue.write();
+            let ok = q.hold_for_edit(id, edit_id);
+            (ok, q.snapshot().items)
+        };
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::QueueUpdated(items));
+        Ok(ok)
+    }
+
+    pub async fn queue_release_edit(&self, id: &str, edit_id: &str) -> anyhow::Result<bool> {
+        self.queue_release_edit_for(None, id, edit_id).await
+    }
+
+    pub async fn queue_release_edit_for(
+        &self,
+        session_id: Option<&str>,
+        id: &str,
+        edit_id: &str,
+    ) -> anyhow::Result<bool> {
+        let state = self.session_state(session_id).await?;
+        let (ok, items) = {
+            let mut q = state.draft_queue.write();
+            let ok = q.release_edit(id, edit_id);
+            (ok, q.snapshot().items)
+        };
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::QueueUpdated(items));
+        if ok && !is_root_conversation_active(&state.session) {
+            let _ = drain_next_ready_draft_if_idle(&state, &self.event_tx).await;
+        }
+        Ok(ok)
+    }
+
+    pub async fn queue_edit_text(
+        &self,
+        id: &str,
+        expected_version: Option<u64>,
+        new_text: String,
+    ) -> anyhow::Result<()> {
+        self.queue_edit_text_for(None, id, expected_version, new_text)
+            .await
+    }
+
+    pub async fn queue_edit_text_for(
+        &self,
+        session_id: Option<&str>,
+        id: &str,
+        expected_version: Option<u64>,
+        new_text: String,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let items = {
+            let mut q = state.draft_queue.write();
+            q.edit_text(id, expected_version, new_text)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            q.snapshot().items
+        };
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::QueueUpdated(items));
+        if !is_root_conversation_active(&state.session) {
+            let _ = drain_next_ready_draft_if_idle(&state, &self.event_tx).await;
+        }
+        Ok(())
+    }
+
+    pub async fn queue_remove(
+        &self,
+        id: &str,
+        expected_version: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.queue_remove_for(None, id, expected_version).await
+    }
+
+    pub async fn queue_remove_for(
+        &self,
+        session_id: Option<&str>,
+        id: &str,
+        expected_version: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let items = {
+            let mut q = state.draft_queue.write();
+            q.remove(id, expected_version)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            q.snapshot().items
+        };
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::QueueUpdated(items));
+        Ok(())
+    }
+
+    pub async fn queue_reorder(&self, ordered_ids: &[String]) -> anyhow::Result<()> {
+        self.queue_reorder_for(None, ordered_ids).await
+    }
+
+    pub async fn queue_reorder_for(
+        &self,
+        session_id: Option<&str>,
+        ordered_ids: &[String],
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let items = {
+            let mut q = state.draft_queue.write();
+            q.reorder(ordered_ids).map_err(|e| anyhow::anyhow!(e))?;
+            q.snapshot().items
+        };
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::QueueUpdated(items));
+        Ok(())
+    }
+
+    pub async fn queue_clear(&self) -> anyhow::Result<()> {
+        self.queue_clear_for(None).await
+    }
+
+    pub async fn queue_clear_for(&self, session_id: Option<&str>) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let items = {
+            let mut q = state.draft_queue.write();
+            q.clear();
+            q.snapshot().items
+        };
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::QueueUpdated(items));
+        Ok(())
+    }
+
+    pub async fn queue_interject(&self, id: &str, new_text: Option<String>) -> anyhow::Result<()> {
+        self.queue_interject_for(None, id, new_text).await
+    }
+
+    pub async fn queue_interject_for(
+        &self,
+        session_id: Option<&str>,
+        id: &str,
+        new_text: Option<String>,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let (popped, items) = {
+            let mut q = state.draft_queue.write();
+            let item = q.take_for_steer(id, new_text);
+            (item, q.snapshot().items)
+        };
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::QueueUpdated(items));
+        if let Some(draft) = popped {
+            let parts = draft_item_to_content_parts(&draft);
+            let display_text = format_prompt_display_text(&parts);
+            let msg_id = format!("queue-{}", draft.id);
+            let dispatch_res: anyhow::Result<bool> = if is_root_conversation_active(&state.session) {
+                let parts_json: Vec<Value> = parts.iter().map(ContentPart::to_json).collect();
+                let mut opts = DirectiveOptions::new();
+                opts.conversation_id = Some("main".to_owned());
+                opts.cancel_running_tools = false;
+                opts.cascade_children = false;
+                match state
+                    .session
+                    .directive(
+                        "interrupt",
+                        vec![json!({"type": "message", "content": parts_json})],
+                        opts,
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(_e) if !is_root_conversation_active(&state.session) => {
+                        let _ = flush_pending_controls_if_idle(&state, &self.event_tx).await;
+                        maybe_bootstrap_goal_from_user_prompt(&state, &self.event_tx, &parts).await;
+                        state
+                            .session
+                            .submit_parts(parts, Some("main"), None)
+                            .await
+                            .map(|_| false)
+                            .map_err(|se| anyhow::anyhow!("queue submit failed: {se}"))
+                    }
+                    Err(e) => Err(anyhow::anyhow!("queue interrupt failed: {e}")),
+                }
+            } else {
+                let _ = flush_pending_controls_if_idle(&state, &self.event_tx).await;
+                maybe_bootstrap_goal_from_user_prompt(&state, &self.event_tx, &parts).await;
+                state
+                    .session
+                    .submit_parts(parts, Some("main"), None)
+                    .await
+                    .map(|_| false)
+                    .map_err(|e| anyhow::anyhow!("queue submit failed: {e}"))
+            };
+            match dispatch_res {
+                Ok(was_interjection) => {
+                    if let Some(text) = display_text {
+                        let _ = self.event_tx.send_for(
+                            &state.session_id,
+                            RuntimeEvent::UserPromptAccepted {
+                                conversation_id: "main".to_owned(),
+                                message_id: Some(msg_id),
+                                text,
+                                is_interjection: was_interjection,
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    let restored = {
+                        let mut q = state.draft_queue.write();
+                        q.push_front(draft);
+                        q.snapshot().items
+                    };
+                    let _ = self
+                        .event_tx
+                        .send_for(&state.session_id, RuntimeEvent::QueueUpdated(restored));
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Directly steer an active or idle child conversation by explicit `conversation_id`
+    /// without mutating session `foreground` focus in `journal.jsonl`.
+    pub async fn steer_conversation_for(
+        &self,
+        session_id: Option<&str>,
+        conversation_id: &str,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("steer message cannot be empty");
+        }
+        let state = self.session_state(session_id).await?;
+        let mut opts = DirectiveOptions::new();
+        opts.conversation_id = Some(conversation_id.to_owned());
+        opts.cancel_running_tools = false;
+        opts.cascade_children = false;
+        state
+            .session
+            .directive(
+                "interrupt",
+                vec![json!({"type": "message", "content": trimmed})],
+                opts,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("interrupt conversation '{conversation_id}' failed: {e}"))?;
+        let _ = self.event_tx.send_for(
+            &state.session_id,
+            RuntimeEvent::UserPromptAccepted {
+                conversation_id: conversation_id.to_owned(),
+                message_id: None,
+                text: trimmed.to_owned(),
+                is_interjection: true,
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn kill_background_task(&self, task_id: &str) -> anyhow::Result<()> {
+        self.kill_background_task_for(None, task_id).await
+    }
+
+    pub async fn kill_background_task_for(
+        &self,
+        session_id: Option<&str>,
+        task_id: &str,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let _ = state.terminal_backend.kill_task(task_id).await;
+        let snapshot = {
+            let mut map = state.gate.background_tasks.write();
+            if let Some(entry) = map.get_mut(task_id) {
+                entry.running = false;
+                if entry.exit_code.is_none() && entry.signal.is_none() {
+                    entry.signal = Some("killed".to_owned());
+                }
+            }
+            map.values().cloned().collect::<Vec<_>>()
+        };
+        let _ = self.event_tx.send_for(
+            &state.session_id,
+            RuntimeEvent::BackgroundTasksUpdated(snapshot),
+        );
+        Ok(())
+    }
+
+    pub async fn cancel_subagent(&self, conversation_id: &str) -> anyhow::Result<()> {
+        self.cancel_subagent_for(None, conversation_id).await
+    }
+
+    pub async fn cancel_subagent_for(
+        &self,
+        session_id: Option<&str>,
+        conversation_id: &str,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let mut opts = DirectiveOptions::new();
+        opts.conversation_id = Some(conversation_id.to_owned());
+        opts.cancel_running_tools = true;
+        opts.cascade_children = true;
+        state
+            .session
+            .directive("cancel", Vec::new(), opts)
+            .await
+            .map_err(|e| anyhow::anyhow!("cancel subagent failed: {e}"))?;
+        Ok(())
+    }
+
+    pub async fn set_goal(&self, goal: Option<GoalState>) -> anyhow::Result<()> {
+        self.set_goal_for(None, goal).await
+    }
+
+    pub async fn set_goal_for(
+        &self,
+        session_id: Option<&str>,
+        goal: Option<GoalState>,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let is_active_goal = goal
+            .as_ref()
+            .is_some_and(|g| g.status == GoalStatus::Active);
+        if is_active_goal {
+            state.gate.reset_goal_progress_baseline();
+        }
+        *state.goal.write() = goal.clone();
+        let meta_snapshot = {
+            let mut meta = state.meta.write();
+            meta.goal_state = goal.clone();
+            meta.clone()
+        };
+        persist_session_metadata(&state.session, &meta_snapshot).await;
+        let target_preset = if is_active_goal { "goal" } else { "hooks" };
+        let allow_ask_user = if is_active_goal {
+            false
+        } else {
+            allow_ask_user_for_behavior(*state.behavior.read())
+        };
+        let control = if is_root_conversation_active(&state.session) {
+            "steer"
+        } else {
+            "followUp"
+        };
+        let mut opts = DirectiveOptions::new();
+        opts.conversation_id = Some("main".to_owned());
+        let _ = state
+            .session
+            .directive(
+                control,
+                vec![
+                    json!({"type": "settlePolicy", "preset": target_preset}),
+                    json!({"type": "allowAskUser", "allowAskUser": allow_ask_user}),
+                ],
+                opts,
+            )
+            .await;
+        let _ = self
+            .event_tx
+            .send_for(&state.session_id, RuntimeEvent::GoalUpdated(goal));
+        Ok(())
+    }
+
+    /// Return the latest retained Plan artifact & approval status for `/plan` inspection.
+    pub async fn retained_plan_state(&self) -> Option<RetainedPlanState> {
+        self.retained_plan_state_for(None).await
+    }
+
+    pub async fn retained_plan_state_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> Option<RetainedPlanState> {
+        let state = self.resolve_optional_session(session_id).await?;
+        let val = state.gate.retained_plan.read().clone();
+        val
+    }
+
+    /// Delete a scheduled `/loop` task via the active session's `SchedulerActor`.
+    pub async fn delete_scheduled_task(&self, task_id: &str) -> anyhow::Result<bool> {
+        self.delete_scheduled_task_for(None, task_id).await
+    }
+
+    pub async fn delete_scheduled_task_for(
+        &self,
+        session_id: Option<&str>,
+        task_id: &str,
+    ) -> anyhow::Result<bool> {
+        let state = self.session_state(session_id).await?;
+        let Some(ref handle) = state.scheduler_handle else {
+            anyhow::bail!("scheduler actor is not available in this session");
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Delete {
+                id: task_id.to_owned(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("scheduler actor channel closed"))?;
+        let deleted = reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("scheduler actor dropped delete reply"))?
+            .map_err(|e| anyhow::anyhow!("scheduler delete failed: {e}"))?;
+        if deleted {
+            let list = {
+                let mut map = state.gate.scheduled_tasks.write();
+                map.remove(task_id);
+                map.values().cloned().collect::<Vec<_>>()
+            };
+            let _ = self.event_tx.send_for(
+                &state.session_id,
+                RuntimeEvent::ScheduledTasksUpdated(list),
+            );
+        }
+        Ok(deleted)
+    }
+
+    /// Execute a local `! <cmd>` shell command directly in the session's `TerminalBackend`
+    /// (respecting the active working directory and OS sandbox) without calling the LLM.
+    pub async fn run_local_shell_command(&self, command: &str) -> anyhow::Result<TerminalRunResult> {
+        self.run_local_shell_command_for(None, command).await
+    }
+
+    pub async fn run_local_shell_command_for(
+        &self,
+        session_id: Option<&str>,
+        command: &str,
+    ) -> anyhow::Result<TerminalRunResult> {
+        let (terminal, cwd, session_files_dir, owner_session_id) =
+            if let Some(state) = self.resolve_optional_session(session_id).await {
+                (
+                    Arc::clone(&state.terminal_backend),
+                    state.cwd.clone(),
+                    state.session_files_dir.clone(),
+                    Some(state.session_id.clone()),
+                )
+            } else {
+                let cwd = self.base_cwd.read().clone();
+                let terminal: Arc<dyn tools::computer::types::TerminalBackend> =
+                    Arc::new(tools::computer::local::terminal::LocalTerminalBackend::new());
+                (terminal, cwd, std::env::temp_dir(), None)
+            };
+        let _ = std::fs::create_dir_all(&session_files_dir);
+        let out_file = session_files_dir.join(format!(
+            "local-bash-{}.log",
+            uuid::Uuid::now_v7()
+        ));
+        let req = TerminalRunRequest {
+            command: command.to_owned(),
+            working_directory: cwd,
+            env: std::collections::HashMap::new(),
+            timeout: Duration::from_secs(120),
+            output_byte_limit: 64 * 1024,
+            output_file: out_file,
+            notification_handle: tools::notification::ToolNotificationHandle::noop(),
+            tool_call_id: format!("local-bash-{}", uuid::Uuid::now_v7()),
+            display_command: Some(command.to_owned()),
+            auto_background_on_timeout: false,
+            foreground_block_budget: None,
+            kind: TaskKind::Bash,
+            owner_session_id,
+            goal_id: None,
+            goal_definition_revision: None,
+            description: Some(format!("! {command}")),
+        };
+        terminal
+            .run(req)
+            .await
+            .map_err(|e| anyhow::anyhow!("local shell command failed: {e}"))
+    }
+
+    /// Execute a local `! <cmd>` shell command AND project its execution directly into the
+    /// live event stream (`TurnStarted` -> `ToolCallState(Running|Completed)` -> `TurnCompleted`)
+    /// without sending the command to the LLM.
+    pub async fn execute_local_bash_turn(
+        &self,
+        command: &str,
+    ) -> anyhow::Result<TerminalRunResult> {
+        self.execute_local_bash_turn_for(None, command).await
+    }
+
+    pub async fn execute_local_bash_turn_for(
+        &self,
+        session_id: Option<&str>,
+        command: &str,
+    ) -> anyhow::Result<TerminalRunResult> {
+        let sender = match self.resolve_optional_session(session_id).await {
+            Some(state) => self.event_tx.scoped(&state.session_id),
+            None => self.event_tx.clone(),
+        };
+        let turn_id = format!("local-bash-{}", uuid::Uuid::now_v7());
+        let call_id = format!("call-{}", uuid::Uuid::now_v7());
+        let _ = sender.send(RuntimeEvent::TurnStarted {
+            conversation_id: "main".to_owned(),
+            turn_id: turn_id.clone(),
+        });
+        let _ = sender.send(RuntimeEvent::ToolCallState {
+            conversation_id: "main".to_owned(),
+            turn_id: turn_id.clone(),
+            call_id: call_id.clone(),
+            call_ref: call_id.clone(),
+            tool_name: "bash".to_owned(),
+            status: ToolCallLifecycle::Running,
+            raw_input: Some(json!({ "command": command })),
+            raw_output: None,
+            output_text: None,
+            schedule: None,
+            is_error: false,
+            diff_preview: None,
+        });
+        let run_res = self.run_local_shell_command_for(session_id, command).await;
+        match run_res {
+            Ok(out) => {
+                let is_err = out.exit_code.is_some_and(|c| c != 0) || out.timed_out;
+                let text = if out.combined_output.trim().is_empty() {
+                    format!("(exit code: {})", out.exit_code.unwrap_or(0))
+                } else {
+                    out.combined_output.clone()
+                };
+                let _ = sender.send(RuntimeEvent::ToolCallState {
+                    conversation_id: "main".to_owned(),
+                    turn_id: turn_id.clone(),
+                    call_id: call_id.clone(),
+                    call_ref: call_id,
+                    tool_name: "bash".to_owned(),
+                    status: if is_err {
+                        ToolCallLifecycle::Failed
+                    } else {
+                        ToolCallLifecycle::Completed
+                    },
+                    raw_input: Some(json!({ "command": command })),
+                    raw_output: None,
+                    output_text: Some(text),
+                    schedule: None,
+                    is_error: is_err,
+                    diff_preview: None,
+                });
+                let _ = sender.send(RuntimeEvent::TurnCompleted {
+                    conversation_id: "main".to_owned(),
+                    turn_id,
+                    usage: PromptUsage::default(),
+                    structured_output: None,
+                });
+                Ok(out)
+            }
+            Err(err) => {
+                let _ = sender.send(RuntimeEvent::ToolCallState {
+                    conversation_id: "main".to_owned(),
+                    turn_id: turn_id.clone(),
+                    call_id: call_id.clone(),
+                    call_ref: call_id,
+                    tool_name: "bash".to_owned(),
+                    status: ToolCallLifecycle::Failed,
+                    raw_input: Some(json!({ "command": command })),
+                    raw_output: None,
+                    output_text: Some(err.to_string()),
+                    schedule: None,
+                    is_error: true,
+                    diff_preview: None,
+                });
+                let _ = sender.send(RuntimeEvent::TurnCompleted {
+                    conversation_id: "main".to_owned(),
+                    turn_id,
+                    usage: PromptUsage::default(),
+                    structured_output: None,
+                });
+                Err(err)
+            }
+        }
+    }
+
+    /// Restore the workspace checkout to the session's recorded `git_head` (for `--restore-code`).
+    pub async fn restore_session_code(&self) -> anyhow::Result<Option<String>> {
+        let state = self.require_active().await?;
+        let Some(target_sha) = state.meta.read().git_head.clone() else {
+            return Ok(None);
+        };
+        let cwd = state.cwd.clone();
+        let sha_clone = target_sha.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let status = std::process::Command::new("git")
+                .current_dir(&cwd)
+                .args(["status", "--porcelain"])
+                .output()?;
+            if !status.status.success() {
+                anyhow::bail!("git status failed in {}", cwd.display());
+            }
+            if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+                anyhow::bail!(
+                    "cannot --restore-code to {sha_clone}: working tree has uncommitted changes"
+                );
+            }
+            let checkout = std::process::Command::new("git")
+                .current_dir(&cwd)
+                .args(["checkout", &sha_clone])
+                .output()?;
+            if !checkout.status.success() {
+                anyhow::bail!(
+                    "git checkout {sha_clone} failed: {}",
+                    String::from_utf8_lossy(&checkout.stderr).trim()
+                );
+            }
+            Ok(())
+        })
+        .await??;
+        Ok(Some(target_sha))
+    }
+
+    /// Apply session-wide CLI tool clamps and extra rules onto a loaded/resumed session.
+    pub async fn apply_cli_session_overrides(
+        &self,
+        cli_tools: Option<Vec<String>>,
+        cli_disallowed_tools: Option<Vec<String>>,
+        extra_rules: Option<String>,
+    ) -> anyhow::Result<()> {
+        let state = self.require_active().await?;
+        let active_def = state.active_agent.read().clone();
+        let behavior = *state.behavior.read();
+        let plan_approved = *state.plan_approved.read();
+
+        let mut actions = Vec::new();
+        if extra_rules.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+            let agents_md_section = state.agents_md_section.read().clone();
+            let available_skills = state.available_skills.read().clone();
+            let rendered = render_agent_system_prompt_with_rules(
+                &active_def,
+                PromptAudience::Primary,
+                Some(behavior),
+                &state.cwd,
+                &state.template_renderer,
+                state.is_non_interactive,
+                agents_md_section.as_deref(),
+                &available_skills,
+                extra_rules.as_deref(),
+            )
+            .await;
+            actions.push(json!({"type": "instructions", "instructions": rendered}));
+        }
+        if cli_tools.is_some() || cli_disallowed_tools.is_some() {
+            let tools = apply_cli_tool_clamps(
+                effective_tools_for_agent_and_behavior(
+                    &state.all_tool_names,
+                    &state.read_only_tool_names,
+                    &active_def,
+                    behavior,
+                    plan_approved,
+                ),
+                cli_tools.as_deref(),
+                cli_disallowed_tools.as_deref(),
+            );
+            actions.push(json!({"type": "tools", "tools": tools}));
+        }
+        if !actions.is_empty() {
+            let mut opts = DirectiveOptions::new();
+            opts.conversation_id = Some("main".to_owned());
+            state
+                .session
+                .directive("followUp", actions, opts)
+                .await
+                .map_err(|e| anyhow::anyhow!("applying CLI overrides failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Generate a brief ghost-text next-prompt suggestion using Solaris's sideband `probe()`.
+    pub async fn suggest_next_prompt(&self, model: Option<String>) -> Option<String> {
+        let state = self.active_state().await?;
+        let conv = state.session.conversation("main").ok()?;
+        let summary = conv
+            .message_summaries(
+                MessageSummariesOptions::new()
+                    .with_limit(1)
+                    .with_max_preview_chars(0),
+            )
+            .ok()?;
+        if summary.total_messages == 0 {
+            return None;
+        }
+        let prompt = "Based on the latest exchange, suggest one short, concrete follow-up user \
+                      prompt (at most 12 words) that the user is likely to ask next. Reply with \
+                      ONLY the raw prompt text (no quotes, no explanation), or empty if none.";
+        let val = tokio::time::timeout(
+            Duration::from_secs(4),
+            conv.probe(prompt, model, None, None),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        let raw = val
+            .as_str()
+            .or_else(|| val.get("text").and_then(Value::as_str))?;
+        let trimmed = raw.trim().trim_matches('"').trim();
+        if trimmed.is_empty() || trimmed.len() > 140 {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    /// Reload config from disk and re-sync connected MCP servers in background for the active workspace.
+    pub async fn refresh_mcp_and_config(self: &Arc<Self>) -> anyhow::Result<RuntimeConfig> {
+        let cwd = self.effective_watch_cwd().await;
+        let next = self
+            .reload_config(Some(&cwd))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.sync_mcp_servers_background(&cwd).await;
+        self.reconcile_all_mcp_groups_into_active().await;
+        let info = self.list_mcp_servers_info().await;
+        let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(info));
+        Ok(next)
+    }
+
+    /// Wait for running background bash/monitor tasks and non-main child subagents to settle,
+    /// up to `timeout` (used by headless `--wait-for-background` / `--background-wait-timeout`).
+    pub async fn wait_for_background_work(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let Some(state) = self.active_state().await else {
+                return;
+            };
+            let bg_running = state
+                .gate
+                .background_tasks
+                .read()
+                .values()
+                .any(|t| t.running && !t.is_monitor);
+            let child_running = state
+                .session
+                .conversations()
+                .list()
+                .ok()
+                .is_some_and(|list| {
+                    list.iter().any(|c| {
+                        let cid = c["conversationId"].as_str().unwrap_or("");
+                        let lc = c["lifecycle"].as_str().unwrap_or("");
+                        cid != "main" && matches!(lc, "running" | "active" | "waiting")
+                    })
+                });
+            if !bg_running && !child_running {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub async fn snapshot(&self) -> anyhow::Result<SessionRuntimeSnapshot> {
+        self.snapshot_for(None).await
+    }
+
+    pub async fn snapshot_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<SessionRuntimeSnapshot> {
+        let state = self.session_state(session_id).await?;
+        Ok(build_runtime_snapshot(&state, &self.config.read()))
+    }
+
+    pub async fn wait_until_idle(&self, timeout: Option<Duration>) -> anyhow::Result<()> {
+        self.wait_until_idle_for(None, timeout).await
+    }
+
+    pub async fn wait_until_idle_for(
+        &self,
+        session_id: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        state
+            .session
+            .when_idle(timeout)
+            .await
+            .map_err(|e| anyhow::anyhow!("when_idle failed: {e}"))
+    }
+
+    async fn readonly_server(&self) -> anyhow::Result<(Arc<AgentServer>, bool)> {
+        let existing = {
+            let guard = self.pool.lock().await;
+            guard
+                .focused_id
+                .as_deref()
+                .and_then(|fid| guard.sessions.get(fid))
+                .or_else(|| guard.sessions.values().next())
+                .map(|s| Arc::clone(&s.server))
+        };
+        if let Some(server) = existing {
+            return Ok((server, false));
+        }
+        let srv = open_maintenance_server(&self.grow_home)
+            .map_err(|e| anyhow::anyhow!("open readonly server failed: {e}"))?;
+        Ok((Arc::new(srv), true))
+    }
+
+    /// Open a 100% lock-free, point-in-time read-only [`SessionInspector`] over any persisted
+    /// session in `$GROW_HOME/sessions/` (works even while another process holds the write lock).
+    pub async fn inspect_session(&self, session_id: &str) -> anyhow::Result<SessionInspector> {
+        let (server, owned) = self.readonly_server().await?;
+        let res = server
+            .inspect_session(session_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("inspect_session({session_id}) failed ({}): {e}", e.code));
+        if owned {
+            server.close().await;
+        }
+        res
+    }
+
+    /// Enumerate all persisted sessions in `$GROW_HOME/sessions/` via Solaris `v0.10.0`
+    /// fault-tolerant O(1) `list_session_summaries()` (zero write locks, zero disk mutation).
+    pub async fn list_session_summaries(&self) -> anyhow::Result<Vec<SessionSummary>> {
+        let (server, owned) = self.readonly_server().await?;
+        let res = server
+            .list_session_summaries()
+            .await
+            .map_err(|e| anyhow::anyhow!("list_session_summaries failed ({}): {e}", e.code));
+        if owned {
+            server.close().await;
+        }
+        res
+    }
+
+    /// Read a paginated transcript slice for `session_id` + `conversation_id` (`"main"` or child
+    /// subagent conversation ID) via Solaris `v0.10.0` indexed `message_summaries` +
+    /// `messages_page`. Serves directly from live `Session` when open in the pool, and falls back
+    /// to a 100% lock-free `SessionInspector` (`AgentServer::inspect_session`) when closed/offline.
+    pub async fn read_messages_page(
+        &self,
+        session_id: &str,
+        conversation_id: &str,
+        query: HistoryPageQuery,
+        max_bytes: Option<usize>,
+    ) -> anyhow::Result<HistoryPage> {
+        let live_state = {
+            let guard = self.pool.lock().await;
+            guard.sessions.get(session_id).cloned()
+        };
+        if let Some(state) = live_state {
+            let sid = session_id.to_owned();
+            let cid = conversation_id.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                read_messages_page_indexed(&*state.session, &sid, &cid, query, max_bytes)
+            })
+            .await?;
+        }
+        let inspector = self.inspect_session(session_id).await?;
+        let sid = session_id.to_owned();
+        let cid = conversation_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let res = read_messages_page_indexed(&inspector, &sid, &cid, query, max_bytes);
+            inspector.close();
+            res
+        })
+        .await?
+    }
+
+    /// Return the lightweight turn catalog (non-synthetic user prompts + message indices + bounded
+    /// previews) via Solaris `v0.10.0` zero-body-pread `message_summaries`.
+    pub async fn read_timeline_catalog(
+        &self,
+        session_id: &str,
+        conversation_id: &str,
+    ) -> anyhow::Result<Vec<TimelineCatalogEntry>> {
+        let live_state = {
+            let guard = self.pool.lock().await;
+            guard.sessions.get(session_id).cloned()
+        };
+        if let Some(state) = live_state {
+            let cid = conversation_id.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                read_timeline_catalog_indexed(&*state.session, &cid)
+            })
+            .await?;
+        }
+        let inspector = self.inspect_session(session_id).await?;
+        let cid = conversation_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let res = read_timeline_catalog_indexed(&inspector, &cid);
+            inspector.close();
+            res
+        })
+        .await?
+    }
+
+    /// Return non-synthetic user prompt strings from `"main"` for Up/Down composer prompt recall.
+    /// Zero `journal.jsonl` body `pread`s for prompts `<= 512` chars; targeted single-message
+    /// `messages_page` read only when a prompt exceeds the 512-char summary preview.
+    pub async fn read_prompt_history(&self, session_id: &str) -> anyhow::Result<Vec<String>> {
+        let live_state = {
+            let guard = self.pool.lock().await;
+            guard.sessions.get(session_id).cloned()
+        };
+        if let Some(state) = live_state {
+            return tokio::task::spawn_blocking(move || read_prompt_history_indexed(&*state.session))
+                .await?;
+        }
+        let inspector = self.inspect_session(session_id).await?;
+        tokio::task::spawn_blocking(move || {
+            let res = read_prompt_history_indexed(&inspector);
+            inspector.close();
+            res
+        })
+        .await?
+    }
+
+    /// Return all non-tool transcript messages with paired tool results (for full transcript
+    /// export / explicit complete-transcript reads) via chunked Solaris `v0.10.0` `messages_page`.
+    pub async fn read_all_messages(
+        &self,
+        session_id: &str,
+        conversation_id: &str,
+    ) -> anyhow::Result<Vec<TranscriptMessage>> {
+        let live_state = {
+            let guard = self.pool.lock().await;
+            guard.sessions.get(session_id).cloned()
+        };
+        if let Some(state) = live_state {
+            let cid = conversation_id.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                read_all_messages_indexed(&*state.session, &cid)
+            })
+            .await?;
+        }
+        let inspector = self.inspect_session(session_id).await?;
+        let cid = conversation_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let res = read_all_messages_indexed(&inspector, &cid);
+            inspector.close();
+            res
+        })
+        .await?
+    }
+
+    async fn teardown_session_state(&self, state: Arc<ActiveSessionState>, reason: &str) {
+        state.scheduler_bridge_cancel.cancel();
+        if let Some(handle) = state.watch_task.lock().take() {
+            handle.abort();
+        }
+        state.interaction_task.abort();
+        state.notif_task.abort();
+        state.goal_task.abort();
+        state.scheduler_bridge_task.abort();
+        if let Some(mut srv) = state.trajectory_server.lock().await.take() {
+            srv.stop();
+        }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.hooks.notify_session_end(&state.session_id, reason),
+        )
+        .await;
+        state.session.close().await;
+        state.server.close().await;
+    }
+
+    /// Cleanly close a specific open session in the pool and release its `.lock` without closing
+    /// peer open sessions.
+    pub async fn close_session(&self, session_id: &str, reason: &str) {
+        let removed = {
+            let mut guard = self.pool.lock().await;
+            let state = guard.sessions.shift_remove(session_id);
+            if guard.focused_id.as_deref() == Some(session_id) {
+                guard.focused_id = guard.sessions.keys().next_back().cloned();
+            }
+            state
+        };
+        if let Some(state) = removed {
+            self.teardown_session_state(state, reason).await;
+        }
+    }
+
+    /// Cleanly close the currently focused Solaris session and release `$GROW_HOME/sessions/<sid>/.lock`.
+    pub async fn close_active_session(&self, reason: &str) {
+        let focused_id = {
+            let guard = self.pool.lock().await;
+            guard.focused().map(|s| s.session_id.clone())
+        };
+        if let Some(sid) = focused_id {
+            self.close_session(&sid, reason).await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.bg_cancel.cancel();
+        let all_states: Vec<Arc<ActiveSessionState>> = {
+            let mut guard = self.pool.lock().await;
+            guard.focused_id = None;
+            guard.sessions.drain(..).map(|(_, s)| s).collect()
+        };
+        for state in all_states {
+            self.teardown_session_state(state, "shutdown").await;
+        }
+        self.mcp_pool.shutdown_all().await;
+    }
+
+    async fn active_state(&self) -> Option<Arc<ActiveSessionState>> {
+        self.pool.lock().await.focused()
+    }
+
+    async fn all_open_sessions(&self) -> Vec<Arc<ActiveSessionState>> {
+        self.pool
+            .lock()
+            .await
+            .sessions
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    async fn resolve_optional_session(
+        &self,
+        session_id: Option<&str>,
+    ) -> Option<Arc<ActiveSessionState>> {
+        let guard = self.pool.lock().await;
+        match session_id {
+            Some(sid) => guard.sessions.get(sid).cloned(),
+            None => guard.focused(),
+        }
+    }
+
+    async fn session_state(
+        &self,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Arc<ActiveSessionState>> {
+        let guard = self.pool.lock().await;
+        match session_id {
+            Some(sid) => guard
+                .sessions
+                .get(sid)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("session '{sid}' is not open in runtime")),
+            None => guard
+                .focused()
+                .ok_or_else(|| anyhow::anyhow!("no active session open")),
+        }
+    }
+
+    async fn require_active(&self) -> anyhow::Result<Arc<ActiveSessionState>> {
+        self.session_state(None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_or_create_volume(
+        self: &Arc<Self>,
+        session_id: String,
+        volume_dir: PathBuf,
+        cwd: PathBuf,
+        worktree_path: Option<PathBuf>,
+        mut meta: GrowSessionMeta,
+        create_new: bool,
+        model_override: Option<String>,
+        effort_override: Option<ReasoningEffort>,
+        permission_mode_override: Option<PermissionMode>,
+        output_schema_override: Option<Value>,
+        agent_override: Option<String>,
+        cli_agents: Vec<AgentDefinition>,
+        cli_tools: Option<Vec<String>>,
+        cli_disallowed_tools: Option<Vec<String>>,
+        extra_rules: Option<String>,
+        max_turns_override: Option<u32>,
+        is_non_interactive: bool,
+    ) -> anyhow::Result<Arc<ActiveSessionState>> {
+        self.ensure_background_services();
+        let cfg = self.config.read().clone();
+
+        let profile_default_model = cfg
+            .default_model
+            .clone()
+            .filter(|m| cfg.models.contains_key(m))
+            .or_else(|| cfg.models.keys().next().cloned())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no LLM model configured; configure [provider.<id>.models.<slug>] in ~/.grow/config.toml"
+                )
+            })?;
+        let mut selected_model = model_override
+            .clone()
+            .or_else(|| meta.model.clone())
+            .filter(|m| cfg.models.contains_key(m))
+            .unwrap_or_else(|| profile_default_model.clone());
+        meta.model = Some(selected_model.clone());
+        if meta.sandbox_profile.is_none() {
+            meta.sandbox_profile = sandbox::configured_profile_name()
+                .map(str::to_owned)
+                .or_else(|| cfg.sandbox_profile.clone());
+        }
+
+        let selected_agent = resolve_initial_primary_agent(
+            &cwd,
+            &cfg,
+            agent_override.as_deref(),
+            meta.agent_name.as_deref(),
+            &cli_agents,
+        )?;
+        let selected_agent_name = selected_agent.selector_identity();
+        meta.agent_name = Some(selected_agent_name.clone());
+
+        let perm_mode = permission_mode_override.unwrap_or_else(|| {
+            if create_new {
+                cfg.permission_mode
+            } else {
+                meta.permission_mode
+            }
+        });
+        meta.permission_mode = perm_mode;
+        let hooks = Arc::new(RuntimeHooks::load_for_cwd_in(&cwd, &self.grow_home));
+        let overlay = Arc::new(RwLock::new(SessionOverlay::default()));
+        let draft_queue = Arc::new(RwLock::new(DraftQueue::default()));
+        let goal = Arc::new(RwLock::new(meta.goal_state.clone()));
+        let project_trusted = is_folder_trusted(&cwd);
+        let context_window_tokens = cfg.models.get(&selected_model).map(|m| m.context_window);
+
+        // Host/tool files reside strictly outside the pure engine volume (`state/session-files/<id>/`).
+        let session_files_dir = session_files_dir_in(&self.grow_home, &session_id)?;
+
+        // Defer activating shadow-git checkpoints until the engine acquires `.lock` so
+        // failed duplicate-open (`409 session-already-open`) never writes to disk.
+        let file_snapshots = ShadowGitCheckpoints::open_deferred(
+            &self.grow_home,
+            &cwd,
+            &session_id,
+            &session_files_dir,
+        );
+        let gate = LiveToolGateState::new(
+            perm_mode,
+            cfg.subagent_permission_mode,
+            cfg.permission_rules.clone(),
+            cfg.classifier_model.clone(),
+            file_snapshots,
+        );
+        gate.set_goal_verify_completion(cfg.goal_verify_completion);
+        for (child_cid, child_title) in &meta.child_titles {
+            gate.record_child_title(child_cid.clone(), child_title.clone());
+        }
+
+        let session_event_tx = self.event_tx.scoped(&session_id);
+        let built_tools = build_session_toolset(
+            &cwd,
+            &session_files_dir,
+            &session_id,
+            &cfg,
+            project_trusted,
+            context_window_tokens,
+            Arc::clone(&hooks),
+            Arc::clone(&gate),
+        )
+        .await?;
+
+        let core_tool_names_set: HashSet<String> =
+            built_tools.all_tool_names.iter().cloned().collect();
+        let initial_mcp_tool_groups = build_initial_mcp_tool_groups(
+            &cfg,
+            &overlay.read(),
+            &self.mcp_pool,
+            &cwd,
+            &hooks,
+            &gate,
+            &core_tool_names_set,
+        );
+
+        let template_renderer = built_tools
+            .agent
+            .tool_bridge()
+            .template_renderer_snapshot()
+            .await
+            .unwrap_or_else(|| TemplateRenderer::new(Default::default(), Default::default()));
+
+        let live_models = Arc::new(RwLock::new(cfg.models.clone()));
+        let mut retained_models_init = IndexMap::new();
+        if let Some(entry) = cfg.models.get(&profile_default_model).cloned() {
+            retained_models_init.insert(profile_default_model.clone(), entry);
+        }
+        if let Some(entry) = cfg.models.get(&selected_model).cloned() {
+            retained_models_init.insert(selected_model.clone(), entry);
+        }
+        let provider_defaults = cfg.provider_default_groups();
+        let providers = build_runtime_providers(&cfg.models, &provider_defaults);
+        let cache_key = cli_agents.is_empty().then(|| PromptCatalogCacheKey {
+            cwd: cwd.clone(),
+            config_revision: self.config_revision.load(Ordering::Acquire),
+            is_non_interactive,
+            selected_agent_identity: selected_agent_name.clone(),
+            extra_rules: extra_rules.clone(),
+        });
+        let cached_catalog = cache_key.as_ref().and_then(|key| {
+            let guard = self.prompt_catalog_cache.read();
+            guard
+                .as_ref()
+                .filter(|entry| &entry.key == key)
+                .map(|entry| entry.catalog.clone())
+        });
+        let prompt_catalog = if let Some(catalog) = cached_catalog {
+            catalog
+        } else {
+            let built = build_session_prompt_catalog_in(
+                &self.grow_home,
+                &cwd,
+                &cfg,
+                template_renderer,
+                is_non_interactive,
+                &cli_agents,
+                Some(&selected_agent),
+                extra_rules.as_deref(),
+            )
+            .await;
+            if let Some(key) = cache_key {
+                *self.prompt_catalog_cache.write() = Some(CachedPromptCatalog {
+                    key,
+                    catalog: built.clone(),
+                });
+            }
+            built
+        };
+
+        let default_root_agent = prompt_catalog
+            .agent_defs
+            .iter()
+            .find(|d| d.name == "grow")
+            .cloned()
+            .unwrap_or_else(AgentDefinition::default_grow_build);
+
+        let behavior = meta.behavior;
+        let mut effective_effort = effort_override.or(meta.reasoning_effort);
+        if effective_effort.is_none()
+            && let Some(agent_eff) = selected_agent.effort
+        {
+            let eff_str: &'static str = agent_eff.into();
+            if let Some(parsed) = parse_reasoning_effort(eff_str)
+                && cfg
+                    .models
+                    .get(&selected_model)
+                    .is_some_and(|m| m.reasoning_efforts.contains(&parsed))
+            {
+                effective_effort = Some(parsed);
+            }
+        }
+        meta.reasoning_effort = effective_effort;
+        let shared_meta = Arc::new(RwLock::new(meta));
+
+        let worktree_profiles: HashSet<String> = prompt_catalog
+            .subagent_entries
+            .iter()
+            .filter(|s| s.isolate_worktree)
+            .map(|s| s.profile_id.clone())
+            .collect();
+        let subagent_agent_names: BTreeMap<String, String> = prompt_catalog
+            .subagent_entries
+            .iter()
+            .map(|s| (s.profile_id.clone(), s.agent_name.clone()))
+            .collect();
+
+        // Register enabled skills directly on the Solaris v0.9.0 server surface (zero `_skills/` disk I/O).
+        let (skill_defs, skills_knowledge) =
+            build_skills_surface(&prompt_catalog.available_skills);
+
+        // Keep Profile("grow") deterministic from `(cfg, cwd)` so `implementationHash` stays
+        // invariant across `switch_agent`, `switch_model`, `switch_behavior`, `fork_session`,
+        // `load_session`, and `rewind_session`; per-session overrides bind via Solaris `Directive`.
+        let profiles = build_runtime_profiles(
+            &default_root_agent.name,
+            prompt_catalog.primary_presets.clone(),
+            &prompt_catalog.subagent_entries,
+            &profile_default_model,
+            &cfg,
+            &cfg.models,
+            &built_tools.all_tool_names,
+            &built_tools.read_only_tool_names,
+            &built_tools.serial_tool_names,
+            cli_tools.as_deref(),
+            cli_disallowed_tools.as_deref(),
+            output_schema_override.clone(),
+            skills_knowledge.clone(),
+            max_turns_override,
+            Arc::clone(&hooks),
+            Arc::clone(&draft_queue),
+            Arc::clone(&goal),
+            Arc::clone(&shared_meta),
+            Arc::clone(&gate),
+            session_event_tx.clone(),
+        )?;
+
+        let models_for_creds = Arc::clone(&live_models);
+        let cred_resolver: solaris_agent::CredentialResolverFn =
+            Arc::new(move |cred_ref: String| {
+                let models = models_for_creds.read().clone();
+                Box::pin(async move {
+                    if let Some(entry) = models.get(&cred_ref) {
+                        if let Some(key) = entry.effective_api_key() {
+                            return Ok(key);
+                        }
+                        if is_loopback_base_url(&entry.base_url) {
+                            return Ok("local-no-key".to_owned());
+                        }
+                    }
+                    let prefix = format!("{cred_ref}/");
+                    for (k, entry) in &models {
+                        if k.starts_with(&prefix) {
+                            if let Some(key) = entry.effective_api_key() {
+                                return Ok(key);
+                            }
+                            if is_loopback_base_url(&entry.base_url) {
+                                return Ok("local-no-key".to_owned());
+                            }
+                        }
+                    }
+                    Err(solaris_agent::Error::new("missing-credential", 401)
+                        .with_details(json!({ "credentialRef": cred_ref })))
+                })
+            });
+
+        let spawn_resolver = build_spawn_resolver(
+            session_id.clone(),
+            cwd.clone(),
+            worktree_profiles,
+            subagent_agent_names,
+        );
+
+        let sessions_root = sessions_root_in(&self.grow_home);
+        let mut srv_opts = AgentServerOptions::new(sessions_root, profiles, providers)
+            .with_storage(grow_storage_options())
+            .with_skills(skill_defs);
+        srv_opts.registered_tools = built_tools.registered_tools;
+        srv_opts.tool_groups = initial_mcp_tool_groups;
+        srv_opts.resolve_credential = Some(cred_resolver);
+        srv_opts.resolve_spawn = Some(spawn_resolver);
+        srv_opts.protocol = self.protocol_override.clone();
+
+        let server = Arc::new(
+            create_agent_server(srv_opts)
+                .map_err(|e| anyhow::anyhow!("create_agent_server failed ({}): {e}", e.code))?,
+        );
+
+        let session = if create_new {
+            let mut create_opts = CreateSessionOptions::new(DEFAULT_ROOT_PROFILE_ID);
+            create_opts.session_id = Some(session_id.clone());
+            create_opts.metadata = Some(shared_meta.read().to_metadata_value());
+            let s = server
+                .create_session(create_opts)
+                .await
+                .map_err(|e| map_runtime_storage_error(&session_id, e))?;
+
+            *gate.file_snapshots.lock() = ShadowGitCheckpoints::open(
+                &self.grow_home,
+                &cwd,
+                &session_id,
+                &session_files_dir,
+            )?;
+
+            let mut init_directives = Vec::new();
+            if selected_model != profile_default_model {
+                init_directives.push(json!({"type": "model", "model": selected_model}));
+            }
+            if let Some(eff) = effective_effort {
+                init_directives.push(json!({"type": "effort", "effort": eff.as_str()}));
+            }
+            let needs_custom_agent_or_behavior =
+                selected_agent.name != default_root_agent.name || behavior != BehaviorId::Normal;
+            let initial_tools = apply_cli_tool_clamps(
+                effective_tools_for_agent_and_behavior(
+                    &built_tools.all_tool_names,
+                    &built_tools.read_only_tool_names,
+                    &selected_agent,
+                    behavior,
+                    false,
+                ),
+                cli_tools.as_deref(),
+                cli_disallowed_tools.as_deref(),
+            );
+            if needs_custom_agent_or_behavior {
+                let pkey = preset_key(&selected_agent.name, behavior);
+                if prompt_catalog.primary_presets.contains_key(&pkey) {
+                    init_directives.push(json!({"type": "instructions", "preset": pkey}));
+                } else {
+                    let rendered = if behavior == BehaviorId::Orchestrator {
+                        render_orchestrator_system_prompt(
+                            &cwd,
+                            &prompt_catalog.subagent_entries,
+                            prompt_catalog.agents_md_section.as_deref(),
+                            extra_rules.as_deref(),
+                        )
+                    } else {
+                        render_agent_system_prompt_with_rules(
+                            &selected_agent,
+                            PromptAudience::Primary,
+                            Some(behavior),
+                            &cwd,
+                            &prompt_catalog.renderer,
+                            is_non_interactive,
+                            prompt_catalog.agents_md_section.as_deref(),
+                            &prompt_catalog.available_skills,
+                            extra_rules.as_deref(),
+                        )
+                        .await
+                    };
+                    init_directives.push(json!({"type": "instructions", "instructions": rendered}));
+                }
+            }
+            let tools_val = tools_directive_value(&built_tools.all_tool_names, &initial_tools);
+            if !tools_val.is_null() {
+                init_directives.push(json!({"type": "tools", "tools": tools_val}));
+            }
+            if behavior != BehaviorId::Normal {
+                init_directives.push(json!({
+                    "type": "allowAskUser",
+                    "allowAskUser": allow_ask_user_for_behavior(behavior)
+                }));
+                init_directives.push(json!({
+                    "type": "settlePolicy",
+                    "preset": settle_preset_for_behavior(behavior)
+                }));
+            } else if goal
+                .read()
+                .as_ref()
+                .is_some_and(|g| g.status == GoalStatus::Active)
+            {
+                init_directives.push(json!({"type": "settlePolicy", "preset": "goal"}));
+            }
+            if !init_directives.is_empty() {
+                let mut d_opts = DirectiveOptions::new();
+                d_opts.conversation_id = Some("main".to_owned());
+                s.directive("followUp", init_directives, d_opts)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("initial session directive failed ({}): {e}", e.code))?;
+            }
+            s
+        } else {
+            let s = server
+                .open_session(&session_id)
+                .await
+                .map_err(|e| map_runtime_storage_error(&session_id, e))?;
+            // Recover interrupted active turns first so conversations settle to idle/paused
+            // before compatibility rebinding or binding-only migration directives run.
+            let _ = s.recover().await;
+            // Rebind cleanly if host-side AGENTS.md / .grow/agents/*.md / config / SDK presets
+            // changed between restarts (`implementation.compatible == false`).
+            if s.view()
+                .ok()
+                .and_then(|v| v.pointer("/implementation/compatible").and_then(Value::as_bool))
+                == Some(false)
+            {
+                if let Err(rebind_err) = s.rebind(None, None).await {
+                    // When a persisted conversation still references a removed/renamed model key
+                    // (e.g., deleted from config.toml or pre-v0.14.0 split-protocol key), Solaris
+                    // rejects `rebind` with model-not-found while `directive`/`submit` require
+                    // compatibility first. Break the Catch-22 cleanly via sanctioned public APIs:
+                    // temporary bridge surface -> rebind -> binding-only followUp directives on
+                    // non-closed conversations -> restore clean surface -> final rebind.
+                    let stale_convs: Vec<(String, String, String, Option<String>)> = s
+                        .conversations()
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|c| {
+                            let cid = c.get("conversationId")?.as_str()?.to_owned();
+                            let lifecycle = c
+                                .get("lifecycle")
+                                .and_then(Value::as_str)
+                                .unwrap_or("idle")
+                                .to_owned();
+                            let model = c
+                                .pointer("/activeBinding/model")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty() && !cfg.models.contains_key(*m))?
+                                .to_owned();
+                            let effort = c
+                                .pointer("/activeBinding/effort")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|e| !e.is_empty())
+                                .map(str::to_owned);
+                            Some((cid, lifecycle, model, effort))
+                        })
+                        .collect();
+
+                    if stale_convs.is_empty() {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %rebind_err,
+                            "session rebind on reopen failed"
+                        );
+                    } else {
+                        let mut bridge_entries: IndexMap<String, ResolvedModelEntry> =
+                            IndexMap::new();
+                        let mut closed_stale_keys: HashSet<String> = HashSet::new();
+                        let mut migrations: Vec<(String, String, Option<String>)> = Vec::new();
+
+                        for (cid, lifecycle, raw_model, existing_effort) in &stale_convs {
+                            let Some((raw_prov, raw_slug)) = raw_model
+                                .split_once('/')
+                                .filter(|(p, sl)| !p.is_empty() && !sl.is_empty())
+                            else {
+                                continue;
+                            };
+                            let Some(replacement_key) = resolve_stale_model_replacement(
+                                cid,
+                                raw_model,
+                                &selected_model,
+                                &profile_default_model,
+                                &cfg,
+                            ) else {
+                                continue;
+                            };
+                            let Some(target_entry) = cfg.models.get(&replacement_key) else {
+                                continue;
+                            };
+                            let bridge = bridge_entries
+                                .entry(raw_model.clone())
+                                .or_insert_with(|| {
+                                    let mut cloned = target_entry.clone();
+                                    cloned.key = raw_model.clone();
+                                    cloned.provider_id = raw_prov.to_owned();
+                                    cloned.display_name = raw_slug.to_owned();
+                                    cloned
+                                });
+                            if let Some(eff_str) = existing_effort.as_deref()
+                                && let Some(parsed_eff) = parse_reasoning_effort(eff_str)
+                                && !bridge.reasoning_efforts.contains(&parsed_eff)
+                            {
+                                bridge.reasoning_efforts.push(parsed_eff);
+                            }
+                            if lifecycle == "closed" {
+                                closed_stale_keys.insert(raw_model.clone());
+                            } else {
+                                migrations.push((
+                                    cid.clone(),
+                                    replacement_key,
+                                    existing_effort.clone(),
+                                ));
+                            }
+                        }
+
+                        if !bridge_entries.is_empty() {
+                            let mut bridged_models = cfg.models.clone();
+                            for (k, entry) in &bridge_entries {
+                                bridged_models.insert(k.clone(), entry.clone());
+                            }
+                            let bridged_providers =
+                                build_runtime_providers(&bridged_models, &provider_defaults);
+                            let bridged_profiles = build_runtime_profiles(
+                                &default_root_agent.name,
+                                prompt_catalog.primary_presets.clone(),
+                                &prompt_catalog.subagent_entries,
+                                &profile_default_model,
+                                &cfg,
+                                &bridged_models,
+                                &built_tools.all_tool_names,
+                                &built_tools.read_only_tool_names,
+                                &built_tools.serial_tool_names,
+                                cli_tools.as_deref(),
+                                cli_disallowed_tools.as_deref(),
+                                output_schema_override.clone(),
+                                skills_knowledge.clone(),
+                                max_turns_override,
+                                Arc::clone(&hooks),
+                                Arc::clone(&draft_queue),
+                                Arc::clone(&goal),
+                                Arc::clone(&shared_meta),
+                                Arc::clone(&gate),
+                                session_event_tx.clone(),
+                            );
+                            if let Ok(b_profs) = bridged_profiles
+                                && server
+                                    .update_surface(
+                                        UpdateSurfacePatch::new()
+                                            .with_providers(bridged_providers)
+                                            .with_profiles(b_profs),
+                                    )
+                                    .await
+                                    .is_ok()
+                                && s.rebind(None, None).await.is_ok()
+                            {
+                                let mut unmigrated_live_keys: HashSet<String> = HashSet::new();
+                                for (cid, replacement_key, existing_effort) in &migrations {
+                                    let mut actions = vec![json!({
+                                        "type": "model",
+                                        "model": replacement_key,
+                                    })];
+                                    let mut cleared_effort = false;
+                                    if let Some(eff_str) = existing_effort.as_deref() {
+                                        let supported = parse_reasoning_effort(eff_str).is_some_and(
+                                            |e| {
+                                                cfg.models
+                                                    .get(replacement_key)
+                                                    .is_some_and(|m| m.reasoning_efforts.contains(&e))
+                                            },
+                                        );
+                                        if !supported {
+                                            actions.push(json!({
+                                                "type": "effort",
+                                                "effort": Value::Null,
+                                            }));
+                                            cleared_effort = true;
+                                        }
+                                    }
+                                    let mut d_opts = DirectiveOptions::new();
+                                    d_opts.conversation_id = Some(cid.clone());
+                                    if let Err(dir_err) =
+                                        s.directive("followUp", actions, d_opts).await
+                                    {
+                                        tracing::warn!(
+                                            session_id = %session_id,
+                                            conversation_id = %cid,
+                                            error = %dir_err,
+                                            "failed to migrate stale conversation model binding on reopen"
+                                        );
+                                        if let Some((_, _, raw_m, _)) =
+                                            stale_convs.iter().find(|(c, _, _, _)| c == cid)
+                                        {
+                                            unmigrated_live_keys.insert(raw_m.clone());
+                                        }
+                                    } else if cid == "main" {
+                                        selected_model = replacement_key.clone();
+                                        if cleared_effort {
+                                            effective_effort = None;
+                                        }
+                                        let mut m = shared_meta.write();
+                                        m.model = Some(selected_model.clone());
+                                        if cleared_effort {
+                                            m.reasoning_effort = None;
+                                        }
+                                    }
+                                }
+
+                                let keep_keys: HashSet<String> = closed_stale_keys
+                                    .into_iter()
+                                    .chain(unmigrated_live_keys)
+                                    .collect();
+                                let mut final_models = cfg.models.clone();
+                                for k in &keep_keys {
+                                    if let Some(entry) = bridge_entries.get(k) {
+                                        final_models.insert(k.clone(), entry.clone());
+                                        retained_models_init.insert(k.clone(), entry.clone());
+                                    }
+                                }
+                                if !keep_keys.is_empty() {
+                                    *live_models.write() = final_models.clone();
+                                }
+                                let final_providers =
+                                    build_runtime_providers(&final_models, &provider_defaults);
+                                if let Ok(final_profiles) = build_runtime_profiles(
+                                    &default_root_agent.name,
+                                    prompt_catalog.primary_presets.clone(),
+                                    &prompt_catalog.subagent_entries,
+                                    &profile_default_model,
+                                    &cfg,
+                                    &final_models,
+                                    &built_tools.all_tool_names,
+                                    &built_tools.read_only_tool_names,
+                                    &built_tools.serial_tool_names,
+                                    cli_tools.as_deref(),
+                                    cli_disallowed_tools.as_deref(),
+                                    output_schema_override.clone(),
+                                    skills_knowledge.clone(),
+                                    max_turns_override,
+                                    Arc::clone(&hooks),
+                                    Arc::clone(&draft_queue),
+                                    Arc::clone(&goal),
+                                    Arc::clone(&shared_meta),
+                                    Arc::clone(&gate),
+                                    session_event_tx.clone(),
+                                ) {
+                                    if server
+                                        .update_surface(
+                                            UpdateSurfacePatch::new()
+                                                .with_providers(final_providers)
+                                                .with_profiles(final_profiles),
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        let _ = s.rebind(None, None).await;
+                                    }
+                                }
+                            } else {
+                                tracing::warn!(
+                                    session_id = %session_id,
+                                    error = %rebind_err,
+                                    "stale-model bridge rebind on reopen failed"
+                                );
+                            }
+                        } else {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %rebind_err,
+                                "session rebind on reopen failed"
+                            );
+                        }
+                    }
+                }
+            }
+            *gate.file_snapshots.lock() = ShadowGitCheckpoints::open(
+                &self.grow_home,
+                &cwd,
+                &session_id,
+                &session_files_dir,
+            )?;
+            let meta_snap = shared_meta.read().clone();
+            persist_session_metadata(&s, &meta_snap).await;
+            s
+        };
+
+        gate.bind_session(&session);
+        gate.bind_steer_context(&draft_queue, session_event_tx.clone());
+        // Rehydrate persisted branch-scoped `OverrideScope::Session` overrides (MCP servers,
+        // MCP tools, and core built-in tools) so `sync_mcp_servers_background` below immediately
+        // connects any disk-disabled MCP server explicitly enabled in this session.
+        if let Ok(ov_view) = session.overrides() {
+            let known_tools: Vec<(String, String)> = self
+                .mcp_pool
+                .list_servers_now()
+                .into_iter()
+                .flat_map(|s| s.tools.into_iter().map(|t| (t.server_name, t.tool_name)))
+                .collect();
+            overlay.write().rehydrate_from_session_overrides(
+                &ov_view.session,
+                &cfg.mcp_servers,
+                &known_tools,
+            );
+        }
+
+        // Wire live session tool handles into ToolBridge Resources:
+        // 1. GoalRuntimeHandle + GoalMutationAuthorityResource -> `create_goal`/`update_goal`/`get_goal`
+        // 2. Existing SchedulerHandle (spawned by `FinalizedToolset` inside `built_tools.agent`) +
+        //    SubagentEventSender + SessionIdResource -> `scheduler_create`/`list`/`delete` (`/loop`)
+        let shared_resources = built_tools.agent.tool_bridge().shared_resources().await;
+        let (goal_tx, goal_rx) = mpsc::unbounded_channel::<GoalCommand>();
+        let (sub_tx, sub_rx) = mpsc::unbounded_channel::<SubagentEvent>();
+        let scheduler_bridge_cancel = CancellationToken::new();
+
+        let scheduler_handle = {
+            let mut res = shared_resources.lock().await;
+            res.insert(GoalRuntimeHandle(goal_tx));
+            res.insert(GoalMutationAuthorityResource(Some(GoalMutationAuthority {
+                prompt_id: session_id.clone(),
+                prompt_index: 0,
+                control_revision: 0,
+                goal: None,
+            })));
+            res.insert(SubagentEventSender(sub_tx));
+            res.insert(SessionIdResource(session_id.clone()));
+            res.get::<SchedulerHandle>().cloned()
+        };
+
+        let shared_behavior = Arc::new(RwLock::new(behavior));
+        let behavior_availability_revision = Arc::new(AtomicU64::new(0));
+        let publish_availability: Arc<dyn Fn() + Send + Sync> = {
+            let rev = Arc::clone(&behavior_availability_revision);
+            let beh = Arc::clone(&shared_behavior);
+            let sess = Arc::clone(&session);
+            let tx = session_event_tx.clone();
+            Arc::new(move || {
+                let avail = next_behavior_availability(&rev, &beh, &sess);
+                let _ = tx.send(RuntimeEvent::BehaviorAvailabilityChanged(avail));
+            })
+        };
+
+        let goal_task = spawn_goal_command_driver(
+            goal_rx,
+            session_id.clone(),
+            Arc::clone(&session),
+            Arc::clone(&goal),
+            Arc::clone(&shared_behavior),
+            Arc::clone(&shared_meta),
+            session_event_tx.clone(),
+            Arc::clone(&publish_availability),
+        );
+        let scheduler_bridge_task =
+            spawn_scheduler_subagent_bridge(sub_rx, scheduler_bridge_cancel.clone());
+
+        // Run non-blocking `SessionStart` hooks asynchronously so slow user scripts never delay
+        // session open/load readiness.
+        {
+            let hooks_bg = Arc::clone(&hooks);
+            let sid_bg = session_id.clone();
+            let source_bg = if create_new { "new" } else { "resume" };
+            let model_bg = selected_model.clone();
+            tokio::spawn(async move {
+                hooks_bg
+                    .notify_session_start(&sid_bg, source_bg, Some(&model_bg))
+                    .await;
+            });
+        }
+
+        let initial_title_claimed = {
+            let m = shared_meta.read();
+            m.manual_title || m.title.is_some()
+        };
+        let title_generation_claimed = Arc::new(AtomicBool::new(initial_title_claimed));
+        let initial_last_turn_ms = if !create_new
+            && collect_message_summaries(&*session, "main", &["user"], 0)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        {
+            shared_meta.read().updated_at_ms
+        } else {
+            0
+        };
+        let initial_last_recap_turn = if create_new {
+            0
+        } else {
+            shared_meta.read().last_recap_main_turn
+        };
+        let recap_gate = Arc::new(RecapGateState::with_watermark(
+            initial_last_turn_ms,
+            initial_last_recap_turn,
+        ));
+
+        let interaction_task = spawn_interaction_driver(
+            Arc::clone(&session),
+            session_event_tx.clone(),
+            Arc::clone(&publish_availability),
+        );
+        let notif_task = spawn_tool_notification_pump(
+            built_tools.notification_rx,
+            Arc::clone(&session),
+            Arc::clone(&built_tools.terminal_backend),
+            Arc::clone(&gate),
+            session_event_tx.clone(),
+        );
+
+        let cwd_for_bg = cwd.clone();
+        let state = Arc::new(ActiveSessionState {
+            session_id,
+            volume_dir,
+            session_files_dir,
+            cwd,
+            worktree_path,
+            meta: shared_meta,
+            server,
+            session: Arc::clone(&session),
+            gate: Arc::clone(&gate),
+            hooks,
+            overlay,
+            live_models,
+            retained_models: RwLock::new(retained_models_init),
+            draft_queue: Arc::clone(&draft_queue),
+            goal: Arc::clone(&goal),
+            behavior: shared_behavior,
+            behavior_availability_revision,
+            plan_approved: RwLock::new(false),
+            current_model: RwLock::new(selected_model),
+            current_effort: RwLock::new(effective_effort),
+            active_agent: RwLock::new(selected_agent),
+            agent_defs: RwLock::new(prompt_catalog.agent_defs),
+            primary_presets: RwLock::new(prompt_catalog.primary_presets),
+            subagent_entries: RwLock::new(prompt_catalog.subagent_entries),
+            agents_md_section: RwLock::new(prompt_catalog.agents_md_section),
+            available_skills: RwLock::new(prompt_catalog.available_skills),
+            template_renderer: prompt_catalog.renderer,
+            is_non_interactive,
+            cli_agents,
+            cli_tools,
+            cli_disallowed_tools,
+            extra_rules,
+            output_schema: output_schema_override,
+            max_turns_override,
+            all_tool_names: built_tools.all_tool_names,
+            core_tool_names_set,
+            read_only_tool_names: built_tools.read_only_tool_names,
+            serial_tool_names: built_tools.serial_tool_names,
+            terminal_backend: built_tools.terminal_backend,
+            _local_agent: built_tools.agent,
+            scheduler_handle,
+            scheduler_bridge_cancel,
+            trajectory_server: AsyncMutex::new(None),
+            title_generation_claimed,
+            recap_gate: Arc::clone(&recap_gate),
+            control_mutex: AsyncMutex::new(()),
+            pending_controls: parking_lot::Mutex::new(PendingControlUpdates::default()),
+            control_watermarks: parking_lot::Mutex::new(ControlWatermarks::default()),
+            watch_task: parking_lot::Mutex::new(None),
+            interaction_task,
+            notif_task,
+            goal_task,
+            scheduler_bridge_task,
+        });
+
+        let watch_task = spawn_watch_driver(
+            Arc::downgrade(&state),
+            Arc::downgrade(self),
+            session,
+            draft_queue,
+            goal,
+            gate,
+            recap_gate,
+            session_event_tx,
+        );
+        *state.watch_task.lock() = Some(watch_task);
+
+        {
+            let mut pool = self.pool.lock().await;
+            pool.focused_id = Some(state.session_id.clone());
+            pool.sessions
+                .insert(state.session_id.clone(), Arc::clone(&state));
+        }
+
+        // Zero-blocking background MCP initialization: kick off connections immediately and
+        // push current progress so the top status bar chip reflects live background work.
+        self.sync_mcp_servers_background(&cwd_for_bg).await;
+        let (connected, total, ready) = self.mcp_pool.progress_snapshot();
+        let _ = self.event_tx.send(RuntimeEvent::McpInitProgress {
+            connected,
+            total,
+            ready,
+        });
+
+        Ok(state)
+    }
+}
+
+fn build_spawn_resolver(
+    grow_session_id: String,
+    base_cwd: PathBuf,
+    worktree_profiles: HashSet<String>,
+    subagent_agent_names: BTreeMap<String, String>,
+) -> ResolveSpawnFn {
+    Arc::new(move |ctx: SpawnResolveContext| {
+        let grow_session_id = grow_session_id.clone();
+        let fallback_cwd = base_cwd.clone();
+        let should_isolate = worktree_profiles.contains(&ctx.profile_id);
+        let canonical_agent_name = subagent_agent_names
+            .get(&ctx.profile_id)
+            .cloned()
+            .unwrap_or_else(|| ctx.profile_id.replace("__", "/"));
+
+        Box::pin(async move {
+            // For the root conversation (`main`), the session's live `fallback_cwd` is authoritative
+            // (so `/fork --worktree` never inherits stale `conversation:main.metadata.cwd` from parent).
+            let parent_cwd = if ctx.parent_conversation_id == "main" {
+                fallback_cwd
+            } else {
+                ctx.parent_metadata
+                    .as_ref()
+                    .and_then(|m| m.get("cwd"))
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .unwrap_or(fallback_cwd)
+            };
+
+            let (resolved_cwd, isolated_worktree) = if should_isolate {
+                if find_git_root_from_path(&parent_cwd).is_ok() {
+                    let base_clone = parent_cwd.clone();
+                    let child_id = ctx.child_conversation_id.clone();
+                    let label = ctx.profile_id.clone();
+                    let wt = tokio::task::spawn_blocking(move || {
+                        create_isolated_worktree(
+                            &base_clone,
+                            &child_id,
+                            WorktreeKind::Subagent,
+                            WorktreeCopyMode::Dirty,
+                            WorktreeType::Linked,
+                            None,
+                            Some(&label),
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        solaris_agent::Error::new("worktree-creation-failed", 500)
+                            .with_details(json!({ "message": format!("worktree task panicked: {e}") }))
+                    })?
+                    .map_err(|e| {
+                        solaris_agent::Error::new("worktree-creation-failed", 500)
+                            .with_details(json!({ "message": format!("failed to isolate child worktree: {e}") }))
+                    })?;
+                    (wt.effective_cwd, true)
+                } else {
+                    (parent_cwd, false)
+                }
+            } else {
+                (parent_cwd, false)
+            };
+
+            Ok(Some(SpawnResolution::new().with_metadata(json!({
+                "growSessionId": grow_session_id,
+                "parentConversationId": ctx.parent_conversation_id,
+                "profileId": ctx.profile_id,
+                "agentName": canonical_agent_name,
+                "cwd": resolved_cwd.to_string_lossy(),
+                "isolatedWorktree": isolated_worktree,
+            }))))
+        })
+    })
+}
+
+fn candidate_reply_text(candidate: &SettleCandidate) -> String {
+    match candidate {
+        SettleCandidate::Reply { text, .. } => text.clone(),
+        SettleCandidate::Contract { output } => output.to_string(),
+    }
+}
+
+fn stop_dispatch_to_settle_decision(
+    res: hooks::dispatcher::StopDispatchResult,
+    source: &str,
+) -> Option<SettleDecision> {
+    if let Some(prevent) = res.prevent_continuation {
+        return Some(SettleDecision::Pause {
+            reason: (!prevent.reason.trim().is_empty()).then_some(prevent.reason),
+        });
+    }
+    if res.wants_continuation() {
+        let mut parts: Vec<String> = res
+            .blocks
+            .into_iter()
+            .map(|b| b.reason)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        parts.extend(
+            res.additional_context
+                .into_iter()
+                .filter(|s| !s.trim().is_empty()),
+        );
+        let feedback = if parts.is_empty() {
+            "Stop hook requested continuation before settling.".to_owned()
+        } else {
+            parts.join("\n")
+        };
+        return Some(SettleDecision::Continue {
+            feedback,
+            source: Some(source.to_owned()),
+        });
+    }
+    None
+}
+
+fn build_root_hooks_settle_policy(hooks: Arc<RuntimeHooks>) -> SettlePolicyFn {
+    Arc::new(move |ctx: TurnSettleContext| {
+        let hooks = Arc::clone(&hooks);
+        Box::pin(async move {
+            let candidate_text = candidate_reply_text(&ctx.candidate);
+            // Pass `None` so `RuntimeHooks::check_stop` uses the session's live `cwd` rather than
+            // potentially stale `conversation:main.metadata.cwd` after `/fork --worktree`.
+            let stop_res = hooks
+                .check_stop(
+                    &ctx.session_id,
+                    Some(candidate_text),
+                    ctx.bounce_count > 0,
+                    None,
+                )
+                .await;
+            if let Some(decision) = stop_dispatch_to_settle_decision(stop_res, "hook:stop") {
+                return Ok(decision);
+            }
+            Ok(SettleDecision::Settle {
+                normalized_output: None,
+            })
+        })
+    })
+}
+
+fn build_root_goal_settle_policy(
+    hooks: Arc<RuntimeHooks>,
+    draft_queue: Arc<RwLock<DraftQueue>>,
+    goal_state: Arc<RwLock<Option<GoalState>>>,
+    meta: Arc<RwLock<GrowSessionMeta>>,
+    gate: Arc<LiveToolGateState>,
+    event_tx: RuntimeEventSender,
+) -> SettlePolicyFn {
+    Arc::new(move |ctx: TurnSettleContext| {
+        let hooks = Arc::clone(&hooks);
+        let draft_queue = Arc::clone(&draft_queue);
+        let goal_state = Arc::clone(&goal_state);
+        let meta = Arc::clone(&meta);
+        let gate = Arc::clone(&gate);
+        let event_tx = event_tx.clone();
+        Box::pin(async move {
+            let candidate_text = candidate_reply_text(&ctx.candidate);
+            let stop_res = hooks
+                .check_stop(
+                    &ctx.session_id,
+                    Some(candidate_text),
+                    ctx.bounce_count > 0,
+                    None,
+                )
+                .await;
+            if let Some(decision) = stop_dispatch_to_settle_decision(stop_res, "hook:stop") {
+                return Ok(decision);
+            }
+
+            // Always allow queued user input to take precedence at the idle boundary.
+            if !draft_queue.read().snapshot().items.is_empty() {
+                return Ok(SettleDecision::Settle {
+                    normalized_output: None,
+                });
+            }
+
+            // Never mutate `GoalState` (no double-counting `continuation_turns_used`) once the
+            // per-turn bounce ceiling has been reached — let the post-idle handler evaluate once.
+            if ctx.bounce_count >= ctx.max_settle_bounces {
+                return Ok(SettleDecision::Settle {
+                    normalized_output: None,
+                });
+            }
+
+            // Optional, fail-open, single-bounce Goal completion critic (`ctx.probe()`, same model,
+            // bounded 12s timeout, zero `SidebandCommit`) when the model claims `Completed`.
+            let completed_goal_for_critic = {
+                let guard = goal_state.read();
+                guard
+                    .as_ref()
+                    .filter(|g| g.status == GoalStatus::Completed)
+                    .cloned()
+            };
+            if let Some(completed_goal) = completed_goal_for_critic {
+                if gate.goal_verify_completion_enabled()
+                    && ctx.bounce_count == 0
+                    && !*ctx.cancel.borrow()
+                    && let GoalCriticVerdict::NeedsEvidence(missing) =
+                        evaluate_goal_completion_critic(&ctx, &completed_goal, GOAL_CRITIC_TIMEOUT)
+                            .await
+                {
+                    let updated_goal = {
+                        let mut guard = goal_state.write();
+                        if let Some(ref mut g) = *guard
+                            && g.status == GoalStatus::Completed
+                        {
+                            g.status = GoalStatus::Active;
+                            g.summary = Some(format!("Completion audit requested evidence: {missing}"));
+                        }
+                        guard.clone()
+                    };
+                    let meta_snap = {
+                        let mut m = meta.write();
+                        m.goal_state = updated_goal.clone();
+                        m.clone()
+                    };
+                    let session_opt = gate.session_weak.read().upgrade();
+                    if let Some(session) = session_opt {
+                        persist_session_metadata(&session, &meta_snap).await;
+                    }
+                    let _ = event_tx.send(RuntimeEvent::GoalUpdated(updated_goal));
+                    return Ok(SettleDecision::Continue {
+                        feedback: format!(
+                            "[Goal Completion Verification]\nThe read-only completion audit flagged missing evidence:\n{missing}\n\n\
+                             Run concrete verification commands or finish the missing work, then call `update_goal` with `status = \"completed\"`."
+                        ),
+                        source: Some("goal:critic".to_owned()),
+                    });
+                }
+                return Ok(SettleDecision::Settle {
+                    normalized_output: None,
+                });
+            }
+
+            let spent_tokens = gate
+                .session_weak
+                .read()
+                .upgrade()
+                .and_then(|s| s.usage(None, None).ok())
+                .map(|u| parse_total_tokens(&u))
+                .unwrap_or(0);
+            let made_progress = gate.consume_goal_progress();
+
+            let decision = {
+                let mut guard = goal_state.write();
+                if let Some(ref mut goal) = *guard {
+                    if goal.status == GoalStatus::Active {
+                        Some(evaluate_idle_continuation(
+                            goal,
+                            false,
+                            false,
+                            spent_tokens,
+                            made_progress,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            match decision {
+                Some(ContinuationDecision::Continue { prompt }) => {
+                    let updated_goal = goal_state.read().clone();
+                    let meta_snap = {
+                        let mut m = meta.write();
+                        m.goal_state = updated_goal.clone();
+                        m.clone()
+                    };
+                    let session_opt = gate.session_weak.read().upgrade();
+                    if let Some(session) = session_opt {
+                        persist_session_metadata(&session, &meta_snap).await;
+                    }
+                    let _ = event_tx.send(RuntimeEvent::GoalUpdated(updated_goal));
+                    Ok(SettleDecision::Continue {
+                        feedback: prompt,
+                        source: Some("goal".to_owned()),
+                    })
+                }
+                Some(ContinuationDecision::AutoPaused { reason }) => {
+                    tracing::info!(
+                        session_id = %ctx.session_id,
+                        reason = %reason,
+                        "Goal auto-paused/blocked at settle boundary; settling turn cleanly to idle"
+                    );
+                    let updated_goal = goal_state.read().clone();
+                    let meta_snap = {
+                        let mut m = meta.write();
+                        m.goal_state = updated_goal.clone();
+                        m.clone()
+                    };
+                    let session_opt = gate.session_weak.read().upgrade();
+                    if let Some(session) = session_opt {
+                        persist_session_metadata(&session, &meta_snap).await;
+                    }
+                    let _ = event_tx.send(RuntimeEvent::GoalUpdated(updated_goal));
+                    // Settle cleanly to `idle` rather than Solaris `SettleDecision::Pause` so the
+                    // turn emits `TurnCompleted`, ordinary user input stays unblocked, and an
+                    // explicit `/goal resume` can wake `main` cleanly.
+                    Ok(SettleDecision::Settle {
+                        normalized_output: None,
+                    })
+                }
+                Some(ContinuationDecision::NoOp) | None => Ok(SettleDecision::Settle {
+                    normalized_output: None,
+                }),
+            }
+        })
+    })
+}
+
+fn build_subagent_stop_settle_policy(
+    hooks: Arc<RuntimeHooks>,
+    agent_type: String,
+) -> SettlePolicyFn {
+    Arc::new(move |ctx: TurnSettleContext| {
+        let hooks = Arc::clone(&hooks);
+        let agent_type = agent_type.clone();
+        Box::pin(async move {
+            let cwd_override = ctx
+                .conversation_metadata
+                .as_ref()
+                .and_then(|m| m.get("cwd"))
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let candidate_text = candidate_reply_text(&ctx.candidate);
+            let stop_res = hooks
+                .check_subagent_stop(
+                    &ctx.session_id,
+                    &ctx.conversation_id,
+                    &agent_type,
+                    Some(candidate_text),
+                    ctx.bounce_count > 0,
+                    cwd_override.as_deref(),
+                )
+                .await;
+            if let Some(decision) = stop_dispatch_to_settle_decision(stop_res, "hook:subagent_stop")
+            {
+                return Ok(decision);
+            }
+            Ok(SettleDecision::Settle {
+                normalized_output: None,
+            })
+        })
+    })
+}
+
+fn is_conversation_active(session: &Session, conversation_id: &str) -> bool {
+    session
+        .view()
+        .ok()
+        .and_then(|v| {
+            v.get("conversations")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|c| c["conversationId"].as_str() == Some(conversation_id))
+                        .and_then(|c| c["lifecycle"].as_str().map(|s| s == "active"))
+                })
+        })
+        .unwrap_or(false)
+}
+
+fn is_root_conversation_active(session: &Session) -> bool {
+    is_conversation_active(session, "main")
+}
+
+/// Solaris forbids auth & hop-by-hop headers inside `provider.endpoint.headers` because
+/// credentials and framing are managed via `provider.auth` and the HTTP transport.
+const RESERVED_ENDPOINT_HEADERS: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "content-type",
+    "accept",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "proxy-connection",
+    "proxy-authorization",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+];
+
+fn sanitize_endpoint_headers(
+    headers: &IndexMap<String, String>,
+) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let mut seen_lower = HashSet::new();
+    for (name, raw_val) in headers {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty()
+            || RESERVED_ENDPOINT_HEADERS.contains(&lower.as_str())
+            || lower == "cookie"
+            || lower == "set-cookie"
+            || name.trim().parse::<reqwest::header::HeaderName>().is_err()
+        {
+            continue;
+        }
+        let val = raw_val.trim();
+        if val.is_empty() || !val.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            continue;
+        }
+        if seen_lower.insert(lower) {
+            out.insert(name.trim().to_owned(), Value::String(val.to_owned()));
+        }
+    }
+    out
+}
+
+fn resolve_stale_model_replacement(
+    conversation_id: &str,
+    stale_model: &str,
+    selected_model: &str,
+    profile_default_model: &str,
+    cfg: &RuntimeConfig,
+) -> Option<String> {
+    if let Some((raw_prov, raw_slug)) = stale_model.split_once('/')
+        && !raw_prov.is_empty()
+        && !raw_slug.is_empty()
+    {
+        if let Some((base_prov, _)) = raw_prov.split_once("--")
+            && !base_prov.is_empty()
+        {
+            let candidate = format!("{base_prov}/{raw_slug}");
+            if cfg.models.contains_key(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if conversation_id == "main" && cfg.models.contains_key(selected_model) {
+            return Some(selected_model.to_owned());
+        }
+        let suffix = format!("/{raw_slug}");
+        let mut slug_matches = cfg.models.keys().filter(|k| k.ends_with(&suffix));
+        if let Some(first) = slug_matches.next()
+            && slug_matches.next().is_none()
+        {
+            return Some(first.clone());
+        }
+    }
+    if conversation_id != "main"
+        && let Some(ref sub_m) = cfg.subagent_model
+        && cfg.models.contains_key(sub_m)
+    {
+        return Some(sub_m.clone());
+    }
+    if cfg.models.contains_key(selected_model) {
+        return Some(selected_model.to_owned());
+    }
+    if cfg.models.contains_key(profile_default_model) {
+        return Some(profile_default_model.to_owned());
+    }
+    cfg.models.keys().next().cloned()
+}
+
+fn auth_scheme_for_protocol(protocol: ProviderProtocol) -> &'static str {
+    match protocol {
+        ProviderProtocol::AnthropicMessages => "x-api-key",
+        ProviderProtocol::ChatCompletions | ProviderProtocol::OpenaiResponses => "bearer",
+    }
+}
+
+/// Build one logical Solaris `v0.14.0` provider declaration per Grow `[provider.<id>]`,
+/// using native per-model transport overrides (`type`, `auth`, `baseUrl`, `endpoint`)
+/// only when a model diverges from its provider's declared defaults.
+///
+/// Every model keeps its canonical `<provider_id>/<slug>` key across `switch_model`,
+/// `conversation_spawn`, `sideband`, `compaction`, `session_title`, and `SubagentEntry`,
+/// while single-protocol providers and default-backend models emit zero override keys
+/// (preserving identical `model_binding_hash` with pre-`v0.14.0` v6 sessions).
+fn build_runtime_providers(
+    models: &IndexMap<String, ResolvedModelEntry>,
+    provider_defaults: &IndexMap<String, (ProviderProtocol, String)>,
+) -> Vec<Value> {
+    let mut grouped: IndexMap<&str, Vec<&ResolvedModelEntry>> = IndexMap::new();
+    for entry in models.values() {
+        grouped.entry(entry.provider_id.as_str()).or_default().push(entry);
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for (prov_id, entries) in grouped {
+        let (prov_protocol, prov_base_url) = provider_defaults
+            .get(prov_id)
+            .map(|(proto, url)| (*proto, url.trim().to_owned()))
+            .unwrap_or_else(|| (entries[0].protocol, entries[0].base_url.trim().to_owned()));
+        let primary = entries
+            .iter()
+            .copied()
+            .find(|e| e.protocol == prov_protocol && e.base_url.trim() == prov_base_url.as_str())
+            .unwrap_or(entries[0]);
+        let prov_scheme = auth_scheme_for_protocol(prov_protocol);
+        let prov_headers = sanitize_endpoint_headers(&primary.extra_headers);
+        let primary_loopback = is_loopback_base_url(&primary.base_url);
+
+        let mut seen_slugs = HashSet::new();
+        let model_items: Vec<Value> = entries
+            .iter()
+            .filter_map(|m| {
+                let model_slug = m
+                    .key
+                    .split_once('/')
+                    .map(|(_, slug)| slug)
+                    .unwrap_or(&m.key);
+                if model_slug.is_empty() || !seen_slugs.insert(model_slug.to_owned()) {
+                    return None;
+                }
+                let mut modalities = vec![json!("text")];
+                if m.supports_images {
+                    modalities.push(json!("image"));
+                }
+                let efforts: Vec<Value> = m
+                    .reasoning_efforts
+                    .iter()
+                    .map(|e| json!(e.as_str()))
+                    .collect();
+                let mut item = json!({
+                    "id": model_slug,
+                    "wireModelId": m.wire_model,
+                    "contextTokens": m.context_window.max(1),
+                    "maxOutputTokens": m.max_output_tokens.max(1),
+                    "inputModalities": modalities,
+                });
+                if !efforts.is_empty() {
+                    item["reasoningEfforts"] = Value::Array(efforts);
+                }
+
+                // Solaris v0.14.0 per-model transport overrides (omit keys to inherit; never emit null).
+                if m.protocol != prov_protocol {
+                    item["type"] = json!(m.protocol.as_wire_type());
+                }
+                let m_scheme = auth_scheme_for_protocol(m.protocol);
+                let same_credential = m.api_key == primary.api_key
+                    && m.env_key == primary.env_key
+                    && (m.api_key.is_some()
+                        || m.env_key.is_some()
+                        || is_loopback_base_url(&m.base_url) == primary_loopback);
+                if m_scheme != prov_scheme || !same_credential {
+                    item["auth"] = json!({
+                        "scheme": m_scheme,
+                        "credentialRef": m.key,
+                    });
+                }
+                let m_url = m.base_url.trim();
+                if m_url != prov_base_url.as_str() {
+                    item["baseUrl"] = json!(m_url);
+                }
+                let m_headers = sanitize_endpoint_headers(&m.extra_headers);
+                if m_headers != prov_headers {
+                    item["endpoint"] = json!({ "headers": m_headers });
+                }
+
+                Some(item)
+            })
+            .collect();
+
+        if model_items.is_empty() {
+            continue;
+        }
+
+        let mut prov = json!({
+            "id": prov_id,
+            "type": prov_protocol.as_wire_type(),
+            "baseUrl": prov_base_url,
+            "auth": {
+                "scheme": prov_scheme,
+                "credentialRef": primary.key,
+            },
+            "models": model_items,
+        });
+        if !prov_headers.is_empty() {
+            prov["endpoint"] = json!({ "headers": prov_headers });
+        }
+        out.push(prov);
+    }
+    out
+}
+
+fn apply_skill_overlay(skills: &mut [SkillInfo], overlay: &SessionOverlay) {
+    for skill in skills {
+        let key = skill.dedup_key();
+        let (eff, _) = overlay.resolve_skill(
+            if overlay.skills.contains_key(&key) {
+                key.as_str()
+            } else {
+                skill.name.as_str()
+            },
+            skill.enabled,
+        );
+        skill.enabled = eff;
+    }
+}
+
+fn effective_models_for_surface(
+    cfg: &RuntimeConfig,
+    retained: &IndexMap<String, ResolvedModelEntry>,
+) -> IndexMap<String, ResolvedModelEntry> {
+    let mut merged = cfg.models.clone();
+    for (k, entry) in retained {
+        merged.entry(k.clone()).or_insert_with(|| entry.clone());
+    }
+    merged
+}
+
+fn resolve_profile_default_model(
+    cfg: &RuntimeConfig,
+    merged_models: &IndexMap<String, ResolvedModelEntry>,
+) -> String {
+    cfg.default_model
+        .clone()
+        .filter(|m| merged_models.contains_key(m))
+        .or_else(|| merged_models.keys().next().cloned())
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_profiles(
+    default_root_agent_name: &str,
+    primary_presets: BTreeMap<String, String>,
+    subagent_specs: &[SubagentProfileSpec],
+    profile_default_model: &str,
+    cfg: &RuntimeConfig,
+    merged_models: &IndexMap<String, ResolvedModelEntry>,
+    all_tools: &[String],
+    read_only_tools: &[String],
+    serial_tools: &[String],
+    cli_tools: Option<&[String]>,
+    cli_disallowed_tools: Option<&[String]>,
+    output_schema: Option<Value>,
+    skills_knowledge: Option<solaris_agent::KnowledgeOptions>,
+    max_turns_override: Option<u32>,
+    hooks: Arc<RuntimeHooks>,
+    draft_queue: Arc<RwLock<DraftQueue>>,
+    goal_state: Arc<RwLock<Option<GoalState>>>,
+    meta: Arc<RwLock<GrowSessionMeta>>,
+    gate: Arc<LiveToolGateState>,
+    event_tx: RuntimeEventSender,
+) -> anyhow::Result<Vec<ProfileDefinition>> {
+    let initial_instructions = primary_presets
+        .get(&preset_key(default_root_agent_name, BehaviorId::Normal))
+        .or_else(|| primary_presets.values().next())
+        .cloned()
+        .unwrap_or_else(|| "You are Grow, a collaborative workspace coding agent.".to_owned());
+
+    let default_model_key = profile_default_model.to_owned();
+    let allowed_models: Vec<String> = merged_models.keys().cloned().collect();
+    let subagent_default_config_key = cfg
+        .subagent_model
+        .clone()
+        .filter(|m| merged_models.contains_key(m))
+        .unwrap_or_else(|| profile_default_model.to_owned());
+    let subagent_default_model = subagent_default_config_key.clone();
+    let compaction_model = cfg
+        .compaction_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && merged_models.contains_key(*m))
+        .map(str::to_owned);
+    let auto_compaction_context = ContextOptions {
+        compaction: Some(CompactionOptions {
+            prompt: None,
+            background_trigger_ratio: None,
+            blocking_limit_ratio: None,
+            model: compaction_model,
+            // Leave `tools_mode` unset so Solaris uses `SidebandToolsMode::Inherit`
+            // and shares the main conversation's prompt-cache prefix during compaction.
+            tools_mode: None,
+        }),
+        ..ContextOptions::default()
+    };
+
+    let mut profiles = Vec::with_capacity(1 + subagent_specs.len());
+    let mut allowed_subagent_profile_ids = Vec::with_capacity(subagent_specs.len());
+
+    // 1. Subagent profiles synthesized from discovered Grow `AgentDefinition`s
+    for spec in subagent_specs {
+        let mut sub_tools = apply_cli_tool_clamps(
+            effective_tools_for_agent(all_tools, read_only_tools, &spec.definition),
+            cli_tools,
+            cli_disallowed_tools,
+        );
+        // Root-only session control tools (`worktree_land`, Goal/Plan/Scheduler
+        // mutations) are strictly owned by `main`; child conversations never mount them.
+        sub_tools.retain(|t| !ROOT_ONLY_CONTROL_TOOLS.contains(&t.as_str()));
+        let sub_serial: Vec<String> = serial_tools
+            .iter()
+            .filter(|t| sub_tools.contains(t))
+            .cloned()
+            .collect();
+
+        let mut opts = ProfileOptions::new(
+            &spec.profile_id,
+            spec.instructions.clone(),
+            &subagent_default_model,
+        );
+        opts.models.allowed = Some(allowed_models.clone());
+        if let Some(agent_eff) = spec.definition.effort {
+            let eff_str: &'static str = agent_eff.into();
+            if let Some(parsed) = parse_reasoning_effort(eff_str)
+                && merged_models
+                    .get(&subagent_default_config_key)
+                    .is_some_and(|m| m.reasoning_efforts.contains(&parsed))
+            {
+                opts.models.default_effort = Some(parsed.as_str().to_owned());
+            }
+        }
+        opts.tools = sub_tools;
+        // Enable Solaris v0.8.0 dynamic `mcp:*` tool pool only for writable subagents
+        // (never read-only profiles such as `explore`) without a closed non-MCP allowlist.
+        let allows_dynamic_mcp = !spec.read_only
+            && (spec.definition.tools.is_empty()
+                || spec.definition.tools.iter().any(|t| {
+                    t == "*" || t.starts_with("mcp") || t.starts_with("MCP")
+                }));
+        if allows_dynamic_mcp {
+            opts.tool_pool = Some(ToolPoolConfig::dynamic(vec!["mcp:*".to_owned()]));
+        }
+        if !sub_serial.is_empty() {
+            opts.tool_scheduling = Some(ToolSchedulingOptions {
+                max_concurrent_tools: Some(8),
+                serial_tools: sub_serial,
+            });
+        }
+        opts.retention = if spec.read_only {
+            RetentionPolicy::Ephemeral
+        } else {
+            RetentionPolicy::Persistent
+        };
+        if !spec.read_only {
+            opts.task_board = Some(TaskBoardConfig::enabled());
+        }
+        if let Some(max_turns) = spec.definition.max_turns {
+            opts.limits.max_turn_steps = Some(u64::from(max_turns));
+        }
+        if spec.definition.inherit_skills && skills_knowledge.is_some() {
+            opts.knowledge = skills_knowledge.clone();
+        }
+        opts.human_interaction = Some(HumanInteractionOptions {
+            allow_ask_user: false,
+            ..Default::default()
+        });
+        opts.context = Some(auto_compaction_context.clone());
+        opts.on_before_settle = Some(build_subagent_stop_settle_policy(
+            Arc::clone(&hooks),
+            spec.agent_name.clone(),
+        ));
+        opts.max_settle_bounces = Some(3);
+
+        let prof = define_profile(opts)
+            .map_err(|e| anyhow::anyhow!("subagent profile '{}': {e}", spec.profile_id))?;
+        allowed_subagent_profile_ids.push(spec.profile_id.clone());
+        profiles.push(prof);
+    }
+
+    // 2. Primary root profile (`grow`) — static core tools stay in `group = "default"`,
+    // while dynamic MCP server groups (`mcp:*`) attach via Solaris v0.8.0 `ToolPoolConfig::dynamic`.
+    let hooks_settle = build_root_hooks_settle_policy(Arc::clone(&hooks));
+    let goal_settle =
+        build_root_goal_settle_policy(hooks, draft_queue, goal_state, meta, gate, event_tx);
+    let mut settle_presets: BTreeMap<String, SettlePolicyFn> = BTreeMap::new();
+    settle_presets.insert("hooks".to_owned(), Arc::clone(&hooks_settle));
+    settle_presets.insert("goal".to_owned(), goal_settle);
+
+    let mut root_opts = ProfileOptions::new(
+        DEFAULT_ROOT_PROFILE_ID,
+        initial_instructions,
+        default_model_key,
+    );
+    root_opts.instruction_presets = primary_presets;
+    root_opts.models.allowed = Some(allowed_models);
+    root_opts.tools = all_tools.to_vec();
+    root_opts.tool_pool = Some(ToolPoolConfig::dynamic(vec!["mcp:*".to_owned()]));
+    root_opts.knowledge = skills_knowledge;
+    if let Some(max_turns) = max_turns_override {
+        root_opts.limits.max_turn_steps = Some(u64::from(max_turns));
+    }
+    root_opts.tool_scheduling = Some(ToolSchedulingOptions {
+        max_concurrent_tools: Some(8),
+        serial_tools: serial_tools.to_vec(),
+    });
+    root_opts.task_board = Some(TaskBoardConfig::enabled());
+    root_opts.on_before_settle = Some(hooks_settle);
+    root_opts.settle_presets = settle_presets;
+    root_opts.max_settle_bounces = Some(5);
+    root_opts.delegation = Some(DelegationOptions {
+        allowed_profiles: allowed_subagent_profile_ids,
+        max_depth: 3,
+        max_active_children: 16,
+        default_retention: None,
+        allow_communication: Some(true),
+        inherit_skills: InheritSkillsMode::default(),
+    });
+    root_opts.human_interaction = Some(HumanInteractionOptions {
+        allow_ask_user: allow_ask_user_for_behavior(BehaviorId::Normal),
+        ..Default::default()
+    });
+    root_opts.context = Some(auto_compaction_context);
+    if let Some(schema) = output_schema {
+        root_opts.completion = CompletionPolicy::Strict {
+            output_schema: schema,
+            validate: None,
+        };
+    }
+    let root_profile =
+        define_profile(root_opts).map_err(|e| anyhow::anyhow!("root profile: {e}"))?;
+
+    profiles.insert(0, root_profile);
+    Ok(profiles)
+}
+
+/// Convert a Solaris `TaskBoard` JSON payload (`conv:<cid>:board` or `WatchStream` `task_board`
+/// event) into `(active_headline, Vec<TodoItem>)` for `TodoPane` and `SubagentPane`.
+/// Parse a Solaris call record's structured input (`prepared` object or `rawArguments`/`arguments` JSON).
+///
+/// Native Solaris reserved tools (`conversation_*`, `task_board`, `ask_user`, `load_skill`,
+/// `search_skills`, `recall_context`, `read_artifact`, etc.) execute inside Solaris and bypass
+/// Grow's `LiveToolGateState`, so `session.tool_value(&call_ref)` is the authoritative I/O source.
+pub(crate) fn extract_tool_call_input(tool_val: &Value) -> Option<Value> {
+    if let Some(prepared) = tool_val.get("prepared").filter(|v| !v.is_null()) {
+        return Some(prepared.clone());
+    }
+    for key in ["rawArguments", "arguments"] {
+        let Some(raw) = tool_val.get(key) else {
+            continue;
+        };
+        if let Some(s) = raw.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && !parsed.is_null()
+            {
+                return Some(parsed);
+            }
+            return Some(Value::String(trimmed.to_owned()));
+        }
+        if !raw.is_null() {
+            return Some(raw.clone());
+        }
+    }
+    None
+}
+
+/// Parse a Solaris call record's structured output (`receiptContent`, `output`, or `result`,
+/// or the structured top-level `tool_val` itself for builtins such as `read_artifact`).
+pub(crate) fn extract_tool_call_output(tool_val: &Value) -> Option<Value> {
+    for key in ["receiptContent", "output", "result"] {
+        let Some(raw) = tool_val.get(key) else {
+            continue;
+        };
+        if let Some(s) = raw.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && matches!(parsed, Value::Object(_) | Value::Array(_))
+            {
+                return Some(parsed);
+            }
+            return Some(Value::String(s.to_owned()));
+        }
+        if !raw.is_null() {
+            return Some(raw.clone());
+        }
+    }
+    if let Some(obj) = tool_val.as_object()
+        && !obj.is_empty()
+        && (obj.contains_key("artifactRef")
+            || obj.contains_key("nextOffset")
+            || obj.contains_key("totalBytes")
+            || obj.contains_key("text"))
+    {
+        return Some(tool_val.clone());
+    }
+    None
+}
+
+fn is_read_artifact_tool_name(tool_name: &str) -> bool {
+    tool_name
+        .strip_prefix("Grow:")
+        .or_else(|| tool_name.strip_prefix("GrowHashline:"))
+        .unwrap_or(tool_name)
+        == "read_artifact"
+}
+
+fn extract_artifact_ref_from_value(val: &Value) -> Option<String> {
+    val.get("artifactRef")
+        .or_else(|| val.pointer("/continuation/artifactRef"))
+        .or_else(|| val.get("ref"))
+        .or_else(|| val.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn summarize_artifact_source_label(tool_name: &str, raw_input: Option<&Value>) -> String {
+    let short = tool_name
+        .strip_prefix("Grow:")
+        .or_else(|| tool_name.strip_prefix("GrowHashline:"))
+        .unwrap_or(tool_name);
+    let hint = raw_input.and_then(|v| match short {
+        "read_file" | "hashline_read" => v
+            .get("target_file")
+            .or_else(|| v.get("file_path"))
+            .or_else(|| v.get("path"))
+            .and_then(Value::as_str)
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_owned),
+        "run_terminal_command" | "bash" => v
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|cmd| single_line_preview(cmd, 28)),
+        "grep" | "hashline_grep" => v
+            .get("pattern")
+            .and_then(Value::as_str)
+            .map(|p| single_line_preview(p, 24)),
+        _ => None,
+    });
+    match (short, hint) {
+        ("run_terminal_command" | "bash", Some(h)) if !h.is_empty() => format!("bash · {h}"),
+        ("run_terminal_command" | "bash", _) => "bash".to_owned(),
+        ("read_file" | "hashline_read", Some(h)) if !h.is_empty() => h,
+        (name, Some(h)) if !h.is_empty() => format!("{name} · {h}"),
+        (name, _) => name.to_owned(),
+    }
+}
+
+fn format_artifact_source_label(source: &ArtifactSource, raw_input: Option<&Value>) -> Option<String> {
+    match source.kind {
+        ArtifactSourceKind::ToolContinuation
+        | ArtifactSourceKind::ToolEvidence
+        | ArtifactSourceKind::ToolArguments
+        | ArtifactSourceKind::ToolPrepared
+        | ArtifactSourceKind::ToolImage => {
+            let tool = source.tool_name.as_deref().unwrap_or("tool");
+            Some(summarize_artifact_source_label(tool, raw_input))
+        }
+        ArtifactSourceKind::ResponseBody => {
+            let label = match (source.purpose.as_deref(), source.model.as_deref()) {
+                (Some(p), Some(m)) if !m.is_empty() => format!("{p} · {m}"),
+                (_, Some(m)) if !m.is_empty() => format!("response · {m}"),
+                (Some(p), _) if !p.is_empty() => format!("{p} response"),
+                _ => "model response".to_owned(),
+            };
+            Some(label)
+        }
+        ArtifactSourceKind::MessageImage => {
+            if let Some(ref tool) = source.tool_name {
+                Some(summarize_artifact_source_label(tool, raw_input))
+            } else {
+                let role = source.role.as_deref().unwrap_or("message");
+                Some(format!("{role} image"))
+            }
+        }
+    }
+}
+
+fn resolve_artifact_source_label<R: IndexedHistoryReader>(
+    reader: &R,
+    gate: Option<&LiveToolGateState>,
+    artifact_ref: &str,
+) -> Option<String> {
+    let source = reader.artifact_source(artifact_ref, None).ok().flatten()?;
+    let producer_input = source.call_ref.as_deref().and_then(|call_ref| {
+        if let Some(cached) = gate.and_then(|g| g.get_call_io(call_ref).raw_input) {
+            return Some(cached);
+        }
+        reader
+            .tool_facts_by_refs(
+                &[call_ref],
+                ToolFactsByRefsOptions::new().with_include_arguments(true),
+            )
+            .ok()
+            .and_then(|res| res.items.into_iter().next())
+            .and_then(|fact| extract_tool_call_input(&fact))
+    });
+    format_artifact_source_label(&source, producer_input.as_ref())
+}
+
+fn enrich_transcript_read_artifacts<R: IndexedHistoryReader>(
+    reader: &R,
+    messages: &mut [TranscriptMessage],
+) {
+    for msg in messages {
+        for tc in &mut msg.tool_calls {
+            if !is_read_artifact_tool_name(&tc.name) {
+                continue;
+            }
+            let art_ref = extract_artifact_ref_from_value(&tc.arguments).or_else(|| {
+                tc.result_text
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .as_ref()
+                    .and_then(extract_artifact_ref_from_value)
+            });
+            if let Some(aref) = art_ref
+                && let Some(label) = resolve_artifact_source_label(reader, None, &aref)
+                && let Value::Object(ref mut obj) = tc.arguments
+            {
+                obj.entry("artifactSource".to_owned())
+                    .or_insert_with(|| Value::String(label));
+            }
+        }
+    }
+}
+
+fn parse_tool_call_schedule(ev: &Value) -> Option<ToolCallSchedule> {
+    let sched = ev.get("schedule")?.as_object()?;
+    let batch_ref = sched
+        .get("batchRef")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let ack = sched
+        .get("ack")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let delivered = sched
+        .get("delivered")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(ToolCallSchedule {
+        batch_ref,
+        ack,
+        delivered,
+    })
+}
+
+fn classify_tool_call_lifecycle(
+    ev: &Value,
+    schedule: Option<&ToolCallSchedule>,
+) -> ToolCallLifecycle {
+    let status_raw = ev.get("status").and_then(Value::as_str).unwrap_or("queued");
+    match status_raw {
+        "awaiting_approval" => ToolCallLifecycle::AwaitingApproval,
+        "backgrounded" => ToolCallLifecycle::Backgrounded,
+        "succeeded" | "completed" => ToolCallLifecycle::Completed,
+        "failed" | "denied" => ToolCallLifecycle::Failed,
+        "cancelled" | "not-executed" => ToolCallLifecycle::Cancelled,
+        "running" => {
+            let has_interaction = ev
+                .get("interactionId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if has_interaction {
+                ToolCallLifecycle::AwaitingApproval
+            } else {
+                let ack = schedule.and_then(|s| s.ack.as_deref());
+                let dispatch_started = ev.get("dispatchStarted").and_then(Value::as_bool);
+                if ack == Some("queued")
+                    || (dispatch_started == Some(false) && ack != Some("running"))
+                {
+                    ToolCallLifecycle::Queued
+                } else {
+                    ToolCallLifecycle::Running
+                }
+            }
+        }
+        _ => ToolCallLifecycle::Queued,
+    }
+}
+
+fn extract_tool_error_text(ev: &Value) -> Option<String> {
+    let base = ev
+        .pointer("/error/details/message")
+        .or_else(|| ev.pointer("/error/message"))
+        .or_else(|| ev.pointer("/error/details/reason"))
+        .or_else(|| ev.pointer("/error/details/error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ev.get("errorCode")
+                .or_else(|| ev.pointer("/error/code"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let uncertain = ev
+        .get("effectUncertain")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match (base, uncertain) {
+        (Some(msg), true) => Some(format!("{msg} (effect uncertain)")),
+        (Some(msg), false) => Some(msg.to_owned()),
+        (None, true) => Some("Failed (effect uncertain)".to_owned()),
+        (None, false) => None,
+    }
+}
+
+fn format_duration_ms_compact(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms % 1_000 == 0 {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{:.1}s", (ms as f64) / 1_000.0)
+    }
+}
+
+/// Format Solaris `v0.13.0`–`v0.16.0` sanitized structured diagnostics (`public_diagnostics`)
+/// into a concise, human-readable comma-separated summary (including `v0.16.0` closed-enum
+/// `invalid-stream` `reason` and unified `model-error` `upstream.type`).
+fn format_runtime_error_details(d: &serde_json::Map<String, Value>) -> Option<String> {
+    let transport = d.get("transport").and_then(Value::as_object);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(src) = transport
+        .and_then(|t| t.get("source"))
+        .or_else(|| d.get("source"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(src.to_owned());
+    }
+    if let Some(status) = transport
+        .and_then(|t| t.get("status"))
+        .or_else(|| d.get("status"))
+        .and_then(Value::as_u64)
+    {
+        parts.push(format!("HTTP {status}"));
+    }
+    if let Some(upstream_type) = d
+        .get("upstream")
+        .and_then(|u| u.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(upstream_type.to_owned());
+    }
+    if let Some(invalid_code) = d
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(invalid_code.to_owned());
+    }
+    if let Some(reason) = d
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(reason.to_owned());
+    }
+    if let (Some(est), Some(avail)) = (
+        d.get("estimatedInputTokens").and_then(Value::as_u64),
+        d.get("availableInputTokens").and_then(Value::as_u64),
+    ) {
+        parts.push(format!("{est} > {avail} input tokens"));
+    }
+    if let Some(retry_after_ms) = d.get("retryAfterMs").and_then(Value::as_u64) {
+        parts.push(format!(
+            "retry after {}",
+            format_duration_ms_compact(retry_after_ms)
+        ));
+    }
+    if let Some(limit_ms) = d.get("limit").and_then(Value::as_u64) {
+        parts.push(format!("limit {}", format_duration_ms_compact(limit_ms)));
+    }
+    if let Some(bytes) = transport
+        .and_then(|t| t.get("bytes"))
+        .or_else(|| d.get("bytes"))
+        .and_then(Value::as_u64)
+    {
+        parts.push(format!("{bytes} B"));
+    }
+    if let Some(ms) = transport
+        .and_then(|t| t.get("elapsedMs"))
+        .or_else(|| d.get("elapsedMs"))
+        .and_then(Value::as_u64)
+    {
+        parts.push(format_duration_ms_compact(ms));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn format_turn_failed_watch_message(ev: &Value, code: &str) -> String {
+    let raw_msg = ev
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail_str = ev
+        .get("details")
+        .or_else(|| ev.pointer("/error/details"))
+        .and_then(Value::as_object)
+        .and_then(format_runtime_error_details);
+    match (raw_msg, detail_str) {
+        (Some(msg), Some(det)) if !msg.eq_ignore_ascii_case(code) => format!("{msg} ({det})"),
+        (_, Some(det)) => det,
+        (Some(msg), None) => msg.to_owned(),
+        (None, None) => code.to_owned(),
+    }
+}
+
+pub(crate) fn parse_task_board_items(board: &Value) -> (Option<String>, Vec<TodoItem>) {
+    let active_headline = board
+        .get("activeHeadline")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let items = board
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let status = match item.get("status").and_then(Value::as_str) {
+                        Some("in_progress") => TodoStatus::InProgress,
+                        Some("done") => TodoStatus::Completed,
+                        Some("skipped") => TodoStatus::Cancelled,
+                        Some("blocked") => TodoStatus::Pending,
+                        _ => TodoStatus::Pending,
+                    };
+                    let mut meta_obj = serde_json::Map::new();
+                    if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        meta_obj.insert("id".to_owned(), Value::String(id.to_owned()));
+                    }
+                    if let Some(note) = item.get("note").and_then(Value::as_str)
+                        && !note.trim().is_empty()
+                    {
+                        meta_obj.insert("note".to_owned(), Value::String(note.to_owned()));
+                    }
+                    if item.get("status").and_then(Value::as_str) == Some("blocked") {
+                        meta_obj.insert("blocked".to_owned(), Value::Bool(true));
+                    }
+                    Some(TodoItem {
+                        content: title.to_owned(),
+                        priority: TodoPriority::Medium,
+                        status,
+                        meta: (!meta_obj.is_empty()).then_some(Value::Object(meta_obj)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    (active_headline, items)
+}
+
+fn has_pending_main_interaction(session: &Session) -> bool {
+    session
+        .interactions()
+        .list_pending(Some("main"))
+        .ok()
+        .is_some_and(|items| !items.is_empty())
+}
+
+fn has_pending_plan_approval(session: &Session) -> bool {
+    session
+        .interactions()
+        .list_pending(Some("main"))
+        .ok()
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.pointer("/payload/metadata/kind")
+                    .or_else(|| item.pointer("/metadata/kind"))
+                    .and_then(Value::as_str)
+                    == Some("plan_approval")
+            })
+        })
+}
+
+fn validate_behavior_transition_parts(
+    session: &Session,
+    target: BehaviorId,
+) -> anyhow::Result<()> {
+    if has_pending_plan_approval(session) && target != BehaviorId::Plan {
+        anyhow::bail!("Resolve or cancel the pending Plan approval before switching behavior");
+    }
+    Ok(())
+}
+
+fn validate_behavior_transition(
+    state: &ActiveSessionState,
+    target: BehaviorId,
+) -> anyhow::Result<()> {
+    validate_behavior_transition_parts(&state.session, target)
+}
+
+fn next_behavior_availability(
+    revision_counter: &AtomicU64,
+    behavior: &RwLock<BehaviorId>,
+    session: &Session,
+) -> BehaviorAvailability {
+    // Allocate a strictly increasing revision BEFORE reading live inputs so any concurrent
+    // later transition always produces a higher revision and wins on the client.
+    let revision = revision_counter.fetch_add(1, Ordering::AcqRel) + 1;
+    let current = *behavior.read();
+    let pending_plan_approval = has_pending_plan_approval(session);
+    build_behavior_availability(revision, current, pending_plan_approval)
+}
+
+fn publish_behavior_availability(state: &ActiveSessionState, event_tx: &RuntimeEventSender) {
+    let availability = next_behavior_availability(
+        &state.behavior_availability_revision,
+        &state.behavior,
+        &state.session,
+    );
+    let _ = event_tx.send_for(
+        &state.session_id,
+        RuntimeEvent::BehaviorAvailabilityChanged(availability),
+    );
+}
+
+/// Commit one or more session control mutations (`model`, `agent`, `behavior`) atomically
+/// while holding `state.control_mutex`.
+async fn commit_control_updates_locked(
+    state: &ActiveSessionState,
+    event_tx: &RuntimeEventSender,
+    updates: PendingControlUpdates,
+    plan_approved_override: Option<bool>,
+    prefer_steer_if_active: bool,
+) -> anyhow::Result<()> {
+    if updates.is_empty() && plan_approved_override.is_none() {
+        return Ok(());
+    }
+
+    if let Some(target_behavior) = updates.behavior
+        && plan_approved_override != Some(true)
+    {
+        validate_behavior_transition(state, target_behavior)?;
+    }
+
+    let cur_behavior = *state.behavior.read();
+    let cur_agent = state.active_agent.read().clone();
+    let cur_model = state.current_model.read().clone();
+    let cur_effort = *state.current_effort.read();
+    let cur_plan_approved = *state.plan_approved.read();
+
+    let next_behavior = updates.behavior.unwrap_or(cur_behavior);
+    let behavior_changed_or_plan_unlock =
+        updates.behavior.is_some() || plan_approved_override.is_some();
+    let next_plan_approved = plan_approved_override.unwrap_or_else(|| {
+        if updates.behavior.is_some() {
+            false
+        } else {
+            cur_plan_approved
+        }
+    });
+    let next_agent = updates.agent.clone().unwrap_or(cur_agent);
+    let model_changed_explicit = updates.model.is_some();
+    let next_model = updates
+        .model
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .unwrap_or(cur_model);
+
+    // Explicit `/model` switch owns `effort` (preventing concurrent agent frontmatter from
+    // clobbering it); standalone `/agent` switch honors frontmatter `effort` when supported.
+    let (next_effort, emit_effort) = if let Some((_, explicit_effort)) = &updates.model {
+        (*explicit_effort, true)
+    } else if let Some(ref def) = updates.agent {
+        let mut frontmatter_effort = None;
+        if let Some(agent_effort) = def.effort {
+            let eff_str: &'static str = agent_effort.into();
+            if let Some(parsed) = parse_reasoning_effort(eff_str) {
+                let supported = state
+                    .live_models
+                    .read()
+                    .get(&next_model)
+                    .is_some_and(|m| m.reasoning_efforts.contains(&parsed));
+                if supported {
+                    frontmatter_effort = Some(parsed);
+                }
+            }
+        }
+        match frontmatter_effort {
+            Some(eff) => (Some(eff), true),
+            None => (cur_effort, false),
+        }
+    } else {
+        (cur_effort, false)
+    };
+
+    let mut actions = Vec::new();
+    if model_changed_explicit {
+        actions.push(json!({"type": "model", "model": next_model}));
+    }
+    if emit_effort {
+        let effort_val = next_effort.map(|e| json!(e.as_str())).unwrap_or(Value::Null);
+        actions.push(json!({"type": "effort", "effort": effort_val}));
+    }
+
+    if updates.agent.is_some() || behavior_changed_or_plan_unlock {
+        let agents_md_section = state.agents_md_section.read().clone();
+        let available_skills = state.available_skills.read().clone();
+        let rendered = if next_behavior == BehaviorId::Orchestrator {
+            let subagents = state.subagent_entries.read().clone();
+            render_orchestrator_system_prompt(
+                &state.cwd,
+                &subagents,
+                agents_md_section.as_deref(),
+                state.extra_rules.as_deref(),
+            )
+        } else {
+            render_agent_system_prompt_with_rules(
+                &next_agent,
+                PromptAudience::Primary,
+                Some(next_behavior),
+                &state.cwd,
+                &state.template_renderer,
+                state.is_non_interactive,
+                agents_md_section.as_deref(),
+                &available_skills,
+                state.extra_rules.as_deref(),
+            )
+            .await
+        };
+        let pkey = preset_key(&next_agent.name, next_behavior);
+        let instructions_directive = if state
+            .primary_presets
+            .read()
+            .get(&pkey)
+            .is_some_and(|cached| cached == &rendered)
+        {
+            json!({"type": "instructions", "preset": pkey})
+        } else {
+            json!({"type": "instructions", "instructions": rendered})
+        };
+        let tools_for_mode = apply_cli_tool_clamps(
+            effective_tools_for_agent_and_behavior(
+                &state.all_tool_names,
+                &state.read_only_tool_names,
+                &next_agent,
+                next_behavior,
+                next_plan_approved,
+            ),
+            state.cli_tools.as_deref(),
+            state.cli_disallowed_tools.as_deref(),
+        );
+        actions.push(instructions_directive);
+        actions.push(json!({
+            "type": "tools",
+            "tools": tools_directive_value(&state.all_tool_names, &tools_for_mode),
+        }));
+    }
+
+    if behavior_changed_or_plan_unlock {
+        let has_active_goal = state
+            .goal
+            .read()
+            .as_ref()
+            .is_some_and(|g| g.status == GoalStatus::Active);
+        let preserve_goal_on_switch = has_active_goal
+            && matches!(cur_behavior, BehaviorId::Goal | BehaviorId::Orchestrator)
+            && matches!(next_behavior, BehaviorId::Goal | BehaviorId::Orchestrator);
+        let allow_ask = if preserve_goal_on_switch {
+            false
+        } else {
+            allow_ask_user_for_behavior(next_behavior)
+        };
+        let settle_preset = if preserve_goal_on_switch {
+            "goal"
+        } else {
+            settle_preset_for_behavior(next_behavior)
+        };
+        actions.push(json!({
+            "type": "allowAskUser",
+            "allowAskUser": allow_ask,
+        }));
+        actions.push(json!({
+            "type": "settlePolicy",
+            "preset": settle_preset,
+        }));
+    }
+
+    let control = if prefer_steer_if_active && is_root_conversation_active(&state.session) {
+        "steer"
+    } else {
+        "followUp"
+    };
+    let mut opts = DirectiveOptions::new();
+    opts.conversation_id = Some("main".to_owned());
+    state
+        .session
+        .directive(control, actions, opts)
+        .await
+        .map_err(|e| anyhow::anyhow!("session control directive failed: {e}"))?;
+
+    if model_changed_explicit {
+        if let Some(entry) = state.live_models.read().get(&next_model).cloned() {
+            state
+                .retained_models
+                .write()
+                .insert(next_model.clone(), entry);
+        }
+        *state.current_model.write() = next_model.clone();
+    }
+    if emit_effort {
+        *state.current_effort.write() = next_effort;
+    }
+    let committed_agent_name = if let Some(ref def) = updates.agent {
+        let selected_name = def.selector_identity();
+        *state.active_agent.write() = def.clone();
+        {
+            let mut defs = state.agent_defs.write();
+            if let Some(existing) = defs.iter_mut().find(|d| d.name == def.name) {
+                *existing = def.clone();
+            } else {
+                defs.push(def.clone());
+            }
+        }
+        Some(selected_name)
+    } else {
+        None
+    };
+    let mut paused_goal_on_leave: Option<GoalState> = None;
+    if behavior_changed_or_plan_unlock {
+        *state.behavior.write() = next_behavior;
+        *state.plan_approved.write() = next_plan_approved;
+        let leaving_goal_compatible =
+            matches!(cur_behavior, BehaviorId::Goal | BehaviorId::Orchestrator)
+                && !matches!(next_behavior, BehaviorId::Goal | BehaviorId::Orchestrator);
+        if leaving_goal_compatible {
+            let mut slot = state.goal.write();
+            if let Some(ref mut g) = *slot
+                && g.status == GoalStatus::Active
+            {
+                g.pause("Paused on behavior switch");
+                paused_goal_on_leave = Some(g.clone());
+            }
+        }
+    }
+
+    let meta_snapshot = {
+        let mut meta = state.meta.write();
+        if model_changed_explicit {
+            meta.model = Some(next_model.clone());
+        }
+        if emit_effort {
+            meta.reasoning_effort = next_effort;
+        }
+        if let Some(ref selected_name) = committed_agent_name {
+            meta.agent_name = Some(selected_name.clone());
+        }
+        if behavior_changed_or_plan_unlock {
+            meta.behavior = next_behavior;
+        }
+        if let Some(ref paused_goal) = paused_goal_on_leave {
+            meta.goal_state = Some(paused_goal.clone());
+        }
+        meta.clone()
+    };
+    persist_session_metadata(&state.session, &meta_snapshot).await;
+
+    if let Some(paused_goal) = paused_goal_on_leave {
+        let _ = event_tx.send_for(&state.session_id, RuntimeEvent::GoalUpdated(Some(paused_goal)));
+    }
+    if behavior_changed_or_plan_unlock {
+        let _ = event_tx.send_for(
+            &state.session_id,
+            RuntimeEvent::BehaviorChanged {
+                session_id: state.session_id.clone(),
+                behavior: next_behavior,
+            },
+        );
+    }
+    let agent_changed = committed_agent_name.is_some();
+    if let Some(selected_name) = committed_agent_name {
+        let _ = event_tx.send_for(
+            &state.session_id,
+            RuntimeEvent::AgentChanged {
+                session_id: state.session_id.clone(),
+                agent_name: selected_name,
+            },
+        );
+    }
+    if model_changed_explicit {
+        let _ = event_tx.send_for(
+            &state.session_id,
+            RuntimeEvent::ModelChanged {
+                session_id: state.session_id.clone(),
+                model_id: next_model,
+                effort: next_effort,
+            },
+        );
+    }
+    if model_changed_explicit || agent_changed || behavior_changed_or_plan_unlock {
+        let ctx = read_context_info(&state.session);
+        state
+            .gate
+            .last_published_context_tokens
+            .store(ctx.used, Ordering::Release);
+        let _ = event_tx.send_for(&state.session_id, RuntimeEvent::ContextUpdated(ctx));
+    }
+    publish_behavior_availability(state, event_tx);
+    Ok(())
+}
+
+/// Flush any mid-turn staged `PendingControlUpdates` atomically once `main` reaches `idle`.
+async fn flush_pending_controls_if_idle(
+    state: &ActiveSessionState,
+    event_tx: &RuntimeEventSender,
+) -> anyhow::Result<()> {
+    if state.pending_controls.lock().is_empty() {
+        return Ok(());
+    }
+    let _guard = state.control_mutex.lock().await;
+    if is_root_conversation_active(&state.session) {
+        return Ok(());
+    }
+    let mut staged = {
+        let mut slot = state.pending_controls.lock();
+        if slot.is_empty() {
+            return Ok(());
+        }
+        std::mem::take(&mut *slot)
+    };
+    if let Some(target_behavior) = staged.behavior
+        && let Err(err) = validate_behavior_transition(state, target_behavior)
+    {
+        tracing::warn!(
+            session_id = %state.session_id,
+            target_behavior = ?target_behavior,
+            error = %err,
+            "dropping staged behavior transition blocked by current runtime guard"
+        );
+        staged.behavior = None;
+        publish_behavior_availability(state, event_tx);
+    }
+    if staged.is_empty() {
+        return Ok(());
+    }
+    if let Err(err) =
+        commit_control_updates_locked(state, event_tx, staged.clone(), None, false).await
+    {
+        *state.pending_controls.lock() = staged;
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// When the session is in `BehaviorId::Goal` with no unfinished Goal (`None` or `Completed`),
+/// immediately bootstrap an `Active` `GoalState` from the user's non-empty prompt text before
+/// model inference begins so the top `[:: Goal: Active]` bar, `/goal status`, and `get_goal`
+/// reflect the Goal immediately without waiting for an LLM `create_goal` call. Existing
+/// `Active`, `Paused`, or `Blocked` Goals remain untouched.
+async fn maybe_bootstrap_goal_from_user_prompt(
+    state: &ActiveSessionState,
+    event_tx: &RuntimeEventSender,
+    parts: &[ContentPart],
+) {
+    if *state.behavior.read() != BehaviorId::Goal {
+        return;
+    }
+    let plain_text: String = parts
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let objective = plain_text.trim();
+    if objective.is_empty() {
+        return;
+    }
+    let was_completed = {
+        let slot = state.goal.read();
+        match slot.as_ref() {
+            None => false,
+            Some(g) if g.status == GoalStatus::Completed => true,
+            Some(_) => return,
+        }
+    };
+    let baseline_usage = read_goal_usage_totals(&state.session);
+    let next = GoalState::new_with_baseline_usage(objective.to_owned(), None, baseline_usage);
+    state.gate.reset_goal_progress_baseline();
+    *state.goal.write() = Some(next.clone());
+    let meta_snapshot = {
+        let mut meta = state.meta.write();
+        meta.goal_state = Some(next.clone());
+        meta.clone()
+    };
+    persist_session_metadata(&state.session, &meta_snapshot).await;
+    if was_completed {
+        let mut opts = DirectiveOptions::new();
+        opts.conversation_id = Some("main".to_owned());
+        let _ = state
+            .session
+            .directive(
+                "followUp",
+                vec![
+                    json!({"type": "settlePolicy", "preset": "goal"}),
+                    json!({"type": "allowAskUser", "allowAskUser": false}),
+                ],
+                opts,
+            )
+            .await;
+    }
+    let _ = event_tx.send_for(&state.session_id, RuntimeEvent::GoalUpdated(Some(next)));
+}
+
+/// Pop and inject the next non-held queued draft into an active `main` turn via Solaris
+/// `"steer"` at a completed tool-step boundary (without preempting active thinking or running tools).
+/// Returns `true` iff a draft was popped and accepted by Solaris.
+pub(crate) async fn drain_next_ready_draft_as_steer(
+    session: &Arc<Session>,
+    draft_queue: &Arc<RwLock<DraftQueue>>,
+    event_tx: &RuntimeEventSender,
+) -> bool {
+    if !is_root_conversation_active(session) {
+        return false;
+    }
+    let (popped, remaining) = {
+        let mut q = draft_queue.write();
+        let item = q.pop_next_for_idle();
+        (item, q.snapshot().items)
+    };
+    let Some(draft) = popped else {
+        return false;
+    };
+    let _ = event_tx.send(RuntimeEvent::QueueUpdated(remaining));
+    let parts = draft_item_to_content_parts(&draft);
+    let display_text = format_prompt_display_text(&parts);
+    let msg_id = format!("queue-{}", draft.id);
+    let parts_json: Vec<Value> = parts.iter().map(ContentPart::to_json).collect();
+    let mut opts = DirectiveOptions::new();
+    opts.conversation_id = Some("main".to_owned());
+    match session
+        .directive(
+            "steer",
+            vec![json!({"type": "message", "content": parts_json})],
+            opts,
+        )
+        .await
+    {
+        Ok(_) => {
+            if let Some(text) = display_text {
+                let _ = event_tx.send(RuntimeEvent::UserPromptAccepted {
+                    conversation_id: "main".to_owned(),
+                    message_id: Some(msg_id),
+                    text,
+                    is_interjection: true,
+                });
+            }
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "step-boundary draft steer failed; restoring item to front of queue"
+            );
+            let restored = {
+                let mut q = draft_queue.write();
+                q.push_front(draft);
+                q.snapshot().items
+            };
+            let _ = event_tx.send(RuntimeEvent::QueueUpdated(restored));
+            false
+        }
+    }
+}
+
+/// Convenience wrapper for tool-execution tails (`wrap_native_tool` / `wrap_mcp_tool`) that only
+/// hold a reference to [`LiveToolGateState`].
+pub(crate) async fn drain_next_ready_draft_as_steer_from_gate(gate: &LiveToolGateState) -> bool {
+    let Some(session) = gate.session_weak.read().upgrade() else {
+        return false;
+    };
+    let Some(draft_queue) = gate.draft_queue_weak.read().upgrade() else {
+        return false;
+    };
+    let Some(event_tx) = gate.session_event_tx.read().clone() else {
+        return false;
+    };
+    drain_next_ready_draft_as_steer(&session, &draft_queue, &event_tx).await
+}
+
+/// Pop and submit the next non-held queued draft when `main` is idle, restoring the item to
+/// the front of `DraftQueue` if submission fails so user drafts are never lost.
+async fn drain_next_ready_draft_if_idle(
+    state: &ActiveSessionState,
+    event_tx: &RuntimeEventSender,
+) -> anyhow::Result<bool> {
+    if is_root_conversation_active(&state.session) {
+        return Ok(false);
+    }
+    flush_pending_controls_if_idle(state, event_tx).await?;
+    let (popped, remaining) = {
+        let mut q = state.draft_queue.write();
+        let item = q.pop_next_for_idle();
+        (item, q.snapshot().items)
+    };
+    let Some(draft) = popped else {
+        return Ok(false);
+    };
+    let _ = event_tx.send_for(&state.session_id, RuntimeEvent::QueueUpdated(remaining));
+    let parts = draft_item_to_content_parts(&draft);
+    let display_text = format_prompt_display_text(&parts);
+    let msg_id = format!("queue-{}", draft.id);
+    maybe_bootstrap_goal_from_user_prompt(state, event_tx, &parts).await;
+    if let Err(err) = state.session.submit_parts(parts, Some("main"), None).await {
+        let restored = {
+            let mut q = state.draft_queue.write();
+            q.push_front(draft);
+            q.snapshot().items
+        };
+        let _ = event_tx.send_for(&state.session_id, RuntimeEvent::QueueUpdated(restored));
+        return Err(anyhow::anyhow!("queued draft submit failed ({}): {err}", err.code));
+    }
+    if let Some(text) = display_text {
+        let _ = event_tx.send_for(
+            &state.session_id,
+            RuntimeEvent::UserPromptAccepted {
+                conversation_id: "main".to_owned(),
+                message_id: Some(msg_id),
+                text,
+                is_interjection: false,
+            },
+        );
+    }
+    Ok(true)
+}
+
+/// Spawn the `WatchStream` event driver with automatic `slow-observer` reconnect,
+/// staged control flush, `DraftQueue` idle pop (honoring `held_by_edit_id`), and `Goal` cross-safe-point continuation.
+#[allow(clippy::too_many_arguments)]
+fn spawn_watch_driver(
+    state_weak: Weak<ActiveSessionState>,
+    controller_weak: Weak<RuntimeController>,
+    session: Arc<Session>,
+    draft_queue: Arc<RwLock<DraftQueue>>,
+    goal_state: Arc<RwLock<Option<GoalState>>>,
+    gate: Arc<LiveToolGateState>,
+    recap_gate: Arc<RecapGateState>,
+    event_tx: RuntimeEventSender,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reconnected = false;
+        let mut seen_subagents: HashSet<String> = HashSet::new();
+        loop {
+            let Ok(mut stream) = session.watch(None) else {
+                break;
+            };
+            if reconnected {
+                seen_subagents.clear();
+                if let Some(state) = state_weak.upgrade() {
+                    if let Some(ctrl) = controller_weak.upgrade() {
+                        let snap = build_runtime_snapshot(&state, &ctrl.config.read());
+                        let _ = event_tx.send(RuntimeEvent::Snapshot(Box::new(snap)));
+                    }
+                    if !is_root_conversation_active(&state.session) {
+                        let _ = flush_pending_controls_if_idle(&state, &event_tx).await;
+                        let _ = drain_next_ready_draft_if_idle(&state, &event_tx).await;
+                    }
+                }
+            }
+            let mut reconnect = false;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(ev) => {
+                        project_watch_event(
+                            &ev,
+                            &state_weak,
+                            &controller_weak,
+                            &session,
+                            &draft_queue,
+                            &goal_state,
+                            &gate,
+                            &recap_gate,
+                            &event_tx,
+                            &mut seen_subagents,
+                        )
+                        .await;
+                    }
+                    Err(err) if err.code == "slow-observer" => {
+                        reconnect = true;
+                        reconnected = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !reconnect {
+                break;
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_live_usage_and_goal(
+    session: &Arc<Session>,
+    state_weak: &Weak<ActiveSessionState>,
+    goal_state: &Arc<RwLock<Option<GoalState>>>,
+    gate: &Arc<LiveToolGateState>,
+    event_tx: &RuntimeEventSender,
+    force: bool,
+    persist_goal: bool,
+) {
+    let usage = read_prompt_usage(session, None, None);
+    let totals = GoalUsageTotals::from_prompt_usage_model(&usage.totals);
+    let prev_total = gate
+        .last_published_usage_tokens
+        .load(Ordering::Acquire);
+    if force || totals.total_tokens != prev_total {
+        gate.last_published_usage_tokens
+            .store(totals.total_tokens, Ordering::Release);
+        let _ = event_tx.send(RuntimeEvent::UsageUpdated(usage));
+        let updated_goal = {
+            let mut g = goal_state.write();
+            if let Some(ref mut goal) = *g {
+                let changed = goal.record_session_usage(&totals);
+                if changed || force {
+                    Some((goal.clone(), changed))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((goal_snap, changed)) = updated_goal {
+            if let Some(state) = state_weak.upgrade() {
+                let meta_snap = {
+                    let mut m = state.meta.write();
+                    m.goal_state = Some(goal_snap.clone());
+                    m.clone()
+                };
+                if persist_goal && changed {
+                    persist_session_metadata(session, &meta_snap).await;
+                }
+            }
+            let _ = event_tx.send(RuntimeEvent::GoalUpdated(Some(goal_snap)));
+        }
+    }
+    let ctx = read_context_info(session);
+    let prev_ctx = gate
+        .last_published_context_tokens
+        .load(Ordering::Acquire);
+    if force || ctx.used != prev_ctx {
+        gate.last_published_context_tokens
+            .store(ctx.used, Ordering::Release);
+        let _ = event_tx.send(RuntimeEvent::ContextUpdated(ctx));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn project_watch_event(
+    ev: &Value,
+    state_weak: &Weak<ActiveSessionState>,
+    controller_weak: &Weak<RuntimeController>,
+    session: &Arc<Session>,
+    draft_queue: &Arc<RwLock<DraftQueue>>,
+    goal_state: &Arc<RwLock<Option<GoalState>>>,
+    gate: &Arc<LiveToolGateState>,
+    recap_gate: &Arc<RecapGateState>,
+    event_tx: &RuntimeEventSender,
+    seen_subagents: &mut HashSet<String>,
+) {
+    let Some(ev_type) = ev.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    let cid = ev
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_owned();
+    let tid = ev
+        .get("turnId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    if cid != "main"
+        && (!seen_subagents.contains(&cid)
+            || matches!(ev_type, "turn_started" | "conversation_state"))
+        && let Some(entry) = build_subagent_entry_by_id(session, gate, &cid)
+    {
+        if entry.initial_prompt.is_some() || !entry.profile_id.is_empty() {
+            seen_subagents.insert(cid.clone());
+        }
+        if let Some(ref prompt) = entry.initial_prompt {
+            if let Some(explicit) = extract_explicit_child_title(prompt) {
+                if gate.get_child_title(&cid).as_deref() != Some(explicit.as_str()) {
+                    gate.record_child_title(cid.clone(), explicit.clone());
+                    if let Some(state) = state_weak.upgrade() {
+                        let meta_snap = {
+                            let mut m = state.meta.write();
+                            m.child_titles.insert(cid.clone(), explicit);
+                            m.clone()
+                        };
+                        persist_session_metadata(session, &meta_snap).await;
+                    }
+                }
+            } else if gate.get_child_title(&cid).is_none()
+                && gate.claim_child_title_generation(&cid)
+            {
+                let bg_session = Arc::clone(session);
+                let bg_gate = Arc::clone(gate);
+                let bg_state_weak = Weak::clone(state_weak);
+                let bg_event_tx = event_tx.clone();
+                let bg_cid = cid.clone();
+                let bg_prompt = prompt.clone();
+                let bg_title_model = controller_weak
+                    .upgrade()
+                    .and_then(|ctrl| ctrl.config.read().session_title_model.clone());
+                tokio::spawn(async move {
+                    if let Ok(generated) =
+                        run_child_conversation_title(&bg_session, &bg_cid, &bg_prompt, bg_title_model)
+                            .await
+                    {
+                        bg_gate.record_child_title(bg_cid.clone(), generated.clone());
+                        if let Some(st) = bg_state_weak.upgrade() {
+                            let meta_snap = {
+                                let mut m = st.meta.write();
+                                m.child_titles.insert(bg_cid.clone(), generated);
+                                m.clone()
+                            };
+                            persist_session_metadata(&bg_session, &meta_snap).await;
+                        }
+                        if let Some(updated_entry) =
+                            build_subagent_entry_by_id(&bg_session, &bg_gate, &bg_cid)
+                        {
+                            let _ = bg_event_tx.send(RuntimeEvent::SubagentUpdated(updated_entry));
+                        }
+                    }
+                });
+            }
+        }
+        let _ = event_tx.send(RuntimeEvent::SubagentUpdated(entry));
+    }
+
+    match ev_type {
+        "delta" => {
+            let txt = ev.get("text").and_then(Value::as_str).unwrap_or_default();
+            if txt.is_empty() {
+                return;
+            }
+            let request_ref = ev
+                .get("requestRef")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let attempt = ev
+                .get("attempt")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            match ev.get("kind").and_then(Value::as_str) {
+                Some("thinking" | "reasoning") => {
+                    let _ = event_tx.send(RuntimeEvent::ReasoningDelta {
+                        conversation_id: cid,
+                        turn_id: tid,
+                        request_ref,
+                        attempt,
+                        delta: txt.to_owned(),
+                    });
+                }
+                _ => {
+                    let _ = event_tx.send(RuntimeEvent::TextDelta {
+                        conversation_id: cid,
+                        turn_id: tid,
+                        request_ref,
+                        attempt,
+                        delta: txt.to_owned(),
+                    });
+                }
+            }
+        }
+        "attempt_retry" => {
+            let request_ref = ev
+                .get("requestRef")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let purpose = ev
+                .get("purpose")
+                .and_then(Value::as_str)
+                .unwrap_or("turn")
+                .to_owned();
+            let model = ev
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let failed_attempt = ev
+                .get("failedAttempt")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(1);
+            let next_attempt = ev
+                .get("nextAttempt")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(failed_attempt.saturating_add(1));
+            let max_attempts = ev
+                .get("maxAttempts")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(next_attempt);
+            let delay_ms = ev.get("delayMs").and_then(Value::as_u64).unwrap_or(0);
+            let code = ev
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("transport")
+                .to_owned();
+            let had_delta = ev.get("hadDelta").and_then(Value::as_bool).unwrap_or(false);
+            let detail = ev
+                .get("details")
+                .and_then(Value::as_object)
+                .and_then(format_runtime_error_details);
+            let turn_id = (!tid.is_empty()).then_some(tid);
+            let _ = event_tx.send(RuntimeEvent::AttemptRetry {
+                conversation_id: cid,
+                turn_id,
+                request_ref,
+                purpose,
+                model,
+                failed_attempt,
+                next_attempt,
+                max_attempts,
+                delay_ms,
+                code,
+                had_delta,
+                detail,
+            });
+        }
+        "usage" => {
+            publish_live_usage_and_goal(
+                session,
+                state_weak,
+                goal_state,
+                gate,
+                event_tx,
+                false,
+                false,
+            )
+            .await;
+        }
+        "turn_started" => {
+            let _ = event_tx.send(RuntimeEvent::TurnStarted {
+                conversation_id: cid,
+                turn_id: tid,
+            });
+        }
+        "turn_completed" => {
+            if cid == "main" {
+                recap_gate.record_main_turn_completed(chrono::Utc::now().timestamp_millis());
+            }
+            publish_live_usage_and_goal(
+                session,
+                state_weak,
+                goal_state,
+                gate,
+                event_tx,
+                cid == "main",
+                true,
+            )
+            .await;
+            let usage = read_prompt_usage(session, Some(&cid), Some(&tid));
+            let structured = ev.get("output").filter(|v| !v.is_null()).cloned();
+            let _ = event_tx.send(RuntimeEvent::TurnCompleted {
+                conversation_id: cid.clone(),
+                turn_id: tid,
+                usage,
+                structured_output: structured,
+            });
+        }
+        "turn_failed" => {
+            let code = ev
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("turn-failed")
+                .to_owned();
+            let msg = format_turn_failed_watch_message(ev, &code);
+            if cid == "main" {
+                let paused_goal = {
+                    let mut g = goal_state.write();
+                    if let Some(ref mut goal) = *g
+                        && goal.status == GoalStatus::Active
+                    {
+                        goal.pause(format!("Goal paused after turn failure: {msg}"));
+                        Some(goal.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(paused) = paused_goal {
+                    if let Some(state) = state_weak.upgrade() {
+                        let meta_snap = {
+                            let mut m = state.meta.write();
+                            m.goal_state = Some(paused.clone());
+                            m.clone()
+                        };
+                        persist_session_metadata(session, &meta_snap).await;
+                    }
+                    let _ = event_tx.send(RuntimeEvent::GoalUpdated(Some(paused)));
+                }
+            }
+            publish_live_usage_and_goal(
+                session,
+                state_weak,
+                goal_state,
+                gate,
+                event_tx,
+                false,
+                true,
+            )
+            .await;
+            let _ = event_tx.send(RuntimeEvent::TurnFailed {
+                conversation_id: cid,
+                turn_id: tid,
+                code,
+                message: msg,
+            });
+        }
+        "turn_cancelled" => {
+            publish_live_usage_and_goal(
+                session,
+                state_weak,
+                goal_state,
+                gate,
+                event_tx,
+                false,
+                true,
+            )
+            .await;
+            let _ = event_tx.send(RuntimeEvent::TurnCancelled {
+                conversation_id: cid,
+                turn_id: tid,
+            });
+        }
+        "tool" => {
+            let call_ref = ev
+                .get("callRef")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let call_id = ev
+                .get("callId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&call_ref)
+                .to_owned();
+            let tool_name = ev
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let schedule = parse_tool_call_schedule(ev);
+            let status = classify_tool_call_lifecycle(ev, schedule.as_ref());
+            let should_read_tool_value = matches!(
+                status,
+                ToolCallLifecycle::Completed
+                    | ToolCallLifecycle::Failed
+                    | ToolCallLifecycle::Cancelled
+                    | ToolCallLifecycle::Backgrounded
+            );
+            let tool_val = if should_read_tool_value && !call_ref.is_empty() {
+                session.tool_value(&call_ref).ok().flatten()
+            } else {
+                None
+            };
+            let is_error = matches!(status, ToolCallLifecycle::Failed)
+                || ev.get("error").is_some_and(|e| !e.is_null());
+            let output_text = tool_val
+                .as_ref()
+                .and_then(|v| {
+                    v.get("promptText")
+                        .or_else(|| v.get("receiptContent"))
+                        .or_else(|| v.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| is_error.then(|| extract_tool_error_text(ev)).flatten());
+            let cached_io = gate.get_call_io(&call_ref);
+            let mut raw_input = cached_io
+                .raw_input
+                .or_else(|| extract_tool_call_input(ev))
+                .or_else(|| {
+                    let has_large_args = ev
+                        .get("argumentsBytes")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|b| b > 0)
+                        && ev.get("argumentsOversized") != Some(&Value::Bool(true));
+                    if has_large_args && !call_ref.is_empty() {
+                        session
+                            .tool_facts_by_refs(
+                                &[call_ref.as_str()],
+                                ToolFactsByRefsOptions::new().with_include_arguments(true),
+                            )
+                            .ok()
+                            .and_then(|res| res.items.into_iter().next())
+                            .and_then(|fact| extract_tool_call_input(&fact))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| tool_val.as_ref().and_then(extract_tool_call_input));
+            let mut raw_output = cached_io.raw_output.or_else(|| {
+                tool_val
+                    .as_ref()
+                    .and_then(extract_tool_call_output)
+            });
+            if is_read_artifact_tool_name(&tool_name) {
+                let art_ref = raw_input
+                    .as_ref()
+                    .and_then(extract_artifact_ref_from_value)
+                    .or_else(|| raw_output.as_ref().and_then(extract_artifact_ref_from_value));
+                if let Some(ref aref) = art_ref
+                    && let Some(source) =
+                        resolve_artifact_source_label(session.as_ref(), Some(gate.as_ref()), aref)
+                {
+                    if let Some(Value::Object(ref mut obj)) = raw_output {
+                        obj.entry("artifactSource".to_owned())
+                            .or_insert_with(|| Value::String(source.clone()));
+                    }
+                    if let Some(Value::Object(ref mut obj)) = raw_input {
+                        obj.entry("artifactSource".to_owned())
+                            .or_insert_with(|| Value::String(source));
+                    }
+                }
+            }
+            if cid == "main"
+                && matches!(status, ToolCallLifecycle::Completed)
+                && tool_name != "get_goal"
+            {
+                gate.note_root_activity();
+            }
+            let is_main_tool_step_boundary = cid == "main"
+                && matches!(
+                    status,
+                    ToolCallLifecycle::Completed
+                        | ToolCallLifecycle::Failed
+                        | ToolCallLifecycle::Backgrounded
+                );
+            let boundary_call_ref = call_ref.clone();
+            let _ = event_tx.send(RuntimeEvent::ToolCallState {
+                conversation_id: cid,
+                turn_id: tid,
+                call_id,
+                call_ref,
+                tool_name,
+                status,
+                raw_input,
+                raw_output,
+                output_text,
+                diff_preview: None,
+                schedule,
+                is_error,
+            });
+            if is_main_tool_step_boundary && !gate.consume_step_boundary_drained(&boundary_call_ref) {
+                let _ = drain_next_ready_draft_as_steer(session, draft_queue, event_tx).await;
+            }
+        }
+        "tool_progress" => {
+            let call_ref = ev
+                .get("callRef")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let tool_name = ev
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let progress = ev
+                .get("progress")
+                .or_else(|| ev.get("summary"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let _ = event_tx.send(RuntimeEvent::ToolProgress {
+                conversation_id: cid,
+                turn_id: tid,
+                call_id: call_ref,
+                tool_name,
+                message: progress,
+            });
+        }
+        "task_board" => {
+            let (active_headline, todos) = parse_task_board_items(ev);
+            if cid == "main" {
+                let _ = event_tx.send(RuntimeEvent::TodosUpdated(todos.clone()));
+            }
+            let _ = event_tx.send(RuntimeEvent::TaskBoardUpdated {
+                conversation_id: cid,
+                active_headline,
+                todos,
+            });
+        }
+        "compaction_started" => {
+            let _ = event_tx.send(RuntimeEvent::CompactionStarted {
+                conversation_id: cid,
+                trigger: ev
+                    .get("trigger")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .to_owned(),
+                focus: ev.get("focus").and_then(Value::as_str).map(str::to_owned),
+            });
+        }
+        "compaction_settled" => {
+            let _ = event_tx.send(RuntimeEvent::CompactionSettled {
+                conversation_id: cid.clone(),
+                trigger: ev
+                    .get("trigger")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .to_owned(),
+                compacted: ev
+                    .get("compacted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                before_tokens: ev.get("beforeTokens").and_then(Value::as_u64),
+                after_tokens: ev.get("afterTokens").and_then(Value::as_u64),
+            });
+            if cid == "main" {
+                publish_live_usage_and_goal(
+                    session,
+                    state_weak,
+                    goal_state,
+                    gate,
+                    event_tx,
+                    true,
+                    true,
+                )
+                .await;
+            }
+        }
+        "interaction" => {
+            let status = ev
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if status != "pending"
+                && let Some(iid) = ev.get("interactionId").and_then(Value::as_str)
+            {
+                let _ = event_tx.send(RuntimeEvent::InteractionSettled {
+                    interaction_id: iid.to_owned(),
+                    status: status.to_owned(),
+                });
+                if let Some(state) = state_weak.upgrade() {
+                    publish_behavior_availability(&state, event_tx);
+                }
+            }
+        }
+        "conversation_state" => {
+            let lifecycle = ev
+                .get("lifecycle")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_owned();
+            let phase = ev
+                .get("phase")
+                .and_then(Value::as_str)
+                .unwrap_or("Idle")
+                .to_owned();
+            let _ = event_tx.send(RuntimeEvent::ConversationPhaseChanged {
+                conversation_id: cid.clone(),
+                lifecycle: lifecycle.clone(),
+                phase,
+            });
+            if cid == "main"
+                && let Some(state) = state_weak.upgrade()
+            {
+                publish_behavior_availability(&state, event_tx);
+            }
+
+            // Root `Idle` boundary: flush staged mid-turn controls first (atomic idle binding
+            // update without phantom turns), then drain `DraftQueue` (respecting edit-hold!),
+            // then cross-safe-point `Goal` continuation if the intra-turn settle gate exhausted bounces.
+            if cid == "main" && lifecycle == "idle" {
+                if let Some(state) = state_weak.upgrade()
+                    && let Err(err) = flush_pending_controls_if_idle(&state, event_tx).await
+                {
+                    tracing::warn!(
+                        session_id = %state.session_id,
+                        error = %err,
+                        "failed to flush staged mid-turn session controls at idle boundary"
+                    );
+                }
+
+                let (popped_draft, remaining, queue_non_empty) = {
+                    let mut q = draft_queue.write();
+                    let item = q.pop_next_for_idle();
+                    let remaining = q.snapshot().items;
+                    let non_empty = !remaining.is_empty();
+                    (item, remaining, non_empty)
+                };
+                if let Some(draft) = popped_draft {
+                    let _ = event_tx.send(RuntimeEvent::QueueUpdated(remaining));
+                    let parts = draft_item_to_content_parts(&draft);
+                    if let Some(state) = state_weak.upgrade() {
+                        maybe_bootstrap_goal_from_user_prompt(&state, event_tx, &parts).await;
+                    }
+                    if let Err(err) = session.submit_parts(parts, Some("main"), None).await {
+                        tracing::warn!(
+                            error = %err,
+                            "idle draft queue submission failed; restoring item to front of queue"
+                        );
+                        let restored = {
+                            let mut q = draft_queue.write();
+                            q.push_front(draft);
+                            q.snapshot().items
+                        };
+                        let _ = event_tx.send(RuntimeEvent::QueueUpdated(restored));
+                    }
+                    return;
+                }
+
+                let has_pending_interaction = session
+                    .interactions()
+                    .list_pending(Some("main"))
+                    .ok()
+                    .is_some_and(|list| !list.is_empty());
+                let continuation = {
+                    let mut g = goal_state.write();
+                    if let Some(ref mut goal) = *g {
+                        let spent = session
+                            .usage(None, None)
+                            .ok()
+                            .map(|u| parse_total_tokens(&u))
+                            .unwrap_or(0);
+                        let made_progress = gate.consume_goal_progress();
+                        Some(evaluate_idle_continuation(
+                            goal,
+                            queue_non_empty,
+                            has_pending_interaction,
+                            spent,
+                            made_progress,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(decision) = continuation {
+                    let updated_goal = goal_state.read().clone();
+                    if matches!(
+                        decision,
+                        ContinuationDecision::Continue { .. }
+                            | ContinuationDecision::AutoPaused { .. }
+                    ) && let Some(state) = state_weak.upgrade()
+                    {
+                        let meta_snap = {
+                            let mut m = state.meta.write();
+                            m.goal_state = updated_goal.clone();
+                            m.clone()
+                        };
+                        persist_session_metadata(session, &meta_snap).await;
+                    }
+                    let _ = event_tx.send(RuntimeEvent::GoalUpdated(updated_goal));
+                    if let ContinuationDecision::Continue { prompt } = decision {
+                        let mut post_opts = PostEventOptions::new("goal", prompt);
+                        post_opts.conversation_id = Some("main".to_owned());
+                        post_opts.coalesce_key = Some("goal:continue".to_owned());
+                        post_opts.wake = Some("always".to_owned());
+                        let _ = session.post_event(post_opts).await;
+                    }
+                }
+            }
+        }
+        "tools_changed" => {
+            let source = ev
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("surface")
+                .to_owned();
+            let generation = ev
+                .get("generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let changed_groups = ev
+                .get("changedGroups")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let changed_tools = ev
+                .get("changedTools")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = event_tx.send(RuntimeEvent::ToolsChanged {
+                source,
+                generation,
+                changed_groups,
+                changed_tools,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn spawn_interaction_driver(
+    session: Arc<Session>,
+    event_tx: RuntimeEventSender,
+    publish_availability: Arc<dyn Fn() + Send + Sync>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(mut sub) = session.interactions().subscribe(true) else {
+            return;
+        };
+        while let Some(item) = sub.next().await {
+            if item.get("status").and_then(Value::as_str) != Some("pending") {
+                continue;
+            }
+            let Some(iid) = item.get("interactionId").and_then(Value::as_str) else {
+                continue;
+            };
+            let cid = item
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .unwrap_or("main")
+                .to_owned();
+            let expires_at = item
+                .get("expiresAt")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            match item.get("kind").and_then(Value::as_str) {
+                Some("tool_approval" | "approval") => {
+                    let is_plan_approval = item
+                        .pointer("/payload/metadata/kind")
+                        .or_else(|| item.pointer("/metadata/kind"))
+                        .and_then(Value::as_str)
+                        == Some("plan_approval");
+                    if is_plan_approval {
+                        let plan_markdown = item
+                            .pointer("/payload/metadata/planMarkdown")
+                            .or_else(|| item.pointer("/metadata/planMarkdown"))
+                            .or_else(|| item.pointer("/payload/arguments/plan"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let is_amendment = item
+                            .pointer("/payload/metadata/isAmendment")
+                            .or_else(|| item.pointer("/metadata/isAmendment"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let _ = event_tx.send(RuntimeEvent::InteractionRequested(
+                            InteractionPrompt::PlanApproval {
+                                interaction_id: iid.to_owned(),
+                                conversation_id: cid,
+                                plan_markdown,
+                                is_amendment,
+                            },
+                        ));
+                        publish_availability();
+                        continue;
+                    }
+                    let call_id = item
+                        .get("callRef")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let tool_name = item
+                        .pointer("/payload/toolName")
+                        .or_else(|| item.pointer("/request/toolName"))
+                        .or_else(|| item.get("toolName"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_owned();
+                    let arguments = item
+                        .pointer("/payload/arguments")
+                        .or_else(|| item.pointer("/payload/metadata/arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let reason = item
+                        .pointer("/payload/summary")
+                        .or_else(|| item.get("summary"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Tool requires approval")
+                        .to_owned();
+                    let diff_preview = item
+                        .pointer("/payload/metadata/diffPreview")
+                        .or_else(|| item.pointer("/metadata/diffPreview"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let non_bypassable = item
+                        .pointer("/payload/metadata/protectedEdit")
+                        .or_else(|| item.pointer("/metadata/protectedEdit"))
+                        .is_some_and(|v| !v.is_null())
+                        || item
+                            .pointer("/payload/metadata/nonBypassable")
+                            .or_else(|| item.pointer("/metadata/nonBypassable"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    let _ = event_tx.send(RuntimeEvent::InteractionRequested(
+                        InteractionPrompt::ToolApproval {
+                            interaction_id: iid.to_owned(),
+                            conversation_id: cid,
+                            call_id,
+                            tool_name,
+                            arguments,
+                            reason,
+                            diff_preview,
+                            expires_at,
+                            non_bypassable,
+                        },
+                    ));
+                }
+                Some("ask_user" | "question") => {
+                    let prompt = item
+                        .pointer("/payload/question")
+                        .or_else(|| item.pointer("/request/question"))
+                        .or_else(|| item.get("question"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let questions = item
+                        .get("payload")
+                        .or_else(|| item.get("request"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "question": prompt }));
+                    let _ = event_tx.send(RuntimeEvent::InteractionRequested(
+                        InteractionPrompt::AskUser {
+                            interaction_id: iid.to_owned(),
+                            conversation_id: cid,
+                            prompt,
+                            questions,
+                            expires_at,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Serve `GoalCommand` (`create_goal`, `update_goal`, `get_goal`) against the session's live
+/// `GoalState`, Solaris `session:meta.metadata`, and Solaris `CompletionGate` `"goal"` preset.
+#[allow(clippy::too_many_arguments)]
+fn spawn_goal_command_driver(
+    mut rx: mpsc::UnboundedReceiver<GoalCommand>,
+    session_id: String,
+    session: Arc<Session>,
+    goal_state: Arc<RwLock<Option<GoalState>>>,
+    behavior: Arc<RwLock<BehaviorId>>,
+    meta: Arc<RwLock<GrowSessionMeta>>,
+    event_tx: RuntimeEventSender,
+    publish_availability: Arc<dyn Fn() + Send + Sync>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut goal_id = format!("goal-{}", &uuid::Uuid::now_v7().to_string()[..8]);
+        let mut definition_revision: u64 = 1;
+        let created_instant = std::time::Instant::now();
+        let created_at_iso = chrono::Utc::now().to_rfc3339();
+
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                GoalCommand::Get { respond_to } => {
+                    let cur = goal_state.read().clone();
+                    let res = match cur {
+                        Some(g) => {
+                            let spent = session
+                                .usage(None, None)
+                                .ok()
+                                .map(|u| parse_total_tokens(&u))
+                                .unwrap_or(0)
+                                .saturating_sub(g.baseline_tokens)
+                                as i64;
+                            let status_str = match g.status {
+                                GoalStatus::Active => "active",
+                                GoalStatus::Paused => "paused",
+                                GoalStatus::Completed => "completed",
+                                GoalStatus::Blocked => "blocked",
+                            };
+                            Ok(GoalView {
+                                goal_id: goal_id.clone(),
+                                definition_revision,
+                                objective: g.objective,
+                                status: status_str.to_owned(),
+                                token_budget: g.token_budget.map(|b| b as i64),
+                                tokens_used: spent,
+                                usage_incomplete: false,
+                                elapsed_ms: created_instant.elapsed().as_millis() as u64,
+                                created_at: created_at_iso.clone(),
+                                updated_at: chrono::Utc::now().to_rfc3339(),
+                                status_message: g.blocker.clone().or(g.summary.clone()),
+                                completion_report: g.summary,
+                            })
+                        }
+                        None => Err("No active Goal in this session.".to_owned()),
+                    };
+                    let _ = respond_to.send(res);
+                }
+                GoalCommand::Create {
+                    input,
+                    authority: _,
+                    respond_to,
+                } => {
+                    let objective = input.objective.trim().to_owned();
+                    if objective.is_empty() {
+                        let _ = respond_to.send(Err("Goal objective must not be empty.".to_owned()));
+                        continue;
+                    }
+                    if let Err(err) = validate_behavior_transition_parts(&session, BehaviorId::Goal)
+                    {
+                        let _ = respond_to.send(Err(err.to_string()));
+                        continue;
+                    }
+                    let budget = match input.token_budget {
+                        Some(b) if b <= 0 => {
+                            let _ = respond_to
+                                .send(Err("Goal token_budget must be positive.".to_owned()));
+                            continue;
+                        }
+                        Some(b) => Some(b as u64),
+                        None => None,
+                    };
+                    goal_id = format!("goal-{}", &uuid::Uuid::now_v7().to_string()[..8]);
+                    definition_revision += 1;
+                    let baseline_usage = read_goal_usage_totals(&session);
+                    let next = GoalState::new_with_baseline_usage(
+                        objective.clone(),
+                        budget,
+                        baseline_usage,
+                    );
+                    *goal_state.write() = Some(next.clone());
+                    let (target_behavior, switched_behavior) = {
+                        let mut b = behavior.write();
+                        if *b == BehaviorId::Orchestrator {
+                            (BehaviorId::Orchestrator, false)
+                        } else {
+                            let changed = *b != BehaviorId::Goal;
+                            *b = BehaviorId::Goal;
+                            (BehaviorId::Goal, changed)
+                        }
+                    };
+                    let meta_snapshot = {
+                        let mut m = meta.write();
+                        m.goal_state = Some(next.clone());
+                        m.behavior = target_behavior;
+                        m.clone()
+                    };
+                    persist_session_metadata(&session, &meta_snapshot).await;
+                    let control = if is_root_conversation_active(&session) {
+                        "steer"
+                    } else {
+                        "followUp"
+                    };
+                    let mut opts = DirectiveOptions::new();
+                    opts.conversation_id = Some("main".to_owned());
+                    let _ = session
+                        .directive(
+                            control,
+                            vec![
+                                json!({"type": "settlePolicy", "preset": "goal"}),
+                                json!({"type": "allowAskUser", "allowAskUser": false}),
+                            ],
+                            opts,
+                        )
+                        .await;
+                    if switched_behavior {
+                        let _ = event_tx.send(RuntimeEvent::BehaviorChanged {
+                            session_id: session_id.clone(),
+                            behavior: BehaviorId::Goal,
+                        });
+                        publish_availability();
+                    }
+                    let _ = event_tx.send(RuntimeEvent::GoalUpdated(Some(next)));
+                    let _ = respond_to.send(Ok(format!("Goal created ({goal_id}): {objective}")));
+                }
+                GoalCommand::Update {
+                    input,
+                    authority: _,
+                    respond_to,
+                } => {
+                    if let Err(err) = input.validate() {
+                        let _ = respond_to.send(Err(err.to_owned()));
+                        continue;
+                    }
+                    let updated = {
+                        let mut slot = goal_state.write();
+                        let Some(ref mut g) = *slot else {
+                            let _ =
+                                respond_to.send(Err("No active Goal to update.".to_owned()));
+                            continue;
+                        };
+                        match input.status {
+                            GoalUpdateStatus::Complete => {
+                                g.status = GoalStatus::Completed;
+                                g.summary = input.completion_report.clone();
+                                g.blocker = None;
+                            }
+                            GoalUpdateStatus::Blocked => {
+                                g.status = GoalStatus::Blocked;
+                                g.blocker = input.blocker.clone();
+                            }
+                        }
+                        g.record_session_usage(&read_goal_usage_totals(&session));
+                        g.touch();
+                        g.clone()
+                    };
+                    let meta_snapshot = {
+                        let mut m = meta.write();
+                        m.goal_state = Some(updated.clone());
+                        m.clone()
+                    };
+                    persist_session_metadata(&session, &meta_snapshot).await;
+                    let control = if is_root_conversation_active(&session) {
+                        "steer"
+                    } else {
+                        "followUp"
+                    };
+                    let mut opts = DirectiveOptions::new();
+                    opts.conversation_id = Some("main".to_owned());
+                    let _ = session
+                        .directive(
+                            control,
+                            vec![
+                                json!({"type": "settlePolicy", "preset": "hooks"}),
+                                json!({"type": "allowAskUser", "allowAskUser": true}),
+                            ],
+                            opts,
+                        )
+                        .await;
+                    let _ = event_tx.send(RuntimeEvent::GoalUpdated(Some(updated.clone())));
+                    let msg = match input.status {
+                        GoalUpdateStatus::Complete => {
+                            format!("Goal '{goal_id}' marked completed.")
+                        }
+                        GoalUpdateStatus::Blocked => format!(
+                            "Goal '{goal_id}' marked blocked: {}",
+                            updated.blocker.as_deref().unwrap_or("unspecified")
+                        ),
+                    };
+                    let _ = respond_to.send(Ok(msg));
+                }
+            }
+        }
+    })
+}
+
+/// Bridge `SubagentEvent` requests emitted by `SchedulerActor` when a scheduled `/loop` fires.
+/// `SchedulerActor` then emits `ToolNotification::ScheduledTaskFired`, which
+/// `spawn_tool_notification_pump` turns into a Solaris `post_event("schedule", wake: "always")`.
+fn spawn_scheduler_subagent_bridge(
+    mut rx: mpsc::UnboundedReceiver<SubagentEvent>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                ev = rx.recv() => {
+                    let Some(ev) = ev else { break; };
+                    match ev {
+                        SubagentEvent::Spawn(req) => {
+                            let id = req.request.id.clone();
+                            let _ = req.result_tx.send(SubagentResult {
+                                success: true,
+                                subagent_id: id.clone(),
+                                child_session_id: id,
+                                ..SubagentResult::default()
+                            });
+                        }
+                        SubagentEvent::Query(req) => {
+                            let _ = req.respond_to.send(Ok(None));
+                        }
+                        SubagentEvent::LoopUnitActive(req) => {
+                            let _ = req.respond_to.send(false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn read_git_head(cwd: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!sha.is_empty()).then_some(sha)
+}
+
+fn parse_context_budget(budget: &Value) -> ContextInfo {
+    let used = budget
+        .get("estimatedInputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = budget
+        .get("contextTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(200_000);
+    let mut info = ContextInfo::from_notification(used, total);
+    if let Some(soft_trigger) = budget.get("softTriggerTokens").and_then(Value::as_u64)
+        && total > 0
+    {
+        info.auto_compact_threshold_percent =
+            client_support::tokens::usage_percentage_u8(soft_trigger, total).clamp(1, 100);
+    }
+    info
+}
+
+fn read_context_info(session: &Session) -> ContextInfo {
+    let budget = session.context_budget(Some("main")).unwrap_or_default();
+    parse_context_budget(&budget)
+}
+
+fn content_parts_to_draft_attachments(parts: &[ContentPart]) -> Vec<DraftAttachment> {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::Image { media_type, data } => Some(DraftAttachment {
+                media_type: media_type.clone(),
+                bytes: data.as_bytes().to_vec(),
+            }),
+            ContentPart::Text { .. } => None,
+        })
+        .collect()
+}
+
+fn draft_item_to_content_parts(item: &DraftQueueItem) -> Vec<ContentPart> {
+    let mut parts = Vec::with_capacity(1 + item.attachments.len());
+    if !item.text.is_empty() || item.attachments.is_empty() {
+        parts.push(ContentPart::text(item.text.clone()));
+    }
+    for att in &item.attachments {
+        let data = String::from_utf8_lossy(&att.bytes).into_owned();
+        if !data.is_empty() {
+            parts.push(ContentPart::image(att.media_type.clone(), data));
+        }
+    }
+    parts
+}
+
+async fn persist_session_metadata(session: &Session, meta: &GrowSessionMeta) {
+    if let Err(err) = session
+        .update_metadata(meta.to_update_patch(), UpdateMetadataOptions::default())
+        .await
+    {
+        tracing::warn!(
+            session_id = %meta.id,
+            code = %err.code,
+            error = %err,
+            "failed to update Solaris session metadata"
+        );
+    }
+}
+
+fn read_prompt_usage(
+    session: &Session,
+    conversation_id: Option<&str>,
+    turn_id: Option<&str>,
+) -> PromptUsage {
+    let u = session
+        .usage(conversation_id, turn_id)
+        .unwrap_or_else(|_| json!({}));
+    parse_prompt_usage(&u)
+}
+
+fn read_goal_usage_totals(session: &Session) -> GoalUsageTotals {
+    let usage = read_prompt_usage(session, None, None);
+    GoalUsageTotals::from_prompt_usage_model(&usage.totals)
+}
+
+fn estimate_transcript_message_bytes(msg: &TranscriptMessage) -> usize {
+    let tool_bytes: usize = msg
+        .tool_calls
+        .iter()
+        .map(|tc| {
+            tc.call_id.len()
+                + tc.name.len()
+                + tc.result_text.as_ref().map_or(0, String::len)
+                + tc.arguments.to_string().len()
+                + 64
+        })
+        .sum();
+    msg.text.len()
+        + msg.reasoning.as_ref().map_or(0, String::len)
+        + tool_bytes
+        + 128
+}
+
+/// Convert only the selected positions inside `raw_msgs` into [`TranscriptMessage`]s, pairing
+/// `role == "tool"` results strictly for `callId`s referenced within the selected page.
+fn convert_raw_positions_to_transcript(
+    raw_msgs: &[Value],
+    positions: &[usize],
+) -> Vec<TranscriptMessage> {
+    let mut needed_call_ids: HashSet<&str> = HashSet::new();
+    for &pos in positions {
+        if let Some(arr) = raw_msgs[pos].get("toolCalls").and_then(Value::as_array) {
+            for tc in arr {
+                if let Some(cid) = tc.get("id").and_then(Value::as_str)
+                    && !cid.is_empty()
+                {
+                    needed_call_ids.insert(cid);
+                }
+            }
+        }
+    }
+
+    let mut tool_results: std::collections::HashMap<&str, (String, bool)> =
+        std::collections::HashMap::with_capacity(needed_call_ids.len());
+    if !needed_call_ids.is_empty() {
+        for m in raw_msgs {
+            if m["role"].as_str() == Some("tool")
+                && let Some(cid) = m["callId"].as_str()
+                && needed_call_ids.contains(cid)
+            {
+                let content = m["content"].as_str().unwrap_or_default().to_owned();
+                let is_err = m["isError"].as_bool().unwrap_or(false);
+                tool_results.insert(cid, (content, is_err));
+            }
+        }
+    }
+
+    positions
+        .iter()
+        .map(|&pos| {
+            let m = &raw_msgs[pos];
+            let role = m["role"].as_str().unwrap_or("user").to_owned();
+            let text = extract_message_text(m).unwrap_or_default();
+            let reasoning = m
+                .get("thinking")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let images_count = m
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|p| p["type"].as_str() == Some("image"))
+                        .count()
+                })
+                .unwrap_or(0);
+            let tool_calls = m
+                .get("toolCalls")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|tc| {
+                            let call_id = tc["id"].as_str().unwrap_or_default().to_owned();
+                            let (res_txt, is_err) = tool_results
+                                .get(call_id.as_str())
+                                .cloned()
+                                .map(|(t, e)| (Some(t), e))
+                                .unwrap_or((None, false));
+                            TranscriptToolCall {
+                                call_id,
+                                name: tc["name"].as_str().unwrap_or_default().to_owned(),
+                                arguments: tc.get("arguments").cloned().unwrap_or(Value::Null),
+                                result_text: res_txt,
+                                is_error: is_err,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            TranscriptMessage {
+                index: m.get("index").and_then(Value::as_u64).unwrap_or(pos as u64),
+                role,
+                text,
+                reasoning,
+                images_count,
+                tool_calls,
+                synthetic: m["synthetic"].as_bool().unwrap_or(false),
+                created_at: m
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }
+        })
+        .collect()
+}
+
+trait IndexedHistoryReader {
+    fn messages_page(&self, options: MessagesPageOptions) -> solaris_agent::Result<MessagesPage>;
+    fn message_summaries(
+        &self,
+        options: MessageSummariesOptions,
+    ) -> solaris_agent::Result<MessageSummaryPage>;
+    fn artifact_source(
+        &self,
+        artifact_ref: &str,
+        branch_id: Option<&str>,
+    ) -> solaris_agent::Result<Option<ArtifactSource>>;
+    fn tool_facts_by_refs(
+        &self,
+        call_refs: &[&str],
+        options: ToolFactsByRefsOptions,
+    ) -> solaris_agent::Result<ToolFactsByRefsResult>;
+}
+
+impl IndexedHistoryReader for Session {
+    fn messages_page(&self, options: MessagesPageOptions) -> solaris_agent::Result<MessagesPage> {
+        Session::messages_page(self, options)
+    }
+
+    fn message_summaries(
+        &self,
+        options: MessageSummariesOptions,
+    ) -> solaris_agent::Result<MessageSummaryPage> {
+        Session::message_summaries(self, options)
+    }
+
+    fn artifact_source(
+        &self,
+        artifact_ref: &str,
+        branch_id: Option<&str>,
+    ) -> solaris_agent::Result<Option<ArtifactSource>> {
+        Session::artifact_source(self, artifact_ref, branch_id)
+    }
+
+    fn tool_facts_by_refs(
+        &self,
+        call_refs: &[&str],
+        options: ToolFactsByRefsOptions,
+    ) -> solaris_agent::Result<ToolFactsByRefsResult> {
+        Session::tool_facts_by_refs(self, call_refs, options)
+    }
+}
+
+impl IndexedHistoryReader for SessionInspector {
+    fn messages_page(&self, options: MessagesPageOptions) -> solaris_agent::Result<MessagesPage> {
+        SessionInspector::messages_page(self, options)
+    }
+
+    fn message_summaries(
+        &self,
+        options: MessageSummariesOptions,
+    ) -> solaris_agent::Result<MessageSummaryPage> {
+        SessionInspector::message_summaries(self, options)
+    }
+
+    fn artifact_source(
+        &self,
+        artifact_ref: &str,
+        branch_id: Option<&str>,
+    ) -> solaris_agent::Result<Option<ArtifactSource>> {
+        SessionInspector::artifact_source(self, artifact_ref, branch_id)
+    }
+
+    fn tool_facts_by_refs(
+        &self,
+        call_refs: &[&str],
+        options: ToolFactsByRefsOptions,
+    ) -> solaris_agent::Result<ToolFactsByRefsResult> {
+        SessionInspector::tool_facts_by_refs(self, call_refs, options)
+    }
+}
+
+const NON_TOOL_ROLES: [&str; 3] = ["user", "assistant", "system"];
+const MESSAGES_PAGE_CHUNK: usize = 500;
+const SUMMARIES_PAGE_CHUNK: usize = 1000;
+
+fn collect_message_summaries<R: IndexedHistoryReader>(
+    reader: &R,
+    conversation_id: &str,
+    roles: &[&str],
+    max_preview_chars: usize,
+) -> anyhow::Result<Vec<MessageSummary>> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    loop {
+        let opts = MessageSummariesOptions::new()
+            .with_conversation_id(conversation_id)
+            .with_roles(roles.iter().copied())
+            .with_cursor(cursor)
+            .with_limit(SUMMARIES_PAGE_CHUNK)
+            .with_max_preview_chars(max_preview_chars);
+        let page = match reader.message_summaries(opts) {
+            Ok(p) => p,
+            Err(err) if err.code == "conversation-not-found" => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "message_summaries({conversation_id}) failed ({}): {err}",
+                    err.code
+                ));
+            }
+        };
+        out.extend(page.items);
+        match page.next_cursor {
+            Some(next) if next > cursor => cursor = next,
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+fn fetch_raw_index_range<R: IndexedHistoryReader>(
+    reader: &R,
+    conversation_id: &str,
+    fetch_lo: u64,
+    fetch_hi: Option<u64>,
+) -> anyhow::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut next_inclusive = fetch_lo;
+    loop {
+        let page_res = if next_inclusive == 0 {
+            let after = match fetch_hi {
+                Some(hi) => usize::try_from(hi)
+                    .unwrap_or(MESSAGES_PAGE_CHUNK)
+                    .min(MESSAGES_PAGE_CHUNK),
+                None => MESSAGES_PAGE_CHUNK,
+            };
+            reader.messages_page(
+                MessagesPageOptions::around(0, 0, after).with_conversation_id(conversation_id),
+            )
+        } else {
+            let limit = match fetch_hi {
+                Some(hi) if hi >= next_inclusive => usize::try_from(hi - next_inclusive + 1)
+                    .unwrap_or(MESSAGES_PAGE_CHUNK)
+                    .min(MESSAGES_PAGE_CHUNK),
+                Some(_) => break,
+                None => MESSAGES_PAGE_CHUNK,
+            };
+            reader.messages_page(
+                MessagesPageOptions::after(next_inclusive - 1, limit)
+                    .with_conversation_id(conversation_id),
+            )
+        };
+        let page = match page_res {
+            Ok(p) => p,
+            Err(err) if err.code == "conversation-not-found" => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "messages_page({conversation_id}) failed ({}): {err}",
+                    err.code
+                ));
+            }
+        };
+        if page.items.is_empty() {
+            break;
+        }
+        let mut last_idx = None;
+        let mut reached_hi = false;
+        for item in page.items {
+            let idx = item["index"].as_u64().unwrap_or(next_inclusive);
+            if let Some(hi) = fetch_hi
+                && idx > hi
+            {
+                reached_hi = true;
+                break;
+            }
+            last_idx = Some(idx);
+            out.push(item);
+        }
+        if reached_hi || !page.has_newer {
+            break;
+        }
+        let Some(last) = last_idx else {
+            break;
+        };
+        if fetch_hi.is_some_and(|hi| last >= hi) {
+            break;
+        }
+        next_inclusive = last + 1;
+    }
+    Ok(out)
+}
+
+fn trim_window_for_budget(
+    query: HistoryPageQuery,
+    sizes: &[usize],
+    budget: usize,
+    start: usize,
+    anchor_pos: Option<usize>,
+) -> (usize, usize) {
+    if sizes.len() <= 1 {
+        return (0, sizes.len());
+    }
+    let mut total_bytes: usize = sizes.iter().sum();
+    let mut local_start = 0usize;
+    let mut local_end = sizes.len();
+    match query {
+        HistoryPageQuery::Latest { .. } | HistoryPageQuery::Before { .. } => {
+            while total_bytes > budget && local_end - local_start > 1 {
+                total_bytes = total_bytes.saturating_sub(sizes[local_start]);
+                local_start += 1;
+            }
+        }
+        HistoryPageQuery::After { .. } => {
+            while total_bytes > budget && local_end - local_start > 1 {
+                local_end -= 1;
+                total_bytes = total_bytes.saturating_sub(sizes[local_end]);
+            }
+        }
+        HistoryPageQuery::Around { .. } => {
+            let local_anchor = anchor_pos.unwrap_or(start).saturating_sub(start);
+            while total_bytes > budget && local_end - local_start > 1 {
+                let left_dist = local_anchor.saturating_sub(local_start);
+                let right_dist = local_end.saturating_sub(1).saturating_sub(local_anchor);
+                if right_dist >= left_dist && local_end - 1 > local_anchor {
+                    local_end -= 1;
+                    total_bytes = total_bytes.saturating_sub(sizes[local_end]);
+                } else if local_start < local_anchor {
+                    total_bytes = total_bytes.saturating_sub(sizes[local_start]);
+                    local_start += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (local_start, local_end)
+}
+
+fn read_messages_page_indexed<R: IndexedHistoryReader>(
+    reader: &R,
+    session_id: &str,
+    conversation_id: &str,
+    query: HistoryPageQuery,
+    max_bytes: Option<usize>,
+) -> anyhow::Result<HistoryPage> {
+    let non_tool = collect_message_summaries(reader, conversation_id, &NON_TOOL_ROLES, 0)?;
+    let total_messages = non_tool.len();
+    if total_messages == 0 {
+        return Ok(HistoryPage {
+            session_id: session_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            messages: Vec::new(),
+            total_messages: 0,
+            oldest_index: None,
+            newest_index: None,
+            has_older: false,
+            has_newer: false,
+        });
+    }
+
+    let (mut start, mut end, anchor_pos) = match query {
+        HistoryPageQuery::Latest { limit } => {
+            let take = limit.max(1).min(total_messages);
+            (total_messages - take, total_messages, None)
+        }
+        HistoryPageQuery::Before {
+            before_index,
+            limit,
+        } => {
+            let end = non_tool.partition_point(|s| s.index < before_index);
+            let take = limit.max(1).min(end);
+            (end - take, end, None)
+        }
+        HistoryPageQuery::After { after_index, limit } => {
+            let start = non_tool.partition_point(|s| s.index <= after_index);
+            let take = limit.max(1).min(total_messages.saturating_sub(start));
+            (start, start + take, None)
+        }
+        HistoryPageQuery::Around {
+            target_index,
+            before,
+            after,
+        } => {
+            let anchor = non_tool
+                .partition_point(|s| s.index < target_index)
+                .min(total_messages - 1);
+            let start = anchor.saturating_sub(before);
+            let end = (anchor + 1 + after).min(total_messages);
+            (start, end, Some(anchor))
+        }
+    };
+
+    if start >= end {
+        return Ok(HistoryPage {
+            session_id: session_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            messages: Vec::new(),
+            total_messages,
+            oldest_index: None,
+            newest_index: None,
+            has_older: start > 0,
+            has_newer: end < total_messages,
+        });
+    }
+
+    // Conservative lower-bound pre-trim (`content_bytes + 128 <= estimate_transcript_message_bytes`)
+    // avoids `pread`ing giant text messages that are guaranteed to overflow `max_bytes`.
+    if let Some(budget) = max_bytes
+        && end - start > 1
+    {
+        let lower_bounds: Vec<usize> = non_tool[start..end]
+            .iter()
+            .map(|s| s.content_bytes.saturating_add(128))
+            .collect();
+        let (local_start, local_end) =
+            trim_window_for_budget(query, &lower_bounds, budget, start, anchor_pos);
+        start += local_start;
+        end = start + (local_end - local_start);
+    }
+
+    let fetch_lo = non_tool[start].index;
+    let fetch_hi = if non_tool[end - 1].has_tool_calls {
+        non_tool
+            .get(end)
+            .map(|next| next.index.saturating_sub(1))
+    } else {
+        Some(non_tool[end - 1].index)
+    };
+    let raw_msgs = fetch_raw_index_range(reader, conversation_id, fetch_lo, fetch_hi)?;
+
+    let selected_indices: HashSet<u64> = non_tool[start..end].iter().map(|s| s.index).collect();
+    let positions: Vec<usize> = raw_msgs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m["role"].as_str() != Some("tool")
+                && m.get("index")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|idx| selected_indices.contains(&idx))
+        })
+        .map(|(pos, _)| pos)
+        .collect();
+    let mut messages = convert_raw_positions_to_transcript(&raw_msgs, &positions);
+    enrich_transcript_read_artifacts(reader, &mut messages);
+
+    if let Some(budget) = max_bytes
+        && messages.len() > 1
+    {
+        let sizes: Vec<usize> = messages.iter().map(estimate_transcript_message_bytes).collect();
+        let (local_start, local_end) =
+            trim_window_for_budget(query, &sizes, budget, start, anchor_pos);
+        start += local_start;
+        end = start + (local_end - local_start);
+        messages = messages.drain(local_start..local_end).collect();
+    }
+
+    let oldest_index = messages.first().map(|m| m.index);
+    let newest_index = messages.last().map(|m| m.index);
+    Ok(HistoryPage {
+        session_id: session_id.to_owned(),
+        conversation_id: conversation_id.to_owned(),
+        messages,
+        total_messages,
+        oldest_index,
+        newest_index,
+        has_older: start > 0,
+        has_newer: end < total_messages,
+    })
+}
+
+fn single_line_preview(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut last_ws = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        let is_ws = ch.is_whitespace();
+        if is_ws {
+            if !last_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+            }
+            last_ws = true;
+        } else {
+            if count >= max_chars {
+                out.push('…');
+                break;
+            }
+            out.push(ch);
+            count += 1;
+            last_ws = false;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn read_timeline_catalog_indexed<R: IndexedHistoryReader>(
+    reader: &R,
+    conversation_id: &str,
+) -> anyhow::Result<Vec<TimelineCatalogEntry>> {
+    let summaries = collect_message_summaries(reader, conversation_id, &["user"], 256)?;
+    let mut entries = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        if s.synthetic {
+            continue;
+        }
+        let mut preview = single_line_preview(&s.preview, 160);
+        if s.content_bytes > s.preview.len() && !preview.ends_with('…') {
+            preview.push('…');
+        }
+        let ordinal = entries.len() as u64;
+        entries.push(TimelineCatalogEntry {
+            ordinal,
+            message_index: s.index,
+            preview,
+            created_at: s.created_at,
+        });
+    }
+    Ok(entries)
+}
+
+fn read_prompt_history_indexed<R: IndexedHistoryReader>(
+    reader: &R,
+) -> anyhow::Result<Vec<String>> {
+    let summaries = collect_message_summaries(reader, "main", &["user"], 512)?;
+    let mut prompts = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        if s.synthetic || s.content_bytes == 0 {
+            continue;
+        }
+        let full_text = if s.preview.len() == s.content_bytes {
+            s.preview
+        } else {
+            let page = reader
+                .messages_page(MessagesPageOptions::around(s.index, 0, 0).with_conversation_id("main"))
+                .map_err(|e| anyhow::anyhow!("read prompt at index {} failed ({}): {e}", s.index, e.code))?;
+            page.items
+                .into_iter()
+                .find(|m| m["index"].as_u64() == Some(s.index))
+                .and_then(|m| m["content"].as_str().map(str::to_owned))
+                .unwrap_or(s.preview)
+        };
+        let trimmed = full_text.trim();
+        if !trimmed.is_empty() {
+            prompts.push(trimmed.to_owned());
+        }
+    }
+    Ok(prompts)
+}
+
+fn read_all_messages_indexed<R: IndexedHistoryReader>(
+    reader: &R,
+    conversation_id: &str,
+) -> anyhow::Result<Vec<TranscriptMessage>> {
+    let raw_msgs = fetch_raw_index_range(reader, conversation_id, 0, None)?;
+    let positions: Vec<usize> = raw_msgs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"].as_str() != Some("tool"))
+        .map(|(idx, _)| idx)
+        .collect();
+    Ok(convert_raw_positions_to_transcript(&raw_msgs, &positions))
+}
+
+fn format_prompt_display_text(parts: &[ContentPart]) -> Option<String> {
+    let mut texts = Vec::new();
+    let mut images_count = 0usize;
+    for part in parts {
+        match part {
+            ContentPart::Text { text } => {
+                if !text.trim().is_empty() {
+                    texts.push(text.as_str());
+                }
+            }
+            ContentPart::Image { .. } => images_count += 1,
+        }
+    }
+    if !texts.is_empty() {
+        Some(texts.join("\n"))
+    } else if images_count > 0 {
+        Some(format!("[{images_count} attached image(s)]"))
+    } else {
+        None
+    }
+}
+
+fn subagent_description_from_prompt(prompt: &str) -> Option<String> {
+    if let Some(explicit) = extract_explicit_child_title(prompt) {
+        return Some(explicit);
+    }
+    let source = crate::sideband::title_source_text(prompt);
+    let cleaned = source.trim_start_matches(|c: char| c.is_whitespace() || c == '#');
+    let cleaned = cleaned
+        .strip_prefix("- ")
+        .or_else(|| cleaned.strip_prefix("* "))
+        .unwrap_or(cleaned);
+    let preview = single_line_preview(cleaned, 120);
+    (!preview.is_empty()).then_some(preview)
+}
+
+fn extract_message_text(msg: &Value) -> Option<String> {
+    if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
+        let texts: Vec<&str> = parts
+            .iter()
+            .filter(|p| matches!(p.get("type").and_then(Value::as_str), Some("text") | None))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !texts.is_empty() {
+            return Some(texts.join("\n"));
+        }
+    }
+    match msg.get("content") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::Array(arr)) => {
+            let texts: Vec<&str> = arr
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!texts.is_empty()).then(|| texts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+fn read_conversation_initial_user_prompt(session: &Session, conversation_id: &str) -> Option<String> {
+    let page = session
+        .messages_page(MessagesPageOptions::around(0, 0, 2).with_conversation_id(conversation_id))
+        .ok()?;
+    page.items
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(extract_message_text)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn build_subagent_entry_from_conv(
+    session: &Session,
+    gate: &LiveToolGateState,
+    c: &Value,
+) -> SubagentEntry {
+    let cid = c["conversationId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let activity = session.activity(Some(&cid)).ok();
+    let phase = activity
+        .as_ref()
+        .and_then(|a| a.get("phase").and_then(Value::as_str))
+        .map(str::to_owned);
+    let sub_headline = session
+        .task_board(Some(&cid))
+        .ok()
+        .flatten()
+        .and_then(|b| parse_task_board_items(&b).0)
+        .or_else(|| {
+            activity
+                .as_ref()
+                .and_then(|a| a.pointer("/taskBoard/activeHeadline").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+    let profile_id = c
+        .pointer("/metadata/agentName")
+        .or_else(|| c.get("profileKey"))
+        .or_else(|| c.get("profileId"))
+        .or_else(|| c.pointer("/metadata/profileId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let model = c
+        .pointer("/activeBinding/model")
+        .or_else(|| c.pointer("/binding/model"))
+        .or_else(|| c.pointer("/metadata/model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let initial_prompt = read_conversation_initial_user_prompt(session, &cid);
+    let explicit_desc = gate
+        .get_child_title(&cid)
+        .or_else(|| {
+            c.pointer("/metadata/title")
+                .or_else(|| c.pointer("/metadata/description"))
+                .or_else(|| c.get("title"))
+                .or_else(|| c.get("description"))
+                .and_then(Value::as_str)
+                .map(|s| single_line_preview(s, 120))
+                .filter(|s| !s.is_empty())
+        });
+    let description = explicit_desc
+        .or_else(|| {
+            initial_prompt
+                .as_deref()
+                .and_then(subagent_description_from_prompt)
+        })
+        .or_else(|| sub_headline.clone());
+
+    SubagentEntry {
+        conversation_id: cid,
+        parent_id: c.get("parentId").and_then(Value::as_str).map(str::to_owned),
+        profile_id,
+        lifecycle: c["lifecycle"].as_str().unwrap_or("idle").to_owned(),
+        phase,
+        worktree_path: c
+            .pointer("/metadata/cwd")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        active_headline: sub_headline,
+        description,
+        initial_prompt,
+        model,
+    }
+}
+
+fn build_subagent_entry_by_id(
+    session: &Arc<Session>,
+    gate: &LiveToolGateState,
+    cid: &str,
+) -> Option<SubagentEntry> {
+    let conv = session
+        .conversations()
+        .list()
+        .ok()?
+        .into_iter()
+        .find(|c| c.get("conversationId").and_then(Value::as_str) == Some(cid))?;
+    Some(build_subagent_entry_from_conv(session, gate, &conv))
+}
+
+fn read_history_meta_indexed<R: IndexedHistoryReader>(
+    reader: &R,
+    conversation_id: &str,
+) -> HistoryMeta {
+    let first = match reader.message_summaries(
+        MessageSummariesOptions::new()
+            .with_conversation_id(conversation_id)
+            .with_roles(NON_TOOL_ROLES)
+            .with_cursor(0)
+            .with_limit(SUMMARIES_PAGE_CHUNK)
+            .with_max_preview_chars(0),
+    ) {
+        Ok(p) => p,
+        Err(_) => return HistoryMeta::default(),
+    };
+    let total_messages = first.total_matching;
+    if total_messages == 0 {
+        return HistoryMeta::default();
+    }
+    if first.next_cursor.is_none() {
+        let total_turns = first
+            .items
+            .iter()
+            .filter(|s| s.role == "user" && !s.synthetic)
+            .count();
+        let latest_index = first.items.last().map(|s| s.index);
+        return HistoryMeta {
+            total_messages,
+            total_turns,
+            latest_index,
+        };
+    }
+
+    let latest_index = reader
+        .message_summaries(
+            MessageSummariesOptions::new()
+                .with_conversation_id(conversation_id)
+                .with_roles(NON_TOOL_ROLES)
+                .with_cursor(total_messages.saturating_sub(1))
+                .with_limit(1)
+                .with_max_preview_chars(0),
+        )
+        .ok()
+        .and_then(|p| p.items.last().map(|s| s.index));
+
+    let total_turns = collect_message_summaries(reader, conversation_id, &["user"], 0)
+        .map(|items| items.into_iter().filter(|s| !s.synthetic).count())
+        .unwrap_or(0);
+
+    HistoryMeta {
+        total_messages,
+        total_turns,
+        latest_index,
+    }
+}
+
+fn build_runtime_snapshot(
+    state: &ActiveSessionState,
+    cfg: &RuntimeConfig,
+) -> SessionRuntimeSnapshot {
+    let meta = state.meta.read().clone();
+    let cur_model = state.current_model.read().clone();
+    let available_models: Vec<ModelInfo> = cfg
+        .models
+        .values()
+        .map(ModelInfo::from_resolved)
+        .collect();
+    let mut model_state = SessionModelState::new(cur_model, available_models);
+    model_state.current_effort = *state.current_effort.read();
+
+    let history = read_history_meta_indexed(&*state.session, "main");
+
+    let safe_points: Vec<SafePointEntry> = state
+        .session
+        .safe_points(None)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, sp)| SafePointEntry {
+            point_id: sp
+                .get("pointId")
+                .or_else(|| sp.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            turn_index: idx as u64,
+            created_at: sp
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            preview: sp
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("checkpoint")
+                .to_owned(),
+        })
+        .collect();
+
+    let (active_headline, todos) = state
+        .session
+        .task_board(Some("main"))
+        .ok()
+        .flatten()
+        .map(|board| parse_task_board_items(&board))
+        .unwrap_or((None, Vec::new()));
+
+    let subagents: Vec<SubagentEntry> = state
+        .session
+        .conversations()
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c["conversationId"].as_str() != Some("main"))
+        .map(|c| build_subagent_entry_from_conv(&state.session, &state.gate, &c))
+        .collect();
+
+    let available_tools: Vec<String> = state
+        .session
+        .list_tools(Some("main"), None)
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter(|e| matches!(e.status, ToolStatus::Active | ToolStatus::Deferred))
+                .map(|e| e.name)
+                .collect()
+        })
+        .unwrap_or_else(|_| state.all_tool_names.clone());
+
+    let behavior_availability = Some(next_behavior_availability(
+        &state.behavior_availability_revision,
+        &state.behavior,
+        &state.session,
+    ));
+
+    let usage = read_prompt_usage(&state.session, None, None);
+    let live_goal = {
+        let totals = GoalUsageTotals::from_prompt_usage_model(&usage.totals);
+        let mut g = state.goal.write();
+        if let Some(ref mut goal) = *g {
+            goal.record_session_usage(&totals);
+            Some(goal.clone())
+        } else {
+            None
+        }
+    };
+
+    SessionRuntimeSnapshot {
+        session_id: state.session_id.clone(),
+        title: meta.title.unwrap_or_else(|| "Untitled session".into()),
+        cwd: state.cwd.clone(),
+        worktree_path: state.worktree_path.clone(),
+        model_state,
+        permission_mode: *state.gate.permission_mode.read(),
+        behavior: *state.behavior.read(),
+        behavior_availability,
+        agent_name: state.active_agent.read().selector_identity(),
+        context: read_context_info(&state.session),
+        usage,
+        history,
+        safe_points,
+        goal: live_goal,
+        todos,
+        active_headline,
+        draft_queue: state.draft_queue.read().snapshot().items,
+        scheduled_tasks: state
+            .gate
+            .scheduled_tasks
+            .read()
+            .values()
+            .cloned()
+            .collect(),
+        background_tasks: state
+            .gate
+            .background_tasks
+            .read()
+            .values()
+            .cloned()
+            .collect(),
+        subagents,
+        available_tools,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_queue_preserves_image_attachments_roundtrip() {
+        let parts = vec![
+            ContentPart::text("inspect this screenshot"),
+            ContentPart::image("image/png", "iVBORw0KGgoAAAANSUhEUg=="),
+        ];
+        let attachments = content_parts_to_draft_attachments(&parts);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].media_type, "image/png");
+
+        let mut queue = DraftQueue::new();
+        let item = queue.enqueue("inspect this screenshot".to_owned(), attachments);
+        let restored = draft_item_to_content_parts(&item);
+        assert_eq!(restored.len(), 2);
+        assert!(matches!(
+            &restored[0],
+            ContentPart::Text { text } if text == "inspect this screenshot"
+        ));
+        assert!(matches!(
+            &restored[1],
+            ContentPart::Image { media_type, data }
+                if media_type == "image/png" && data == "iVBORw0KGgoAAAANSUhEUg=="
+        ));
+
+        // Image-only submission must not emit an extraneous empty text part.
+        let img_only = vec![ContentPart::image("image/webp", "UklGRg==")];
+        let img_item = queue.enqueue(String::new(), content_parts_to_draft_attachments(&img_only));
+        let restored_img = draft_item_to_content_parts(&img_item);
+        assert_eq!(restored_img.len(), 1);
+        assert!(matches!(
+            &restored_img[0],
+            ContentPart::Image { media_type, data }
+                if media_type == "image/webp" && data == "UklGRg=="
+        ));
+    }
+
+    #[tokio::test]
+    async fn persistent_session_overrides_core_tools_and_limits_survive_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Configure one dummy model and one disk-disabled MCP server in config.toml.
+        let cfg_toml = r#"
+[provider.test]
+protocol = "openai"
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.mock]
+display_name = "Mock"
+context_window = 64000
+
+[mcp_servers.offline_srv]
+enabled = false
+command = "nonexistent-mcp-binary-for-test"
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, None);
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+
+        // 1. Enable disk-disabled MCP server at Session scope -> persists in Solaris journal,
+        //    never mutates config.toml.
+        let mcp_resp = ctrl
+            .set_mcp_server_enabled_for(
+                Some(&sid),
+                "offline_srv",
+                true,
+                OverrideScopeKind::Session,
+            )
+            .await
+            .unwrap();
+        let srv = mcp_resp
+            .servers
+            .iter()
+            .find(|s| s.name == "offline_srv")
+            .expect("offline_srv must be listed");
+        assert!(srv.enabled);
+        assert_eq!(srv.provenance, crate::EffectiveProvenance::SessionOverride);
+        assert!(
+            std::fs::read_to_string(grow_home.join("config.toml"))
+                .unwrap()
+                .contains("enabled = false"),
+            "Session scope must not mutate config.toml"
+        );
+
+        // 2. Disable built-in core tool `bash` at Session scope; reserved tool must be rejected.
+        ctrl.set_tool_override_for(Some(&sid), "bash", TriStateOverride::Disabled)
+            .await
+            .unwrap();
+        assert!(
+            ctrl.set_tool_override_for(Some(&sid), "task_board", TriStateOverride::Disabled)
+                .await
+                .is_err(),
+            "Solaris reserved tools must not be overridable"
+        );
+
+        // 3. Apply durable positive-integer session limits (`>= 1`).
+        let updated_limits = ctrl
+            .update_session_limits_for(
+                Some(&sid),
+                crate::SessionLimitsPatch::parse_kv_args("max_turn_steps=55 max_session_tokens=300000")
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated_limits.get("maxTurnSteps"), Some(&55));
+        assert_eq!(updated_limits.get("maxSessionTokens"), Some(&300_000));
+
+        // 4. Close and reopen the session -> overrides & limits must survive!
+        ctrl.close_session(&sid, "test-reopen").await;
+        let _reopened = ctrl.load_session(&sid).await.unwrap();
+
+        let ov = ctrl.session_overrides_for(Some(&sid)).await.unwrap();
+        assert_eq!(
+            ov.session.tool_groups.get(&mcp_tool_group_id("offline_srv")),
+            Some(&ToolOverrideState::Enabled)
+        );
+        assert_eq!(
+            ov.session.tools.get("bash"),
+            Some(&ToolOverrideState::Disabled)
+        );
+
+        let reopened_mcp = ctrl.list_mcp_servers_info_for(Some(&sid)).await;
+        let reopened_srv = reopened_mcp
+            .servers
+            .iter()
+            .find(|s| s.name == "offline_srv")
+            .unwrap();
+        assert!(
+            reopened_srv.enabled,
+            "rehydrated session-enabled MCP server must remain enabled after reopen"
+        );
+        assert_eq!(
+            reopened_srv.provenance,
+            crate::EffectiveProvenance::SessionOverride
+        );
+
+        let reopened_limits = ctrl.session_limits_for(Some(&sid)).await.unwrap();
+        assert_eq!(reopened_limits.get("maxTurnSteps"), Some(&55));
+        assert_eq!(reopened_limits.get("maxSessionTokens"), Some(&300_000));
+
+        ctrl.shutdown().await;
+    }
+
+    struct ScriptedProtocol {
+        replies: parking_lot::Mutex<std::collections::VecDeque<solaris_agent::Result<Value>>>,
+        probe_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedProtocol {
+        fn new(replies: Vec<solaris_agent::Result<Value>>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: parking_lot::Mutex::new(replies.into()),
+                probe_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Protocol for ScriptedProtocol {
+        async fn stream(&self, request: Value) -> solaris_agent::Result<solaris_agent::ModelStream> {
+            let last_msg = request
+                .pointer("/payload/messages")
+                .and_then(Value::as_array)
+                .and_then(|msgs| msgs.last())
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str);
+            if last_msg.is_some_and(|s| s.contains("generating the session title")) {
+                let text = r#"{"session_title":"Scripted session title"}"#;
+                let events = vec![
+                    Ok(json!({"type": "delta", "kind": "text", "text": text})),
+                    Ok(json!({
+                        "type": "result",
+                        "text": text,
+                        "stop": "stop",
+                        "usage": { "input": 0, "output": 0 }
+                    })),
+                ];
+                return Ok(Box::pin(futures::stream::iter(events)));
+            }
+            if last_msg.is_some_and(|s| s.contains("Write ONE sentence recap body")) {
+                let text = "We completed the scripted test turns.";
+                let events = vec![
+                    Ok(json!({"type": "delta", "kind": "text", "text": text})),
+                    Ok(json!({
+                        "type": "result",
+                        "text": text,
+                        "stop": "stop",
+                        "usage": { "input": 0, "output": 0 }
+                    })),
+                ];
+                return Ok(Box::pin(futures::stream::iter(events)));
+            }
+            let is_probe = last_msg.is_some_and(|s| s.contains("Goal completion auditor"));
+            if is_probe {
+                self.probe_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let mut next = self
+                .replies
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Ok(json!({
+                        "text": "done",
+                        "stop": "stop",
+                        "usage": { "input": 10, "output": 5 }
+                    }))
+                })?;
+            if next.get("type").is_none() {
+                next["type"] = json!("result");
+            }
+            let text = next["text"].as_str().unwrap_or("").to_owned();
+            let mut events = Vec::new();
+            if !text.is_empty() {
+                events.push(Ok(json!({"type": "delta", "kind": "text", "text": text})));
+            }
+            events.push(Ok(next));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_settle_enforces_real_budget_stalls_bounce_cap_and_fail_open_critic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg_toml = r#"
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.mock]
+display_name = "Mock"
+context_window = 64000
+
+[goal]
+verify_completion = true
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+        assert!(cfg.goal_verify_completion);
+
+        // Scenario A: Real token budget enforcement inside `build_root_goal_settle_policy`.
+        // Model consumes 600 input + 400 output = 1000 tokens (>= 500 budget) on turn 1 ->
+        // settle policy reads real `session.usage()` and pauses the Goal immediately!
+        let proto_budget = ScriptedProtocol::new(vec![Ok(json!({
+            "text": "working on step 1",
+            "stop": "stop",
+            "usage": { "input": 600, "output": 400 }
+        }))]);
+        let ctrl_budget = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            cfg.clone(),
+            Some(proto_budget),
+        );
+        let snap_b = ctrl_budget
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid_b = snap_b.session_id.clone();
+        ctrl_budget
+            .set_goal_for(Some(&sid_b), Some(GoalState::new("Ship A", Some(500))))
+            .await
+            .unwrap();
+        ctrl_budget
+            .submit_prompt_for(Some(&sid_b), vec![ContentPart::text("start")], false)
+            .await
+            .unwrap();
+        let paused_ok = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let st = ctrl_budget.session_state(Some(&sid_b)).await.unwrap();
+                if st
+                    .goal
+                    .read()
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Paused)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if paused_ok.is_err() {
+            let st = ctrl_budget.session_state(Some(&sid_b)).await.unwrap();
+            panic!(
+                "real token usage must pause Goal inside settle policy: goal={:?} usage={:?} turns={:?}",
+                st.goal.read().clone(),
+                st.session.usage(None, None),
+                st.session.turns(Some("main")),
+            );
+        }
+        {
+            let st = ctrl_budget.session_state(Some(&sid_b)).await.unwrap();
+            let g = st.goal.read().clone().unwrap();
+            assert_eq!(g.status, GoalStatus::Paused);
+            assert_eq!(g.continuation_turns_used, 0);
+        }
+        ctrl_budget.shutdown().await;
+
+        // Scenario B: Consecutive prose-only stalls (no tool calls) trigger `GoalStatus::Blocked`
+        // AND bounce cap never double-counts `continuation_turns_used`.
+        let proto_stall = ScriptedProtocol::new(vec![
+            Ok(json!({ "text": "prose 1", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "prose 2", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "prose 3", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "prose 4", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+        ]);
+        let ctrl_stall = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            cfg.clone(),
+            Some(proto_stall),
+        );
+        let snap_s = ctrl_stall
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid_s = snap_s.session_id.clone();
+        ctrl_stall
+            .set_goal_for(Some(&sid_s), Some(GoalState::new("Ship B", None)))
+            .await
+            .unwrap();
+        ctrl_stall
+            .submit_prompt_for(Some(&sid_s), vec![ContentPart::text("start")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let st = ctrl_stall.session_state(Some(&sid_s)).await.unwrap();
+                if st
+                    .goal
+                    .read()
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Blocked)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("3 prose-only turns without tool activity must block Goal");
+        {
+            let st = ctrl_stall.session_state(Some(&sid_s)).await.unwrap();
+            let g = st.goal.read().clone().unwrap();
+            assert_eq!(g.status, GoalStatus::Blocked);
+            assert_eq!(g.consecutive_stalls, crate::goal::DEFAULT_MAX_CONSECUTIVE_STALLS);
+            // Only 2 bounces actually continued before stall #3 blocked (no double-count!).
+            assert_eq!(g.continuation_turns_used, 2);
+        }
+        ctrl_stall.shutdown().await;
+
+        // Scenario C: Optional Goal completion critic (`verify_completion = true`) bounces ONCE
+        // when `verified: false`, and fails open cleanly on probe error.
+        let proto_critic = ScriptedProtocol::new(vec![
+            // Turn 1 reply (goal already marked Completed before settle):
+            Ok(json!({ "text": "All done!", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            // Critic probe #1 returns verified=false -> reopens Goal to Active and bounces!
+            Ok(json!({
+                "text": "{\"verified\": false, \"missing_evidence\": \"cargo test output missing\"}",
+                "stop": "stop",
+                "usage": { "input": 10, "output": 10 }
+            })),
+            // Bounce reply after critic feedback (model responds and budget/stall stops it):
+            Ok(json!({ "text": "Ran cargo test: all green.", "stop": "stop", "usage": { "input": 500, "output": 500 } })),
+        ]);
+        let proto_critic_ref = Arc::clone(&proto_critic);
+        let ctrl_critic = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            cfg.clone(),
+            Some(proto_critic),
+        );
+        let snap_c = ctrl_critic
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid_c = snap_c.session_id.clone();
+        // Activate `goal` settle preset first, then mark Goal Completed to test critic audit.
+        ctrl_critic
+            .set_goal_for(Some(&sid_c), Some(GoalState::new("Ship C", Some(600))))
+            .await
+            .unwrap();
+        {
+            let st = ctrl_critic.session_state(Some(&sid_c)).await.unwrap();
+            st.goal.write().as_mut().unwrap().status = GoalStatus::Completed;
+        }
+        ctrl_critic
+            .submit_prompt_for(Some(&sid_c), vec![ContentPart::text("verify")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if proto_critic_ref
+                    .probe_calls
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 1
+                {
+                    let st = ctrl_critic.session_state(Some(&sid_c)).await.unwrap();
+                    if st
+                        .goal
+                        .read()
+                        .as_ref()
+                        .is_some_and(|g| g.status != GoalStatus::Completed)
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("critic probe must fire once and reopen Completed Goal");
+        assert_eq!(
+            proto_critic_ref
+                .probe_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "critic must probe at most once per turn (single-bounce)"
+        );
+        ctrl_critic.shutdown().await;
+
+        // Scenario D: Critic probe transport error MUST fail open to Settle (keeping Completed).
+        let proto_failopen = ScriptedProtocol::new(vec![
+            Ok(json!({ "text": "Finished!", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Err(solaris_agent::Error::new("provider-unavailable", 503)),
+        ]);
+        let proto_failopen_ref = Arc::clone(&proto_failopen);
+        let ctrl_fo = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            cfg,
+            Some(proto_failopen),
+        );
+        let snap_fo = ctrl_fo
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid_fo = snap_fo.session_id.clone();
+        ctrl_fo
+            .set_goal_for(Some(&sid_fo), Some(GoalState::new("Ship D", None)))
+            .await
+            .unwrap();
+        {
+            let st = ctrl_fo.session_state(Some(&sid_fo)).await.unwrap();
+            st.goal.write().as_mut().unwrap().status = GoalStatus::Completed;
+        }
+        ctrl_fo
+            .submit_prompt_for(Some(&sid_fo), vec![ContentPart::text("finish")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let st = ctrl_fo.session_state(Some(&sid_fo)).await.unwrap();
+                if proto_failopen_ref
+                    .probe_calls
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 1
+                    && !is_root_conversation_active(&st.session)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("critic error must fail open and settle turn cleanly");
+        {
+            let st = ctrl_fo.session_state(Some(&sid_fo)).await.unwrap();
+            assert_eq!(
+                st.goal.read().as_ref().map(|g| g.status),
+                Some(GoalStatus::Completed),
+                "fail-open critic must preserve Completed status without failing turn"
+            );
+        }
+        ctrl_fo.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_title_emits_fallback_and_async_llm_update_and_recap_gates_prevent_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg_toml = r#"
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.mock]
+display_name = "Mock"
+context_window = 64000
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+
+        let proto = ScriptedProtocol::new(vec![
+            Ok(json!({ "text": "Reply 1", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "Reply 2", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "Reply 3", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+        ]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+
+        // Empty session cannot recap (manual or auto).
+        assert_eq!(ctrl.session_recap_with_options(Some(&sid), false).await.unwrap(), None);
+        assert_eq!(ctrl.session_recap_with_options(Some(&sid), true).await.unwrap(), None);
+
+        // Turn 1: emits fallback title immediately and refines to LLM title asynchronously.
+        ctrl.submit_prompt_for(
+            Some(&sid),
+            vec![ContentPart::text("Fix dashboard shortcut and terminal title")],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let mut titles: Vec<(String, bool)> = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while titles.len() < 2 {
+                if let Ok(env) = rx.recv().await
+                    && let RuntimeEvent::SessionTitleUpdated {
+                        title, is_manual, ..
+                    } = env.event
+                {
+                    titles.push((title, is_manual));
+                }
+            }
+        })
+        .await
+        .expect("must emit both fallback and async LLM SessionTitleUpdated events");
+        assert_eq!(
+            titles[0],
+            ("Fix dashboard shortcut and terminal title".to_owned(), false)
+        );
+        assert_eq!(titles[1], ("Scripted session title".to_owned(), false));
+
+        // Wait for turn 1 to settle.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let st = ctrl.session_state(Some(&sid)).await.unwrap();
+                if !is_root_conversation_active(&st.session)
+                    && st.recap_gate.last_turn_completed_at_ms() > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Manual rename emits is_manual = true.
+        ctrl.rename_session(&sid, "Custom manual title").await.unwrap();
+        let mut manual_seen = false;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !manual_seen {
+                if let Ok(env) = rx.recv().await
+                    && let RuntimeEvent::SessionTitleUpdated {
+                        title, is_manual, ..
+                    } = env.event
+                    && is_manual
+                {
+                    assert_eq!(title, "Custom manual title");
+                    manual_seen = true;
+                }
+            }
+        })
+        .await
+        .expect("rename_session must emit SessionTitleUpdated { is_manual: true }");
+
+        // Turn 1 only (< 3 turns): auto recap must be suppressed even if aged past 3 min.
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            st.recap_gate
+                .record_main_turn_completed(chrono::Utc::now().timestamp_millis() - RECAP_MIN_IDLE_MS - 5_000);
+        }
+        assert_eq!(
+            ctrl.session_recap_with_options(Some(&sid), true).await.unwrap(),
+            None,
+            "auto recap must require >= 3 main turns"
+        );
+
+        // Complete turns 2 and 3.
+        for msg in ["second turn", "third turn"] {
+            ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text(msg)], false)
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let st = ctrl.session_state(Some(&sid)).await.unwrap();
+                    if !is_root_conversation_active(&st.session) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        // Just completed (< 3 min idle): auto recap still gated off.
+        assert_eq!(
+            ctrl.session_recap_with_options(Some(&sid), true).await.unwrap(),
+            None,
+            "auto recap must require >= 3 min idle"
+        );
+
+        // Age last turn past 3 min: first auto recap succeeds; second auto recap on same turn is suppressed!
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            st.recap_gate
+                .record_main_turn_completed(chrono::Utc::now().timestamp_millis() - RECAP_MIN_IDLE_MS - 5_000);
+        }
+        let first_auto = ctrl.session_recap_with_options(Some(&sid), true).await.unwrap();
+        assert_eq!(
+            first_auto.as_deref(),
+            Some("We completed the scripted test turns.")
+        );
+        let second_auto = ctrl.session_recap_with_options(Some(&sid), true).await.unwrap();
+        assert_eq!(
+            second_auto, None,
+            "auto recap must NEVER fire twice without a new main turn"
+        );
+
+        // Manual /recap still works on the same turn.
+        let manual = ctrl.session_recap_with_options(Some(&sid), false).await.unwrap();
+        assert_eq!(
+            manual.as_deref(),
+            Some("We completed the scripted test turns.")
+        );
+
+        ctrl.shutdown().await;
+    }
+
+    struct GatedProtocol {
+        gate_first: std::sync::atomic::AtomicBool,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        seen_models: Arc<parking_lot::Mutex<Vec<String>>>,
+        seen_instructions: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Protocol for GatedProtocol {
+        async fn stream(&self, request: Value) -> solaris_agent::Result<solaris_agent::ModelStream> {
+            let last_msg = request
+                .pointer("/payload/messages")
+                .and_then(Value::as_array)
+                .and_then(|msgs| msgs.last())
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str);
+            if last_msg.is_some_and(|s| s.contains("generating the session title")) {
+                let text = r#"{"session_title":"Gated test"}"#;
+                return Ok(Box::pin(futures::stream::iter(vec![Ok(json!({
+                    "type": "result",
+                    "text": text,
+                    "stop": "stop",
+                    "usage": { "input": 0, "output": 0 }
+                }))])));
+            }
+            let model = request
+                .pointer("/model/id")
+                .or_else(|| request.pointer("/payload/model"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let sys = request
+                .pointer("/payload/instructions")
+                .or_else(|| request.pointer("/payload/system"))
+                .or_else(|| {
+                    request
+                        .pointer("/payload/messages")
+                        .and_then(Value::as_array)
+                        .and_then(|msgs| {
+                            msgs.iter()
+                                .find(|m| m["role"].as_str() == Some("system"))
+                                .and_then(|m| m.get("content"))
+                        })
+                })
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            self.seen_models.lock().push(model);
+            self.seen_instructions.lock().push(sys);
+
+            if self
+                .gate_first
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.entered.notify_waiters();
+                self.release.notified().await;
+            }
+            let events = vec![
+                Ok(json!({"type": "delta", "kind": "text", "text": "ok"})),
+                Ok(json!({
+                    "type": "result",
+                    "text": "ok",
+                    "stop": "stop",
+                    "usage": { "input": 10, "output": 5 }
+                })),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn midturn_controls_coalesce_without_phantom_turns_survive_cancel_and_enforce_watermarks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(ws.join(".grow/agents")).unwrap();
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::write(
+            ws.join(".grow/agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviewer\ncapabilityMode: read-only\n---\nREVIEWER_MARKER\n",
+        )
+        .unwrap();
+
+        let cfg_toml = r#"
+[models]
+default = "test/flash"
+
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.flash]
+display_name = "Flash"
+context_window = 64000
+reasoning_efforts = ["low", "high"]
+
+[provider.test.models.pro]
+display_name = "Pro"
+context_window = 64000
+reasoning_efforts = ["low", "high"]
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+
+        // --- Case 1: Mid-turn dual agent + model switch produces ZERO phantom turns ---
+        let entered1 = Arc::new(tokio::sync::Notify::new());
+        let release1 = Arc::new(tokio::sync::Notify::new());
+        let seen_models1 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_ins1 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let proto1 = Arc::new(GatedProtocol {
+            gate_first: std::sync::atomic::AtomicBool::new(true),
+            entered: Arc::clone(&entered1),
+            release: Arc::clone(&release1),
+            seen_models: Arc::clone(&seen_models1),
+            seen_instructions: Arc::clone(&seen_ins1),
+        });
+        let ctrl1 = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg.clone(), Some(proto1));
+        let snap1 = ctrl1
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid1 = snap1.session_id.clone();
+
+        ctrl1
+            .submit_prompt_for(Some(&sid1), vec![ContentPart::text("turn 1")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered1.notified())
+            .await
+            .expect("turn 1 must enter protocol stream");
+
+        // Stage BOTH /agent reviewer AND /model test/pro high while turn 1 is active!
+        assert_eq!(
+            ctrl1
+                .switch_agent_with_watermark(
+                    Some(&sid1),
+                    "reviewer",
+                    Some(ControlWatermark::new(0, 1, 0)),
+                )
+                .await
+                .unwrap()
+                .1,
+            ControlApplyOutcome::AppliedOrStaged
+        );
+        assert_eq!(
+            ctrl1
+                .switch_model_with_watermark(
+                    Some(&sid1),
+                    "test/pro",
+                    Some(ReasoningEffort::High),
+                    Some(ControlWatermark::new(0, 2, 0)),
+                )
+                .await
+                .unwrap(),
+            ControlApplyOutcome::AppliedOrStaged
+        );
+        // Out-of-order stale watermark (seq 1 < seq 2) must be rejected as Superseded!
+        assert_eq!(
+            ctrl1
+                .switch_model_with_watermark(
+                    Some(&sid1),
+                    "test/flash",
+                    Some(ReasoningEffort::Low),
+                    Some(ControlWatermark::new(0, 1, 0)),
+                )
+                .await
+                .unwrap(),
+            ControlApplyOutcome::Superseded
+        );
+        // While active, committed meta must NOT have prematurely mutated!
+        {
+            let st = ctrl1.session_state(Some(&sid1)).await.unwrap();
+            assert_eq!(st.current_model.read().as_str(), "test/flash");
+            assert_eq!(st.active_agent.read().name, "grow");
+        }
+
+        // Release turn 1 -> idle flush commits BOTH atomically without spawning any phantom turn!
+        release1.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let st = ctrl1.session_state(Some(&sid1)).await.unwrap();
+                if !is_root_conversation_active(&st.session)
+                    && st.current_model.read().as_str() == "test/pro"
+                    && st.active_agent.read().name == "reviewer"
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("idle flush must commit both staged model and agent");
+
+        // Give any accidental phantom turn 150ms to surface, then assert strictly 1 turn!
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        {
+            let st = ctrl1.session_state(Some(&sid1)).await.unwrap();
+            let turns = st.session.turns(Some("main")).unwrap();
+            assert_eq!(turns.len(), 1, "binding-only mid-turn switches must NOT spawn phantom turns");
+            assert_eq!(seen_models1.lock().as_slice(), &["flash"]);
+        }
+
+        // Turn 2 must execute on `pro` with `REVIEWER_MARKER`!
+        ctrl1
+            .submit_prompt_for(Some(&sid1), vec![ContentPart::text("turn 2")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if seen_models1.lock().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen_models1.lock().as_slice(), &["flash", "pro"]);
+        assert!(seen_ins1.lock()[1].contains("REVIEWER_MARKER"));
+        ctrl1.shutdown().await;
+
+        // --- Case 2: Mid-turn model switch survives Esc cancel & staged Orchestrator blocks /agent ---
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        let release2 = Arc::new(tokio::sync::Notify::new());
+        let seen_models2 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_ins2 = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let proto2 = Arc::new(GatedProtocol {
+            gate_first: std::sync::atomic::AtomicBool::new(true),
+            entered: Arc::clone(&entered2),
+            release: Arc::clone(&release2),
+            seen_models: Arc::clone(&seen_models2),
+            seen_instructions: Arc::clone(&seen_ins2),
+        });
+        let ctrl2 = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto2));
+        let snap2 = ctrl2
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid2 = snap2.session_id.clone();
+
+        ctrl2
+            .submit_prompt_for(Some(&sid2), vec![ContentPart::text("turn to cancel")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered2.notified())
+            .await
+            .unwrap();
+
+        // Stage model switch + Orchestrator behavior while active!
+        ctrl2
+            .switch_model_for(Some(&sid2), "test/pro", Some(ReasoningEffort::High))
+            .await
+            .unwrap();
+        ctrl2
+            .switch_behavior_for(Some(&sid2), BehaviorId::Orchestrator)
+            .await
+            .unwrap();
+        // Concurrent /agent switch must fail immediately because Orchestrator is staged!
+        assert!(
+            ctrl2.switch_agent_for(Some(&sid2), "reviewer").await.is_err(),
+            "staged Orchestrator must reject foreground /agent switch"
+        );
+
+        // Cancel the running turn (Esc) — staged model & behavior MUST survive!
+        ctrl2.cancel_turn_for(Some(&sid2), true).await.unwrap();
+        release2.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let st = ctrl2.session_state(Some(&sid2)).await.unwrap();
+                if !is_root_conversation_active(&st.session)
+                    && st.current_model.read().as_str() == "test/pro"
+                    && *st.behavior.read() == BehaviorId::Orchestrator
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("staged model and behavior must commit cleanly after turn cancel");
+
+        // Next turn MUST actually run on `pro` (not stale `flash`)!
+        ctrl2
+            .submit_prompt_for(Some(&sid2), vec![ContentPart::text("after cancel")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if seen_models2.lock().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen_models2.lock().as_slice(), &["flash", "pro"]);
+        ctrl2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn permission_downgrade_clears_session_edits_and_subagent_profiles_enforce_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg_toml = r#"
+[models]
+default = "test/flash"
+
+[ui]
+permission_mode = "always-approve"
+
+[subagents]
+permission_mode = "ask"
+
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.flash]
+display_name = "Flash"
+context_window = 64000
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+        assert_eq!(cfg.permission_mode, PermissionMode::AlwaysApprove);
+        assert_eq!(cfg.subagent_permission_mode, Some(PermissionMode::Ask));
+
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                cli_disallowed_tools: Some(vec!["run_terminal_command".to_owned()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+
+        // 1. Permission downgrade to Ask clears `allow_all_edits_in_session`.
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            *st.gate.allow_all_edits_in_session.write() = true;
+        }
+        ctrl.set_permission_mode_for(Some(&sid), PermissionMode::Ask)
+            .await
+            .unwrap();
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            assert!(!*st.gate.allow_all_edits_in_session.read());
+            assert_eq!(*st.gate.permission_mode.read(), PermissionMode::Ask);
+            assert_eq!(
+                *st.gate.subagent_permission_mode.read(),
+                Some(PermissionMode::Ask)
+            );
+        }
+
+        // 2. Subagent profiles strip ROOT_ONLY_CONTROL_TOOLS, honor CLI `--disallowed-tools`,
+        //    and keep `explore` read-only without dynamic `mcp:*` or inherited skills.
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let profiles = build_runtime_profiles(
+                "grow",
+                st.primary_presets.read().clone(),
+                &st.subagent_entries.read(),
+                "test/flash",
+                &ctrl.config_snapshot(),
+                &st.live_models.read(),
+                &st.all_tool_names,
+                &st.read_only_tool_names,
+                &st.serial_tool_names,
+                st.cli_tools.as_deref(),
+                st.cli_disallowed_tools.as_deref(),
+                None,
+                Some(solaris_agent::KnowledgeOptions {
+                    static_text: None,
+                    default_skills: Vec::new(),
+                    allowed_skills: vec!["*".to_owned()],
+                    disclosure: solaris_agent::SkillDisclosureMode::Auto,
+                    catalog_budget_tokens: Some(4096),
+                }),
+                None,
+                Arc::clone(&st.hooks),
+                Arc::clone(&st.draft_queue),
+                Arc::clone(&st.goal),
+                Arc::clone(&st.meta),
+                Arc::clone(&st.gate),
+                ctrl.event_tx.scoped(&sid),
+            )
+            .unwrap();
+
+            let root_prof = profiles
+                .iter()
+                .find(|p| p.id == DEFAULT_ROOT_PROFILE_ID)
+                .expect("grow root profile");
+            assert!(
+                root_prof
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.compaction.as_ref())
+                    .is_some(),
+                "root profile must enable Solaris automatic compaction"
+            );
+            let coder = profiles.iter().find(|p| p.id == "coder").expect("coder profile");
+            assert!(
+                coder
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.compaction.as_ref())
+                    .is_some(),
+                "subagent profiles must enable Solaris automatic compaction"
+            );
+            assert!(
+                root_prof
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.compaction.as_ref())
+                    .is_some_and(|c| c.tools_mode.is_none()),
+                "compaction must leave tools_mode unset so Solaris inherits main tools for prompt cache"
+            );
+            for forbidden in ROOT_ONLY_CONTROL_TOOLS {
+                assert!(
+                    !coder.tools.iter().any(|t| t == forbidden),
+                    "coder must NOT mount root-only tool '{forbidden}'"
+                );
+            }
+            assert!(
+                !coder.tools.iter().any(|t| t == "run_terminal_command"),
+                "CLI --disallowed-tools must filter child profiles too"
+            );
+
+            let explore = profiles.iter().find(|p| p.id == "explore").expect("explore profile");
+            assert!(
+                explore.tool_pool.is_none(),
+                "read-only explore profile must NOT mount dynamic mcp:*"
+            );
+            assert!(
+                explore.knowledge.is_none(),
+                "explore profile with inheritSkills=false must NOT receive skills knowledge"
+            );
+        }
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn behavior_guards_goal_pause_and_wakeup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg_toml = r#"
+[models]
+default = "test/flash"
+
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.flash]
+display_name = "Flash"
+context_window = 64000
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+        let init_avail = snap
+            .behavior_availability
+            .expect("initial snapshot must include versioned behavior availability");
+        assert!(init_avail.revision >= 1);
+
+        // 1. Switching to Goal and back to Normal pauses an Active Goal.
+        ctrl.switch_behavior_for(Some(&sid), BehaviorId::Goal)
+            .await
+            .unwrap();
+
+        // 2. Switching away from Goal automatically pauses an Active Goal.
+        ctrl.set_goal_for(Some(&sid), Some(GoalState::new("Ship feature A", None)))
+            .await
+            .unwrap();
+        ctrl.switch_behavior_for(Some(&sid), BehaviorId::Normal)
+            .await
+            .unwrap();
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let g = st.goal.read().clone().expect("goal should remain persisted");
+            assert_eq!(g.status, GoalStatus::Paused);
+            assert_eq!(g.summary.as_deref(), Some("Paused on behavior switch"));
+            assert_eq!(
+                st.meta.read().goal_state.as_ref().map(|m| m.status),
+                Some(GoalStatus::Paused)
+            );
+        }
+
+        // 3. Idle `/goal set` switches to Goal and immediately wakes `main`.
+        let set_msg = ctrl
+            .execute_goal_slash_for(Some(&sid), "set Verify tests pass")
+            .await
+            .unwrap();
+        assert!(set_msg.contains("Verify tests pass"));
+        let mut seen_events = Vec::new();
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match rx.recv().await {
+                    Ok(env) => {
+                        let matched = matches!(
+                            env.event,
+                            RuntimeEvent::TurnCompleted { ref conversation_id, .. }
+                                if conversation_id == "main"
+                        );
+                        seen_events.push(format!("{:?}", env.event));
+                        if matched {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        seen_events.push(format!("ERR({err:?})"));
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        if waited.is_err() {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            panic!(
+                "idle /goal set must wake main and run a turn; turns={:?} events={:?}",
+                st.session.turns(Some("main")),
+                seen_events
+            );
+        }
+        // Pause so idle continuation does not spin further.
+        let _ = ctrl.execute_goal_slash_for(Some(&sid), "pause").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            while is_root_conversation_active(&st.session) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 4. Idle `/goal resume` switches back to Goal and immediately wakes `main`.
+        ctrl.switch_behavior_for(Some(&sid), BehaviorId::Normal)
+            .await
+            .unwrap();
+        let _ = ctrl.execute_goal_slash_for(Some(&sid), "resume").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(env) = rx.recv().await
+                    && matches!(
+                        env.event,
+                        RuntimeEvent::TurnCompleted { ref conversation_id, .. }
+                            if conversation_id == "main"
+                    )
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("idle /goal resume must wake main and run a turn");
+        let _ = ctrl.execute_goal_slash_for(Some(&sid), "clear").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            while is_root_conversation_active(&st.session) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn query_prompt_status_for_reports_live_running_and_terminal_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        std::fs::write(
+            grow_home.join("config.toml"),
+            r#"
+[models]
+default = "magpie/flash"
+
+[provider.magpie]
+api_backend = "chat_completions"
+
+[provider.magpie.options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.magpie.models.flash]
+display_name = "Flash"
+"#,
+        )
+        .unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+        assert!(cfg.validate_llm_configuration().is_ok());
+
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+
+        // Fresh idle session with no turns reports Absent.
+        assert_eq!(
+            ctrl.query_prompt_status_for(Some(&sid), None).await,
+            Some(PromptStatusSnapshot::Absent)
+        );
+        // Unknown session returns None.
+        assert_eq!(
+            ctrl.query_prompt_status_for(Some("missing-session"), None)
+                .await,
+            None
+        );
+
+        // After a completed turn, query_prompt_status_for reports Terminal("end_turn").
+        ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("hello")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(PromptStatusSnapshot::Terminal { stop_reason, .. }) =
+                    ctrl.query_prompt_status_for(Some(&sid), None).await
+                {
+                    assert_eq!(stop_reason, "end_turn");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("query_prompt_status_for must converge to Terminal(end_turn)");
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_modes_and_preview_honor_conversation_only_files_only_and_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "v0\n").unwrap();
+
+        std::fs::write(
+            grow_home.join("config.toml"),
+            r#"
+[models]
+default = "magpie/flash"
+
+[provider.magpie]
+api_backend = "chat_completions"
+
+[provider.magpie.options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.magpie.models.flash]
+display_name = "Flash"
+"#,
+        )
+        .unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+        let snap0 = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap0.session_id.clone();
+        let start_point = snap0.safe_points[0].point_id.clone();
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            st.gate
+                .file_snapshots
+                .lock()
+                .capture_point_if_missing(&start_point)
+                .unwrap();
+        }
+
+        // Complete a turn and modify `note.txt` on disk.
+        ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("turn one")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(PromptStatusSnapshot::Terminal { .. }) =
+                    ctrl.query_prompt_status_for(Some(&sid), None).await
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(ws.join("note.txt"), "v1\n").unwrap();
+
+        // 1. Preview for ConversationOnly reports 0 files; preview for All / FilesOnly reports note.txt!
+        assert!(
+            ctrl.preview_rewind_for(Some(&sid), &start_point, RewindScope::ConversationOnly)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let canonical_note = std::fs::canonicalize(ws.join("note.txt")).unwrap();
+        let preview_files = ctrl
+            .preview_rewind_for(Some(&sid), &start_point, RewindScope::All)
+            .await
+            .unwrap();
+        assert_eq!(preview_files, vec![canonical_note.clone()]);
+
+        // 2. Rewind ConversationOnly: history rewinds, disk file stays `v1\n`!
+        let (snap_conv, restored_conv) = ctrl
+            .rewind_session_with_mode_for(Some(&sid), &start_point, RewindScope::ConversationOnly)
+            .await
+            .unwrap();
+        assert!(restored_conv.is_empty());
+        assert_eq!(snap_conv.history.total_turns, 0);
+        assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap(), "v1\n");
+
+        // 3. Do another turn, modify note.txt to v2, then Rewind FilesOnly: disk restores to v0, turn stays!
+        ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("turn two")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(PromptStatusSnapshot::Terminal { .. }) =
+                    ctrl.query_prompt_status_for(Some(&sid), None).await
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(ws.join("note.txt"), "v2\n").unwrap();
+
+        let (snap_files, restored_files) = ctrl
+            .rewind_session_with_mode_for(Some(&sid), &start_point, RewindScope::FilesOnly)
+            .await
+            .unwrap();
+        assert_eq!(restored_files, vec![canonical_note]);
+        assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap(), "v0\n");
+        assert!(
+            snap_files.history.total_turns >= 1,
+            "FilesOnly rewind must preserve conversation turns"
+        );
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_permission_mode_edit_release_drains_and_turn_failed_pauses_goal() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("grow_home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[models]
+default = "magpie/flash"
+
+[provider.magpie]
+api_backend = "chat_completions"
+
+[provider.magpie.options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.magpie.models.flash]
+display_name = "Flash"
+"#,
+        )
+        .unwrap();
+        let mut cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        cfg.permission_mode = PermissionMode::Ask;
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(home.clone()), cfg, Some(proto));
+
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+        assert_eq!(snap.permission_mode, PermissionMode::Ask);
+
+        // 1. Switch to AlwaysApprove, close, and resume -> must stay AlwaysApprove (not global Ask).
+        ctrl.set_permission_mode_for(Some(&sid), PermissionMode::AlwaysApprove)
+            .await
+            .unwrap();
+        ctrl.close_session(&sid, "test_resume_perm").await;
+        assert!(!ctrl.is_session_open(&sid).await);
+
+        let reopened = ctrl.load_session(&sid).await.unwrap();
+        assert_eq!(
+            reopened.permission_mode,
+            PermissionMode::AlwaysApprove,
+            "resuming without explicit override must preserve saved meta.permission_mode"
+        );
+        assert!(ctrl.is_session_open(&sid).await);
+        assert!(!ctrl.is_session_busy(&sid).await);
+
+        // 2. A held draft in DraftQueue drains immediately when edit hold is released while idle.
+        let draft_id = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let mut q = st.draft_queue.write();
+            let item = q.enqueue("queued while finishing", vec![]);
+            assert!(q.hold_for_edit(&item.id, "edit-hold-1"));
+            item.id
+        };
+        assert!(
+            ctrl.queue_release_edit_for(Some(&sid), &draft_id, "edit-hold-1")
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(PromptStatusSnapshot::Terminal { .. }) =
+                    ctrl.query_prompt_status_for(Some(&sid), None).await
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            ctrl.session_state(Some(&sid))
+                .await
+                .unwrap()
+                .draft_queue
+                .read()
+                .is_empty(),
+            "releasing edit hold while idle must drain the queued draft"
+        );
+
+        // 3. Root `turn_failed` pauses an active Goal and durably persists meta.goal_state!
+        ctrl.set_goal_for(
+            Some(&sid),
+            Some(GoalState::new_with_baseline("Ship Wave B", Some(500), 100)),
+        )
+        .await
+        .unwrap();
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let weak = Arc::downgrade(&st);
+            let fail_ev = json!({
+                "type": "turn_failed",
+                "conversationId": "main",
+                "turnId": "t-fail-1",
+                "code": "context-overflow",
+                "error": { "message": "context limit exceeded" }
+            });
+            let mut seen_subagents = HashSet::new();
+            let ctrl_weak = Arc::downgrade(&ctrl);
+            project_watch_event(
+                &fail_ev,
+                &weak,
+                &ctrl_weak,
+                &st.session,
+                &st.draft_queue,
+                &st.goal,
+                &st.gate,
+                &st.recap_gate,
+                &ctrl.event_tx.scoped(&sid),
+                &mut seen_subagents,
+            )
+            .await;
+            let goal_now = st.goal.read().clone().expect("goal present");
+            assert_eq!(goal_now.status, GoalStatus::Paused);
+            assert!(
+                goal_now
+                    .summary
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("context limit exceeded")
+            );
+        }
+        // Close and reopen to confirm the paused GoalState persisted durably to session metadata!
+        ctrl.close_session(&sid, "verify_goal_persist").await;
+        let reopened_after_fail = ctrl.load_session(&sid).await.unwrap();
+        let persisted_goal = reopened_after_fail
+            .goal
+            .expect("goal should survive close + resume");
+        assert_eq!(persisted_goal.status, GoalStatus::Paused);
+        assert_eq!(persisted_goal.baseline_tokens, 100);
+
+        ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn subagent_description_strips_reminders_and_markdown_headings() {
+        let raw = "<system-reminder>internal</system-reminder>\n## 排查 Antigravity 用量同步失败\n详细步骤说明";
+        let desc = subagent_description_from_prompt(raw).expect("non-empty description");
+        assert!(desc.starts_with("排查 Antigravity 用量同步失败"), "{desc}");
+        assert!(!desc.contains("system-reminder"), "{desc}");
+        assert!(!desc.starts_with('#'), "{desc}");
+    }
+
+    #[tokio::test]
+    async fn query_prompt_status_resolves_child_conversation_and_builds_subagent_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("grow-home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[models]
+default = "magpie/flash"
+
+[provider.magpie]
+api_backend = "chat_completions"
+
+[provider.magpie.options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.magpie.models.flash]
+display_name = "Flash"
+"#,
+        )
+        .unwrap();
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(home.clone()), cfg, Some(proto));
+
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+
+        // Create a real child conversation via Solaris ConversationsHandle::create and submit its initial prompt.
+        let child_cid = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let mut opts = solaris_agent::CreateConversationOptions::new("explore");
+            opts.parent_id = Some("main".to_owned());
+            opts.metadata = Some(json!({
+                "agentName": "explore",
+                "cwd": ws.to_string_lossy(),
+            }));
+            let conv = st
+                .session
+                .conversations()
+                .create(opts)
+                .await
+                .expect("create child conversation");
+            conv.submit(
+                "只读排查 Antigravity 用量同步失败原因\n请返回关键文件行号",
+                None,
+            )
+            .await
+            .expect("submit child initial prompt");
+            conv.id().to_owned()
+        };
+
+        // Wait briefly for the child's scripted empty response / idle or running status, then assert
+        // query_prompt_status_for resolves the child conversation ID (never `None` / Unavailable).
+        let child_status = ctrl.query_prompt_status_for(Some(&child_cid), None).await;
+        assert!(
+            child_status.is_some(),
+            "query_prompt_status_for must resolve open child conversation_id instead of returning None"
+        );
+
+        let entry = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            build_subagent_entry_by_id(&st.session, &st.gate, &child_cid)
+                .expect("subagent entry")
+        };
+        assert_eq!(entry.conversation_id, child_cid);
+        assert_eq!(entry.profile_id, "explore");
+        assert!(
+            entry
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("只读排查 Antigravity 用量同步失败原因")),
+            "expected prompt-derived description, got {:?}",
+            entry.description
+        );
+        assert!(
+            entry
+                .initial_prompt
+                .as_deref()
+                .is_some_and(|p| p.contains("请返回关键文件行号")),
+            "expected full initial prompt, got {:?}",
+            entry.initial_prompt
+        );
+        assert!(
+            entry.model.as_deref().is_some_and(|m| !m.is_empty()),
+            "expected model from activeBinding, got {:?}",
+            entry.model
+        );
+
+        ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn extract_solaris_tool_io_parses_prepared_raw_arguments_and_receipt_json() {
+        let observe_record = json!({
+            "name": "conversation_observe",
+            "rawArguments": r#"{"conversationIds":["conv_1","conv_2"],"wait":true}"#,
+            "prepared": {"conversationIds": ["conv_1", "conv_2"], "wait": true},
+            "receiptContent": r#"{"conversations":[{"conversationId":"conv_1","lifecycle":"idle"}]}"#,
+        });
+        assert_eq!(
+            extract_tool_call_input(&observe_record),
+            Some(json!({"conversationIds": ["conv_1", "conv_2"], "wait": true}))
+        );
+        assert_eq!(
+            extract_tool_call_output(&observe_record),
+            Some(json!({"conversations": [{"conversationId": "conv_1", "lifecycle": "idle"}]}))
+        );
+
+        let raw_only = json!({
+            "name": "conversation_ask",
+            "rawArguments": r#"{"targetId":"conv_1","question":"Found root cause?"}"#,
+            "receiptContent": "plain text fallback",
+        });
+        assert_eq!(
+            extract_tool_call_input(&raw_only),
+            Some(json!({"targetId": "conv_1", "question": "Found root cause?"}))
+        );
+        assert_eq!(
+            extract_tool_call_output(&raw_only),
+            Some(json!("plain text fallback"))
+        );
+
+        let empty = json!({"name": "noop", "rawArguments": "", "receiptContent": ""});
+        assert_eq!(extract_tool_call_input(&empty), None);
+        assert_eq!(extract_tool_call_output(&empty), None);
+
+        let read_artifact_val = json!({
+            "artifactRef": "p1.64188aa123456789",
+            "text": "slice payload body",
+            "nextOffset": 15432,
+            "totalBytes": 26590,
+            "done": false
+        });
+        assert_eq!(
+            extract_tool_call_output(&read_artifact_val),
+            Some(read_artifact_val.clone())
+        );
+        assert_eq!(
+            extract_artifact_ref_from_value(&read_artifact_val).as_deref(),
+            Some("p1.64188aa123456789")
+        );
+        assert_eq!(
+            summarize_artifact_source_label(
+                "run_terminal_command",
+                Some(&json!({"command": "cargo test -p grow-runtime"}))
+            ),
+            "bash · cargo test -p grow-runtime"
+        );
+    }
+
+    #[test]
+    fn explicit_child_title_and_goal_usage_delta_behave_cleanly() {
+        assert_eq!(
+            extract_explicit_child_title("Title: Verify L02 static fields\nInspect fixtures...").as_deref(),
+            Some("Verify L02 static fields")
+        );
+        assert_eq!(
+            extract_explicit_child_title("标题：核对 U03 宿主证据\n请只读检查").as_deref(),
+            Some("核对 U03 宿主证据")
+        );
+        assert_eq!(
+            extract_explicit_child_title("Run cargo test --no-fail-fast across workspace"),
+            None
+        );
+        assert_eq!(
+            subagent_description_from_prompt("Title: Audit OpenSpec ledger\nDetails...").as_deref(),
+            Some("Audit OpenSpec ledger")
+        );
+
+        let baseline = GoalUsageTotals {
+            total_tokens: 1000,
+            input_cache_hit_tokens: 400,
+            input_cache_miss_tokens: 500,
+            input_unclassified_tokens: 0,
+            output_tokens: 100,
+        };
+        let mut goal = GoalState::new_with_baseline_usage("Ship v3", None, baseline);
+        let current = GoalUsageTotals {
+            total_tokens: 2580,
+            input_cache_hit_tokens: 1400,
+            input_cache_miss_tokens: 800,
+            input_unclassified_tokens: 0,
+            output_tokens: 380,
+        };
+        assert!(goal.record_session_usage(&current));
+        assert_eq!(goal.usage.total_tokens, 1580);
+        assert_eq!(goal.usage.input_cache_hit_tokens, 1000);
+        assert_eq!(goal.usage.input_cache_miss_tokens, 300);
+        assert_eq!(goal.usage.output_tokens, 280);
+        assert!(!goal.created_at.is_empty());
+        assert!(!goal.updated_at.is_empty());
+    }
+
+    #[tokio::test]
+    async fn orchestrator_goal_set_preserves_orchestrator_behavior_and_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let grow_home = tmp.path().join("home").join(".grow");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&grow_home).unwrap();
+        let cfg_toml = r#"[models]
+default = "test/flash"
+
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.flash]
+display_name = "Flash"
+context_window = 64000
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&workspace)).unwrap();
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(workspace.clone(), Some(grow_home), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(workspace),
+                permission_mode: Some(PermissionMode::AlwaysApprove),
+                behavior: Some(BehaviorId::Orchestrator),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id;
+
+        ctrl.execute_goal_slash_for(Some(&sid), "set Drive OpenSpec tasks via subagents")
+            .await
+            .unwrap();
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            assert_eq!(
+                *st.behavior.read(),
+                BehaviorId::Orchestrator,
+                "/goal set while in Orchestrator must preserve BehaviorId::Orchestrator"
+            );
+            assert_eq!(st.meta.read().behavior, BehaviorId::Orchestrator);
+            assert_eq!(
+                st.goal.read().as_ref().map(|g| g.status),
+                Some(GoalStatus::Active)
+            );
+        }
+
+        // Wait for turn completion and verify live UsageUpdated event emitted.
+        let mut saw_usage_updated = false;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(env) = rx.recv().await {
+                    if matches!(env.event, RuntimeEvent::UsageUpdated(_)) {
+                        saw_usage_updated = true;
+                    }
+                    if matches!(
+                        env.event,
+                        RuntimeEvent::TurnCompleted { ref conversation_id, .. }
+                            if conversation_id == "main"
+                    ) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        let _ = ctrl.execute_goal_slash_for(Some(&sid), "pause").await.unwrap();
+        assert!(
+            saw_usage_updated,
+            "expected RuntimeEvent::UsageUpdated during Goal turn"
+        );
+        // Behavior remains Orchestrator even after pausing Goal.
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            assert_eq!(*st.behavior.read(), BehaviorId::Orchestrator);
+        }
+        ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn solaris_v0_12_tool_lifecycle_schedule_and_error_classification() {
+        let queued = json!({
+            "type": "tool",
+            "callRef": "call:req1:0",
+            "callId": "call_abc",
+            "name": "bash",
+            "status": "running",
+            "dispatchStarted": false,
+            "rawArguments": "{\"command\":\"cargo test\"}",
+            "schedule": {"batchRef": "req1", "ack": "queued"}
+        });
+        let sched = parse_tool_call_schedule(&queued).expect("schedule parsed");
+        assert_eq!(sched.batch_ref, "req1");
+        assert_eq!(sched.ack.as_deref(), Some("queued"));
+        assert!(!sched.delivered);
+        assert_eq!(
+            classify_tool_call_lifecycle(&queued, Some(&sched)),
+            ToolCallLifecycle::Queued
+        );
+        assert_eq!(
+            extract_tool_call_input(&queued),
+            Some(json!({"command": "cargo test"}))
+        );
+
+        let awaiting = json!({
+            "type": "tool",
+            "status": "running",
+            "dispatchStarted": true,
+            "interactionId": "int_42"
+        });
+        assert_eq!(
+            classify_tool_call_lifecycle(&awaiting, None),
+            ToolCallLifecycle::AwaitingApproval
+        );
+
+        let bg = json!({
+            "type": "tool",
+            "status": "backgrounded",
+            "dispatchStarted": true
+        });
+        assert_eq!(
+            classify_tool_call_lifecycle(&bg, None),
+            ToolCallLifecycle::Backgrounded
+        );
+
+        let unrun = json!({
+            "type": "tool",
+            "status": "not-executed"
+        });
+        assert_eq!(
+            classify_tool_call_lifecycle(&unrun, None),
+            ToolCallLifecycle::Cancelled
+        );
+
+        let uncertain = json!({
+            "type": "tool",
+            "status": "failed",
+            "errorCode": "tool-timeout",
+            "effectUncertain": true
+        });
+        assert_eq!(
+            classify_tool_call_lifecycle(&uncertain, None),
+            ToolCallLifecycle::Failed
+        );
+        assert_eq!(
+            extract_tool_error_text(&uncertain).as_deref(),
+            Some("tool-timeout (effect uncertain)")
+        );
+
+        let detailed_err = json!({
+            "type": "tool",
+            "status": "failed",
+            "errorCode": "tool-execution-failed",
+            "error": {
+                "code": "tool-execution-failed",
+                "details": {
+                    "tool": "read_file",
+                    "message": "No such file or directory: handoffs.md"
+                }
+            }
+        });
+        assert_eq!(
+            extract_tool_error_text(&detailed_err).as_deref(),
+            Some("No such file or directory: handoffs.md")
+        );
+
+        let tf_details = json!({
+            "type": "turn_failed",
+            "code": "transport",
+            "error": {
+                "code": "transport",
+                "message": "transport",
+                "details": {
+                    "source": "stream-read-exception",
+                    "elapsedMs": 5969
+                }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&tf_details, "transport"),
+            "stream-read-exception, 6.0s"
+        );
+        let tf_overflow = json!({
+            "type": "turn_failed",
+            "code": "context-overflow",
+            "error": {
+                "code": "context-overflow",
+                "message": "context-overflow",
+                "details": {
+                    "estimatedInputTokens": 480000,
+                    "availableInputTokens": 458616
+                }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&tf_overflow, "context-overflow"),
+            "480000 > 458616 input tokens"
+        );
+
+        let delivered = json!({
+            "type": "tool",
+            "status": "succeeded",
+            "schedule": {"batchRef": "req1", "ack": "running", "delivered": true}
+        });
+        let d_sched = parse_tool_call_schedule(&delivered).expect("delivered schedule");
+        assert!(d_sched.delivered);
+        assert_eq!(
+            classify_tool_call_lifecycle(&delivered, Some(&d_sched)),
+            ToolCallLifecycle::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn solaris_v0_12_binding_only_followup_has_no_ghost_turn_and_resume_is_send() {
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let grow_home = tmp.path().join("home").join(".grow");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&grow_home).unwrap();
+        let cfg_toml = r#"[models]
+default = "test/flash"
+
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.flash]
+display_name = "Flash"
+context_window = 64000
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&workspace)).unwrap();
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(workspace.clone(), Some(grow_home), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(workspace),
+                permission_mode: Some(PermissionMode::AlwaysApprove),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id;
+        assert!(
+            snap.context.used > 0,
+            "new Solaris session context snapshot must read non-zero estimatedInputTokens, got {:?}",
+            snap.context
+        );
+        assert_eq!(snap.context.total, 64_000);
+
+        // Compile-time check that Solaris v0.12.0 Session::resume is Send across await points.
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let sess = Arc::clone(&st.session);
+            let _check = move || {
+                let s = Arc::clone(&sess);
+                assert_send(async move {
+                    let _ = s.resume(Some("main")).await;
+                });
+            };
+        }
+
+        // Switching behavior on an idle session uses binding-only `followUp`; Solaris v0.12.0
+        // must update the binding without starting any ghost turn, while immediately publishing
+        // a refreshed `ContextUpdated` event.
+        ctrl.switch_behavior_for(Some(&sid), BehaviorId::Plan)
+            .await
+            .unwrap();
+        ctrl.switch_behavior_for(Some(&sid), BehaviorId::Orchestrator)
+            .await
+            .unwrap();
+
+        let mut saw_ghost_turn = false;
+        let mut saw_context_updated = false;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while let Ok(env) = rx.recv().await {
+                if matches!(env.event, RuntimeEvent::TurnStarted { .. }) {
+                    saw_ghost_turn = true;
+                    break;
+                }
+                if let RuntimeEvent::ContextUpdated(ctx) = env.event
+                    && ctx.used > 0
+                    && ctx.total == 64_000
+                {
+                    saw_context_updated = true;
+                }
+            }
+        })
+        .await;
+        assert!(
+            !saw_ghost_turn,
+            "binding-only followUp directives on idle session must not spawn ghost TurnStarted"
+        );
+        assert!(
+            saw_context_updated,
+            "binding switch must publish refreshed ContextUpdated with estimatedInputTokens"
+        );
+        ctrl.shutdown().await;
+    }
+
+    #[test]
+    fn parse_context_budget_reads_estimated_input_tokens_and_threshold() {
+        let budget = json!({
+            "model": "magpie/gpt-6.2-sol",
+            "contextTokens": 475_000,
+            "estimatedInputTokens": 18_420,
+            "availableInputTokens": 458_616,
+            "softTriggerTokens": 343_962,
+            "blockingTriggerTokens": 435_685,
+        });
+        let info = parse_context_budget(&budget);
+        assert_eq!(info.used, 18_420);
+        assert_eq!(info.total, 475_000);
+        assert_eq!(info.free_tokens, 475_000 - 18_420);
+        assert_eq!(info.usage_pct, 4);
+        assert_eq!(info.auto_compact_threshold_percent, 72);
+
+        let empty = parse_context_budget(&Value::Null);
+        assert_eq!(empty.used, 0);
+        assert_eq!(empty.total, 200_000);
+        assert_eq!(
+            empty.auto_compact_threshold_percent,
+            crate::types::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT
+        );
+    }
+
+    #[test]
+    fn format_turn_failed_watch_message_parses_solaris_v0_13_structured_details() {
+        let transport_ev = json!({
+            "type": "turn_failed",
+            "code": "transport",
+            "details": {
+                "transport": {
+                    "source": "stream-read-exception",
+                    "elapsedMs": 6120,
+                    "bytes": 4820
+                }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&transport_ev, "transport"),
+            "stream-read-exception, 4820 B, 6.1s"
+        );
+
+        let http_5xx_ev = json!({
+            "type": "turn_failed",
+            "code": "transport",
+            "error": {
+                "message": "transport",
+                "details": {
+                    "transport": {
+                        "source": "http-5xx",
+                        "status": 502,
+                        "elapsedMs": 420
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&http_5xx_ev, "transport"),
+            "http-5xx, HTTP 502, 420ms"
+        );
+
+        let rate_limit_ev = json!({
+            "type": "turn_failed",
+            "code": "rate-limit",
+            "details": { "status": 429, "retryAfterMs": 2000 }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&rate_limit_ev, "rate-limit"),
+            "HTTP 429, retry after 2s"
+        );
+
+        let idle_ev = json!({
+            "type": "turn_failed",
+            "code": "stream-idle-timeout",
+            "details": { "limit": 60000, "elapsedMs": 60012 }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&idle_ev, "stream-idle-timeout"),
+            "limit 60s, 60.0s"
+        );
+
+        let incomplete_ev = json!({
+            "type": "turn_failed",
+            "code": "incomplete-stream",
+            "details": { "elapsedMs": 3200, "bytes": 1024 }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&incomplete_ev, "incomplete-stream"),
+            "1024 B, 3.2s"
+        );
+
+        let invalid_ev = json!({
+            "type": "turn_failed",
+            "code": "invalid-stream",
+            "details": { "status": 200, "code": "unexpected-content-type" }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&invalid_ev, "invalid-stream"),
+            "HTTP 200, unexpected-content-type"
+        );
+
+        let invalid_reason_ev = json!({
+            "type": "turn_failed",
+            "code": "invalid-stream",
+            "details": { "reason": "conflicting-tool-identity" }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&invalid_reason_ev, "invalid-stream"),
+            "conflicting-tool-identity"
+        );
+
+        let upstream_ev = json!({
+            "type": "turn_failed",
+            "code": "model-error",
+            "details": { "upstream": { "type": "overloaded_error" } }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&upstream_ev, "model-error"),
+            "overloaded_error"
+        );
+
+        let refusal_ev = json!({
+            "type": "turn_failed",
+            "code": "model-error",
+            "details": { "upstream": { "type": "refusal" } }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&refusal_ev, "model-error"),
+            "refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_logical_provider_uses_solaris_v0_14_per_model_overrides_and_canonical_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("grow-home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[models]
+default = "magpie/gpt-6.2-sol"
+
+[provider.deepseek]
+api_backend = "chat_completions"
+
+[provider.deepseek.options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.deepseek.models.deepseek-flash]
+name = "DeepSeek Flash"
+context_window = 128000
+
+[provider.magpie]
+api_backend = "responses"
+
+[provider.magpie.options]
+base_url = "http://127.0.0.1:9/v1"
+extra_headers = { "X-Router" = "magpie-default" }
+
+[provider.magpie.models.claude-opus-5-5]
+name = "Claude Opus 5.5"
+model = "agy-cli/claude-opus-5-5"
+api_backend = "messages"
+context_window = 1000000
+
+[provider.magpie.models."gpt-6.2-sol"]
+name = "GPT-6.2 Sol"
+model = "codex/gpt-6.2-sol"
+context_window = 475000
+
+[provider.magpie.models."grok-4.7-fast"]
+name = "Grok 4.7 Fast"
+model = "grok/grok-4.7-build-fast@500k"
+context_window = 500000
+
+[[provider.magpie.models."grok-4.7-fast".reasoning_efforts]]
+value = "low"
+label = "Low"
+
+[[provider.magpie.models."grok-4.7-fast".reasoning_efforts]]
+value = "high"
+label = "High"
+default = true
+
+[[provider.magpie.models."grok-4.7-fast".reasoning_efforts]]
+value = "xhigh"
+label = "X-High"
+
+[provider.magpie.models.custom-chat]
+name = "Custom Chat"
+api_backend = "chat_completions"
+base_url = "http://127.0.0.1:10/v1"
+extra_headers = { "X-Custom" = "yes" }
+context_window = 128000
+"#,
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let defaults = cfg.provider_default_groups();
+        let providers = build_runtime_providers(&cfg.models, &defaults);
+        // Strictly one logical Solaris provider per `[provider.<id>]` (no synthetic `--` splits).
+        assert_eq!(providers.len(), 2);
+        let ds_prov = providers
+            .iter()
+            .find(|p| p["id"] == "deepseek")
+            .expect("deepseek provider");
+        let ds_model = &ds_prov["models"][0];
+        for override_key in ["type", "auth", "baseUrl", "endpoint", "outputLimitField"] {
+            assert!(
+                ds_model.get(override_key).is_none(),
+                "single-protocol provider must not emit override key {override_key}"
+            );
+        }
+
+        let magpie_prov = providers
+            .iter()
+            .find(|p| p["id"] == "magpie")
+            .expect("magpie logical provider");
+        assert_eq!(magpie_prov["type"], "openai-responses");
+        assert_eq!(magpie_prov["auth"]["scheme"], "bearer");
+        assert_eq!(
+            magpie_prov["endpoint"]["headers"]["X-Router"],
+            "magpie-default"
+        );
+        let magpie_models = magpie_prov["models"].as_array().expect("models array");
+        assert_eq!(magpie_models.len(), 4);
+
+        let grok = magpie_models
+            .iter()
+            .find(|m| m["id"] == "grok-4.7-fast")
+            .expect("grok model");
+        for override_key in ["type", "auth", "baseUrl", "endpoint", "outputLimitField"] {
+            assert!(
+                grok.get(override_key).is_none(),
+                "default-backend model must inherit provider defaults without {override_key}"
+            );
+        }
+
+        let claude = magpie_models
+            .iter()
+            .find(|m| m["id"] == "claude-opus-5-5")
+            .expect("claude model");
+        assert_eq!(claude["type"], "anthropic-messages");
+        assert_eq!(claude["auth"]["scheme"], "x-api-key");
+        assert_eq!(claude["auth"]["credentialRef"], "magpie/claude-opus-5-5");
+        assert!(claude.get("baseUrl").is_none());
+        assert!(claude.get("endpoint").is_none());
+
+        let custom = magpie_models
+            .iter()
+            .find(|m| m["id"] == "custom-chat")
+            .expect("custom-chat model");
+        assert_eq!(custom["type"], "chat-completions");
+        assert_eq!(custom["baseUrl"], "http://127.0.0.1:10/v1");
+        assert_eq!(custom["endpoint"]["headers"]["X-Custom"], "yes");
+        assert!(custom["endpoint"].get("url").is_none());
+
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(home.clone()), cfg, Some(proto));
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+
+        // Switching main to BOTH default-backend and override-backend models uses canonical keys.
+        ctrl.switch_model_for(
+            Some(&sid),
+            "magpie/grok-4.7-fast",
+            Some(ReasoningEffort::High),
+        )
+        .await
+        .expect("switch to magpie/grok-4.7-fast must succeed");
+        ctrl.switch_model_for(Some(&sid), "magpie/claude-opus-5-5", None)
+            .await
+            .expect("switch to magpie/claude-opus-5-5 must succeed");
+
+        // Spawning child conversations with canonical keys succeeds for BOTH protocols!
+        let (grok_cid, claude_cid) = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let mut opts = solaris_agent::CreateConversationOptions::new("coder");
+            opts.parent_id = Some("main".to_owned());
+            opts.model = Some("magpie/grok-4.7-fast".to_owned());
+            let conv = st
+                .session
+                .conversations()
+                .create(opts)
+                .await
+                .expect("canonical magpie/grok-4.7-fast child spawn must succeed");
+
+            let mut claude_opts = solaris_agent::CreateConversationOptions::new("coder");
+            claude_opts.parent_id = Some("main".to_owned());
+            claude_opts.model = Some("magpie/claude-opus-5-5".to_owned());
+            let claude_conv = st
+                .session
+                .conversations()
+                .create(claude_opts)
+                .await
+                .expect("canonical magpie/claude-opus-5-5 child spawn must succeed");
+            (conv.id().to_owned(), claude_conv.id().to_owned())
+        };
+
+        let (grok_entry, claude_entry) = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            (
+                build_subagent_entry_by_id(&st.session, &st.gate, &grok_cid)
+                    .expect("grok child entry"),
+                build_subagent_entry_by_id(&st.session, &st.gate, &claude_cid)
+                    .expect("claude child entry"),
+            )
+        };
+        assert_eq!(grok_entry.model.as_deref(), Some("magpie/grok-4.7-fast"));
+        assert_eq!(claude_entry.model.as_deref(), Some("magpie/claude-opus-5-5"));
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_watch_event_emits_delta_attempt_metadata_and_attempt_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("grow-home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = RuntimeConfig::from_toml(
+            toml::from_str(
+                r#"
+[provider.test]
+api_backend = "chat_completions"
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+[provider.test.models.m1]
+name = "Test Model"
+context_window = 64000
+"#,
+            )
+            .unwrap(),
+            Some(&ws),
+        )
+        .unwrap();
+        let ctrl = RuntimeController::new(
+            ws.clone(),
+            Some(home.clone()),
+            cfg,
+            Some(ScriptedProtocol::new(vec![])),
+        );
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+        let mut rx = ctrl.subscribe();
+        let st = ctrl.session_state(Some(&sid)).await.unwrap();
+        let weak = Arc::downgrade(&st);
+        let ctrl_weak = Arc::downgrade(&ctrl);
+        let mut seen = HashSet::new();
+
+        let delta_ev = json!({
+            "type": "delta",
+            "conversationId": "main",
+            "turnId": "t-1",
+            "requestRef": "req-1",
+            "attempt": 1,
+            "kind": "text",
+            "text": "partial"
+        });
+        project_watch_event(
+            &delta_ev,
+            &weak,
+            &ctrl_weak,
+            &st.session,
+            &st.draft_queue,
+            &st.goal,
+            &st.gate,
+            &st.recap_gate,
+            &ctrl.event_tx.scoped(&sid),
+            &mut seen,
+        )
+        .await;
+
+        let retry_ev = json!({
+            "type": "attempt_retry",
+            "conversationId": "main",
+            "turnId": "t-1",
+            "requestRef": "req-1",
+            "purpose": "turn",
+            "model": "test/m1",
+            "failedAttempt": 1,
+            "nextAttempt": 2,
+            "maxAttempts": 4,
+            "delayMs": 750,
+            "code": "transport",
+            "hadDelta": true,
+            "details": {
+                "transport": {
+                    "source": "stream-read-exception",
+                    "elapsedMs": 6120,
+                    "bytes": 4820
+                }
+            }
+        });
+        project_watch_event(
+            &retry_ev,
+            &weak,
+            &ctrl_weak,
+            &st.session,
+            &st.draft_queue,
+            &st.goal,
+            &st.gate,
+            &st.recap_gate,
+            &ctrl.event_tx.scoped(&sid),
+            &mut seen,
+        )
+        .await;
+
+        let ev1 = rx.try_recv().expect("delta event").event;
+        match ev1 {
+            RuntimeEvent::TextDelta {
+                conversation_id,
+                turn_id,
+                request_ref,
+                attempt,
+                delta,
+            } => {
+                assert_eq!(conversation_id, "main");
+                assert_eq!(turn_id, "t-1");
+                assert_eq!(request_ref.as_deref(), Some("req-1"));
+                assert_eq!(attempt, Some(1));
+                assert_eq!(delta, "partial");
+            }
+            other => panic!("expected TextDelta, got {other:?}"),
+        }
+
+        let ev2 = rx.try_recv().expect("attempt_retry event").event;
+        match ev2 {
+            RuntimeEvent::AttemptRetry {
+                conversation_id,
+                turn_id,
+                request_ref,
+                purpose,
+                model,
+                failed_attempt,
+                next_attempt,
+                max_attempts,
+                delay_ms,
+                code,
+                had_delta,
+                detail,
+            } => {
+                assert_eq!(conversation_id, "main");
+                assert_eq!(turn_id.as_deref(), Some("t-1"));
+                assert_eq!(request_ref, "req-1");
+                assert_eq!(purpose, "turn");
+                assert_eq!(model, "test/m1");
+                assert_eq!(failed_attempt, 1);
+                assert_eq!(next_attempt, 2);
+                assert_eq!(max_attempts, 4);
+                assert_eq!(delay_ms, 750);
+                assert_eq!(code, "transport");
+                assert!(had_delta);
+                assert_eq!(
+                    detail.as_deref(),
+                    Some("stream-read-exception, 4820 B, 6.1s")
+                );
+            }
+            other => panic!("expected AttemptRetry, got {other:?}"),
+        }
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn switching_orchestrator_to_goal_bootstraps_goal_immediately_on_next_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg_toml = r#"
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.m1]
+name = "Test Model"
+context_window = 64000
+max_tokens = 4096
+
+[model]
+default = "test/m1"
+"#;
+        let cfg = RuntimeConfig::from_toml(toml::from_str(cfg_toml).unwrap(), Some(&ws)).unwrap();
+        let proto = ScriptedProtocol::new(vec![
+            Ok(json!({ "text": "Working on goal.", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "Paused continuation reply.", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "Fresh goal reply.", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+        ]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+
+        // 1. Switch Orchestrator -> Goal with no active Goal yet.
+        ctrl.switch_behavior_for(Some(&sid), BehaviorId::Orchestrator)
+            .await
+            .unwrap();
+        ctrl.switch_behavior_for(Some(&sid), BehaviorId::Goal)
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // 2. Submitting the next user prompt immediately activates GoalState and emits GoalUpdated.
+        ctrl.submit_prompt_for(
+            Some(&sid),
+            vec![ContentPart::text("Ship OpenSpec task 1 with full verification")],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (state_goal, meta_goal) = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            (st.goal.read().clone(), st.meta.read().goal_state.clone())
+        };
+        let active_goal = state_goal.expect("prompt in Goal behavior must immediately activate GoalState");
+        assert_eq!(active_goal.status, GoalStatus::Active);
+        assert_eq!(
+            active_goal.objective,
+            "Ship OpenSpec task 1 with full verification"
+        );
+        assert_eq!(
+            meta_goal.as_ref().map(|g| g.objective.as_str()),
+            Some("Ship OpenSpec task 1 with full verification")
+        );
+
+        let slash_status = ctrl.execute_goal_slash_for(Some(&sid), "status").await.unwrap();
+        assert!(
+            slash_status.contains("Goal (active): Ship OpenSpec task 1 with full verification"),
+            "unexpected /goal status: {slash_status}"
+        );
+
+        let mut saw_goal_updated = false;
+        while let Ok(env) = rx.try_recv() {
+            if matches!(
+                env.event,
+                RuntimeEvent::GoalUpdated(Some(ref g))
+                    if g.status == GoalStatus::Active
+                        && g.objective == "Ship OpenSpec task 1 with full verification"
+            ) {
+                saw_goal_updated = true;
+            }
+        }
+        assert!(
+            saw_goal_updated,
+            "submit_prompt_for must emit RuntimeEvent::GoalUpdated immediately"
+        );
+
+        // Wait until main settles idle before testing Paused preservation.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let st = ctrl.session_state(Some(&sid)).await.unwrap();
+                if !is_root_conversation_active(&st.session) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+
+        // 3. A Paused Goal MUST NOT be overwritten or reactivated by a plain user prompt.
+        ctrl.execute_goal_slash_for(Some(&sid), "pause")
+            .await
+            .unwrap();
+        ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("继续")], false)
+            .await
+            .unwrap();
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let g = st.goal.read().clone().expect("paused goal preserved");
+            assert_eq!(g.status, GoalStatus::Paused);
+            assert_eq!(g.objective, "Ship OpenSpec task 1 with full verification");
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let st = ctrl.session_state(Some(&sid)).await.unwrap();
+                if !is_root_conversation_active(&st.session) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+
+        // 4. After a previous Goal is Completed, a new prompt in Goal behavior starts a fresh Active Goal.
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            st.goal.write().as_mut().unwrap().status = GoalStatus::Completed;
+        }
+        ctrl.submit_prompt_for(
+            Some(&sid),
+            vec![ContentPart::text("Start second milestone")],
+            false,
+        )
+        .await
+        .unwrap();
+        {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let g = st.goal.read().clone().expect("second goal bootstrapped");
+        assert_eq!(g.status, GoalStatus::Active);
+            assert_eq!(g.objective, "Start second milestone");
+        }
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn load_session_heals_stale_model_bindings_for_main_and_closed_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 1. Create a session under a legacy split provider ID (`magpie--anthropic-messages/glm-5.4`)
+        //    and also spawn + close a child conversation using a second soon-to-be-removed model.
+        let legacy_cfg = RuntimeConfig::from_toml(
+            toml::from_str(
+                r#"
+[models]
+default = "magpie--anthropic-messages/glm-5.4"
+
+[provider."magpie--anthropic-messages"]
+api_backend = "messages"
+[provider."magpie--anthropic-messages".options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider."magpie--anthropic-messages".models."glm-5.4"]
+name = "GLM 5.4"
+context_window = 1000000
+reasoning_efforts = ["high", "max"]
+
+[provider.removed]
+api_backend = "chat_completions"
+[provider.removed.options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.removed.models.old-child]
+name = "Old Child"
+context_window = 128000
+"#,
+            )
+            .unwrap(),
+            Some(&ws),
+        )
+        .unwrap();
+
+        let ctrl1 = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            legacy_cfg,
+            Some(ScriptedProtocol::new(vec![])),
+        );
+        let created = ctrl1
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                effort_override: Some(ReasoningEffort::Max),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid_main_only = created.session_id.clone();
+
+        // Second session also has a closed child holding a dead reference to `removed/old-child`.
+        let created2 = ctrl1
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                effort_override: Some(ReasoningEffort::Max),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid_with_closed_child = created2.session_id.clone();
+        {
+            let st = ctrl1
+                .session_state(Some(&sid_with_closed_child))
+                .await
+                .unwrap();
+            let mut c_opts = solaris_agent::CreateConversationOptions::new("coder");
+            c_opts.parent_id = Some("main".to_owned());
+            c_opts.model = Some("removed/old-child".to_owned());
+            let child = st.session.conversations().create(c_opts).await.unwrap();
+            let _ = child.close().await.unwrap();
+        }
+        ctrl1.shutdown().await;
+
+        // 2. Reopen BOTH sessions under the canonical v0.14.0 config (where
+        //    `magpie--anthropic-messages/glm-5.4` became `magpie/glm-5.4` and `removed/old-child` is gone).
+        let canonical_cfg = RuntimeConfig::from_toml(
+            toml::from_str(
+                r#"
+[models]
+default = "magpie/gpt-6.2-sol"
+
+[provider.magpie]
+api_backend = "responses"
+[provider.magpie.options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.magpie.models."gpt-6.2-sol"]
+name = "GPT 6.2"
+context_window = 475000
+
+[provider.magpie.models."glm-5.4"]
+name = "GLM 5.4"
+api_backend = "messages"
+context_window = 1000000
+reasoning_efforts = ["high", "max"]
+"#,
+            )
+            .unwrap(),
+            Some(&ws),
+        )
+        .unwrap();
+
+        let proto2 = ScriptedProtocol::new(vec![
+            Ok(json!({ "text": "Resumed cleanly on canonical magpie/glm-5.4.", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "Resumed cleanly with closed stale child.", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+        ]);
+        let ctrl2 = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            canonical_cfg,
+            Some(proto2),
+        );
+
+        // Session A: main-only stale key heals completely back to pure canonical surface.
+        let snap_a = ctrl2.load_session(&sid_main_only).await.unwrap();
+        assert_eq!(snap_a.model_state.current_model_id.as_str(), "magpie/glm-5.4");
+        assert_eq!(
+            snap_a.context.total, 1_000_000,
+            "context budget must reflect healed magpie/glm-5.4 window rather than 200K fallback"
+        );
+        {
+            let st = ctrl2.session_state(Some(&sid_main_only)).await.unwrap();
+            assert_eq!(
+                st.session
+                    .view()
+                    .unwrap()
+                    .pointer("/implementation/compatible")
+                    .and_then(Value::as_bool),
+                Some(true),
+                "reopened session must be implementation-compatible after healing"
+            );
+            let main_model = st
+                .session
+                .conversation("main")
+                .unwrap()
+                .record()
+                .unwrap()
+                .pointer("/activeBinding/model")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            assert_eq!(main_model.as_deref(), Some("magpie/glm-5.4"));
+            assert!(
+                !st.retained_models
+                    .read()
+                    .contains_key("magpie--anthropic-messages/glm-5.4"),
+                "temporary bridge must be removed once main is migrated"
+            );
+        }
+        ctrl2
+            .submit_prompt_for(
+                Some(&sid_main_only),
+                vec![ContentPart::text("继续")],
+                false,
+            )
+            .await
+            .expect("submit after healing must succeed without implementation-incompatible");
+
+        // Session B: closed child referencing removed model still heals main and accepts prompts!
+        let snap_b = ctrl2.load_session(&sid_with_closed_child).await.unwrap();
+        assert_eq!(snap_b.model_state.current_model_id.as_str(), "magpie/glm-5.4");
+        assert_eq!(snap_b.context.total, 1_000_000);
+        ctrl2
+            .submit_prompt_for(
+                Some(&sid_with_closed_child),
+                vec![ContentPart::text("继续")],
+                false,
+            )
+            .await
+            .expect("submit with closed stale child must succeed without implementation-incompatible");
+
+        ctrl2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn solaris_v0_15_preserves_large_write_arguments_and_inlines_200k_tool_outputs() {
+        // 1. Verify Solaris v0.15.0 adaptive 10% contextTokens output budget formula.
+        assert_eq!(
+            solaris_agent::resolve_single_tool_output_limit(Some(200_000), None),
+            80_000
+        );
+        assert_eq!(
+            solaris_agent::resolve_single_tool_output_limit(Some(128_000), None),
+            51_200
+        );
+        assert_eq!(
+            solaris_agent::resolve_single_tool_output_limit(Some(1_000_000), None),
+            262_144
+        );
+        assert_eq!(
+            solaris_agent::resolve_single_tool_output_limit(Some(8_000), None),
+            8_192
+        );
+        assert_eq!(
+            solaris_agent::resolve_single_tool_output_limit(None, None),
+            65_536
+        );
+
+        struct RecordingProtocol {
+            replies: parking_lot::Mutex<std::collections::VecDeque<solaris_agent::Result<Value>>>,
+            requests: parking_lot::Mutex<Vec<Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Protocol for RecordingProtocol {
+            async fn stream(
+                &self,
+                request: Value,
+            ) -> solaris_agent::Result<solaris_agent::ModelStream> {
+                let last_msg = request
+                    .pointer("/payload/messages")
+                    .and_then(Value::as_array)
+                    .and_then(|msgs| msgs.last())
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str);
+                if last_msg.is_some_and(|s| s.contains("generating the session title")) {
+                    let text = r#"{"session_title":"v0.15.0 fidelity test"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": text})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": text,
+                            "stop": "stop",
+                            "usage": { "input": 0, "output": 0 }
+                        })),
+                    ])));
+                }
+                self.requests.lock().push(request);
+                let mut next = self
+                    .replies
+                    .lock()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        Ok(json!({
+                            "text": "done",
+                            "stop": "stop",
+                            "usage": { "input": 10, "output": 5 }
+                        }))
+                    })?;
+                if next.get("type").is_none() {
+                    next["type"] = json!("result");
+                }
+                let text = next["text"].as_str().unwrap_or("").to_owned();
+                let mut events = Vec::new();
+                if !text.is_empty() {
+                    events.push(Ok(json!({"type": "delta", "kind": "text", "text": text})));
+                }
+                events.push(Ok(next));
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg = RuntimeConfig::from_toml(
+            toml::from_str(
+                r#"
+[provider.magpie]
+api_backend = "messages"
+
+[provider.magpie.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.magpie.models."glm-5.4"]
+name = "GLM 5.4"
+context_window = 200000
+"#,
+            )
+            .unwrap(),
+            Some(&ws),
+        )
+        .unwrap();
+
+        // Build a ~16 KiB source file (4x past the old 4,096-char argument truncation cliff
+        // and 2x past the old 8,192-byte MODEL_OUTPUT_BYTES cliff, well inside 200K's 80,000 B budget).
+        let mut big_poc = String::with_capacity(17_000);
+        big_poc.push_str("#include <stdio.h>\n");
+        for i in 0..320 {
+            big_poc.push_str(&format!(
+                "static const int line_{i:04} = {i}; // padding payload for v0.15.0 fidelity\n"
+            ));
+        }
+        big_poc.push_str("int main(void) { puts(\"END_OF_POC_MARKER\"); return 0; }\n");
+        assert!(big_poc.len() > 16_000, "fixture len = {}", big_poc.len());
+
+        let write_args_str = json!({
+            "file_path": "poc.c",
+            "content": big_poc,
+        })
+        .to_string();
+        let read_args_str = json!({
+            "target_file": "poc.c",
+        })
+        .to_string();
+
+        let proto = Arc::new(RecordingProtocol {
+            replies: parking_lot::Mutex::new(
+                vec![
+                    Ok(json!({
+                        "text": "Writing poc.c",
+                        "stop": "tools",
+                        "toolCalls": [{
+                            "id": "call_write_big",
+                            "name": "write",
+                            "arguments": write_args_str,
+                        }],
+                        "usage": { "input": 100, "output": 4000 }
+                    })),
+                    Ok(json!({
+                        "text": "Reading back poc.c",
+                        "stop": "tools",
+                        "toolCalls": [{
+                            "id": "call_read_big",
+                            "name": "read_file",
+                            "arguments": read_args_str,
+                        }],
+                        "usage": { "input": 4200, "output": 50 }
+                    })),
+                    Ok(json!({
+                        "text": "Verified 16 KiB write and inline read.",
+                        "stop": "stop",
+                        "usage": { "input": 8500, "output": 20 }
+                    })),
+                ]
+                .into(),
+            ),
+            requests: parking_lot::Mutex::new(Vec::new()),
+        });
+
+        let ctrl = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            cfg,
+            Some(proto.clone()),
+        );
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+        ctrl.set_permission_mode_for(Some(&sid), PermissionMode::AlwaysApprove)
+            .await
+            .unwrap();
+
+        ctrl.submit_prompt_for(
+            Some(&sid),
+            vec![ContentPart::text("Write and read back poc.c")],
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Wait for the multi-step turn to finish cleanly.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if !ctrl.is_session_busy(&sid).await
+                    && proto.requests.lock().len() >= 3
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("multi-step write+read turn must settle");
+
+        // Verify disk write succeeded verbatim.
+        assert_eq!(std::fs::read_to_string(ws.join("poc.c")).unwrap(), big_poc);
+
+        let recorded = proto.requests.lock().clone();
+        assert_eq!(recorded.len(), 3, "expected 3 sampling steps in the turn");
+
+        // Step 2 & Step 3 requests must replay the full >16 KiB `write` arguments as valid JSON.
+        for step_idx in [1usize, 2usize] {
+            let msgs = recorded[step_idx]
+                .pointer("/payload/messages")
+                .and_then(Value::as_array)
+                .expect("payload.messages");
+            let write_call = msgs
+                .iter()
+                .filter_map(|m| m.get("toolCalls").and_then(Value::as_array))
+                .flatten()
+                .find(|tc| tc["id"].as_str() == Some("call_write_big"))
+                .expect("replayed write tool call must exist");
+            let raw_args = write_call["arguments"]
+                .as_str()
+                .expect("toolCalls[].arguments must be a JSON string");
+            let parsed: Value = serde_json::from_str(raw_args)
+                .expect("v0.15.0 must persist complete valid JSON without 4096-char slicing");
+            assert_eq!(parsed["file_path"].as_str(), Some("poc.c"));
+            assert_eq!(parsed["content"].as_str(), Some(big_poc.as_str()));
+        }
+
+        // Step 3 request must deliver the ~16 KiB `read_file` receipt inline without `artifactRef`.
+        let step3_msgs = recorded[2]
+            .pointer("/payload/messages")
+            .and_then(Value::as_array)
+            .unwrap();
+        let read_receipt = step3_msgs
+            .iter()
+            .find(|m| {
+                m["role"].as_str() == Some("tool")
+                    && m["callId"].as_str() == Some("call_read_big")
+            })
+            .expect("read_file tool receipt must be present in step 3");
+        let receipt_content = read_receipt["content"].as_str().unwrap_or_default();
+        assert!(
+            receipt_content.contains("END_OF_POC_MARKER"),
+            "200K model must inline ~16 KiB read_file output verbatim; got {} bytes",
+            receipt_content.len()
+        );
+        assert!(
+            !receipt_content.contains("artifactRef"),
+            "~16 KiB output under 80,000 B budget must not externalize to artifactRef"
+        );
+
+        // Persisted transcript page replay also exposes the intact >16 KiB `write` arguments.
+        let page = ctrl
+            .read_messages_page(
+                &sid,
+                "main",
+                HistoryPageQuery::Latest { limit: 20 },
+                None,
+            )
+            .await
+            .unwrap();
+        let replayed_write = page
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .find(|tc| tc.call_id == "call_write_big")
+            .expect("replayed transcript must contain write tool call");
+        let replayed_args: Value = match &replayed_write.arguments {
+            Value::String(s) => serde_json::from_str(s).expect("valid JSON in transcript"),
+            other => other.clone(),
+        };
+        assert_eq!(replayed_args["file_path"].as_str(), Some("poc.c"));
+        assert_eq!(replayed_args["content"].as_str(), Some(big_poc.as_str()));
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn solaris_v0_16_invalid_stream_reason_propagates_to_turn_failed_event() {
+        struct EmptyToolStopProtocol;
+
+        #[async_trait::async_trait]
+        impl solaris_agent::Protocol for EmptyToolStopProtocol {
+            async fn stream(&self, request: Value) -> solaris_agent::Result<solaris_agent::ModelStream> {
+                let raw = request.to_string();
+                if raw.contains("generating the session title") {
+                    let txt = r#"{"session_title":"v0.16.0 invalid-stream test"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": txt})),
+                        Ok(json!({"type": "result", "text": txt, "stop": "stop", "usage": {"input": 1, "output": 1}})),
+                    ])));
+                }
+                // Solaris v0.16.0 rejects `stop == "tools"` with empty `toolCalls` using
+                // closed-enum `invalid-stream { reason: "empty-tool-stop" }`.
+                Ok(Box::pin(futures::stream::iter(vec![Ok(json!({
+                    "type": "result",
+                    "text": "",
+                    "stop": "tools",
+                    "toolCalls": [],
+                    "usage": {"input": 10, "output": 2}
+                }))])))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("grow-home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[models]
+default = "openai/gpt-5"
+
+[provider.openai]
+api_backend = "responses"
+
+[provider.openai.options]
+base_url = "http://127.0.0.1:1/v1"
+api_key = "sk-test"
+
+[provider.openai.models."gpt-5"]
+model = "gpt-5"
+context_window = 200000
+"#,
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let ctrl = RuntimeController::new(
+            ws.clone(),
+            Some(home.clone()),
+            cfg,
+            Some(Arc::new(EmptyToolStopProtocol)),
+        );
+        let mut rx = ctrl.subscribe();
+        ctrl.new_session(NewSessionParams {
+            session_id: Some("sess-v16-invalid-stream".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        ctrl.submit_prompt(vec![ContentPart::text("trigger empty-tool-stop")], false)
+            .await
+            .unwrap();
+
+        let mut failed: Option<(String, String)> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+                && let RuntimeEvent::TurnFailed { code, message, .. } = env.event
+            {
+                failed = Some((code, message));
+                break;
+            }
+        }
+
+        let (code, message) = failed.expect("expected RuntimeEvent::TurnFailed from Solaris v0.16.0");
+        assert_eq!(code, "invalid-stream");
+        assert_eq!(message, "empty-tool-stop");
+
+        ctrl.shutdown().await;
+    }
+}

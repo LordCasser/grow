@@ -77,24 +77,14 @@ impl AppView {
         &mut self,
         agent_id: AgentId,
     ) -> Option<crate::app::actions::Effect> {
-        let agent = self.agents.get(&agent_id)?;
-        let prompt_id = agent.session.finalized_prompt.clone()?;
-        let session_id = agent.session.session_id.clone()?;
-        let binding_epoch = agent.session_binding_epoch;
+        let prompt_id = self.agents.get(&agent_id)?.session.finalized_prompt.clone()?;
         let (source, call) = self.advisory_reply_card_identity(agent_id, &prompt_id)?;
-        if !self.set_advisory_reply_status(
+        let _ = self.set_advisory_reply_status(
             &source,
             &call,
-            crate::scrollback::blocks::tool::AdvisoryReplyStatus::Unconfirmed,
-        ) {
-            return None;
-        }
-        Some(crate::app::actions::Effect::QueryInputAdmissionStatus {
-            agent_id,
-            session_id,
-            binding_epoch,
-            prompt_id,
-        })
+            crate::scrollback::blocks::tool::AdvisoryReplyStatus::Accepted,
+        );
+        None
     }
 
     pub(in crate::app) fn apply_terminal_outcome(

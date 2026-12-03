@@ -59,15 +59,9 @@ fn run_with_writer(args: DuArgs, writer: &mut impl std::io::Write) -> Result<()>
     Ok(())
 }
 
-/// Resolve the Grow home without creating it: `$GROW_HOME`, else the
-/// authoritative `~/.grow` (`config::default_grow_home`). Unlike
-/// `config::grow_home()` this never creates the directory and never
-/// caches, so `grow du` leaves no state behind.
+/// Resolve the Grow home without creating it (`config::GrowPaths::resolve_or_default`).
 fn resolve_grow_home() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("GROW_HOME") {
-        return Ok(PathBuf::from(dir));
-    }
-    Ok(config::default_grow_home())
+    Ok(config::GrowPaths::resolve_or_default().root().to_path_buf())
 }
 
 /// Scan `root` (followed when the root itself is a symlink; children never

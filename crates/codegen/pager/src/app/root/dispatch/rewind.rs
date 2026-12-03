@@ -3,10 +3,10 @@
 use crate::app::actions::Effect;
 use crate::app::root::{ActiveView, AppView};
 use crate::app::session::AgentId;
+use crate::event_model;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::state::ScrollbackState;
 use crate::views::prompt_widget::{PromptWidget, StashedPrompt};
-use agent_client_protocol::schema::v1 as acp;
 
 /// User prompt that participates in the shell's prompt numbering.
 /// Interjections render as user prompts but the shell never numbers them,
@@ -19,7 +19,7 @@ use agent_client_protocol::schema::v1 as acp;
 /// resume replays it as an indexed prompt. The primary path (explicit
 /// `prompt_index` matches) is unaffected.
 fn is_indexed_user_prompt(block: &RenderBlock) -> bool {
-    matches!(block, RenderBlock::UserPrompt(b) if !b.is_interjection)
+    matches!(block, RenderBlock::UserPrompt(b) if !b.is_interjection && b.delegated_from.is_none())
 }
 
 fn stash_prompt(prompt: &mut PromptWidget) -> Option<StashedPrompt> {
@@ -924,7 +924,7 @@ pub(super) fn handle_rewind_execute_failed(
 pub(super) fn rewind_execution_binding_is_current(
     app: &AppView,
     agent_id: AgentId,
-    session_id: &acp::SessionId,
+    session_id: &event_model::SessionId,
     session_binding_epoch: u32,
 ) -> bool {
     app.agents.get(&agent_id).is_some_and(|agent| {

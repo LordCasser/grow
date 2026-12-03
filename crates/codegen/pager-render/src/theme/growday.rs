@@ -26,10 +26,10 @@ mod palette {
     // ── Text / grays (neutral dark) ──────────────────────────────────────
     pub const FG: Color = rgb(38, 38, 38); // #262626 — primary text
     pub const FG_DARK: Color = rgb(68, 68, 68); // #444444 — secondary text
-    pub const FG_GUTTER: Color = rgb(178, 178, 178); // #b2b2b2 — dim
-    pub const COMMENT: Color = rgb(118, 118, 118); // #767676 — muted
-    pub const DARK3: Color = rgb(142, 142, 142); // #8e8e8e — medium gray
-    pub const DARK5: Color = rgb(98, 98, 98); // #626262 — bright gray
+    pub const FG_GUTTER: Color = rgb(146, 146, 154); // #92929a — dim gutter
+    pub const COMMENT: Color = rgb(102, 102, 110); // #66666e — muted (≥5:1 on #eee)
+    pub const DARK3: Color = rgb(126, 126, 134); // #7e7e86 — medium gray
+    pub const DARK5: Color = rgb(80, 80, 88); // #505058 — bright gray
 
     // ── Accent colors (deepened for light-background contrast) ───────────
     pub const BLUE: Color = rgb(47, 100, 210); // #2F64D2
@@ -58,7 +58,7 @@ impl Theme {
             bg_light: BG_HIGHLIGHT,
             bg_dark: rgb(228, 228, 228),
             bg_highlight: BG_HIGHLIGHT,
-            bg_hover: rgb(208, 208, 208),
+            bg_hover: rgb(214, 214, 218),
             bg_terminal: BG,
 
             accent_user: FG_DARK,
@@ -74,7 +74,7 @@ impl Theme {
             text_primary: FG,
             text_secondary: FG_DARK,
 
-            gray_dim: rgb(165, 165, 165), // #a5a5a5 — slightly darker than FG_GUTTER
+            gray_dim: rgb(126, 126, 134), // #7e7e86 — legible dim gray on light canvas
             gray: COMMENT,
             gray_bright: DARK5,
 
@@ -93,10 +93,10 @@ impl Theme {
 
             accent_remember: rgb(76, 175, 80), // #4CAF50 — Material Design green (readable on light bg)
 
-            selection_border: rgb(185, 185, 190),
-            prompt_border: rgb(200, 200, 205), // #C8C8CD — dimmer prompt chrome
-            prompt_border_active: rgb(165, 165, 175), // #A5A5AF — darker (more apparent) when focused
-            hover_border: rgb(212, 212, 216),
+            selection_border: rgb(178, 178, 184),
+            prompt_border: rgb(196, 196, 202), // #C4C4CA — neutral unfocused prompt chrome
+            prompt_border_active: rgb(110, 110, 120), // #6E6E78 — crisp neutral focus border
+            hover_border: rgb(210, 210, 215),
 
             accent_model: TEAL,
 
@@ -110,11 +110,11 @@ impl Theme {
             diff_equal_fg: COMMENT,
             diff_gutter_fg: COMMENT,
 
-            bg_visual: rgb(198, 198, 198),
+            bg_visual: rgb(194, 194, 200),
 
             paste_bg: BG_HIGHLIGHT,
             paste_fg: FG_DARK,
-            paste_dim: FG_GUTTER,
+            paste_dim: rgb(106, 106, 114), // #6A6A72 — readable metadata on paste surface
 
             md_heading_h1: TEAL,
             md_heading_h1_mod: Modifier::BOLD,

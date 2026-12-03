@@ -41,14 +41,11 @@ async fn bridge(root: &Path) -> ToolBridge {
         session_env: Arc::new(Default::default()),
         notification_handle: ToolNotificationHandle::noop(),
         owner_session_id: None,
-        subagent: None,
         parent_scheduler_handle: None,
         skills: vec![],
         resources_persistence: Arc::new(ResourcesPersistence::noop()),
-        memory_backend: None,
         web_fetch_config: Default::default(),
         lsp: None,
-        app_builder_deployer_config: Default::default(),
         system_reminder_tag: "system-reminder",
     };
     let bridge = ToolBridge::finalize_builder(ToolBridge::get_builder(), config, context)

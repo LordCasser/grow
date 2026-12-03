@@ -315,6 +315,8 @@ pub struct PromptInfo<'a> {
     pub flags: &'a [PromptFlag<'a>],
     /// Whether multiline mode is active (shown right-aligned).
     pub multiline: bool,
+    /// Whether Vim scrollback/input mode is active (shown bottom-left on border).
+    pub vim_mode: bool,
     /// Optional usage warning displayed right-aligned (e.g. "5% usage left").
     pub usage_warning: Option<&'a str>,
     /// When true the warning uses the yellow warning color (<=5% left);
@@ -1009,7 +1011,7 @@ impl PromptWidget {
     /// This is the only way to update the slash snapshot -- `AgentView`
     /// never touches `slash_controller` or `slash_state` directly.
     ///
-    pub fn refresh_slash(&mut self, models: &crate::acp::model_state::ModelState) {
+    pub fn refresh_slash(&mut self, models: &crate::stream::model_state::ModelState) {
         let was_in_args = {
             let snap = self.slash_state.snapshot();
             snap.open && !snap.cursor_in_command && !snap.matches.is_empty()
@@ -1049,17 +1051,17 @@ impl PromptWidget {
     /// Ordering guarantee: registry sync happens before snapshot refresh
     /// (no stale data in the dropdown). `tools = None` means the toolset
     /// is not yet known; tool-gated commands stay visible.
-    pub fn sync_acp_commands(
+    pub fn sync_host_commands(
         &mut self,
-        commands: &[agent_client_protocol::schema::v1::AvailableCommand],
+        commands: &[crate::event_model::AvailableCommand],
         tools: Option<&std::collections::HashSet<String>>,
-        models: &crate::acp::model_state::ModelState,
+        models: &crate::stream::model_state::ModelState,
     ) {
-        // Single rebuild_triggers() per generation bump: set_acp_state
+        // Single rebuild_triggers() per generation bump: set_runtime_state
         // batches both mutations, so we don't pay two trigger rebuilds
         // when the toolset arrived alongside fresh ACP commands.
         let registry = self.slash_controller.registry_mut();
-        registry.set_acp_state(commands, tools.cloned());
+        registry.set_runtime_state(commands, tools.cloned());
         self.refresh_slash(models);
     }
 
@@ -1099,13 +1101,7 @@ impl PromptWidget {
         self.slash_controller.set_command_tags(command_tags);
     }
 
-    pub(crate) fn set_recap_visible(&mut self, visible: bool) {
-        self.slash_controller
-            .registry_mut()
-            .set_recap_visible(visible);
-    }
-
-    /// Gate `/auto` on the auto permission-mode feature.
+    /// Record whether `auto` permission mode is available for `/permission auto`.
     /// See [`crate::slash::SlashController::set_auto_mode_available`].
     pub(crate) fn set_auto_mode_available(&mut self, available: bool) {
         self.slash_controller.set_auto_mode_available(available);
@@ -1146,7 +1142,7 @@ impl PromptWidget {
     /// Returns `true` if a completion was accepted, `false` if nothing to accept.
     pub fn accept_slash_completion(
         &mut self,
-        models: &crate::acp::model_state::ModelState,
+        models: &crate::stream::model_state::ModelState,
     ) -> bool {
         let snap = self.slash_state.snapshot();
         let Some(row) = snap.selection() else {
@@ -1773,7 +1769,9 @@ impl PromptWidget {
                 use diagnostics::events::BackspaceNoEffect;
                 use diagnostics::session_ctx::log_event;
                 let evt = BackspaceNoEffect {
-                    terminal: crate::terminal::terminal_context().diagnostics_snapshot(),
+                    terminal: crate::diagnostics::to_diagnostics_terminal(
+                        crate::terminal::terminal_context().diagnostics_snapshot(),
+                    ),
                     key_code: format!("{:?}", key.code),
                     key_modifiers: format!("{:?}", key.modifiers),
                     key_kind: format!("{:?}", key.kind),
@@ -2886,6 +2884,8 @@ impl PromptWidget {
 
         let text_area_rect = chunks[1];
 
+        let (tl, tr, bl, br) = crate::glyphs::rounded_box_corners();
+
         // Top divider: ╭──────────╮
         if vpad_top > 0 && style.chrome && style.show_borders {
             let div_style = Style::default().fg(border_color).bg(bg);
@@ -2895,9 +2895,9 @@ impl PromptWidget {
             for x in area.x..area.x + area.width {
                 if let Some(cell) = buf.cell_mut((x, div_y)) {
                     let ch = if x == left_x {
-                        '\u{256d}' // ╭
+                        tl
                     } else if x == right_x {
-                        '\u{256e}' // ╮
+                        tr
                     } else {
                         '\u{2500}' // ─
                     };
@@ -3083,13 +3083,23 @@ impl PromptWidget {
             (snap.active, snap.inline_ghost.is_some())
         };
 
-        // Placeholder text when empty and unfocused
-        if self.textarea.text().is_empty() && ta_area.width > 0 && !style.focused {
+        // Placeholder text when empty (visible both focused and unfocused unless
+        // a ghost suggestion or active slash completion owns the row).
+        let has_ghost_overlay =
+            self.suggestions.ghost_text().is_some() || self.prompt_suggestion_ghost().is_some();
+        if self.textarea.text().is_empty()
+            && ta_area.width > 0
+            && !slash_active
+            && !slash_has_inline_ghost
+            && !has_ghost_overlay
+        {
             let placeholder = style.placeholder_override.unwrap_or("Build anything");
+            let truncated =
+                crate::render::line_utils::truncate_str(placeholder, ta_area.width as usize);
             buf.set_string(
                 ta_area.x,
                 ta_area.y,
-                placeholder,
+                &truncated,
                 Style::default().fg(theme.gray).bg(bg),
             );
         }
@@ -3123,9 +3133,9 @@ impl PromptWidget {
             for x in area.x..area.x + area.width {
                 if let Some(cell) = buf.cell_mut((x, div_y)) {
                     let ch = if x == left_x {
-                        '\u{2570}' // ╰
+                        bl
                     } else if x == right_x {
-                        '\u{256f}' // ╯
+                        br
                     } else {
                         '\u{2500}' // ─
                     };
@@ -3241,7 +3251,7 @@ impl PromptWidget {
     /// dimmed secondary text over the prompt bg, fading further when
     /// unfocused, so both borders read as one chrome.
     fn chrome_caption_style(bg: ratatui::style::Color, theme: &Theme, focused: bool) -> Style {
-        let opacity = if focused { 0.6 } else { 0.4 };
+        let opacity = if focused { 0.78 } else { 0.52 };
         let fg = crate::render::color::blend_color(bg, theme.text_secondary, opacity)
             .unwrap_or(theme.gray);
         Style::default().fg(fg).bg(bg)
@@ -3333,34 +3343,45 @@ impl PromptWidget {
             }
             left_spans.push(Span::styled(flag.text, style));
         }
+        if info.multiline {
+            if !info.agent_name.is_empty()
+                || !info.model_name.is_empty()
+                || !info.flags.is_empty()
+            {
+                left_spans.push(Span::styled(" · ", sep_style));
+            }
+            left_spans.push(Span::styled("multiline", flag_style));
+        }
         // Trailing pad mirrors the leading pad above.
         left_spans.push(Span::styled(" ", pad_style));
 
-        // Build right-side spans: "multiline" indicator.
-        let mut right_spans: Vec<Span<'static>> = Vec::new();
-        if info.multiline {
-            right_spans.push(Span::styled("multiline", flag_style));
-        }
+        // Right-align metadata, clamping to area width so text doesn't overflow borders.
+        let line = Line::from(left_spans);
+        let text_w = (line.width() as u16).min(area.width);
+        let right_x = area.x + area.width.saturating_sub(text_w);
+        buf.set_line_safe(right_x, area.y, &line, text_w);
 
-        if !right_spans.is_empty() {
-            // Pad the right side so it doesn't sit flush against the ╯ corner.
-            right_spans.push(Span::styled(" ", pad_style));
-            let right_line = Line::from(right_spans);
-            let right_w = right_line.width() as u16;
-            let left_line = Line::from(left_spans);
-            let left_w = (left_line.width() as u16).min(area.width.saturating_sub(right_w + 1));
-            // Right-align both parts: [left][gap][right]
-            let total_w = left_w + 1 + right_w; // 1 for gap
-            let x = area.x + area.width.saturating_sub(total_w);
-            buf.set_line_safe(x, area.y, &left_line, left_w);
-            let rx = area.x + area.width.saturating_sub(right_w);
-            buf.set_line_safe(rx, area.y, &right_line, right_w);
-        } else {
-            // Right-align: clamp to area width so text doesn't overflow borders.
-            let line = Line::from(left_spans);
-            let text_w = (line.width() as u16).min(area.width);
-            let x = area.x + area.width.saturating_sub(text_w);
-            buf.set_line_safe(x, area.y, &line, text_w);
+        // Subtle monochrome VIM badge on the bottom-left border when Vim mode
+        // is active and there is clean breathing room before the right metadata.
+        if info.vim_mode {
+            let badge_fg = if focused {
+                theme.text_secondary
+            } else {
+                theme.gray_dim
+            };
+            let badge_style = Style::default()
+                .fg(badge_fg)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD);
+            let badge_line = Line::from(vec![
+                Span::styled(" ", pad_style),
+                Span::styled("VIM", badge_style),
+                Span::styled(" ", pad_style),
+            ]);
+            let badge_w = badge_line.width() as u16;
+            if area.x.saturating_add(badge_w + 1) < right_x {
+                buf.set_line_safe(area.x, area.y, &badge_line, badge_w);
+            }
         }
     }
 }

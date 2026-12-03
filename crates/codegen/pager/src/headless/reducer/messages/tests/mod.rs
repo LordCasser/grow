@@ -6,18 +6,17 @@
 use super::usage::messages_model_usage;
 use super::wire::ModelUsage;
 use super::*;
-use crate::headless::reducer::acp::AcpReducer;
-use crate::headless::reducer::{McpServer, skill_names};
+use crate::headless::reducer::streaming_json::StreamingJsonReducer;
+use crate::headless::reducer::{McpServer, ResponseUsage, skill_names};
 use serde::Serialize;
 use serde_json::{Value, json};
-use shell::extensions::notification::ResponseUsage;
 
 fn tool_call_ev() -> ToolCallEvent {
     ToolCallEvent {
         tool_call_id: "t1".into(),
         title: "Bash".into(),
         tool_kind: Some("execute".into()),
-        status: Some(acp::ToolCallStatus::InProgress),
+        status: Some(event_model::ToolCallStatus::InProgress),
         tool_name: "bash".into(),
         is_skill: false,
         raw_input: json!({"command": "ls"}),
@@ -54,25 +53,25 @@ fn messages(partials: bool) -> MessagesReducer {
     r
 }
 
-/// A skill command carries `_meta.scope` + `_meta.path`; a workflow carries
-/// `workflowPath`/`workflowSource`; a builtin carries no `_meta`. Only the
+/// A skill command carries `_meta.scope` + `_meta.path`; other commands may
+/// carry unrelated `_meta` keys, and a builtin carries no `_meta`. Only the
 /// skill is projected into `init.skills`.
-fn skill_command(name: &str) -> acp::AvailableCommand {
+fn skill_command(name: &str) -> event_model::AvailableCommand {
     let meta = serde_json::json!({"scope": "user", "path": "/skills/foo.md"})
         .as_object()
         .cloned();
-    acp::AvailableCommand::new(name.to_string(), "a skill".to_string()).meta(meta)
+    event_model::AvailableCommand::new(name.to_string(), "a skill".to_string()).meta(meta)
 }
 
-fn workflow_command(name: &str) -> acp::AvailableCommand {
-    let meta = serde_json::json!({"workflowSource": "user", "workflowPath": "/wf.md"})
+fn other_meta_command(name: &str) -> event_model::AvailableCommand {
+    let meta = serde_json::json!({"grow/commandSource": "host"})
         .as_object()
         .cloned();
-    acp::AvailableCommand::new(name.to_string(), "a workflow".to_string()).meta(meta)
+    event_model::AvailableCommand::new(name.to_string(), "a host command".to_string()).meta(meta)
 }
 
-fn builtin_command(name: &str) -> acp::AvailableCommand {
-    acp::AvailableCommand::new(name.to_string(), "a builtin".to_string())
+fn builtin_command(name: &str) -> event_model::AvailableCommand {
+    event_model::AvailableCommand::new(name.to_string(), "a builtin".to_string())
 }
 
 fn stream_delta(out: &[Value]) -> &Value {
@@ -129,7 +128,7 @@ fn turn_end(stop_reason: &'static str, result_text: &'static str) -> TurnEnd<'st
     }
 }
 
-mod acp_reducer;
+mod streaming_json_reducer;
 mod content;
 mod init;
 mod partial;

@@ -55,7 +55,6 @@ impl From<serde_json::Value> for DynamicOutput {
         Self { value }
     }
 }
-use crate::implementations::grow_build::todo::{TodoItem, TodoState};
 use crate::util::truncate::{DEFAULT_SOFT_WRAP_WIDTH, soft_wrap_lines};
 /// Result of running a tool through the ToolRunner pipeline.
 ///
@@ -481,40 +480,21 @@ pub enum ToolOutput {
     ReadFile(ReadFileOutput),
     ListDir(ListDirOutput),
     SearchReplace(SearchReplaceOutput),
-    Todo(TodoWriteOutput),
-    TodoRead(tool_types::planning::PlanReadOutput),
     WebFetch(WebFetchOutput),
     MCP(MCPOutput),
     TaskOutput(TaskOutputOutput),
-    SubagentList(tool_types::ListSubagentOutput),
-    SubagentStatus(tool_types::GetSubagentStatusOutput),
-    SubagentResult(tool_types::SubagentWaitResult),
-    SubagentWait(tool_types::WaitSubagentOutput),
     KillTask(KillTaskOutput),
     SearchTool(SearchToolOutput),
     SubagentCompleted(SubagentCompletedOutput),
     PlanControl(PlanControlOutput),
-    SetSubagentModel(
-        crate::implementations::grow_build::set_subagent_model::SetSubagentModelOutput,
-    ),
     AskUserQuestion(AskUserQuestionOutput),
     Monitor(crate::implementations::grow_build::monitor::types::MonitorOutput),
     SchedulerCreate(crate::implementations::grow_build::scheduler::create::SchedulerCreateOutput),
     SchedulerDelete(crate::implementations::grow_build::scheduler::delete::SchedulerDeleteOutput),
     SchedulerList(crate::implementations::grow_build::scheduler::list::SchedulerListOutput),
-    ListActiveSessions(crate::implementations::grow_build::coordination::ListActiveSessionsOutput),
-    AgentInteraction(crate::implementations::grow_build::task::interaction::AgentInteractionOutput),
-    CoordinationInquiry(
-        crate::implementations::grow_build::coordination::CoordinationInquiryResult,
-    ),
-    CoordinationInquiryState(
-        crate::implementations::grow_build::coordination::CoordinationInquiryState,
-    ),
     CreateGoal(crate::implementations::grow_build::update_goal::CreateGoalOutput),
     UpdateGoal(crate::implementations::grow_build::update_goal::UpdateGoalOutput),
     GetGoal(crate::implementations::grow_build::update_goal::GoalView),
-    Workflow(crate::implementations::grow_build::workflow::WorkflowToolOutput),
-    ContextRecall(crate::implementations::context_recall::ContextRecallOutput),
     /// Dynamic output for runtime-registered tools (MCP, test tools, etc.)
     Dynamic(DynamicOutput),
     /// Generic text output for tools that produce simple formatted text
@@ -528,8 +508,6 @@ impl ToolOutput {
     /// never report a *false failure*.
     pub fn is_error(&self) -> bool {
         match self {
-            ToolOutput::AgentInteraction(outcome) => outcome.error.is_some(),
-            ToolOutput::CoordinationInquiry(outcome) => outcome.status != "answered",
             ToolOutput::MCP(m) => m.is_error,
             ToolOutput::Bash(b) => b.exit_code != 0,
             ToolOutput::SearchReplace(SearchReplaceOutput::EditsApplied(_)) => false,
@@ -544,9 +522,6 @@ impl ToolOutput {
             ToolOutput::KillTask(KillTaskOutput::TaskNotFound(_)) => true,
             ToolOutput::WebFetch(WebFetchOutput::Content(_)) => false,
             ToolOutput::WebFetch(_) => true,
-            ToolOutput::Todo(
-                TodoWriteOutput::DuplicateId(_) | TodoWriteOutput::InvalidArgument(_),
-            ) => true,
             ToolOutput::GrepSearch(g) => g.exit_code > 1,
             _ => false,
         }
@@ -608,14 +583,6 @@ impl ToolOutput {
             ToolOutput::GrepSearch(grep_search_output) => {
                 String::from_utf8_lossy(&grep_search_output.stdout).into_owned()
             }
-            ToolOutput::TodoRead(output) => {
-                serde_json::to_string(output).expect("plan read is JSON data")
-            }
-            ToolOutput::Todo(todo_output) => match todo_output {
-                TodoWriteOutput::TodosUpdated(success) => success.summary_for_prompt.to_owned(),
-                TodoWriteOutput::DuplicateId(msg) => msg.to_owned(),
-                TodoWriteOutput::InvalidArgument(msg) => msg.to_owned(),
-            },
             ToolOutput::WebFetch(o) => o.to_prompt_format(),
             ToolOutput::MCP(mcp_output) => match &mcp_output.output {
                 MCPOutputDetails::Error(error) => {
@@ -642,18 +609,6 @@ impl ToolOutput {
                         bg.retrieval_hint
                     )
                 }
-            }
-            ToolOutput::SubagentWait(output) => {
-                serde_json::to_string_pretty(output).expect("subagent wait is JSON data")
-            }
-            ToolOutput::SubagentStatus(output) => {
-                serde_json::to_string_pretty(output).expect("subagent status is JSON data")
-            }
-            ToolOutput::SubagentResult(output) => {
-                serde_json::to_string_pretty(output).expect("subagent result is JSON data")
-            }
-            ToolOutput::SubagentList(output) => {
-                serde_json::to_string_pretty(output).expect("subagent list is JSON data")
             }
             ToolOutput::TaskOutput(task_output) => match task_output {
                 TaskOutputOutput::Result(r) => {
@@ -719,9 +674,6 @@ impl ToolOutput {
                 text
             }
             ToolOutput::PlanControl(output) => output.message.clone(),
-            ToolOutput::SetSubagentModel(output) => {
-                serde_json::to_string(output).expect("subagent model admission is JSON data")
-            }
             ToolOutput::AskUserQuestion(AskUserQuestionOutput { message, .. }) => message.clone(),
             ToolOutput::Monitor(o) => {
                 if o.persistent {
@@ -755,23 +707,9 @@ impl ToolOutput {
                     serde_json::to_string_pretty(&o.tasks).unwrap_or_default()
                 }
             }
-            ToolOutput::ListActiveSessions(o) => {
-                serde_json::to_string_pretty(o).unwrap_or_default()
-            }
-            ToolOutput::AgentInteraction(o) => serde_json::to_string_pretty(o).unwrap_or_default(),
-            ToolOutput::CoordinationInquiry(o) => {
-                serde_json::to_string_pretty(o).unwrap_or_default()
-            }
-            ToolOutput::CoordinationInquiryState(o) => {
-                serde_json::to_string_pretty(o).unwrap_or_default()
-            }
             ToolOutput::CreateGoal(o) => o.summary.clone(),
             ToolOutput::UpdateGoal(o) => o.summary.clone(),
             ToolOutput::GetGoal(o) => serde_json::to_string_pretty(o).unwrap_or_default(),
-            ToolOutput::Workflow(o) => {
-                serde_json::to_string_pretty(o).unwrap_or_else(|_| o.message().to_string())
-            }
-            ToolOutput::ContextRecall(output) => output.text.clone(),
             ToolOutput::Dynamic(v) => serde_json::to_string_pretty(&v.value).unwrap_or_default(),
             ToolOutput::Text(text) => text.text.clone(),
         }
@@ -798,30 +736,6 @@ pub(crate) fn restore_mcp_images(
         })
         .collect();
     ToolOutput::MCP(mcp.with_extracted_images(images))
-}
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct TodoWriteSuccess {
-    pub summary_for_prompt: String,
-    pub todos: Vec<TodoItem>,
-    /// Full state snapshot for consumer persistence/restoration.
-    #[schemars(skip)]
-    pub state: TodoState,
-}
-/// Output from the TodoWrite tool.
-///
-/// Follows the error-as-output-variant pattern (like `ReadFileOutput`,
-/// `SearchReplaceOutput`) so consumers (Python side, ACP layer) can
-/// distinguish tool-logic errors from infrastructure errors.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub enum TodoWriteOutput {
-    /// Successfully updated todo state.
-    TodosUpdated(TodoWriteSuccess),
-    /// Duplicate todo ID found in the input.
-    DuplicateId(String),
-    /// Argument validation failed (model-facing message is returned verbatim).
-    /// Used so missing-field errors surface as the terse `Invalid argument: …`
-    /// line, instead of the framework's wrapper around a `ToolError`.
-    InvalidArgument(String),
 }
 /// Output from the `AskUserQuestion` tool.
 ///
@@ -997,7 +911,6 @@ impl tool_runtime::ToolOutput for GrepSearchOutput {}
 impl tool_runtime::ToolOutput for ReadFileOutput {}
 impl tool_runtime::ToolOutput for ListDirOutput {}
 impl tool_runtime::ToolOutput for SearchReplaceOutput {}
-impl tool_runtime::ToolOutput for TodoWriteOutput {}
 impl tool_runtime::ToolOutput for WebFetchOutput {}
 impl tool_runtime::ToolOutput for SearchToolOutput {}
 impl tool_runtime::ToolOutput for PlanControlOutput {}
@@ -1006,7 +919,6 @@ impl tool_runtime::ToolOutput for MCPOutput {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::implementations::grow_build::todo::{TodoPriority, TodoStatus};
     use serde_json::json;
     use tool_types::KillTaskResult;
     use tool_types::TaskOutputResult;
@@ -1516,82 +1428,6 @@ mod tests {
         assert!(
             matches!(deserialized, TaskOutputOutput::TaskNotFound(ref msg) if msg == "not found")
         );
-    }
-    #[test]
-    fn todo_write_success_json() {
-        let json = to_json(
-            TodoWriteOutput::TodosUpdated(TodoWriteSuccess {
-                summary_for_prompt: "- [pending] 1: Task A\n".into(),
-                todos: vec![TodoItem {
-                    content: "Task A".into(),
-                    priority: TodoPriority::Medium,
-                    status: TodoStatus::Pending,
-                    meta: None,
-                }],
-                state: TodoState::default(),
-            })
-            .into(),
-        );
-        assert_eq!(json["type"], "Todo");
-        assert!(
-            json.get("TodosUpdated").is_some(),
-            "missing TodosUpdated key: {json}"
-        );
-        assert_eq!(
-            json["TodosUpdated"]["summary_for_prompt"],
-            "- [pending] 1: Task A\n"
-        );
-        assert_eq!(json["TodosUpdated"]["todos"][0]["content"], "Task A");
-        assert_eq!(json["TodosUpdated"]["todos"][0]["status"], "pending");
-    }
-    #[test]
-    fn todo_write_duplicate_id_json() {
-        let json = to_json(
-            TodoWriteOutput::DuplicateId(
-                "Duplicate todo ID in request: \"dup\". Each todo item must have a unique ID."
-                    .into(),
-            )
-            .into(),
-        );
-        assert_eq!(
-            json,
-            json!({
-                "type": "Todo",
-                "DuplicateId": "Duplicate todo ID in request: \"dup\". Each todo item must have a unique ID."
-            })
-        );
-    }
-    #[test]
-    fn todo_write_duplicate_id_round_trip() {
-        let original = TodoWriteOutput::DuplicateId("dup id".into());
-        let serialized = serde_json::to_value(&original).unwrap();
-        let deserialized: TodoWriteOutput = serde_json::from_value(serialized).unwrap();
-        assert!(matches!(deserialized, TodoWriteOutput::DuplicateId(ref msg) if msg == "dup id"));
-    }
-    #[test]
-    fn todo_write_success_round_trip() {
-        let original = TodoWriteOutput::TodosUpdated(TodoWriteSuccess {
-            summary_for_prompt: "summary".into(),
-            todos: vec![TodoItem {
-                content: "task".into(),
-                priority: TodoPriority::High,
-                status: TodoStatus::InProgress,
-                meta: None,
-            }],
-            state: TodoState::default(),
-        });
-        let serialized = serde_json::to_value(&original).unwrap();
-        let deserialized: TodoWriteOutput = serde_json::from_value(serialized).unwrap();
-        match deserialized {
-            TodoWriteOutput::TodosUpdated(s) => {
-                assert_eq!(s.summary_for_prompt, "summary");
-                assert_eq!(s.todos.len(), 1);
-                assert_eq!(s.todos[0].content, "task");
-                assert_eq!(s.todos[0].status, TodoStatus::InProgress);
-                assert_eq!(s.todos[0].priority, TodoPriority::High);
-            }
-            other => panic!("expected TodosUpdated, got {other:?}"),
-        }
     }
     #[test]
     fn subagent_completed_prompt_format_includes_resume_footer() {

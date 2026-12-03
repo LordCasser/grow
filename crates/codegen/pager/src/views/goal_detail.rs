@@ -127,10 +127,19 @@ impl GoalDetailRenderer {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct GoalDetailHover {
+    pub(crate) close: bool,
+    pub(crate) copy_objective: bool,
+    pub(crate) copy_report: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GoalDetailRenderOutput {
     pub(crate) area: Rect,
     pub(crate) close: Option<Rect>,
+    pub(crate) copy_objective: Option<Rect>,
+    pub(crate) copy_report: Option<Rect>,
 }
 
 fn status_label(status: GoalDisplayStatus) -> &'static str {
@@ -188,13 +197,28 @@ fn wrapped_lines(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     lines
 }
 
+fn border_button_style(theme: &Theme, hovered: bool) -> Style {
+    Style::default()
+        .fg(if hovered {
+            theme.text_primary
+        } else {
+            theme.gray
+        })
+        .bg(theme.bg_base)
+        .add_modifier(if hovered {
+            Modifier::BOLD
+        } else {
+            Default::default()
+        })
+}
+
 pub(crate) fn render_goal_detail(
     buf: &mut Buffer,
     screen: Rect,
     goal: &GoalDisplayState,
     renderer: &mut GoalDetailRenderer,
     frame_stamp: crate::motion::FrameStamp,
-    close_hovered: bool,
+    hover: GoalDetailHover,
 ) -> Option<GoalDetailRenderOutput> {
     if screen.width < 20 || screen.height < 8 {
         return None;
@@ -213,22 +237,72 @@ pub(crate) fn render_goal_detail(
 
     let close_text = "[×]";
     let close = Rect::new(area.right().saturating_sub(5), area.y, 3, 1);
-    Span::styled(
-        close_text,
-        Style::default()
-            .fg(if close_hovered {
-                theme.text_primary
-            } else {
-                theme.gray
-            })
-            .bg(theme.bg_base)
-            .add_modifier(if close_hovered {
-                Modifier::BOLD
-            } else {
-                Default::default()
-            }),
-    )
-    .render(close, buf);
+    Span::styled(close_text, border_button_style(&theme, hover.close)).render(close, buf);
+
+    // Reserve `" Long-term Goal "` (17 cols from `area.x + 1`) on the left and
+    // `[×]` (5 cols from `area.right()`) on the right so top-border controls
+    // never collide with the title even on narrow terminals.
+    let min_x = area.x.saturating_add(18);
+    let mut right_cursor = close.x;
+    let mut copy_report = None;
+    let mut copy_objective = None;
+
+    let has_complete_report =
+        goal.status == GoalDisplayStatus::Complete && goal.completion_report.is_some();
+    let report_label = "[Copy report]";
+    let goal_label = "[Copy goal]";
+    let compact_goal_label = "[Copy]";
+
+    if has_complete_report {
+        let needed_both = (goal_label.len() + 1 + report_label.len() + 1) as u16;
+        if right_cursor.saturating_sub(min_x) >= needed_both {
+            let report_w = report_label.len() as u16;
+            let report_rect = Rect::new(right_cursor.saturating_sub(report_w + 1), area.y, report_w, 1);
+            Span::styled(
+                report_label,
+                border_button_style(&theme, hover.copy_report),
+            )
+            .render(report_rect, buf);
+            copy_report = Some(report_rect);
+            right_cursor = report_rect.x;
+
+            let goal_w = goal_label.len() as u16;
+            let goal_rect = Rect::new(right_cursor.saturating_sub(goal_w + 1), area.y, goal_w, 1);
+            Span::styled(
+                goal_label,
+                border_button_style(&theme, hover.copy_objective),
+            )
+            .render(goal_rect, buf);
+            copy_objective = Some(goal_rect);
+        } else if right_cursor.saturating_sub(min_x) >= (compact_goal_label.len() + 1) as u16 {
+            let w = compact_goal_label.len() as u16;
+            let rect = Rect::new(right_cursor.saturating_sub(w + 1), area.y, w, 1);
+            Span::styled(
+                compact_goal_label,
+                border_button_style(&theme, hover.copy_objective),
+            )
+            .render(rect, buf);
+            copy_objective = Some(rect);
+        }
+    } else if right_cursor.saturating_sub(min_x) >= (goal_label.len() + 1) as u16 {
+        let w = goal_label.len() as u16;
+        let rect = Rect::new(right_cursor.saturating_sub(w + 1), area.y, w, 1);
+        Span::styled(
+            goal_label,
+            border_button_style(&theme, hover.copy_objective),
+        )
+        .render(rect, buf);
+        copy_objective = Some(rect);
+    } else if right_cursor.saturating_sub(min_x) >= (compact_goal_label.len() + 1) as u16 {
+        let w = compact_goal_label.len() as u16;
+        let rect = Rect::new(right_cursor.saturating_sub(w + 1), area.y, w, 1);
+        Span::styled(
+            compact_goal_label,
+            border_button_style(&theme, hover.copy_objective),
+        )
+        .render(rect, buf);
+        copy_objective = Some(rect);
+    }
 
     let content_width = inner.width.saturating_sub(2) as usize;
     let mut lines = vec![
@@ -326,6 +400,8 @@ pub(crate) fn render_goal_detail(
     Some(GoalDetailRenderOutput {
         area,
         close: Some(close),
+        copy_objective,
+        copy_report,
     })
 }
 
@@ -352,29 +428,6 @@ pub(crate) fn strip_control_chars(input: &str, keep_newlines: bool) -> String {
         .collect()
 }
 
-pub(crate) fn truncate_to_width(input: &str, width: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    if input.width() <= width {
-        return input.to_string();
-    }
-    if width <= 1 {
-        return "…".chars().take(width).collect();
-    }
-    let mut output = String::new();
-    let target = width - 1;
-    let mut used = 0;
-    for character in input.chars() {
-        let next = character.width().unwrap_or(0);
-        if used + next > target {
-            break;
-        }
-        output.push(character);
-        used += next;
-    }
-    output.push('…');
-    output
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,10 +441,75 @@ mod tests {
             goal,
             renderer,
             crate::motion::FrameStamp::default(),
-            false,
+            GoalDetailHover::default(),
         )
         .unwrap();
         buf.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn detail_renders_copy_goal_and_complete_copy_report_controls() {
+        let screen = Rect::new(0, 0, 100, 32);
+        let mut renderer = GoalDetailRenderer::default();
+
+        // Active Goal exposes `[Copy goal]` only.
+        let active = GoalDisplayState::test_stub();
+        let mut buf = Buffer::empty(screen);
+        let out = render_goal_detail(
+            &mut buf,
+            screen,
+            &active,
+            &mut renderer,
+            crate::motion::FrameStamp::default(),
+            GoalDetailHover::default(),
+        )
+        .unwrap();
+        let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(out.copy_objective.is_some());
+        assert!(out.copy_report.is_none());
+        assert!(text.contains("[Copy goal]"));
+        assert!(!text.contains("[Copy report]"));
+
+        // Completed Goal with report exposes both `[Copy goal]` and `[Copy report]`.
+        let mut complete = GoalDisplayState::test_stub();
+        complete.status = GoalDisplayStatus::Complete;
+        complete.completion_report = Some("All checks passed.".into());
+        let mut buf2 = Buffer::empty(screen);
+        let out2 = render_goal_detail(
+            &mut buf2,
+            screen,
+            &complete,
+            &mut renderer,
+            crate::motion::FrameStamp::default(),
+            GoalDetailHover::default(),
+        )
+        .unwrap();
+        let text2: String = buf2.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(out2.copy_objective.is_some());
+        assert!(out2.copy_report.is_some());
+        assert!(text2.contains("[Copy goal]"));
+        assert!(text2.contains("[Copy report]"));
+        assert!(
+            out2.copy_objective.unwrap().right() < out2.copy_report.unwrap().x
+                && out2.copy_report.unwrap().right() < out2.close.unwrap().x
+        );
+
+        // Narrow terminal falls back cleanly to `[Copy]` without overlapping the title.
+        let narrow = Rect::new(0, 0, 36, 16);
+        let mut buf3 = Buffer::empty(narrow);
+        let out3 = render_goal_detail(
+            &mut buf3,
+            narrow,
+            &complete,
+            &mut renderer,
+            crate::motion::FrameStamp::default(),
+            GoalDetailHover::default(),
+        )
+        .unwrap();
+        let text3: String = buf3.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(out3.copy_objective.is_some());
+        assert!(out3.copy_report.is_none());
+        assert!(text3.contains("[Copy]"));
     }
 
     #[test]
@@ -438,7 +556,10 @@ mod tests {
         let mut goal = GoalDisplayState::test_stub();
         goal.tokens_used = 580;
         goal.token_budget = Some(1_000);
-        goal.usage_breakdown = shell::session::goal_tracker::GoalTokenUsage::new(500, 200, 80);
+        goal.usage_breakdown.cached_input_tokens = 200;
+        goal.usage_breakdown.uncached_input_tokens = 300;
+        goal.usage_breakdown.unclassified_input_tokens = 0;
+        goal.usage_breakdown.output_tokens = 80;
         let lines = usage_lines(&goal);
         assert!(lines.contains(&"Total tokens  580".into()));
         assert!(lines.contains(&"Input (cache hit)   200".into()));
@@ -455,8 +576,10 @@ mod tests {
         goal.tokens_used = 300_000_000;
         goal.token_budget = Some(900_000_000);
         goal.usage_incomplete = true;
-        goal.usage_breakdown =
-            shell::session::goal_tracker::GoalTokenUsage::new(123_456_789, 12_345_678, 34_567_890);
+        goal.usage_breakdown.cached_input_tokens = 12_345_678;
+        goal.usage_breakdown.uncached_input_tokens = 123_456_789 - 12_345_678;
+        goal.usage_breakdown.unclassified_input_tokens = 0;
+        goal.usage_breakdown.output_tokens = 34_567_890;
         let lines = usage_lines(&goal);
         assert!(lines.contains(&"Total tokens  ≥300,000,000".into()));
         assert!(lines.contains(&"Input (cache hit)   ≥12,345,678".into()));
@@ -491,10 +614,10 @@ mod tests {
     fn unclassified_goal_input_does_not_lower_measured_cache_rate() {
         let mut goal = GoalDisplayState::test_stub();
         goal.tokens_used = 1_080;
-        goal.usage_breakdown = shell::session::goal_tracker::GoalTokenUsage {
-            unclassified_input_tokens: 500,
-            ..shell::session::goal_tracker::GoalTokenUsage::new(500, 200, 80)
-        };
+        goal.usage_breakdown.cached_input_tokens = 200;
+        goal.usage_breakdown.uncached_input_tokens = 300;
+        goal.usage_breakdown.unclassified_input_tokens = 500;
+        goal.usage_breakdown.output_tokens = 80;
         let lines = usage_lines(&goal);
         assert!(lines.contains(&"Total tokens  1,080".into()));
         assert!(lines.contains(&"Cache hit rate       measured 40.00%".into()));

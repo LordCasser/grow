@@ -94,7 +94,7 @@ impl SandboxLogger {
     }
 
     fn log_file_path() -> PathBuf {
-        config::grow_home().join("sandbox-events.jsonl")
+        config::grow_paths().sandbox_events_file()
     }
 }
 

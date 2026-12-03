@@ -147,6 +147,7 @@ pub fn display_name_for_canonical(value: &str) -> &str {
         "growday" => "Grow Day",
         "tokyonight" => "Tokyo Night",
         "rosepine-moon" => "Rose Pine Moon",
+        "oscura-midnight" => "Oscura Midnight",
         other => other,
     }
 }
