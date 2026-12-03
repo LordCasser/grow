@@ -3533,9 +3533,9 @@ dependencies = [
  "agent",
  "anyhow",
  "async-trait",
- "axum",
  "base64 0.22.1",
  "blake3",
+ "bytes",
  "chrono",
  "client-support",
  "config",
@@ -3551,13 +3551,16 @@ dependencies = [
  "globset",
  "grow-gix-status",
  "hooks",
+ "http",
+ "http-body-util",
  "hunk-tracker",
+ "hyper",
+ "hyper-util",
  "indexmap",
  "libc",
  "mcp",
  "parking_lot",
  "pretty_assertions",
- "ptyctl",
  "reflink-copy",
  "regex",
  "reqwest",
@@ -4811,16 +4814,6 @@ name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
-
-[[package]]
-name = "mime_guess"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
-dependencies = [
- "mime",
- "unicase",
-]
 
 [[package]]
 name = "minijinja"
@@ -6412,7 +6405,6 @@ checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -6424,7 +6416,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
- "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "rustls",

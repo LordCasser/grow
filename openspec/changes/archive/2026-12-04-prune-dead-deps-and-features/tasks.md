@@ -1,0 +1,7 @@
+# Tasks: prune-dead-deps-and-features
+
+- [x] 1. Remove `ptyctl` and `axum` from `crates/grow-runtime/Cargo.toml`; add `bytes`, `http`, `http-body-util`, `hyper` (`http1`, `server`), and `hyper-util` (`tokio`) matching locked versions; explicitly enable `serde_json/raw_value` in `crates/codegen/pager/Cargo.toml`.
+- [x] 2. Rewrite `crates/grow-runtime/src/trajectory.rs` onto `hyper::server::conn::http1` + `TokioTimer` + `tokio::net::TcpListener` with resilient accept-error handling, route-first `GET`/`HEAD` dispatch, graceful shutdown, and unit tests covering `/`, `escape_html`, query strings, `/api/records`, `/api/trajectory`, `HEAD`, `404`, `405`, and clean shutdown.
+- [x] 3. Prune `blocking` and `multipart` from root `Cargo.toml` `reqwest` (preserving `socks`, `tools` `brotli`, and `update` `system-proxy`) and prune `html` from `syntect`.
+- [x] 4. Add `LIBSQLITE3_FLAGS` in `.cargo/config.toml` `[env]` disabling unused SQLite extensions while preserving `SQLITE_ENABLE_JSON1`.
+- [x] 5. Verify `cargo tree -p cli -e normal` has zero `ptyctl`, `alacritty_terminal`, `axum`, `matchit`, `tungstenite`, `reqwest/blocking`, `reqwest/multipart`, `syntect/html` while keeping `reqwest/socks`, `reqwest/brotli`, and `reqwest/system-proxy`; run tests across `grow-runtime`, `fast-worktree`, `sqlite-journal`, `tools`, `update`, `markdown`, `cli`; independent code review; write `verification.md`; validate & archive.

@@ -1,20 +1,32 @@
 //! `/trajectory` local HTTP causal viewer over Solaris `journal.jsonl`.
 //!
-//! Spawns a lightweight `127.0.0.1:0` `axum` server that reads the active session's
+//! Spawns a lightweight `127.0.0.1:0` `hyper` HTTP/1 server that reads the active session's
 //! Solaris orthogonal JSONL records (`conversation`, `turn`, `message`, `tool_call`,
 //! `interaction`, `compaction`, `directive`, `safe_point`, `task_board`) read-only and renders an
 //! interactive self-contained HTML causal inspector.
 
+use std::convert::Infallible;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::State;
-use axum::response::{Html, Json};
-use axum::routing::get;
-use axum::Router;
-use tokio::sync::oneshot;
+use bytes::Bytes;
+use http::header::{ALLOW, CONTENT_TYPE};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const CONNECTION_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct ViewerState {
@@ -25,14 +37,12 @@ struct ViewerState {
 pub struct TrajectoryServerHandle {
     pub url: String,
     pub addr: SocketAddr,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown: CancellationToken,
 }
 
 impl TrajectoryServerHandle {
     pub fn stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.shutdown.cancel();
     }
 }
 
@@ -87,43 +97,154 @@ pub async fn start_trajectory_server_at(
         journal_path: session_dir.join(crate::storage::SESSION_JOURNAL_FILENAME),
     });
 
-    let app = Router::new()
-        .route("/", get(serve_index))
-        .route("/api/records", get(serve_records))
-        .route("/api/trajectory", get(serve_records))
-        .with_state(state);
-
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await;
+        loop {
+            let permit = tokio::select! {
+                biased;
+                _ = server_shutdown.cancelled() => break,
+                res = permits.clone().acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                },
+            };
+            let accept_res = tokio::select! {
+                biased;
+                _ = server_shutdown.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let (stream, _) = match accept_res {
+                Ok(conn) => conn,
+                Err(err) if is_transient_connection_error(&err) => {
+                    drop(permit);
+                    continue;
+                }
+                Err(_) => {
+                    drop(permit);
+                    tokio::select! {
+                        biased;
+                        _ = server_shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                    }
+                }
+            };
+            let conn_state = state.clone();
+            let conn_shutdown = server_shutdown.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req| {
+                    let req_state = conn_state.clone();
+                    async move { Ok::<_, Infallible>(handle_request(req, req_state).await) }
+                });
+                let conn = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEADER_READ_TIMEOUT)
+                    .serve_connection(io, service);
+                tokio::pin!(conn);
+                tokio::select! {
+                    _ = conn.as_mut() => {}
+                    _ = conn_shutdown.cancelled() => {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = tokio::time::timeout(CONNECTION_SHUTDOWN_GRACE, conn).await;
+                    }
+                }
+            });
+        }
     });
 
     Ok(TrajectoryServerHandle {
         url: format!("http://{addr}"),
         addr,
-        shutdown_tx: Some(shutdown_tx),
+        shutdown,
     })
 }
 
-async fn serve_records(State(state): State<Arc<ViewerState>>) -> Json<serde_json::Value> {
-    let records = read_session_journal_records(&state.journal_path).unwrap_or_default();
-    Json(serde_json::json!({
+fn is_transient_connection_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+async fn handle_request(req: Request<Incoming>, state: Arc<ViewerState>) -> Response<Full<Bytes>> {
+    match req.uri().path() {
+        "/" => match *req.method() {
+            Method::GET | Method::HEAD => serve_index(&state),
+            _ => method_not_allowed(),
+        },
+        "/api/records" | "/api/trajectory" => match *req.method() {
+            Method::GET | Method::HEAD => serve_records(state).await,
+            _ => method_not_allowed(),
+        },
+        _ => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from_static(b"Not Found")))
+            .expect("valid 404 response"),
+    }
+}
+
+fn method_not_allowed() -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(ALLOW, "GET, HEAD")
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from_static(b"Method Not Allowed")))
+        .expect("valid 405 response")
+}
+
+async fn serve_records(state: Arc<ViewerState>) -> Response<Full<Bytes>> {
+    let journal_path = state.journal_path.clone();
+    let records = tokio::task::spawn_blocking(move || read_session_journal_records(&journal_path))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let payload = serde_json::json!({
         "sessionId": state.session_id,
         "count": records.len(),
         "records": records,
-    }))
+    });
+    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("valid JSON response")
 }
 
-async fn serve_index(State(state): State<Arc<ViewerState>>) -> Html<String> {
-    let html = TRAJECTORY_HTML_TEMPLATE.replace("__SESSION_ID__", &state.session_id);
-    Html(html)
+fn serve_index(state: &ViewerState) -> Response<Full<Bytes>> {
+    let escaped_id = escape_html(&state.session_id);
+    let html = TRAJECTORY_HTML_TEMPLATE.replace("__SESSION_ID__", &escaped_id);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Full::new(Bytes::from(html)))
+        .expect("valid HTML response")
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 const TRAJECTORY_HTML_TEMPLATE: &str = r#"<!doctype html>
@@ -227,17 +348,94 @@ mod tests {
         )
         .unwrap();
 
-        let mut handle = start_trajectory_server("sess-demo", tmp.path())
+        let mut handle = start_trajectory_server("sess-<demo>&\"'", tmp.path())
             .await
             .unwrap();
-        let resp: serde_json::Value = reqwest::get(format!("{}/api/records", handle.url))
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let index_resp = client.get(format!("{}/", handle.url)).send().await.unwrap();
+        assert_eq!(index_resp.status(), reqwest::StatusCode::OK);
+        let html = index_resp.text().await.unwrap();
+        assert!(html.contains("sess-&lt;demo&gt;&amp;&quot;&#x27;"));
+        assert!(!html.contains("sess-<demo>"));
+
+        let head_index = client.head(format!("{}/", handle.url)).send().await.unwrap();
+        assert_eq!(head_index.status(), reqwest::StatusCode::OK);
+        assert!(
+            head_index
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok())
+                .is_some_and(|n| n > 0)
+        );
+        assert!(head_index.bytes().await.unwrap().is_empty());
+
+        let resp: serde_json::Value = client
+            .get(format!("{}/api/records?ts=1", handle.url))
+            .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(resp["sessionId"], "sess-demo");
+        assert_eq!(resp["sessionId"], "sess-<demo>&\"'");
         assert_eq!(resp["count"], 2);
+
+        let head_records = client
+            .head(format!("{}/api/records", handle.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head_records.status(), reqwest::StatusCode::OK);
+        assert!(head_records.bytes().await.unwrap().is_empty());
+
+        let alias_resp: serde_json::Value = client
+            .get(format!("{}/api/trajectory", handle.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alias_resp["count"], 2);
+
+        let not_found = client
+            .get(format!("{}/missing", handle.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let post_missing = client
+            .post(format!("{}/missing", handle.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let not_allowed = client
+            .post(format!("{}/api/records", handle.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_allowed.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            not_allowed.headers().get("allow").and_then(|v| v.to_str().ok()),
+            Some("GET, HEAD")
+        );
+
+        let addr = handle.addr;
         handle.stop();
+        // Verify the listener stops accepting new connections even while `client`
+        // holds an idle keep-alive socket.
+        let mut stopped = false;
+        for _ in 0..40 {
+            if tokio::net::TcpStream::connect(addr).await.is_err() {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(stopped, "trajectory server listener did not shut down cleanly");
     }
 }

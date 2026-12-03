@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-04
+skip_specs: true
+skip_specs_reason: Pure internal dependency and feature pruning removing unused production crates (ptyctl, axum) and unused crate/C-library features (reqwest blocking/multipart, syntect html, unused SQLite extensions) while preserving all existing runtime, HTTP viewer, web_fetch brotli, update system-proxy, reqwest socks, and SQLite JSON1 behavior.

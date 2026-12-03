@@ -108,6 +108,9 @@ globset = "0.4"
 htmd = "0.5.5"
 html-escape = "0.2"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 ignore = "0.4"
 image = { version = "0.25.10", default-features = false }
 indexmap = { version = "2", features = ["serde"] }
@@ -137,7 +140,7 @@ ratatui = { version = "0.30" }
 ratatui-core = "0.1"
 reflink-copy = "0.1"
 regex = "1"
-reqwest = { version = "0.13", features = ["rustls-no-provider", "stream", "json", "multipart", "http2", "blocking", "socks"], default-features = false }
+reqwest = { version = "0.13", features = ["rustls-no-provider", "stream", "json", "http2", "socks"], default-features = false }
 resvg = { version = "0.48.1", default-features = false, features = ["text"] }
 rustc-hash = "2"
 schemars = "1"
@@ -154,7 +157,7 @@ similar = "2.7"
 strip-ansi-escapes = "0.2.1"
 strum = { version = "0.28", features = ["derive"] }
 supports-color = "3.0"
-syntect = { version = "5.3", default-features = false, features = ["parsing", "plist-load", "dump-load", "html"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "plist-load", "dump-load"] }
 tar = "0.4"
 tempfile = "3"
 terminput = "0.3"

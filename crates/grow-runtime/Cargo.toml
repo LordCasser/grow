@@ -9,9 +9,9 @@ description = "Thin local coding host orchestration layer for Grow v3 over solar
 agent = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-axum = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
+bytes = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 client-support = { workspace = true }
 config = { workspace = true }
@@ -25,11 +25,14 @@ gix = { workspace = true, features = ["status", "parallel"] }
 globset = { workspace = true }
 grow-gix-status = { workspace = true }
 hooks = { path = "../codegen/hooks" }
+http = { workspace = true }
+http-body-util = { workspace = true }
 hunk-tracker = { path = "../codegen/hunk-tracker" }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 mcp = { workspace = true }
 parking_lot = { workspace = true }
-ptyctl = { path = "../codegen/ptyctl" }
 reflink-copy = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
