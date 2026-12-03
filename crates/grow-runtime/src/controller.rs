@@ -13001,4 +13001,670 @@ context_window = 200000
 
         ctrl.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn active_goal_survives_post_compaction_continuation_against_strict_wire_servers() {
+        use std::collections::HashSet;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        fn validate_strict_wire(backend: &str, body: &Value) -> Result<(), String> {
+            let declared: HashSet<&str> = body
+                .get("tools")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|t| match backend {
+                    "chat-completions" => t["function"]["name"].as_str(),
+                    _ => t["name"].as_str(),
+                })
+                .collect();
+
+            match backend {
+                "chat-completions" => {
+                    let msgs = body["messages"]
+                        .as_array()
+                        .ok_or("missing chat messages array")?;
+                    let mut saw_user = false;
+                    let mut first_non_system_role: Option<&str> = None;
+                    let mut prev_role: Option<&str> = None;
+                    for m in msgs {
+                        let role = m["role"].as_str().unwrap_or_default();
+                        if role != "system" && first_non_system_role.is_none() {
+                            first_non_system_role = Some(role);
+                        }
+                        if role == "user" {
+                            saw_user = true;
+                            if prev_role == Some("user") {
+                                return Err("consecutive chat user messages".into());
+                            }
+                            if let Some(arr) = m["content"].as_array()
+                                && arr.is_empty()
+                            {
+                                return Err("empty chat user content array".into());
+                            }
+                        }
+                        if role == "assistant" {
+                            if m.get("reasoning_content").and_then(Value::as_str) == Some("") {
+                                return Err("synthetic empty reasoning_content".into());
+                            }
+                            if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+                                for tc in calls {
+                                    let name = tc["function"]["name"].as_str().unwrap_or_default();
+                                    if !declared.contains(name) {
+                                        return Err(format!("undeclared chat tool_call: {name}"));
+                                    }
+                                }
+                            }
+                        }
+                        prev_role = Some(role);
+                    }
+                    if !saw_user {
+                        return Err("missing chat user message".into());
+                    }
+                    if first_non_system_role != Some("user") {
+                        return Err(format!(
+                            "first non-system chat message must be user, got {first_non_system_role:?}"
+                        ));
+                    }
+                    Ok(())
+                }
+                "anthropic-messages" => {
+                    let msgs = body["messages"]
+                        .as_array()
+                        .ok_or("missing anthropic messages array")?;
+                    if msgs.first().and_then(|m| m["role"].as_str()) != Some("user") {
+                        return Err("anthropic messages must start with role=user".into());
+                    }
+                    if body["messages"].to_string().contains("[Conversation context]") {
+                        return Err("unexpected [Conversation context] shim on anthropic".into());
+                    }
+                    let mut prev_role: Option<&str> = None;
+                    for m in msgs {
+                        let role = m["role"].as_str().unwrap_or_default();
+                        if prev_role == Some(role) {
+                            return Err(format!("consecutive anthropic {role} messages"));
+                        }
+                        if role == "assistant"
+                            && let Some(arr) = m["content"].as_array()
+                        {
+                            for (idx, b) in arr.iter().enumerate() {
+                                if idx > 0
+                                    && matches!(
+                                        b["type"].as_str(),
+                                        Some("thinking" | "redacted_thinking")
+                                    )
+                                {
+                                    return Err("mid-message thinking block in anthropic assistant".into());
+                                }
+                                if b["type"].as_str() == Some("tool_use") {
+                                    let name = b["name"].as_str().unwrap_or_default();
+                                    if !declared.contains(name) {
+                                        return Err(format!("undeclared anthropic tool_use: {name}"));
+                                    }
+                                }
+                            }
+                        }
+                        prev_role = Some(role);
+                    }
+                    if body.get("thinking").and_then(|t| t["type"].as_str()) == Some("enabled") {
+                        let last_pure_user = msgs.iter().rposition(|m| {
+                            m["role"].as_str() == Some("user")
+                                && m["content"].as_array().is_some_and(|arr| {
+                                    !arr.is_empty()
+                                        && arr.iter().all(|b| b["type"].as_str() != Some("tool_result"))
+                                })
+                        });
+                        let tail_start = last_pure_user.map_or(0, |i| i + 1);
+                        for m in &msgs[tail_start..] {
+                            if m["role"].as_str() == Some("assistant") {
+                                let first_ty = m["content"]
+                                    .as_array()
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|b| b["type"].as_str());
+                                if !matches!(first_ty, Some("thinking" | "redacted_thinking")) {
+                                    return Err("thinking enabled with unsigned tail assistant".into());
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                "openai-responses" => {
+                    let items = body["input"]
+                        .as_array()
+                        .ok_or("missing responses input array")?;
+                    let mut saw_user = false;
+                    for item in items {
+                        if item["type"].as_str() == Some("message")
+                            && item["role"].as_str() == Some("user")
+                        {
+                            saw_user = true;
+                        }
+                        if item["type"].as_str() == Some("function_call") {
+                            let name = item["name"].as_str().unwrap_or_default();
+                            if !declared.contains(name) {
+                                return Err(format!("undeclared responses function_call: {name}"));
+                            }
+                        }
+                    }
+                    if !saw_user {
+                        return Err("missing responses user input".into());
+                    }
+                    Ok(())
+                }
+                other => Err(format!("unknown backend {other}")),
+            }
+        }
+
+        fn sse_text(backend: &str, text: &str) -> String {
+            match backend {
+                "chat-completions" => format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]}),
+                    json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
+                ),
+                "anthropic-messages" => format!(
+                    concat!(
+                        "event: message_start\ndata: {}\n\n",
+                        "event: content_block_start\ndata: {}\n\n",
+                        "event: content_block_delta\ndata: {}\n\n",
+                        "event: content_block_delta\ndata: {}\n\n",
+                        "event: content_block_stop\ndata: {}\n\n",
+                        "event: content_block_start\ndata: {}\n\n",
+                        "event: content_block_delta\ndata: {}\n\n",
+                        "event: content_block_stop\ndata: {}\n\n",
+                        "event: message_delta\ndata: {}\n\n",
+                        "event: message_stop\ndata: {}\n\n",
+                    ),
+                    json!({"type": "message_start", "message": {"usage": {"input_tokens": 50, "output_tokens": 1}}}),
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "thought"}}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig_goal_ok"}}),
+                    json!({"type": "content_block_stop", "index": 0}),
+                    json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+                    json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": text}}),
+                    json!({"type": "content_block_stop", "index": 1}),
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}}),
+                    json!({"type": "message_stop"}),
+                ),
+                "openai-responses" => format!(
+                    "data: {}\n\ndata: {}\n\n",
+                    json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text}),
+                    json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 50, "output_tokens": 10}}}),
+                ),
+                other => panic!("unsupported backend {other}"),
+            }
+        }
+
+        fn sse_tool_calls(backend: &str, calls: &[(&str, &str, &str)]) -> String {
+            match backend {
+                "chat-completions" => {
+                    let mut frames = String::new();
+                    for (idx, (id, name, args)) in calls.iter().enumerate() {
+                        frames.push_str(&format!(
+                            "data: {}\n\n",
+                            json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": idx,
+                                            "id": id,
+                                            "type": "function",
+                                            "function": {"name": name, "arguments": args}
+                                        }]
+                                    },
+                                    "finish_reason": null
+                                }]
+                            })
+                        ));
+                    }
+                    frames.push_str(&format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                            "usage": {"prompt_tokens": 50, "completion_tokens": 15}
+                        })
+                    ));
+                    frames
+                }
+                "anthropic-messages" => {
+                    let mut frames = format!(
+                        concat!(
+                            "event: message_start\ndata: {}\n\n",
+                            "event: content_block_start\ndata: {}\n\n",
+                            "event: content_block_delta\ndata: {}\n\n",
+                            "event: content_block_delta\ndata: {}\n\n",
+                            "event: content_block_stop\ndata: {}\n\n",
+                        ),
+                        json!({"type": "message_start", "message": {"usage": {"input_tokens": 50, "output_tokens": 1}}}),
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "calling tools"}}),
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig_tool_ok"}}),
+                        json!({"type": "content_block_stop", "index": 0}),
+                    );
+                    for (idx, (id, name, args)) in calls.iter().enumerate() {
+                        let block_idx = idx + 1;
+                        frames.push_str(&format!(
+                            concat!(
+                                "event: content_block_start\ndata: {}\n\n",
+                                "event: content_block_delta\ndata: {}\n\n",
+                                "event: content_block_stop\ndata: {}\n\n",
+                            ),
+                            json!({"type": "content_block_start", "index": block_idx, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+                            json!({"type": "content_block_delta", "index": block_idx, "delta": {"type": "input_json_delta", "partial_json": args}}),
+                            json!({"type": "content_block_stop", "index": block_idx}),
+                        ));
+                    }
+                    frames.push_str(&format!(
+                        "event: message_delta\ndata: {}\n\nevent: message_stop\ndata: {}\n\n",
+                        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 15}}),
+                        json!({"type": "message_stop"}),
+                    ));
+                    frames
+                }
+                "openai-responses" => {
+                    let mut frames = String::new();
+                    for (idx, (id, name, args)) in calls.iter().enumerate() {
+                        frames.push_str(&format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type": "response.output_item.added", "output_index": idx, "item": {"type": "function_call", "call_id": id, "name": name}}),
+                            json!({"type": "response.output_item.done", "output_index": idx, "item": {"type": "function_call", "call_id": id, "name": name, "arguments": args}}),
+                        ));
+                    }
+                    frames.push_str(&format!(
+                        "data: {}\n\n",
+                        json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 50, "output_tokens": 15}}})
+                    ));
+                    frames
+                }
+                other => panic!("unsupported backend {other}"),
+            }
+        }
+
+        fn sse_invalid_request(backend: &str) -> String {
+            if backend == "anthropic-messages" {
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request\",\"message\":\"rejected\"}}\n\n"
+                    .to_owned()
+            } else {
+                "data: {\"error\":{\"type\":\"invalid_request\",\"message\":\"rejected\"}}\n\n"
+                    .to_owned()
+            }
+        }
+
+        fn collect_all_strings(val: &Value, out: &mut String) {
+            match val {
+                Value::String(s) => {
+                    out.push_str(s);
+                    out.push('\n');
+                }
+                Value::Array(arr) => {
+                    for v in arr {
+                        collect_all_strings(v, out);
+                    }
+                }
+                Value::Object(map) => {
+                    for v in map.values() {
+                        collect_all_strings(v, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (backend, api_backend) in [
+            ("chat-completions", "chat_completions"),
+            ("anthropic-messages", "anthropic"),
+            ("openai-responses", "responses"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop_server = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop_server);
+            let rejected_reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let rej_c = Arc::clone(&rejected_reasons);
+            let saw_compaction_req = Arc::new(AtomicUsize::new(0));
+            let sc_c = Arc::clone(&saw_compaction_req);
+            let saw_post_compact_board_notice = Arc::new(AtomicUsize::new(0));
+            let spc_c = Arc::clone(&saw_post_compact_board_notice);
+            let saw_anthropic_thinking_post_compact = Arc::new(AtomicUsize::new(0));
+            let sat_c = Arc::clone(&saw_anthropic_thinking_post_compact);
+            let main_step = Arc::new(AtomicUsize::new(0));
+            let ms_c = Arc::clone(&main_step);
+            let backend_owned = backend.to_owned();
+
+            let srv_thread = std::thread::spawn(move || {
+                while !stop_c.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() {
+                        continue;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err()
+                            || line == "\r\n"
+                            || line.is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body_bytes = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body_bytes);
+                    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                    let mut plain_text = String::new();
+                    collect_all_strings(&body, &mut plain_text);
+
+                    let sse = if let Err(reason) = validate_strict_wire(&backend_owned, &body) {
+                        rej_c.lock().unwrap().push(reason);
+                        sse_invalid_request(&backend_owned)
+                    } else if plain_text.contains("generating the session title") {
+                        sse_text(&backend_owned, r#"{"session_title":"Post-compaction goal"}"#)
+                    } else if plain_text.contains("<context_units>") {
+                        sc_c.fetch_add(1, Ordering::SeqCst);
+                        let mut unit_ids: Vec<String> = Vec::new();
+                        for tok in plain_text.split_whitespace() {
+                            let clean = tok
+                                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                            if clean.starts_with("u_")
+                                && !clean[2..].is_empty()
+                                && clean[2..].chars().all(|c| c.is_ascii_digit())
+                                && !unit_ids.iter().any(|u| u == clean)
+                            {
+                                unit_ids.push(clean.to_owned());
+                            }
+                        }
+                        let start_u = unit_ids
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "u_1".to_owned());
+                        let end_u = unit_ids
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| start_u.clone());
+                        let plan = json!({
+                            "spans": [{
+                                "action": "compact",
+                                "startUnitId": start_u,
+                                "endUnitId": end_u,
+                                "summary": "Earlier progress summarized cleanly.",
+                                "preservedRefs": []
+                            }]
+                        })
+                        .to_string();
+                        sse_text(&backend_owned, &plan)
+                    } else if plain_text.contains("Goal completion auditor")
+                        || plain_text.contains("missing_evidence")
+                    {
+                        sse_text(
+                            &backend_owned,
+                            r#"{"verified":true,"missing_evidence":""}"#,
+                        )
+                    } else {
+                        let step = ms_c.fetch_add(1, Ordering::SeqCst);
+                        match step {
+                            // Turn 1 Step 1: seed task_board (`lastUpdatedMsgIndex >= 0`) so post-compaction
+                            // step genuinely emits `task_board_notice(reason="compacted")`!
+                            0 => {
+                                let tb_args = json!({
+                                    "action": "update",
+                                    "items": [{
+                                        "id": "t1",
+                                        "title": "Verify post-compaction Goal",
+                                        "status": "pending"
+                                    }]
+                                })
+                                .to_string();
+                                sse_tool_calls(
+                                    &backend_owned,
+                                    &[("call_tb_seed", "task_board", &tb_args)],
+                                )
+                            }
+                            // Turn 1 Step 2: finish Turn 1 cleanly in Normal mode (zero background races).
+                            1 => sse_text(&backend_owned, "Task board seeded."),
+                            // Post-compaction Goal Step 1 (woken via `/goal set` `post_event`, ZERO raw user msgs!):
+                            // verify compacted anchor + `task_board_notice(reason="compacted")`, then complete task + Goal.
+                            2 => {
+                                if plain_text.contains("Earlier progress summarized cleanly.")
+                                    && plain_text.contains("<task_board rev=\"1\"")
+                                    && plain_text.contains("Verify post-compaction Goal")
+                                {
+                                    spc_c.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if backend_owned == "anthropic-messages"
+                                    && body.get("thinking").and_then(|t| t["type"].as_str())
+                                        == Some("enabled")
+                                {
+                                    sat_c.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let tb_done = json!({
+                                    "action": "update",
+                                    "items": [{
+                                        "id": "t1",
+                                        "title": "Verify post-compaction Goal",
+                                        "status": "done"
+                                    }]
+                                })
+                                .to_string();
+                                let goal_done = json!({
+                                    "status": "complete",
+                                    "completion_report": "Post-compaction work and verification complete."
+                                })
+                                .to_string();
+                                sse_tool_calls(
+                                    &backend_owned,
+                                    &[
+                                        ("call_tb_done", "task_board", &tb_done),
+                                        ("call_goal_done", "update_goal", &goal_done),
+                                    ],
+                                )
+                            }
+                            // Post-compaction Goal Step 2: final reply triggering real Goal completion auditor critic.
+                            _ => sse_text(&backend_owned, "Post-compaction goal completed."),
+                        }
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("grow-home");
+            let ws = dir.path().join("workspace");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::write(
+                home.join("config.toml"),
+                format!(
+                    r#"
+[models]
+default = "prov/m1"
+
+[goal]
+verify_completion = true
+
+[provider.prov]
+api_backend = "{api_backend}"
+
+[provider.prov.options]
+base_url = "http://{addr}/v1"
+api_key = "sk-test"
+
+[provider.prov.models."m1"]
+model = "m1"
+context_window = 200000
+max_output_tokens = 16000
+reasoning_efforts = ["low", "medium", "high"]
+"#
+                ),
+            )
+            .unwrap();
+
+            let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+            let ctrl = RuntimeController::new(ws.clone(), Some(home.clone()), cfg, None);
+            let mut rx = ctrl.subscribe();
+            let sid = format!("sess-post-compact-{backend}");
+            ctrl.new_session(NewSessionParams {
+                session_id: Some(sid.clone()),
+                permission_mode: Some(PermissionMode::AlwaysApprove),
+                behavior: Some(BehaviorId::Normal),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            ctrl.switch_model("prov/m1", Some(ReasoningEffort::High))
+                .await
+                .unwrap();
+
+            // 1. Run Turn 1 in Normal mode to seed a real `task_board` item + compressible history.
+            ctrl.submit_prompt(
+                vec![ContentPart::text(format!(
+                    "Prepare large task context {}",
+                    "X".repeat(1_200)
+                ))],
+                false,
+            )
+            .await
+            .unwrap();
+            let turn1_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut turn1_done = false;
+            while tokio::time::Instant::now() < turn1_deadline {
+                let rem = turn1_deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Ok(env)) => match env.event {
+                        RuntimeEvent::TurnFailed { code, message, .. } => {
+                            panic!("Turn 1 failed on {backend}: [{code}] {message}");
+                        }
+                        RuntimeEvent::TurnCompleted { .. } => {
+                            turn1_done = true;
+                            break;
+                        }
+                        _ => {}
+                    },
+                    _ => break,
+                }
+            }
+            assert!(turn1_done, "Turn 1 must complete cleanly on {backend}");
+
+            // 2. Compact all Turn 1 units while idle (`u_1..u_N` -> ZERO raw `user` messages remain).
+            ctrl.compact_session(None).await.unwrap();
+            let comp_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut comp_done = false;
+            while tokio::time::Instant::now() < comp_deadline {
+                let rem = comp_deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Ok(env)) => match env.event {
+                        RuntimeEvent::CompactionSettled { compacted, .. } => {
+                            assert!(
+                                compacted,
+                                "CompactionSettled must report compacted=true on {backend}"
+                            );
+                            comp_done = true;
+                            break;
+                        }
+                        _ => {}
+                    },
+                    _ => break,
+                }
+            }
+            assert!(comp_done, "CompactionCompleted must fire on {backend}");
+            assert_eq!(
+                saw_compaction_req.load(Ordering::SeqCst),
+                1,
+                "compaction sideband must run once on {backend}"
+            );
+
+            // 3. Start Goal via `/goal set` (`post_event("goal", "[Goal Started]...")` with ZERO new user msg!).
+            //    Post-compaction turn must carry `compacted_context_anchor` + `task_board_notice(reason="compacted")`,
+            //    pass strict wire validation, run the real Goal critic, and settle to `GoalStatus::Completed`.
+            ctrl.execute_goal_slash_for(None, "set Finish post-compaction objective")
+                .await
+                .unwrap();
+
+            let goal_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut post_compact_turn_completed = false;
+            let mut goal_completed_event = false;
+            while tokio::time::Instant::now() < goal_deadline
+                && !(post_compact_turn_completed && goal_completed_event)
+            {
+                let rem = goal_deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Ok(env)) => match env.event {
+                        RuntimeEvent::TurnFailed { code, message, .. } => {
+                            panic!(
+                                "post-compaction Goal turn failed on {backend}: [{code}] {message}"
+                            );
+                        }
+                        RuntimeEvent::TurnCompleted { .. } => {
+                            post_compact_turn_completed = true;
+                        }
+                        RuntimeEvent::GoalUpdated(Some(g))
+                            if g.status == GoalStatus::Completed =>
+                        {
+                            goal_completed_event = true;
+                        }
+                        _ => {}
+                    },
+                    _ => break,
+                }
+            }
+
+            assert!(
+                rejected_reasons.lock().unwrap().is_empty(),
+                "strict wire validator rejected request on {backend}: {:?}",
+                rejected_reasons.lock().unwrap()
+            );
+            assert!(
+                post_compact_turn_completed,
+                "post-compaction Goal turn must emit TurnCompleted on {backend}"
+            );
+            assert!(
+                goal_completed_event,
+                "post-compaction Goal must settle to GoalStatus::Completed on {backend}"
+            );
+            assert_eq!(
+                saw_post_compact_board_notice.load(Ordering::SeqCst),
+                1,
+                "post-compaction Goal step must carry compacted anchor AND task_board_notice(reason=compacted) on {backend}"
+            );
+            if backend == "anthropic-messages" {
+                assert_eq!(
+                    saw_anthropic_thinking_post_compact.load(Ordering::SeqCst),
+                    1,
+                    "Anthropic Extended Thinking must stay enabled after compaction"
+                );
+            }
+            let snap = ctrl.snapshot().await.unwrap();
+            assert_eq!(
+                snap.goal.as_ref().map(|g| g.status),
+                Some(GoalStatus::Completed),
+                "authoritative snapshot Goal status must be Completed on {backend}"
+            );
+
+            ctrl.shutdown().await;
+            stop_server.store(true, Ordering::SeqCst);
+            let _ = srv_thread.join();
+        }
+    }
 }
