@@ -316,9 +316,9 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// Helper: initialize a git repo at `path` so git2::Repository::discover works.
+    /// Helper: initialize a git repo at `path` so git discovery works.
     fn init_git_repo(path: &Path) {
-        git2::Repository::init(path).unwrap();
+        gix::init(path).unwrap();
     }
 
     // ── find_agent_files unit tests ─────────────────────────────────
@@ -762,7 +762,7 @@ mod tests {
         );
     }
 
-    /// Alias cwd must resolve through git2 discovery, not a std parent loop:
+    /// Alias cwd must resolve through canonical Git discovery, not a std parent loop:
     /// a plain directory (no .git) above the alias target is not a root, and
     /// files outside the discovered root must never be picked up.
     #[cfg(unix)]
@@ -798,14 +798,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let main = tmp.path().join("main");
         fs::create_dir_all(&main).unwrap();
-        let repo = git2::Repository::init(&main).unwrap();
-        {
-            let sig = git2::Signature::now("ac04", "ac04@test").unwrap();
-            let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
-            let tree = repo.find_tree(tree_id).unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-                .unwrap();
-        }
+        let _repo = gix::init(&main).unwrap();
+        let commit_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args([
+                "-c",
+                "user.email=ac04@test",
+                "-c",
+                "user.name=ac04",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "init",
+            ])
+            .output()
+            .expect("git initial commit");
+        assert!(
+            commit_out.status.success(),
+            "git initial commit failed: {}",
+            String::from_utf8_lossy(&commit_out.stderr)
+        );
         fs::write(main.join("AGENTS.md"), "# main root AGENTS").unwrap();
 
         let worktree = tmp.path().join("wt");

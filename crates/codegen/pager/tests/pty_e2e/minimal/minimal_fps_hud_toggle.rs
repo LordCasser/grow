@@ -7,7 +7,7 @@ async fn minimal_fps_hud_toggle_preserves_prompt() {
         .await
         .expect("start isolated content");
     // A project directory avoids the startup project picker consuming test keys.
-    git2::Repository::init(content.home()).expect("initialize isolated project");
+    gix::init(content.home()).expect("initialize isolated project");
     content
         .seed_llm_config()
         .expect("seed isolated mock provider");

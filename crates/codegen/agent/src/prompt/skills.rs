@@ -1325,9 +1325,9 @@ mod tests {
 
     // ── Feature 1: Workspace user skills via list_skills ─────────────
 
-    /// Helper: initialize a bare git repo at `path` so git2::Repository::discover works.
+    /// Helper: initialize a git repo at `path` so git discovery works.
     fn init_git_repo(path: &Path) {
-        git2::Repository::init(path).unwrap();
+        gix::init(path).unwrap();
     }
 
     #[tokio::test]
@@ -2169,7 +2169,7 @@ mod tests {
         fs::create_dir_all(sub.join(".grow")).unwrap();
         fs::create_dir_all(repo.join(".grow")).unwrap();
         fs::create_dir_all(outer.join(".grow")).unwrap();
-        git2::Repository::init(&repo).unwrap();
+        gix::init(&repo).unwrap();
         let alias = outer.join("alias");
         std::os::unix::fs::symlink(&sub, &alias).unwrap();
         let dirs = collect_skill_config_dirs(Some(&alias), None, &[], &[]);
@@ -2210,7 +2210,7 @@ mod tests {
         let home_alias = repo.join("home-alias");
         fs::create_dir_all(&cwd).unwrap();
         fs::create_dir_all(home.join(".grow/skills")).unwrap();
-        git2::Repository::init(&repo).unwrap();
+        gix::init(&repo).unwrap();
         std::os::unix::fs::symlink(&home, &home_alias).unwrap();
 
         let aliased_user_root = home_alias.join(".grow");
@@ -2244,7 +2244,7 @@ mod tests {
         fs::create_dir_all(&cwd).unwrap();
         fs::create_dir_all(&repo_skills).unwrap();
         write_skill_md(&external_skill, "external-skill");
-        git2::Repository::init(&repo).unwrap();
+        gix::init(&repo).unwrap();
         std::os::unix::fs::symlink(&external_skill, repo_skills.join("external-link")).unwrap();
 
         let skills = list_skills_with_roots(cwd.to_str(), None, &[]).await;
@@ -2268,7 +2268,7 @@ mod tests {
         fs::create_dir_all(&cwd).unwrap();
         fs::create_dir_all(&user_skills).unwrap();
         write_skill_md(&repo_skill, "repo-skill");
-        git2::Repository::init(&repo).unwrap();
+        gix::init(&repo).unwrap();
         std::os::unix::fs::symlink(&repo_skill, user_skills.join("repo-link")).unwrap();
 
         let user_root = home.join(".grow");
@@ -2323,7 +2323,7 @@ mod tests {
         fs::create_dir_all(&cwd).unwrap();
         write_skill_md(&user_skill, "shared-skill");
         fs::create_dir_all(repo_link.parent().unwrap()).unwrap();
-        git2::Repository::init(&repo).unwrap();
+        gix::init(&repo).unwrap();
         std::os::unix::fs::symlink(&user_root, cwd.join(".grow")).unwrap();
         std::os::unix::fs::symlink(&user_skill, &repo_link).unwrap();
 

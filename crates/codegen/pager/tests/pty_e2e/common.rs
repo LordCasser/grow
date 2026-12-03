@@ -182,7 +182,7 @@ pub(crate) const TRUST_QUESTION_SENTINEL: &str = "Do you trust the contents of t
 /// feature on resolves to `Prompt` => the trust question renders.
 pub(crate) fn git_repo_with_project_mcp() -> tempfile::TempDir {
     let repo = tempfile::tempdir().expect("repo tempdir");
-    git2::Repository::init(repo.path()).expect("git init");
+    gix::init(repo.path()).expect("git init");
     std::fs::create_dir_all(repo.path().join(".grow")).expect("create .grow");
     std::fs::write(
         repo.path().join(".grow/config.toml"),

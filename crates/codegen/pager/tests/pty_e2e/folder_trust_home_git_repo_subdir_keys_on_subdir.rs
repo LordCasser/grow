@@ -16,7 +16,7 @@ async fn folder_trust_home_git_repo_subdir_keys_on_subdir() {
 
     // $HOME is a dotfiles-style git repo; the launch dir is a subdir carrying its
     // own repo-local code-exec config (so the SUBDIR has something to gate).
-    git2::Repository::init(content.home()).expect("git init $HOME");
+    gix::init(content.home()).expect("git init $HOME");
     let proj = content.home().join("proj");
     std::fs::create_dir_all(proj.join(".grow")).expect("create project .grow");
     std::fs::write(

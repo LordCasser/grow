@@ -21,8 +21,9 @@ dunce = { workspace = true }
 fast-worktree = { path = "../codegen/fast-worktree", features = ["metadata"] }
 fs2 = { workspace = true }
 futures = { workspace = true }
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+gix = { workspace = true, features = ["status", "parallel"] }
 globset = { workspace = true }
+grow-gix-status = { workspace = true }
 hooks = { path = "../codegen/hooks" }
 hunk-tracker = { path = "../codegen/hunk-tracker" }
 indexmap = { workspace = true, features = ["serde"] }

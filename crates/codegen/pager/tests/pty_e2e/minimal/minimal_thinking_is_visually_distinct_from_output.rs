@@ -26,7 +26,7 @@ async fn run_reasoning_turn(collapse_thinking: bool) -> Turn {
     ])
     .await
     .expect("start content");
-    git2::Repository::init(content.home()).expect("initialize isolated project");
+    gix::init(content.home()).expect("initialize isolated project");
     let reasoning = format!("{REASONING_SENTINEL} pondering syllables quietly and at some length");
     let answer = format!("{MOCK_RESPONSE_SENTINEL} the answer body.");
     let expectation = content.expect_response(

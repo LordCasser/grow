@@ -19,7 +19,7 @@ async fn edit_merge_parallel_pty() {
     .expect("start content");
     let workspace = content.home().join("project");
     std::fs::create_dir_all(&workspace).expect("create project workspace");
-    git2::Repository::init(&workspace).expect("initialize isolated project");
+    gix::init(&workspace).expect("initialize isolated project");
     let target = workspace.join(FIXTURE);
     std::fs::write(
         &target,

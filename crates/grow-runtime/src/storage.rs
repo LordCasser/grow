@@ -1672,7 +1672,7 @@ mod tests {
         let work = tmp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         // Initialize a real user git repo inside `work` to verify user `.git/` stays untouched.
-        let user_repo = git2::Repository::init(&work).unwrap();
+        let user_repo = gix::init(&work).unwrap();
         drop(user_repo);
         std::fs::write(work.join(".gitignore"), "target/\n*.log\n").unwrap();
         let existing = work.join("a.rs");

@@ -8,7 +8,7 @@ use crate::common::*;
 #[ignore]
 async fn minimal_ctrl_d_confirms_and_quits() {
     let content = ContentController::start().await.expect("start content");
-    git2::Repository::init(content.home()).expect("initialize isolated project");
+    gix::init(content.home()).expect("initialize isolated project");
     content.seed_llm_config().expect("seed mock LLM config");
     let log_path = content.home().join("minimal-ctrl-d.log");
     let binary = pager_binary().expect("resolve pager binary");

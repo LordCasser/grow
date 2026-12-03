@@ -34,7 +34,7 @@ tracing-subscriber = { workspace = true, features = [
     "time",
 ] }
 chrono = { workspace = true }
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+gix-discover = { workspace = true }
 config = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 tokio = { workspace = true, features = ["macros", "sync", "rt"] }

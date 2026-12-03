@@ -275,8 +275,8 @@ fn workspace_entity_identity(workspace_root: &Path) -> io::Result<WorkspaceEntit
         Ok(false) => None,
         Err(error) => return Err(error),
     };
-    let git_common_dir = match git2::Repository::discover_path(&key, key.parent()) {
-        Ok(git_dir) => {
+    let git_common_dir = match agent::repo::resolve_git_dir_at(&key) {
+        Ok(Some(git_dir)) => {
             let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
                 Ok(raw) => git_dir.join(raw.trim_end()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => git_dir,
@@ -284,13 +284,13 @@ fn workspace_entity_identity(workspace_root: &Path) -> io::Result<WorkspaceEntit
             };
             Some(filesystem_entity_identity(&common_dir)?)
         }
-        Err(error) if git_marker.is_some() => {
+        Ok(None) => None,
+        Err(error) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("workspace has git metadata that cannot be resolved: {error}"),
             ));
         }
-        Err(_) => None,
     };
 
     Ok(WorkspaceEntityIdentity {
@@ -629,7 +629,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let repo = parent.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        git2::Repository::init(&repo).unwrap();
+        gix::init(&repo).unwrap();
         let key = workspace_key(&repo);
         let id = workspace_identity_for_cwd(&repo, &key).unwrap();
 
@@ -640,7 +640,50 @@ mod tests {
         // Replace directory at the same path -> different inode -> untrusted!
         std::fs::rename(&repo, parent.path().join("old-repo")).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
-        git2::Repository::init(&repo).unwrap();
+        gix::init(&repo).unwrap();
         assert!(!store.is_trusted_for_cwd(&repo, &key));
+    }
+
+    #[test]
+    fn workspace_identity_resolves_linked_worktree_common_dir_and_rejects_corrupt_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        gix::init(&main).unwrap();
+
+        // Linked worktree gitfile resolves `git_common_dir` to main repo's `.git` inode.
+        let wt_git_dir = main.join(".git/worktrees/wt1");
+        std::fs::create_dir_all(&wt_git_dir).unwrap();
+        std::fs::write(wt_git_dir.join("HEAD"), "ref: refs/heads/wt1\n").unwrap();
+        std::fs::write(wt_git_dir.join("commondir"), "../..\n").unwrap();
+        let wt = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_git_dir.display()),
+        )
+        .unwrap();
+
+        let main_id = workspace_entity_identity(&main).unwrap();
+        let wt_id = workspace_entity_identity(&wt).unwrap();
+        assert_eq!(wt_id.git_common_dir, main_id.git_common_dir);
+        assert!(wt_id.git_common_dir.is_some());
+
+        // Corrupt `.git` directory fails closed with InvalidData.
+        let corrupt = tmp.path().join("corrupt");
+        std::fs::create_dir_all(corrupt.join(".git")).unwrap();
+        let err = workspace_entity_identity(&corrupt).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Dangling `.git` symlink also fails closed with InvalidData.
+        #[cfg(unix)]
+        {
+            let dangling = tmp.path().join("dangling");
+            std::fs::create_dir_all(&dangling).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("missing-git"), dangling.join(".git"))
+                .unwrap();
+            let err = workspace_entity_identity(&dangling).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }

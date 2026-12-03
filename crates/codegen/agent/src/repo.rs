@@ -8,34 +8,85 @@
 
 use std::path::{Path, PathBuf};
 
+/// Failure discovering a Git checkout boundary without reading repository config.
+#[derive(Debug, thiserror::Error)]
+pub enum RepoDiscoverError {
+    #[error("no Git checkout found")]
+    NotFound,
+    #[error("bare repository has no checkout root")]
+    BareRepository,
+    #[error("invalid Git repository metadata at '{}': {message}", path.display())]
+    InvalidRepository { path: PathBuf, message: String },
+    #[error("failed to inspect path: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+enum GitDirProbe {
+    Checkout(PathBuf),
+    Bare(PathBuf),
+    None,
+}
+
+fn probe_git_dir_at(dir: &Path) -> Result<GitDirProbe, RepoDiscoverError> {
+    let dot_git = dir.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(_) => {
+            let kind = gix_discover::is_git(&dot_git).map_err(|error| {
+                RepoDiscoverError::InvalidRepository {
+                    path: dot_git.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+            let git_dir = match kind {
+                gix_discover::repository::Kind::WorkTree {
+                    linked_git_dir: Some(git_dir),
+                }
+                | gix_discover::repository::Kind::Submodule { git_dir } => git_dir,
+                _ => dot_git,
+            };
+            Ok(GitDirProbe::Checkout(git_dir))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if gix_discover::is_git(dir).is_ok() {
+                Ok(GitDirProbe::Bare(dir.to_path_buf()))
+            } else {
+                Ok(GitDirProbe::None)
+            }
+        }
+        Err(error) => Err(RepoDiscoverError::Io(error)),
+    }
+}
+
+/// Validate Git metadata at `dir` only (single-level, fail-closed, without
+/// opening repository configuration or climbing to parent directories).
+///
+/// Returns `Ok(Some(git_dir))` when `dir` is a valid checkout (resolving `.git`
+/// directories and `gitdir:` files) or bare repository, `Ok(None)` when `dir`
+/// has no Git metadata, and `Err` if a `.git` entry exists at `dir` but is
+/// corrupt or unreadable.
+pub fn resolve_git_dir_at(dir: &Path) -> Result<Option<PathBuf>, RepoDiscoverError> {
+    match probe_git_dir_at(dir)? {
+        GitDirProbe::Checkout(git_dir) | GitDirProbe::Bare(git_dir) => Ok(Some(git_dir)),
+        GitDirProbe::None => Ok(None),
+    }
+}
+
 /// Find the checkout boundary without opening repository configuration.
 ///
-/// `Repository::discover` also opens the repository, which can hydrate cloud
-/// files and fail on config that is irrelevant to directory discovery. Let
-/// libgit2 validate each level's topology, including gitfiles and worktrees,
-/// with the parent as ceiling so the returned checkout is unambiguous.
-pub fn discover_worktree_root(cwd: &Path) -> Result<PathBuf, git2::Error> {
-    let cwd =
-        dunce::canonicalize(cwd).map_err(|error| git2::Error::from_str(&error.to_string()))?;
+/// Opening the full repository can hydrate cloud files and fail on config that
+/// is irrelevant to directory discovery. Instead, probe one ancestor level at a
+/// time with `gix_discover::is_git` (failing closed on corrupt `.git` entries
+/// or bare repositories) so the returned checkout boundary is unambiguous.
+pub fn discover_worktree_root(cwd: &Path) -> Result<PathBuf, RepoDiscoverError> {
+    let cwd = dunce::canonicalize(cwd)?;
     for dir in cwd.ancestors() {
-        match git2::Repository::discover_path(dir, dir.parent()) {
-            Ok(git_dir) if git_dir == dir => {
-                return Err(git2::Error::from_str(
-                    "bare repository has no checkout root",
-                ));
-            }
-            Ok(_) => return Ok(dir.to_path_buf()),
-            Err(error)
-                if error.code() == git2::ErrorCode::NotFound
-                    && error.class() == git2::ErrorClass::Repository => {}
-            Err(error) => return Err(error),
+        match probe_git_dir_at(dir)? {
+            GitDirProbe::Bare(_) => return Err(RepoDiscoverError::BareRepository),
+            GitDirProbe::Checkout(_) => return Ok(dir.to_path_buf()),
+            GitDirProbe::None => {}
         }
     }
-    Err(git2::Error::new(
-        git2::ErrorCode::NotFound,
-        git2::ErrorClass::Repository,
-        "no Git checkout found",
-    ))
+    Err(RepoDiscoverError::NotFound)
 }
 
 /// The git worktree root for `cwd` (if any) plus the directory chain from `cwd`
@@ -172,7 +223,7 @@ mod tests {
         // A git-init'd tmp with a 2-deep subdir: the chain is cwd→root inclusive,
         // cwd-first, in the dirs' original spelling, and `git_root` is the root.
         let tmp = tempfile::tempdir().unwrap();
-        git2::Repository::init(tmp.path()).unwrap();
+        gix::init(tmp.path()).unwrap();
         let nested = tmp.path().join("a").join("b");
         std::fs::create_dir_all(&nested).unwrap();
 
@@ -185,8 +236,8 @@ mod tests {
                 tmp.path().to_path_buf(),
             ]
         );
-        // `git_root` is the canonical worktree root (git2's `workdir`); compare by
-        // canonical form so a `/tmp`→`/private/tmp` symlink doesn't fail the test.
+        // `git_root` is the canonical worktree root; compare by canonical form
+        // so a `/tmp`→`/private/tmp` symlink doesn't fail the test.
         let root = chain.git_root.expect("inside a repo");
         assert_eq!(
             dunce::canonicalize(&root).unwrap(),
@@ -197,9 +248,9 @@ mod tests {
     #[test]
     fn resolve_does_not_require_readable_git_config() {
         let tmp = tempfile::tempdir().unwrap();
-        git2::Repository::init(tmp.path()).unwrap();
+        gix::init(tmp.path()).unwrap();
         std::fs::write(tmp.path().join(".git/config"), "[invalid config").unwrap();
-        assert!(git2::Repository::open(tmp.path()).is_err());
+        assert!(gix::open(tmp.path()).is_err());
         let nested = tmp.path().join("a/b");
         std::fs::create_dir_all(&nested).unwrap();
 
@@ -220,7 +271,7 @@ mod tests {
     fn discover_resolves_relative_gitfile_without_config() {
         let tmp = tempfile::tempdir().unwrap();
         let checkout = tmp.path().join("checkout");
-        git2::Repository::init(&checkout).unwrap();
+        gix::init(&checkout).unwrap();
         std::fs::rename(checkout.join(".git"), tmp.path().join("gitstore")).unwrap();
         std::fs::write(checkout.join(".git"), "gitdir: ../gitstore\n").unwrap();
         std::fs::write(tmp.path().join("gitstore/config"), "[invalid config").unwrap();
@@ -235,21 +286,86 @@ mod tests {
     #[test]
     fn discover_stops_at_bare_repository_inside_checkout() {
         let tmp = tempfile::tempdir().unwrap();
-        git2::Repository::init(tmp.path()).unwrap();
+        gix::init(tmp.path()).unwrap();
         let bare = tmp.path().join("bare.git");
-        git2::Repository::init_bare(&bare).unwrap();
+        gix::init_bare(&bare).unwrap();
         let error = discover_worktree_root(&bare).unwrap_err();
-        assert_ne!(error.code(), git2::ErrorCode::NotFound);
+        assert!(matches!(error, RepoDiscoverError::BareRepository));
     }
 
     #[test]
     fn discover_rejects_invalid_gitfile() {
         let tmp = tempfile::tempdir().unwrap();
-        git2::Repository::init(tmp.path()).unwrap();
+        gix::init(tmp.path()).unwrap();
         let nested = tmp.path().join("nested");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join(".git"), "invalid gitfile").unwrap();
-        assert!(discover_worktree_root(&nested).is_err());
+        let error = discover_worktree_root(&nested).unwrap_err();
+        assert!(matches!(error, RepoDiscoverError::InvalidRepository { .. }));
+    }
+
+    #[test]
+    fn discover_fails_closed_on_corrupt_dot_git_dir_inside_trusted_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        gix::init(tmp.path()).unwrap();
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        let error = discover_worktree_root(&nested).unwrap_err();
+        assert!(
+            matches!(error, RepoDiscoverError::InvalidRepository { .. }),
+            "corrupt .git directory must fail closed rather than climbing into parent: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_and_resolve_fail_closed_on_dangling_dot_git_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        gix::init(tmp.path()).unwrap();
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist"), nested.join(".git")).unwrap();
+        assert!(matches!(
+            discover_worktree_root(&nested).unwrap_err(),
+            RepoDiscoverError::InvalidRepository { .. }
+        ));
+        assert!(matches!(
+            resolve_git_dir_at(&nested).unwrap_err(),
+            RepoDiscoverError::InvalidRepository { .. }
+        ));
+    }
+
+    #[test]
+    fn discover_stops_when_cwd_is_dot_git_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        gix::init(tmp.path()).unwrap();
+        let err = discover_worktree_root(&tmp.path().join(".git")).unwrap_err();
+        assert!(matches!(err, RepoDiscoverError::BareRepository));
+    }
+
+    #[test]
+    fn resolve_git_dir_at_follows_linked_worktree_gitfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        gix::init(&main).unwrap();
+        let wt_git_dir = main.join(".git/worktrees/wt1");
+        std::fs::create_dir_all(&wt_git_dir).unwrap();
+        std::fs::write(wt_git_dir.join("HEAD"), "ref: refs/heads/wt1\n").unwrap();
+        std::fs::write(wt_git_dir.join("commondir"), "../..\n").unwrap();
+        let wt = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_git_dir.display()),
+        )
+        .unwrap();
+
+        let resolved = resolve_git_dir_at(&wt).unwrap().expect("resolved git dir");
+        assert_eq!(
+            dunce::canonicalize(resolved).unwrap(),
+            dunce::canonicalize(wt_git_dir).unwrap()
+        );
     }
 
     #[cfg(unix)]
@@ -257,7 +373,7 @@ mod tests {
     fn discover_resolves_checkout_through_directory_alias() {
         let tmp = tempfile::tempdir().unwrap();
         let checkout = tmp.path().join("checkout");
-        git2::Repository::init(&checkout).unwrap();
+        gix::init(&checkout).unwrap();
         std::fs::create_dir_all(checkout.join("src")).unwrap();
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(checkout.join("src"), &alias).unwrap();
@@ -276,7 +392,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        if git2::Repository::discover(&plain).is_err() {
+        if gix_discover::upwards(&plain).is_err() {
             let chain = RepoDirChain::resolve(&plain);
             assert_eq!(chain.dirs, vec![plain]);
             assert_eq!(chain.git_root, None);
@@ -292,7 +408,7 @@ mod tests {
         // (dirs::home_dir reads it) and canonicalized to match the guard.
         let tmp = tempfile::tempdir().unwrap();
         let home = dunce::canonicalize(tmp.path()).unwrap();
-        git2::Repository::init(&home).unwrap();
+        gix::init(&home).unwrap();
         let _home_guard = EnvVarGuard::set("HOME", &home);
         let sub = home.join("proj");
         std::fs::create_dir_all(&sub).unwrap();
@@ -310,7 +426,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let _home_guard = EnvVarGuard::set("HOME", home.path());
         let repo = tempfile::tempdir().unwrap();
-        git2::Repository::init(repo.path()).unwrap();
+        gix::init(repo.path()).unwrap();
         let sub = repo.path().join("pkg");
         std::fs::create_dir_all(&sub).unwrap();
 

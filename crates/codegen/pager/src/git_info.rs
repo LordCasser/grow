@@ -67,7 +67,7 @@ pub fn update_from_notification(dir: &Path, branch: Option<&str>, main_repo: Opt
 /// show the branch + worktree on the next frame instead of waiting for the
 /// first lazy refresh.
 ///
-/// No subprocess (libgit2 is filesystem-based) and a no-op when there is no
+/// No subprocess (`gix` is filesystem-based) and a no-op when there is no
 /// tokio runtime, so callers stay infallible.
 pub fn populate_from_cwd_async(cwd: PathBuf) {
     spawn_cwd_git_refresh(cwd);
@@ -101,7 +101,7 @@ pub struct CwdGitInfo {
 }
 
 /// Synchronously compute fresh git context (branch + worktree info) for
-/// `cwd`. Spawns no subprocess (uses `git2`) but DOES touch the
+/// `cwd`. Spawns no subprocess (uses `gix`) but DOES touch the
 /// filesystem + worktree DB, so call it off the render path (e.g. once
 /// when a view opens), never per frame. Returns `None` when `cwd` is not
 /// inside a git repository, so callers can leave existing cached values
@@ -124,7 +124,7 @@ pub fn compute_cwd_git_info(cwd: &Path) -> Option<CwdGitInfo> {
 /// value for `cwd` (possibly `None` on the very first call) and kicks off
 /// a throttled off-thread refresh when the entry is missing or older than
 /// [`CWD_GIT_REFRESH_TTL`]. Never blocks and never spawns `git`
-/// subprocesses (uses `git2`); safe to call every frame for many cwds.
+/// subprocesses (uses `gix`); safe to call every frame for many cwds.
 ///
 /// Keyed per directory, so each agent shows the branch/worktree of ITS OWN
 /// location rather than the process cwd's.
@@ -156,7 +156,7 @@ fn spawn_cwd_git_refresh(cwd: PathBuf) {
         return;
     };
     handle.spawn_blocking(move || {
-        // Guard against panics from the vendored libgit2 C bindings.
+        // Guard against any unexpected panic in off-thread git probing.
         let info =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute_cwd_git_info(&cwd)))
                 .unwrap_or(None);
@@ -169,7 +169,7 @@ fn spawn_cwd_git_refresh(cwd: PathBuf) {
 /// Apply an off-thread refresh result to [`CWD_GIT_CACHE`].
 ///
 /// A successful probe (`Some`) replaces the entry. A `None` means either
-/// "not a git repo" OR a transient libgit2 discovery failure — the two are
+/// "not a git repo" OR a transient git discovery failure — the two are
 /// indistinguishable here — so we preserve any previously-resolved value
 /// rather than clobbering it with an empty (honoring
 /// [`compute_cwd_git_info`]'s contract). A fresh `cwd` with no prior entry
@@ -210,7 +210,7 @@ fn cwd_cache_insert(
 }
 
 fn compute_snapshot(cwd: &Path) -> GitSnapshot {
-    let Ok(repo) = git2::Repository::discover(cwd) else {
+    let Ok(repo) = gix::discover(cwd) else {
         return GitSnapshot {
             repo_root_display: None,
             branch: None,
@@ -222,17 +222,27 @@ fn compute_snapshot(cwd: &Path) -> GitSnapshot {
     let repo_root_display = repo.workdir().map(collapse_home);
 
     // Empty string sentinel means "detached HEAD" — the pager's notification
-    // path uses the same convention.
-    let branch = repo.head().ok().map(|head| {
-        head.shorthand()
-            .ok()
-            .filter(|s| *s != "HEAD")
-            .map(str::to_string)
-            .unwrap_or_default()
+    // path uses the same convention. Unborn HEAD stays `None` to match prior
+    // git2 semantics.
+    let branch = repo.head().ok().and_then(|head| {
+        if head.is_unborn() {
+            None
+        } else if head.is_detached() {
+            Some(String::new())
+        } else {
+            head.referent_name().map(|name| name.shorten().to_string())
+        }
     });
 
-    let main_repo_display = (repo.path() != repo.commondir())
-        .then(|| repo.commondir().parent().map(collapse_home))
+    let main_repo_display = (repo.git_dir() != repo.common_dir())
+        .then(|| {
+            let common_dir = dunce::canonicalize(repo.common_dir()).unwrap_or_else(|_| {
+                gix::path::normalize_and_clean(repo.common_dir().into(), repo.current_dir())
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_else(|| repo.common_dir().to_path_buf())
+            });
+            common_dir.parent().map(collapse_home)
+        })
         .flatten();
 
     let worktree_label = lookup_worktree_label(cwd);
@@ -417,7 +427,7 @@ mod tests {
     }
 
     /// A `None` refresh result must preserve a previously-resolved value (a
-    /// transient libgit2 discovery failure must not blank the branch), while
+    /// transient git discovery failure must not blank the branch), while
     /// a fresh cwd with no prior entry still records the `None` (genuine
     /// non-repo). Either way the timestamp advances.
     #[test]
@@ -537,5 +547,60 @@ mod tests {
             decide_branch_icon(Some("1"), HostOs::Macos, TerminalName::Iterm2),
             POWERLINE
         );
+    }
+
+    #[test]
+    fn compute_cwd_git_info_handles_unborn_branch_detached_and_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("main");
+        std::fs::create_dir_all(&repo).unwrap();
+        gix::init(&repo).unwrap();
+
+        // 1. Unborn HEAD -> recognized as repo, branch is None (matching prior git2 behavior).
+        let unborn = compute_cwd_git_info(&repo).expect("unborn repo detected");
+        assert_eq!(unborn.branch, None);
+        assert!(!unborn.is_worktree);
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_AUTHOR_NAME", "Grow Test")
+                .env("GIT_AUTHOR_EMAIL", "test@grow.local")
+                .env("GIT_COMMITTER_NAME", "Grow Test")
+                .env("GIT_COMMITTER_EMAIL", "test@grow.local")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 2. Normal slash branch -> returns shorthand branch name.
+        run_git(&repo, &["checkout", "-q", "-b", "feat/gix-test"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "init"]);
+        let normal = compute_cwd_git_info(&repo).expect("normal repo detected");
+        assert_eq!(normal.branch.as_deref(), Some("feat/gix-test"));
+        assert!(!normal.is_worktree);
+
+        // 3. Linked detached worktree -> branch is Some("") sentinel, is_worktree is true,
+        //    and main_repo points to the normalized main repo root (no `.git` or `..`).
+        let wt = tmp.path().join("wt");
+        run_git(&repo, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()]);
+        let wt_info = compute_cwd_git_info(&wt).expect("worktree detected");
+        assert_eq!(wt_info.branch.as_deref(), Some(""));
+        assert!(wt_info.is_worktree);
+        let expected_main = collapse_home(&dunce::canonicalize(&repo).unwrap());
+        let actual_main = wt_info.main_repo.as_deref().expect("main_repo populated");
+        assert_eq!(actual_main, expected_main);
+        assert!(!actual_main.contains(".git") && !actual_main.contains(".."));
     }
 }

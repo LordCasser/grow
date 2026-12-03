@@ -1,4 +1,4 @@
-//! Host-owned Git worktree management over `fast-worktree` and `git2`.
+//! Host-owned Git worktree management over `fast-worktree` and `gix`.
 //!
 //! Provides direct in-process worktree creation, removal, metadata DB queries,
 //! garbage collection, label resolution, and session/subagent worktree isolation
@@ -52,8 +52,17 @@ pub enum RestoreDegree {
     HeadOnly,
 }
 
+fn absolutize_for_discover(start: &Path) -> PathBuf {
+    if start.is_relative() {
+        std::path::absolute(start).unwrap_or_else(|_| start.to_path_buf())
+    } else {
+        start.to_path_buf()
+    }
+}
+
 pub fn find_git_root_from_path(start: &Path) -> Result<PathBuf> {
-    let repo = git2::Repository::discover(start)
+    let abs = absolutize_for_discover(start);
+    let repo = gix::discover(&abs)
         .with_context(|| format!("'{}' is not inside a git repository", start.display()))?;
     repo.workdir()
         .map(dunce::simplified)
@@ -62,16 +71,17 @@ pub fn find_git_root_from_path(start: &Path) -> Result<PathBuf> {
 }
 
 pub fn find_main_repo_root_from_path(start: &Path) -> Result<PathBuf> {
-    let repo = git2::Repository::discover(start)
+    let abs = absolutize_for_discover(start);
+    let repo = gix::discover(&abs)
         .with_context(|| format!("'{}' is not inside a git repository", start.display()))?;
-    let commondir = dunce::canonicalize(repo.commondir())
-        .unwrap_or_else(|_| repo.commondir().to_path_buf());
+    let commondir = dunce::canonicalize(repo.common_dir())
+        .unwrap_or_else(|_| repo.common_dir().to_path_buf());
     if commondir.file_name().is_some_and(|n| n == ".git")
         && let Some(parent) = commondir.parent()
     {
         return Ok(dunce::simplified(parent).to_path_buf());
     }
-    find_git_root_from_path(start)
+    find_git_root_from_path(&abs)
 }
 
 pub fn open_db() -> Result<WorktreeDb> {
@@ -169,12 +179,15 @@ pub fn remove_worktree_by_id_or_path(
             resolved_path: resolved_str,
         });
     }
-    if !force
-        && let Ok(repo) = git2::Repository::open(&resolved)
-        && let Ok(statuses) = repo.statuses(None)
-        && !statuses.is_empty()
-    {
-        bail!("worktree '{resolved_str}' has uncommitted changes (pass --force to remove)");
+    if !force {
+        let dirty = worktree_has_uncommitted_changes(&resolved).with_context(|| {
+            format!(
+                "failed to verify uncommitted changes in worktree '{resolved_str}' (pass --force to remove)"
+            )
+        })?;
+        if dirty {
+            bail!("worktree '{resolved_str}' has uncommitted changes (pass --force to remove)");
+        }
     }
     remove_fast_worktree(&resolved)?;
     let _ = db.unregister_by_path(&resolved);
@@ -182,6 +195,40 @@ pub fn remove_worktree_by_id_or_path(
         removed: true,
         resolved_path: resolved_str,
     })
+}
+
+/// Inspect full repository status (staged `TreeIndex` + unstaged/untracked `IndexWorktree`,
+/// including unborn HEAD) using `gix` with budgeted thread concurrency.
+///
+/// Fails closed (returns `Err`) if the repository or status scan cannot be read so
+/// callers never silently treat an unreadable worktree as clean without `--force`.
+fn worktree_has_uncommitted_changes(worktree: &Path) -> Result<bool> {
+    let repo = gix::open(worktree)
+        .with_context(|| format!("failed to open git worktree '{}'", worktree.display()))?;
+    let status = repo
+        .status(gix::progress::Discard)
+        .context("failed to initialize git status")?;
+    // If `status.showUntrackedFiles = no` is configured globally or locally,
+    // `repo.status()` clears `dirwalk_options` to `None`, making `.untracked_files(...)`
+    // a no-op. Re-populate `dirwalk_options` so untracked files always block non-forced removal.
+    let dirwalk_opts = repo
+        .dirwalk_options()
+        .context("failed to configure dirwalk options")?;
+    let status = grow_gix_status::with_budgeted_thread_limit(status)
+        .index_worktree_options_mut(|opts| {
+            if opts.dirwalk_options.is_none() {
+                opts.dirwalk_options = Some(dirwalk_opts);
+            }
+        })
+        .untracked_files(gix::status::UntrackedFiles::Collapsed);
+    let iter = status
+        .into_iter(Vec::<gix::bstr::BString>::new())
+        .context("failed to start git status scan")?;
+    for item in iter {
+        let _ = item.context("failed to inspect worktree status")?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub fn parse_duration_secs(raw: &str) -> Result<i64> {
@@ -343,9 +390,9 @@ pub fn create_isolated_worktree(
         builder.create()?;
     }
 
-    let head_commit = git2::Repository::open(&dest)
+    let head_commit = gix::open(&dest)
         .ok()
-        .and_then(|r| r.head().ok()?.peel_to_commit().ok().map(|c| c.id().to_string()));
+        .and_then(|r| r.head_commit().ok().map(|c| c.id.to_string()));
     let effective_cwd = if subdir.as_os_str().is_empty() {
         dest.clone()
     } else {
@@ -771,5 +818,85 @@ mod tests {
             assert!(err2.to_string().contains("symlink"));
             assert!(!main_repo.join("escape_link").exists());
         }
+    }
+
+    #[test]
+    fn worktree_dirty_check_catches_staged_only_untracked_and_unborn_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let out = git_cmd_in(&repo_dir)
+                .env("GIT_AUTHOR_NAME", "Grow Test")
+                .env("GIT_AUTHOR_EMAIL", "test@grow.local")
+                .env("GIT_COMMITTER_NAME", "Grow Test")
+                .env("GIT_COMMITTER_EMAIL", "test@grow.local")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1. Fresh unborn HEAD with zero files is clean.
+        run(&["init", "-q"]);
+        assert!(!worktree_has_uncommitted_changes(&repo_dir).unwrap());
+
+        // 2. Unborn HEAD with a staged file MUST count as dirty.
+        std::fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+        run(&["add", "a.txt"]);
+        assert!(
+            worktree_has_uncommitted_changes(&repo_dir).unwrap(),
+            "staged file on unborn HEAD must block removal"
+        );
+
+        // 3. Committed repo is clean.
+        run(&["commit", "-q", "-m", "init", "--no-gpg-sign"]);
+        assert!(!worktree_has_uncommitted_changes(&repo_dir).unwrap());
+
+        // 4. Staged-only modification (worktree == index != HEAD) MUST count as dirty.
+        std::fs::write(repo_dir.join("a.txt"), "staged\n").unwrap();
+        run(&["add", "a.txt"]);
+        assert!(
+            worktree_has_uncommitted_changes(&repo_dir).unwrap(),
+            "staged-only change must block removal"
+        );
+
+        // 5. Commit again -> clean; untracked non-ignored file MUST count as dirty
+        //    even when `status.showUntrackedFiles = no` is configured in git config.
+        run(&["commit", "-q", "-m", "second", "--no-gpg-sign"]);
+        run(&["config", "status.showUntrackedFiles", "no"]);
+        assert!(!worktree_has_uncommitted_changes(&repo_dir).unwrap());
+        std::fs::write(repo_dir.join("untracked.txt"), "new\n").unwrap();
+        assert!(
+            worktree_has_uncommitted_changes(&repo_dir).unwrap(),
+            "untracked file must block removal even with status.showUntrackedFiles=no"
+        );
+
+        // 6. Non-git directory fails closed with Err (requires --force).
+        let non_git = tmp.path().join("not-a-repo");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert!(worktree_has_uncommitted_changes(&non_git).is_err());
+
+        // 7. Linked worktree resolves main repo root via `find_main_repo_root_from_path`,
+        //    and relative inputs to `find_git_root_from_path` always yield absolute paths.
+        let wt_dir = tmp.path().join("linked-wt");
+        run(&["worktree", "add", "-q", "--detach", wt_dir.to_str().unwrap()]);
+        let main_from_wt = find_main_repo_root_from_path(&wt_dir).unwrap();
+        assert_eq!(
+            dunce::canonicalize(&main_from_wt).unwrap(),
+            dunce::canonicalize(&repo_dir).unwrap()
+        );
+        let rel_root = find_git_root_from_path(Path::new(".")).unwrap();
+        assert!(
+            rel_root.is_absolute(),
+            "find_git_root_from_path('.') must return an absolute path, got {}",
+            rel_root.display()
+        );
     }
 }

@@ -102,6 +102,8 @@ futures = "0.3"
 futures-util = "0.3"
 fuzzy-matcher = "0.3.7"
 gix = { version = "0.86", default-features = false, features = ["sha1"] }
+gix-config = { version = "0.59", default-features = false }
+gix-discover = { version = "0.54", default-features = false, features = ["sha1"] }
 globset = "0.4"
 htmd = "0.5.5"
 html-escape = "0.2"

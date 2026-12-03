@@ -14,7 +14,7 @@ use super::common::*;
 #[ignore]
 async fn ctrl_c_cancel_during_stream_recovers_cleanly() {
     let content = ContentController::start().await.expect("start content");
-    git2::Repository::init(content.home()).expect("initialize isolated project");
+    gix::init(content.home()).expect("initialize isolated project");
     content
         .seed_llm_config()
         .expect("seed isolated mock provider");

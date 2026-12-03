@@ -14,7 +14,7 @@ async fn folder_trust_cwd_is_home_git_repo_no_prompt() {
 
     // $HOME is a git repo with a home-level repo-local marker, and cwd IS $HOME —
     // so there is genuinely "something to gate", yet the key is unrecordable.
-    git2::Repository::init(content.home()).expect("git init $HOME");
+    gix::init(content.home()).expect("git init $HOME");
     content
         .append_config("[mcp_servers.fixture]\ncommand = \"/usr/bin/true\"\n")
         .expect("append $HOME/.grow/config.toml");

@@ -20,7 +20,7 @@ async fn verb_group_fold_expand_collapse_pty() {
     .expect("start content");
     let workspace = content.home().join("project");
     std::fs::create_dir_all(&workspace).expect("create project workspace");
-    git2::Repository::init(&workspace).expect("initialize isolated project");
+    gix::init(&workspace).expect("initialize isolated project");
     // Pin ON via the config tier so the test doesn't ride the client default.
     seed_ui_config(&content, "group_tool_verbs = true");
 

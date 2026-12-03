@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-04
+skip_specs: true
+skip_specs_reason: Pure internal dependency consolidation migrating the last 6 git2/libgit2 callers (and test init helpers) onto the already-linked pure-Rust gix 0.86 stack while preserving all existing discovery, folder-trust, worktree-safety, branch-display, and gitignore contracts.

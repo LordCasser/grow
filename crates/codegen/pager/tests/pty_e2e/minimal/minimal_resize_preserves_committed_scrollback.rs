@@ -13,7 +13,7 @@ use crate::common::*;
 #[ignore]
 async fn minimal_resize_preserves_committed_scrollback() {
     let content = ContentController::start().await.expect("start content");
-    git2::Repository::init(content.home()).expect("initialize isolated project");
+    gix::init(content.home()).expect("initialize isolated project");
     content.seed_llm_config().expect("seed mock LLM config");
     // Sentinel on the first rendered row; 80 code-block rows >> screen, so the
     // head scrolls into native scrollback once the block commits. (Prose would

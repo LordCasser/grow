@@ -1181,7 +1181,7 @@ fn trust_folder_rejects_confirmation_period_replacement() {
     let root = tempfile::tempdir().expect("repo parent tempdir");
     let repo = root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    git2::Repository::init(&repo).unwrap();
+    gix::init(&repo).unwrap();
     let workspace = workspace_key(&repo);
     let expected_identity = workspace_identity_for_cwd(&repo, &workspace).unwrap();
 
@@ -1194,7 +1194,7 @@ fn trust_folder_rejects_confirmation_period_replacement() {
 
     std::fs::rename(&repo, root.path().join("old-repo")).unwrap();
     std::fs::create_dir_all(&repo).unwrap();
-    git2::Repository::init(&repo).unwrap();
+    gix::init(&repo).unwrap();
 
     let effects = dispatch(Action::TrustFolder, &mut app);
     assert!(effects.is_empty());
