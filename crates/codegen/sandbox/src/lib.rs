@@ -903,8 +903,8 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
-        let blocked_dir = paths::grow_home()
-            .join(format!("sandbox-blocked-dir.{}", std::process::id()))
+        let blocked_dir = config::grow_paths()
+            .bwrap_deny_dir()
             .to_string_lossy()
             .to_string();
         let has_dir_bind = args
@@ -912,7 +912,7 @@ mod tests {
             .any(|w| w[0] == "--ro-bind" && w[1] == blocked_dir && w[2] == dir_str);
         assert!(
             has_dir_bind,
-            "existing directories should bind over sandbox-blocked-dir, got args: {args:?}"
+            "existing directories should bind over bwrap-deny-dir, got args: {args:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -923,7 +923,7 @@ mod tests {
         let _g = EnvGuard::remove(BWRAP_ENV_VAR);
         let ws = temp_workspace_with_sandbox_toml(
             "devbox-compose",
-            "[profiles.devcustom]\nextends = \"devbox\"\ndeny = [\"secret.pem\"]\n",
+            "[sandbox.profiles.devcustom]\nextends = \"devbox\"\ndeny = [\"secret.pem\"]\n",
         );
         let cmd = bwrap_reexec_for_profile(&ProfileName::Custom("devcustom".to_string()), &ws)
             .expect("devbox-extending custom with deny should build a re-exec command");
@@ -947,7 +947,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         let ws_empty = temp_workspace_with_sandbox_toml(
             "devbox-empty",
-            "[profiles.devempty]\nextends = \"devbox\"\n",
+            "[sandbox.profiles.devempty]\nextends = \"devbox\"\n",
         );
         assert!(
             bwrap_reexec_for_profile(&ProfileName::Custom("devempty".to_string()), &ws_empty)
@@ -957,7 +957,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws_empty);
         let ws_ws = temp_workspace_with_sandbox_toml(
             "ws-empty",
-            "[profiles.wsempty]\nextends = \"workspace\"\n",
+            "[sandbox.profiles.wsempty]\nextends = \"workspace\"\n",
         );
         assert!(
             bwrap_reexec_for_profile(&ProfileName::Custom("wsempty".to_string()), &ws_ws).is_some(),
