@@ -722,6 +722,7 @@ mod tests {
             description: Some("Worker".into()),
             initial_prompt: None,
             model: None,
+            effort: None,
             task_board_rev: Some(1),
             todos: Vec::new(),
         };

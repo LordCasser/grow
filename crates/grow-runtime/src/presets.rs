@@ -13,6 +13,7 @@ use agent::prompt::context::{DEFAULT_SYSTEM_PROMPT_LABEL, PromptAudience, Prompt
 use agent::prompt::skills::{
     SkillsConfig, format_skills_for_injection, list_skills, resolve_preloaded_skills,
 };
+use indexmap::IndexMap;
 use tool_types::{
     BehaviorAvailability, BehaviorAvailabilityDisposition, BehaviorAvailabilityEntry, BehaviorId,
     SubagentCapabilityMode,
@@ -20,7 +21,7 @@ use tool_types::{
 use tools::implementations::skills::types::SkillInfo;
 use tools::types::template_renderer::TemplateRenderer;
 
-use crate::config::RuntimeConfig;
+use crate::config::{ResolvedModelEntry, RuntimeConfig};
 use crate::permission::is_intrinsically_read_only_tool;
 
 pub const WORKTREE_LAND_TOOL_NAME: &str = "worktree_land";
@@ -431,6 +432,31 @@ pub fn build_skills_surface(
 /// 3. Active workspace & Behavior collaboration overlay (Primary audience only)
 /// 4. Project & user `AGENTS.md` + `.grow/rules/*.md` (when `def.agents_md == true`)
 /// 5. Explicit session CLI `--rules` text when provided
+/// Render a compact, deterministic catalog of configured `provider/model` keys and
+/// supported `reasoningEfforts` strictly from `cfg.models` so delegating agents can select
+/// valid `(model, effort)` pairs for `conversation_spawn` and `conversation_configure`.
+pub fn render_available_models_section(models: &IndexMap<String, ResolvedModelEntry>) -> String {
+    if models.is_empty() {
+        return String::new();
+    }
+    let mut keys: Vec<&String> = models.keys().collect();
+    keys.sort();
+    let mut out = String::from(
+        "## Available Models & Reasoning Efforts\n\
+         Omit `model` / `effort` on `conversation_spawn` to inherit the active parent binding (or configured `subagent_model` / authored profile effort). Pass `model` explicitly whenever setting an explicit `effort` on a non-default model; pass `effort: null` to clear effort.\n",
+    );
+    for key in keys {
+        let entry = &models[key];
+        if entry.reasoning_efforts.is_empty() {
+            out.push_str(&format!("- `{key}` (no reasoning effort)\n"));
+        } else {
+            let efforts: Vec<&str> = entry.reasoning_efforts.iter().map(|e| e.as_str()).collect();
+            out.push_str(&format!("- `{key}` (efforts: {})\n", efforts.join(", ")));
+        }
+    }
+    out.trim_end().to_owned()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn render_agent_system_prompt(
     def: &AgentDefinition,
@@ -452,6 +478,7 @@ pub async fn render_agent_system_prompt(
         agents_md_section,
         available_skills,
         None,
+        None,
     )
     .await
 }
@@ -467,6 +494,7 @@ pub async fn render_agent_system_prompt_with_rules(
     agents_md_section: Option<&str>,
     available_skills: &[SkillInfo],
     extra_rules: Option<&str>,
+    available_models: Option<&IndexMap<String, ResolvedModelEntry>>,
 ) -> String {
     let mut prompt_body = def.prompt_body.clone();
     if !def.skills.is_empty()
@@ -508,6 +536,12 @@ pub async fn render_agent_system_prompt_with_rules(
             cwd.display(),
             behavior_overlay_prompt(active_behavior)
         ));
+        if let Some(models) = available_models {
+            let model_section = render_available_models_section(models);
+            if !model_section.is_empty() {
+                sections.push(model_section);
+            }
+        }
     } else {
         sections.push(format!(
             "# Child Conversation Profile: {}\nWorking directory: `{}`",
@@ -687,6 +721,7 @@ pub async fn build_session_prompt_catalog_in(
         &subagent_entries,
         agents_md_section.as_deref(),
         extra_rules,
+        Some(&cfg.models),
     );
 
     // Pre-render only the deterministic default root agent (`grow`) across all behaviors
@@ -715,6 +750,7 @@ pub async fn build_session_prompt_catalog_in(
                 agents_md_section.as_deref(),
                 &available_skills,
                 extra_rules,
+                Some(&cfg.models),
             )
             .await
         };
@@ -743,6 +779,7 @@ pub fn render_orchestrator_system_prompt(
     subagents: &[SubagentProfileSpec],
     agents_md_section: Option<&str>,
     extra_rules: Option<&str>,
+    available_models: Option<&IndexMap<String, ResolvedModelEntry>>,
 ) -> String {
     let mut roster = String::new();
     for spec in subagents {
@@ -772,16 +809,23 @@ pub fn render_orchestrator_system_prompt(
          ## Delegatable Agent Profiles (`conversation_spawn`)\n\
          {}\n\
          ## Coordination Rules\n\
-         1. Never perform heavy coding or shell commands directly in the foreground; delegate work to specialized child conversations via `conversation_spawn`. Check `retention`: read-only profiles default to `ephemeral` and permanently auto-close when their turn finishes (pass `retention: \"persistent\"` upfront if multi-turn follow-up may be needed).\n\
-         2. Batch independent research or isolated worktree coding tasks in parallel, then explicitly wait for convergence with `conversation_observe(conversationIds: [...], wait: true)` (never summarize child work before observing completion).\n\
-         3. Use `conversation_ask` for non-intrusive read-only questions (including on permanently `closed` children), `conversation_send` only on non-closed (`acceptsSend: true`) children (never retry `conversation_send` on `target-closed`; use `conversation_ask` or `conversation_spawn`), `conversation_cancel` to stop obsolete turns, and `conversation_close` to permanently retire finished `persistent` children and reclaim `max_active_children` slots.\n\
-         4. After a worktree-isolated child completes, inspect its diff with `worktree_land(action=\"diff\", conversation_id=...)`, land clean changes serially with `worktree_land(action=\"apply\", conversation_id=...)` (or discard via `action=\"discard\"`), and then call `conversation_close(targetId=...)` to release its slot (`conversation_close` alone leaves the git worktree intact on disk).\n\
+         1. Never perform heavy coding or shell commands directly in the foreground; delegate work to specialized child conversations via `conversation_spawn` (accepts optional `prompt`, `model`, `effort` — omit `model`/`effort` to inherit parent's live binding, pass `model` explicitly whenever specifying `effort` on a non-default model, or pass `effort: null` to clear effort). Check `retention`: read-only profiles default to `ephemeral` and permanently auto-close when their turn finishes (pass `retention: \"persistent\"` upfront if multi-turn follow-up may be needed).\n\
+         2. Batch independent research or isolated worktree coding tasks in parallel, then explicitly wait for convergence with `conversation_observe(conversationIds: [...], wait: true)` (never summarize child work before observing completion). Use `conversation_delegate(targetId, prompt, artifactRefs?)` to assign a formal tracked follow-up turn to an existing non-closed, non-paused child.\n\
+         3. Use `conversation_configure(targetId, model?, effort?)` to update a strict descendant's model or effort safely (queued for the next safe boundary if `active`, applied immediately in-place if `idle`/`paused`; `effort: null` clears effort), `conversation_ask` for non-intrusive read-only questions (including on permanently `closed` children), `conversation_send` (`autoWake?: bool`, default `true`) only on non-closed (`acceptsSend: true`) children (never retry `conversation_send` on `target-closed`; use `conversation_ask` or `conversation_spawn`), `conversation_cancel` to stop obsolete turns, and `conversation_terminate` to permanently retire finished `persistent` children and reclaim `maxOpenChildren` slots.\n\
+         4. After a worktree-isolated child completes, inspect its diff with `worktree_land(action=\"diff\", conversation_id=...)`, land clean changes serially with `worktree_land(action=\"apply\", conversation_id=...)` (or discard via `action=\"discard\"`), and then call `conversation_terminate(targetId=...)` to release its slot (`conversation_terminate` alone leaves the git worktree intact on disk).\n\
          5. Keep your own `task_board` clean before finishing a turn so you do not trigger unnecessary settle bounces.\n",
         cwd.display(),
         behavior_overlay_prompt(BehaviorId::Orchestrator),
         roster,
     );
 
+    if let Some(models) = available_models {
+        let model_section = render_available_models_section(models);
+        if !model_section.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&model_section);
+        }
+    }
     if let Some(section) = agents_md_section.filter(|s| !s.trim().is_empty()) {
         prompt.push_str("\n\n");
         prompt.push_str(section);
@@ -801,7 +845,7 @@ pub fn behavior_overlay_prompt(behavior: BehaviorId) -> &'static str {
         }
         BehaviorId::Orchestrator => {
             "## Collaboration Mode: Orchestrator\n\
-             You are the foreground coordinator. Your direct tools are limited to lightweight read-only inspection, cross-conversation orchestration (`conversation_spawn`, `conversation_observe`, `conversation_ask`, `conversation_send`, `conversation_cancel`, `conversation_close`), `task_board`, `ask_user`, `get_goal`/`update_goal`, and `worktree_land`. Delegate implementation and heavy verification to specialized child conversations and land verified worktrees serially. When calling `conversation_spawn`, start the first line of `prompt` with `Title: <concise 4–10 word task title>` (in the user's language, no CLI flags) so the UI displays a clear task title."
+             You are the foreground coordinator. Your direct tools are limited to lightweight read-only inspection, cross-conversation orchestration (`conversation_spawn`, `conversation_configure`, `conversation_delegate`, `conversation_observe`, `conversation_ask`, `conversation_send`, `conversation_cancel`, `conversation_terminate`), `task_board`, `ask_user`, `get_goal`/`update_goal`, and `worktree_land`. Delegate implementation and heavy verification to specialized child conversations and land verified worktrees serially. When calling `conversation_spawn`, start the first line of `prompt` with `Title: <concise 4–10 word task title>` (in the user's language, no CLI flags) so the UI displays a clear task title."
         }
         BehaviorId::Plan => {
             "## Collaboration Mode: Plan\n\
@@ -1209,13 +1253,46 @@ mod tests {
                 isolate_worktree: true,
             },
         ];
-        let prompt = render_orchestrator_system_prompt(Path::new("/tmp/repo"), &specs, None, None);
+        let mut models = IndexMap::new();
+        models.insert(
+            "openai/gpt-5".to_owned(),
+            ResolvedModelEntry {
+                key: "openai/gpt-5".to_owned(),
+                provider_id: "openai".to_owned(),
+                wire_model: "gpt-5".to_owned(),
+                display_name: "GPT-5".to_owned(),
+                protocol: crate::config::ProviderProtocol::OpenaiResponses,
+                base_url: "https://api.openai.com/v1".to_owned(),
+                api_key: None,
+                env_key: None,
+                extra_headers: IndexMap::new(),
+                context_window: 200_000,
+                max_output_tokens: 16_384,
+                supports_images: true,
+                reasoning_efforts: vec![
+                    tool_types::ReasoningEffort::Low,
+                    tool_types::ReasoningEffort::High,
+                ],
+            },
+        );
+        let prompt = render_orchestrator_system_prompt(
+            Path::new("/tmp/repo"),
+            &specs,
+            None,
+            None,
+            Some(&models),
+        );
         assert!(prompt.contains("`explore` (read-only, ephemeral by default)"));
         assert!(prompt.contains("`custom__sec` (isolated git worktree, persistent)"));
         assert!(prompt.contains("conversation_observe"));
-        assert!(prompt.contains("conversation_close"));
+        assert!(prompt.contains("conversation_configure"));
+        assert!(prompt.contains("conversation_delegate"));
+        assert!(prompt.contains("conversation_terminate"));
+        assert!(!prompt.contains("conversation_close"));
         assert!(prompt.contains("target-closed"));
         assert!(prompt.contains("worktree_land"));
+        assert!(prompt.contains("## Available Models & Reasoning Efforts"));
+        assert!(prompt.contains("`openai/gpt-5` (efforts: low, high)"));
     }
 
     #[tokio::test]

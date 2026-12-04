@@ -160,6 +160,10 @@ impl SubagentInfo {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(Arc::from);
+        let reasoning_effort = entry
+            .effort
+            .as_deref()
+            .and_then(grow_runtime::config::parse_reasoning_effort);
         let prompt = entry
             .initial_prompt
             .as_deref()
@@ -178,7 +182,7 @@ impl SubagentInfo {
             description: Arc::from(description.as_str()),
             subagent_type: Arc::from(subagent_type.as_str()),
             model,
-            reasoning_effort: None,
+            reasoning_effort,
             context_source: None,
             resumed_from: None,
             capability_mode: None,
@@ -591,7 +595,8 @@ pub(crate) fn format_subagent_title(info: &SubagentInfo) -> String {
 
 /// Maximum characters for a conversation target label rendered in scrollback headers
 /// (`Send to conversation → …`, `Ask conversation → …`, `Cancel conversation → …`,
-/// `Close conversation → …`, `Worktree … → …`, `Consulted by …`).
+/// `Terminate conversation → …`, `Configure conversation → …`, `Delegate to conversation → …`,
+/// `Worktree … → …`, `Consulted by …`).
 const MAX_CONVERSATION_TARGET_HEADER_CHARS: usize = 72;
 
 pub(crate) fn clamp_conversation_target_header(s: &str) -> String {

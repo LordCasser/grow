@@ -47,17 +47,27 @@ mod tests {
         assert!(PRIMARY_AUDIENCE_PROMPT.contains("<conversation_coordination>"));
         for solaris_tool in [
             "conversation_spawn",
+            "conversation_configure",
+            "conversation_delegate",
             "conversation_observe",
             "conversation_ask",
             "conversation_send",
             "conversation_cancel",
-            "conversation_close",
+            "conversation_terminate",
         ] {
             assert!(
                 PRIMARY_AUDIENCE_PROMPT.contains(solaris_tool),
                 "primary audience must teach `{solaris_tool}`"
             );
         }
+        assert!(
+            !PRIMARY_AUDIENCE_PROMPT.contains("conversation_close"),
+            "primary audience must not mention pre-v0.20 `conversation_close`"
+        );
+        assert!(
+            !PRIMARY_AUDIENCE_PROMPT.contains("wakeMode"),
+            "primary audience must not mention pre-v0.20 `wakeMode`"
+        );
         for legacy_tool in [
             "ask_subagent",
             "send_subagent_message",

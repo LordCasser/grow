@@ -2235,7 +2235,7 @@ struct CommunicationInput {
     target_id: Option<String>,
     target_label: Option<String>,
     body: Option<String>,
-    wake_mode: Option<String>,
+    auto_wake: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2333,10 +2333,20 @@ fn system_tool_activity_description(tc: &event_model::ToolCall) -> Option<String
             let target = format_conversation_target(label.as_deref(), target_id.as_deref());
             Some(clamp_activity_subject(&format!("Cancelling {target}")))
         }
-        "conversation_close" => {
+        "conversation_terminate" => {
             let target_id = extract_raw_field(tc, "targetId");
             let target = format_conversation_target(label.as_deref(), target_id.as_deref());
-            Some(clamp_activity_subject(&format!("Closing {target}")))
+            Some(clamp_activity_subject(&format!("Terminating {target}")))
+        }
+        "conversation_configure" => {
+            let target_id = extract_raw_field(tc, "targetId");
+            let target = format_conversation_target(label.as_deref(), target_id.as_deref());
+            Some(clamp_activity_subject(&format!("Configuring {target}")))
+        }
+        "conversation_delegate" => {
+            let target_id = extract_raw_field(tc, "targetId");
+            let target = format_conversation_target(label.as_deref(), target_id.as_deref());
+            Some(clamp_activity_subject(&format!("Delegating to {target}")))
         }
         "worktree_land" => {
             let action = extract_raw_field(tc, "action").unwrap_or_else(|| "land".to_owned());
@@ -2420,15 +2430,20 @@ fn communication_input(tc: &event_model::ToolCall, tool: CommunicationTool) -> C
         | CommunicationTool::AskSession => extract_raw_field(tc, "question"),
         CommunicationTool::GetInquiry => None,
     };
-    let wake_mode = (tool == CommunicationTool::ConversationSend)
-        .then(|| extract_raw_field(tc, "wakeMode"))
+    let auto_wake = (tool == CommunicationTool::ConversationSend)
+        .then(|| {
+            tc.raw_input
+                .as_ref()
+                .and_then(|v| v.get("autoWake"))
+                .and_then(serde_json::Value::as_bool)
+        })
         .flatten();
     CommunicationInput {
         tool,
         target_id,
         target_label: tool_target_label(tc),
         body,
-        wake_mode,
+        auto_wake,
     }
 }
 
@@ -2575,8 +2590,6 @@ fn communication_status(
                 "Sending".to_owned()
             } else if tc.status == event_model::ToolCallStatus::Failed {
                 "Failed".to_owned()
-            } else if input.wake_mode.as_deref() == Some("steer") {
-                "Steered".to_owned()
             } else if status == "queued" {
                 if result.woke == Some(true) {
                     "Delivered".to_owned()
@@ -2662,8 +2675,8 @@ fn communication_details(
     if let Some(target_id) = &input.target_id {
         lines.push(format!("Target ID: {target_id}"));
     }
-    if let Some(mode) = &input.wake_mode {
-        lines.push(format!("Wake mode: {mode}"));
+    if let Some(auto_wake) = input.auto_wake {
+        lines.push(format!("Auto wake: {auto_wake}"));
     }
     if let Some(body) = &input.body {
         lines.push(format!(
@@ -2800,21 +2813,91 @@ fn system_control_tool_call_to_block(tc: &event_model::ToolCall) -> Option<Other
                 target_id,
             )
         }
-        "conversation_close" => {
+        "conversation_terminate" => {
             let target_id = extract_raw_field(tc, "targetId")
                 .or_else(|| extract_raw_field(tc, "conversationId"));
             let target = format_conversation_target(label.as_deref(), target_id.as_deref());
             let status = if pending {
-                async_react_status_label(tc).unwrap_or("Closing")
+                async_react_status_label(tc).unwrap_or("Terminating")
             } else if cancelled {
                 "Cancelled"
             } else if failed {
                 "Failed"
             } else {
-                "Closed"
+                "Terminated"
             };
             (
-                format!("Close conversation → {target}"),
+                format!("Terminate conversation → {target}"),
+                status.to_owned(),
+                true,
+                target_id,
+            )
+        }
+        "conversation_configure" => {
+            let target_id = extract_raw_field(tc, "targetId")
+                .or_else(|| extract_raw_field(tc, "conversationId"));
+            let target = format_conversation_target(label.as_deref(), target_id.as_deref());
+            let mut details = Vec::new();
+            if let Some(model) = extract_raw_field(tc, "model") {
+                details.push(model);
+            }
+            match tc.raw_input.as_ref().and_then(|v| v.get("effort")) {
+                Some(serde_json::Value::Null) => details.push("effort: off".to_owned()),
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                    details.push(format!("effort: {}", s.trim()));
+                }
+                _ => {}
+            }
+            let applied = tc
+                .raw_output
+                .as_ref()
+                .and_then(|v| v.get("applied"))
+                .and_then(serde_json::Value::as_str);
+            let status = if pending {
+                async_react_status_label(tc).unwrap_or("Configuring")
+            } else if cancelled {
+                "Cancelled"
+            } else if failed {
+                "Failed"
+            } else if applied == Some("queued") {
+                "Queued (next boundary)"
+            } else {
+                "Applied"
+            };
+            let summary = if details.is_empty() {
+                status.to_owned()
+            } else {
+                format!("{status} · {}", details.join(" · "))
+            };
+            (
+                format!("Configure conversation → {target}"),
+                summary,
+                true,
+                target_id,
+            )
+        }
+        "conversation_delegate" => {
+            let target_id = extract_raw_field(tc, "targetId")
+                .or_else(|| extract_raw_field(tc, "conversationId"));
+            let target = format_conversation_target(label.as_deref(), target_id.as_deref());
+            let out_status = tc
+                .raw_output
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(serde_json::Value::as_str);
+            let status = if pending {
+                async_react_status_label(tc).unwrap_or("Delegating")
+            } else if cancelled {
+                "Cancelled"
+            } else if failed {
+                "Failed"
+            } else if out_status == Some("queued") {
+                "Queued"
+            } else {
+                "Running"
+            };
+            (
+                format!("Delegate to conversation → {target}"),
                 status.to_owned(),
                 true,
                 target_id,
@@ -7632,7 +7715,7 @@ mod tests {
             .raw_input(Some(serde_json::json!({
                 "targetId": "conv_2",
                 "content": "Focus on macOS parser first",
-                "wakeMode": "steer"
+                "autoWake": true
             })))
             .raw_output(Some(serde_json::json!({
                 "targetId": "conv_2",
@@ -7678,7 +7761,14 @@ mod tests {
             RenderBlock::ToolCall(ToolCallBlock::Other(b)) => {
                 assert!(b.is_system_action());
                 assert_eq!(b.name, "Send to conversation → Coder · fix parser");
-                assert_eq!(b.summary, "Steered");
+                assert_eq!(b.summary, "Delivered");
+                assert!(
+                    b.output
+                        .as_deref()
+                        .is_some_and(|out| out.contains("Auto wake: true")),
+                    "expected Auto wake: true in details, got {:?}",
+                    b.output
+                );
                 assert!(ToolCallBlock::Other(b.clone()).verb_group_kind().is_none());
             }
             other => panic!("expected system Other block for conversation_send, got {other:?}"),
@@ -9099,7 +9189,7 @@ mod tests {
             .raw_input(Some(serde_json::json!({
                 "targetId": "conv_coder",
                 "content": "Run cargo test after editing.",
-                "wakeMode": "followUp"
+                "autoWake": true
             })))
             .raw_output(Some(serde_json::json!({
                 "targetId": "conv_coder",
@@ -9220,32 +9310,32 @@ mod tests {
         assert_eq!(cblock.name, "Cancel conversation → conv_9");
         assert_eq!(cblock.summary, "Cancelled");
 
-        // conversation_close: system action, live title refresh, activity label, and replay JSON error extraction.
-        let close_pending = event_model::ToolCall::new(event_model::ToolCallId::new("cl0"), "conversation_close")
+        // conversation_terminate: system action, live title refresh, activity label, and replay JSON error extraction.
+        let terminate_pending = event_model::ToolCall::new(event_model::ToolCallId::new("cl0"), "conversation_terminate")
             .kind(event_model::ToolKind::Other)
             .status(event_model::ToolCallStatus::InProgress)
             .raw_input(Some(serde_json::json!({"targetId": "conv_9"})));
         assert_eq!(
-            system_tool_activity_description(&close_pending).as_deref(),
-            Some("Closing conv_9")
+            system_tool_activity_description(&terminate_pending).as_deref(),
+            Some("Terminating conv_9")
         );
-        let RenderBlock::ToolCall(ToolCallBlock::Other(mut close_ok)) = tool_call_to_block(
-            &event_model::ToolCall::new(event_model::ToolCallId::new("cl1"), "conversation_close")
+        let RenderBlock::ToolCall(ToolCallBlock::Other(mut term_ok)) = tool_call_to_block(
+            &event_model::ToolCall::new(event_model::ToolCallId::new("cl1"), "conversation_terminate")
                 .kind(event_model::ToolKind::Other)
                 .status(event_model::ToolCallStatus::Completed)
                 .raw_input(Some(serde_json::json!({"targetId": "conv_9"}))),
             None,
         ) else {
-            panic!("expected system close row");
+            panic!("expected system terminate row");
         };
-        assert!(close_ok.is_system_action());
-        assert_eq!(close_ok.name, "Close conversation → conv_9");
-        assert_eq!(close_ok.summary, "Closed");
-        assert_eq!(close_ok.target_conversation_id.as_deref(), Some("conv_9"));
-        assert!(close_ok.retarget_conversation_label("Audit parser"));
-        assert_eq!(close_ok.name, "Close conversation → Audit parser");
+        assert!(term_ok.is_system_action());
+        assert_eq!(term_ok.name, "Terminate conversation → conv_9");
+        assert_eq!(term_ok.summary, "Terminated");
+        assert_eq!(term_ok.target_conversation_id.as_deref(), Some("conv_9"));
+        assert!(term_ok.retarget_conversation_label("Audit parser"));
+        assert_eq!(term_ok.name, "Terminate conversation → Audit parser");
 
-        let close_replay_err = event_model::ToolCall::new(event_model::ToolCallId::new("cl2"), "conversation_close")
+        let term_replay_err = event_model::ToolCall::new(event_model::ToolCallId::new("cl2"), "conversation_terminate")
             .kind(event_model::ToolKind::Other)
             .status(event_model::ToolCallStatus::Failed)
             .raw_input(Some(serde_json::json!({"targetId": "main"})))
@@ -9255,16 +9345,99 @@ mod tests {
                     "message": "Target is not a strict descendant."
                 }
             })));
-        let RenderBlock::ToolCall(ToolCallBlock::Other(close_err_block)) =
-            tool_call_to_block(&close_replay_err, None)
+        let RenderBlock::ToolCall(ToolCallBlock::Other(term_err_block)) =
+            tool_call_to_block(&term_replay_err, None)
         else {
-            panic!("expected failed close row");
+            panic!("expected failed terminate row");
         };
-        assert_eq!(close_err_block.summary, "Failed");
+        assert_eq!(term_err_block.summary, "Failed");
         assert_eq!(
-            close_err_block.error.as_deref(),
+            term_err_block.error.as_deref(),
             Some("Target is not a strict descendant.")
         );
+
+        // conversation_configure: immediate vs queued, explicit effort: null -> effort: off, live retargeting.
+        let cfg_pending = event_model::ToolCall::new(event_model::ToolCallId::new("cfg0"), "conversation_configure")
+            .kind(event_model::ToolKind::Other)
+            .status(event_model::ToolCallStatus::InProgress)
+            .raw_input(Some(serde_json::json!({"targetId": "conv_9", "model": "openai/gpt-5"})));
+        assert_eq!(
+            system_tool_activity_description(&cfg_pending).as_deref(),
+            Some("Configuring conv_9")
+        );
+        let RenderBlock::ToolCall(ToolCallBlock::Other(mut cfg_queued)) = tool_call_to_block(
+            &event_model::ToolCall::new(event_model::ToolCallId::new("cfg1"), "conversation_configure")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Completed)
+                .raw_input(Some(serde_json::json!({
+                    "targetId": "conv_9",
+                    "model": "openai/gpt-5",
+                    "effort": "high"
+                })))
+                .raw_output(Some(serde_json::json!({
+                    "conversationId": "conv_9",
+                    "applied": "queued",
+                    "model": "openai/gpt-5",
+                    "effort": "high"
+                }))),
+            None,
+        ) else {
+            panic!("expected configure row");
+        };
+        assert!(cfg_queued.is_system_action());
+        assert_eq!(cfg_queued.name, "Configure conversation → conv_9");
+        assert_eq!(
+            cfg_queued.summary,
+            "Queued (next boundary) · openai/gpt-5 · effort: high"
+        );
+        assert!(cfg_queued.retarget_conversation_label("Audit parser"));
+        assert_eq!(cfg_queued.name, "Configure conversation → Audit parser");
+
+        let RenderBlock::ToolCall(ToolCallBlock::Other(cfg_off)) = tool_call_to_block(
+            &event_model::ToolCall::new(event_model::ToolCallId::new("cfg2"), "conversation_configure")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Completed)
+                .raw_input(Some(serde_json::json!({
+                    "targetId": "conv_9",
+                    "effort": null
+                })))
+                .raw_output(Some(serde_json::json!({
+                    "conversationId": "conv_9",
+                    "applied": "immediate",
+                    "model": "openai/gpt-5"
+                }))),
+            None,
+        ) else {
+            panic!("expected configure clear-effort row");
+        };
+        assert_eq!(cfg_off.summary, "Applied · effort: off");
+
+        // conversation_delegate: system action, activity label, running vs queued status.
+        let del_pending = event_model::ToolCall::new(event_model::ToolCallId::new("del0"), "conversation_delegate")
+            .kind(event_model::ToolKind::Other)
+            .status(event_model::ToolCallStatus::InProgress)
+            .raw_input(Some(serde_json::json!({"targetId": "conv_9", "prompt": "Check logs"})));
+        assert_eq!(
+            system_tool_activity_description(&del_pending).as_deref(),
+            Some("Delegating to conv_9")
+        );
+        let RenderBlock::ToolCall(ToolCallBlock::Other(del_queued)) = tool_call_to_block(
+            &event_model::ToolCall::new(event_model::ToolCallId::new("del1"), "conversation_delegate")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Completed)
+                .raw_input(Some(serde_json::json!({"targetId": "conv_9", "prompt": "Check logs"})))
+                .raw_output(Some(serde_json::json!({
+                    "delegationRef": "del_1",
+                    "targetConversationId": "conv_9",
+                    "status": "queued"
+                }))),
+            None,
+        ) else {
+            panic!("expected delegate row");
+        };
+        assert!(del_queued.is_system_action());
+        assert_eq!(del_queued.name, "Delegate to conversation → conv_9");
+        assert_eq!(del_queued.summary, "Queued");
 
         // Failed conversation_send must render solely under Error (never duplicated as Answer).
         let live_failed = event_model::ToolCall::new(event_model::ToolCallId::new("s-live"), "conversation_send")

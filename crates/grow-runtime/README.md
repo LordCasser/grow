@@ -1,6 +1,6 @@
 # `grow-runtime`
 
-`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v0.16.0`）之间。
+`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v0.20.0`）之间。
 
 ## 职责边界
 
@@ -30,7 +30,7 @@
    - 在主 `grow` 与可写子代理上原生启用 Solaris Lane-1 `TaskBoard`（取代旧串行 `todo_write`/`todo_read`），经由唯一事件 `RuntimeEvent::TaskBoardUpdated`（含 `rev`、`active_headline` 与 5 态 `TodoItem`）及 `SessionRuntimeSnapshot` 按对话严格隔离投影至各自 `TodoPane`，并在 `TasksPane` 中按 `parent_id` 树形呈现子对话进度徽章与 `active_headline`；
    - 共享 `McpPool` 按池内所有已打开会话的并集维护后端连接，单会话 MCP 与核心内置工具覆盖通过 Solaris 分支级 `OverrideScope::Session` 持久化于会话日志中（跨 `--resume`/`/fork`/`/rewind` 自动回填并按需连接磁盘禁用但本会话启用的 MCP server），另提供 `update_session_limits_for` 封装 `Session::update_limits` 正整数硬上限（与 Goal 软预算解耦）；热更新与 `tools/list_changed` 自动广播刷新全部已打开会话；
    - 通过 `AgentServerOptions.resolve_spawn` 在 `conversation_spawn` 时绑定只读 `conversation_metadata`（含动态 `fast-worktree` 隔离路径）并透传至 `ToolContext`、`ApprovalEvaluationContext` 与 `TurnSettleContext`；
-   - `Monitor`、`scheduler_*`（`/loop`）与跨安全点 `Goal` 续跑通过 `Session::post_event(...)`（`synthetic: true`）唤醒主循环；
+   - `Monitor`、`scheduler_*`（`/loop`）与跨安全点 `Goal` 续跑通过 `Session::post_to_inbox(...)`（Schema v7 原生 `role: "event"`）唤醒主循环；
    - `/btw` 与 `/recap` 走 Solaris `probe()` 旁路零主历史污染；`/trajectory` 读取 `journal.jsonl` 启动本地只读 HTTP 检视服务。
 
 ## 模块导航
@@ -41,7 +41,7 @@
 | [`events.rs`](src/events.rs) | 轻量 `SessionRuntimeSnapshot`（`HistoryMeta`）、`HistoryPageQuery`/`HistoryPage`/`TimelineCatalogEntry` 与带会话路由标签的 `RuntimeEventEnvelope` |
 | [`presets.rs`](src/presets.rs) | Coding Agents 发现与解析、`PromptContext` 分层系统提示词渲染、纯数据 Solaris Skills 构建、`AGENTS.md`/`.grow/rules/` 加载、`AgentDefinition × BehaviorId` 预设与子代理 Profile 合成 |
 | [`storage.rs`](src/storage.rs) | `PerSessionDir` + `StorageLockScope::Session` 纯引擎卷（`state/sessions/`）、Solaris `session:meta.metadata` 编解码与无锁枚举/重命名、Solaris 错误映射、`open_maintenance_server` 与 `ShadowGitCheckpoints` shadow-git `/rewind` 检查点 |
-| [`tools.rs`](src/tools.rs) | 本地工具与 `McpPool` 桥接、`conversation_metadata["cwd"]` 路径限定、多模态 `to_model_parts` 投影、动态审批门与 `ToolNotification -> post_event` 泵 |
+| [`tools.rs`](src/tools.rs) | 本地工具与 `McpPool` 桥接、`conversation_metadata["cwd"]` 路径限定、多模态 `to_model_parts` 投影、动态审批门与 `ToolNotification -> post_to_inbox` 泵 |
 | [`config.rs`](src/config.rs) | 分层配置加载、三协议模型目录校验、`[agent]`/`[subagents]` 选项、带写锁和语法保护的原子 TOML 写回与 MCP `doctor` 探针 |
 | [`live_config.rs`](src/live_config.rs) | 三层配置模型（`DiskConfigSnapshot` / `SessionOverlay` / `EffectiveConfig`）、`ConfigEchoGuard` 自写回声抑制、自有文件内容哈希与扩展目录纯元数据热更新指纹 |
 | [`hooks_bridge.rs`](src/hooks_bridge.rs) | 本地 `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/`SubagentStop`/`SessionStart`/`SessionEnd` Hooks 桥接 |

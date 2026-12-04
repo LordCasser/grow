@@ -1,0 +1,49 @@
+# local-coordination Delta Specification
+
+## MODIFIED Requirements
+
+### Requirement: System prompts teach Solaris Conversation coordination rather than deleted v2 subagent tools
+Grow's layered system prompts (`primary.md`, `subagent.md`, `extensions/session.md`, `mandatory-core.md`, and `presets.rs`) SHALL describe multi-agent delegation using Solaris `v0.20.0` Conversation primitives (`conversation_spawn`, `conversation_configure`, `conversation_delegate`, `conversation_observe`, `conversation_ask`, `conversation_send`, `conversation_cancel`, `conversation_terminate`, `task_board`, and `worktree_land`) and SHALL NOT instruct models to call deleted Grow v2 tools (`ask_subagent`, `send_subagent_message`, `ask_parent`, `list_subagent`, `get_subagent_status`, `wait_subagent`) or renamed pre-v0.20 Solaris primitives (`conversation_close`, `wakeMode`, `initialMessage`, `max_active_children`).
+
+#### Scenario: Rendered primary and child prompts reference only live Solaris conversation primitives
+- **WHEN** Grow renders system prompts for a primary agent or a child conversation profile
+- **THEN** primary prompts guide non-blocking delegation with `conversation_spawn` (`prompt`, `model`, `effort`), safe-boundary mid-flight updates with `conversation_configure`, formal tracked delegation with `conversation_delegate`, convergence via `conversation_observe(wait: true)`, consultation via `conversation_ask`, inbox messaging via `conversation_send` (`autoWake`), cancellation via `conversation_cancel`, and permanent retirement via `conversation_terminate`, child prompts instruct returning verified results and blockers without referencing `ask_parent` or `send_subagent_message`, and no rendered prompt references deleted v2 subagent tools or pre-v0.20 names.
+
+### Requirement: Closed conversation delivery returns actionable recovery guidance and explicit child closure frees slots
+When `conversation_send` targets a `closed` conversation, Solaris `v0.20.0` preserves the `409 target-closed` error code with structured recovery metadata (`conversationId`, `retention`, optional `closedAt`, `canAsk: true`, and capability-aware error message directing follow-up without retrying `conversation_send`). `conversation_observe` snapshots expose `acceptsSend` (`lifecycle != "closed"`) and `closedAt`. Grow's root profile SHALL configure `DelegationOptions { max_open_children, allow_configure: Some(true), .. }` so delegating conversations mount `conversation_terminate` (releasing `maxOpenChildren` slots, never mounted on leaf profiles without `delegation`), `conversation_configure`, and `conversation_delegate`. Grow prompts SHALL disclose default profile retention, `worktree_land` + `conversation_terminate` ordering, and `conversation_terminate` lifecycle rules, and Pager SHALL render failed `conversation_send` outputs exclusively as errors without duplicating them as an `Answer` section while formatting `conversation_terminate`, `conversation_configure`, and `conversation_delegate` in scrollback, dashboard peek, and foreground/child activity indicators.
+
+#### Scenario: Sending to a closed ephemeral child returns actionable hint without duplicate Answer UI
+- **WHEN** a parent calls `conversation_send` targeting an `ephemeral` child that auto-closed on turn completion
+- **THEN** the tool fails with `code = "target-closed"` whose receipt includes `retention = "ephemeral"` and `canAsk = true`, and Pager renders the failure solely under Error without an `A:` answer line on both live watch and history replay.
+
+#### Scenario: Parent explicitly closes an idle, paused, or running persistent child subtree to reclaim active child slots
+- **WHEN** a parent calls `conversation_terminate(targetId)` on a strict descendant
+- **THEN** Solaris converges and transitions non-closed nodes in the subtree to `lifecycle = "closed"`, releasing the parent's `maxOpenChildren` slot so a new child can be spawned, repeating `conversation_terminate` on that already-closed strict descendant succeeds idempotently (`alreadyClosed = true`, `closedSubtreeCount = 0`), and Pager renders the tool call as `Terminate conversation → <target>`.
+
+#### Scenario: Primary and Orchestrator prompts disclose retention defaults, worktree landing, and close semantics
+- **WHEN** Grow renders system prompts for the primary agent (`Normal`/`Plan`/`Goal`) or Orchestrator
+- **THEN** the rendered prompts explain that read-only (`ephemeral`-default) profiles auto-close on turn completion unless spawned with `retention: "persistent"`, that `closed` conversations reject `conversation_send` (use `conversation_ask` or `conversation_spawn`), that finished `persistent` children can be retired with `conversation_terminate` to free `maxOpenChildren` slots, and that worktree-isolated children should be landed or discarded with `worktree_land` before/alongside `conversation_terminate`.
+
+## ADDED Requirements
+
+### Requirement: Spawn-time and mid-flight safe-boundary child model and effort control
+Grow SHALL enable Solaris `v0.20.0` spawn-time `model`/`effort` control and mid-flight safe-boundary `conversation_configure(targetId, model?, effort?)` (`DelegationOptions.allow_configure = Some(true)` on delegating profiles, never mounted on leaf profiles). Grow's `resolve_spawn` callback SHALL resolve effective child `(model, effort)` before creating any isolated git worktree: honoring explicit `requested_model` and `requested_effort` (`EffortOverride::Set` validated upfront against the target model's `reasoning_efforts`, failing fast with `400 effort-not-allowed` + `supportedEfforts`; `EffortOverride::Clear` explicitly clearing effort), and when omitted inheriting live `cfg.subagent_model` → `ctx.parent_model` and authored agent `effort` → compatible `ctx.parent_effort` → `EffortOverride::Clear`. Grow SHALL disclose configured `cfg.models` (`provider/model` keys and supported `reasoningEfforts`) across primary and Orchestrator prompts (refreshing on `ConfigDomain::Models` reload). Grow `SubagentEntry` SHALL carry `effort: Option<String>`, refresh on Solaris `conversation_binding` watch events, and Pager SHALL sync `SubagentInfo.reasoning_effort` and `child_view.session.models.reasoning_effort` live (including clearing to `None`) while rendering `conversation_configure` (`immediate` / `queued`, and explicit `effort: null` as `effort: off`).
+
+#### Scenario: Parent spawns a child inheriting live parent model/effort or overriding them explicitly
+- **WHEN** a parent switches its own model/effort via `/model` and calls `conversation_spawn` omitting `model`/`effort`, OR calls `conversation_spawn` with explicit `model` and `effort` (including `effort: null`)
+- **THEN** omitted `model`/`effort` inherits live `subagent_model` or parent model and authored/parent compatible effort (clearing incompatible effort to `null` rather than failing at sampling), explicit valid `(model, effort)` binds directly on the child, explicit unsupported effort fails fast before creating any worktree with `400 effort-not-allowed`, and `SubagentEntry` / Pager display the child's resolved `model` and `effort`.
+
+#### Scenario: Parent reconfigures a child mid-flight via `conversation_configure` and UI syncs live
+- **WHEN** a parent calls `conversation_configure(targetId, model?, effort?)` targeting an active, idle, or paused strict descendant
+- **THEN** Solaris queues a non-interrupting safe-boundary update (`applied: "queued"`) on active children or applies in-place (`applied: "immediate"`) on idle/paused children without launching/resuming turns, Solaris emits a `conversation_binding` watch event, `grow-runtime` emits `RuntimeEvent::SubagentUpdated` carrying the updated `model` and `effort`, Pager updates `SubagentInfo.reasoning_effort` and `child_view.session.models.reasoning_effort` (including clearing to `None`), and scrollback/peek/activity indicators render `Configure conversation → <target>`.
+
+#### Scenario: Prompts disclose available models, reasoning efforts, and configuration controls
+- **WHEN** Grow renders system prompts for the primary agent or Orchestrator (or reloads `ConfigDomain::Models`)
+- **THEN** the rendered prompts include a deterministic `## Available Models & Reasoning Efforts` section derived strictly from `cfg.models` alongside guidance for `conversation_spawn(model, effort)` and `conversation_configure(targetId, model?, effort?)`.
+
+### Requirement: Delegated conversation turns and Schema v7 runtime event projection
+Grow SHALL support Solaris `v0.20.0` `conversation_delegate(targetId, prompt, artifactRefs?)` and Schema v7 `role: "event"` records across runtime inspection, transcript pagination, offline export, and Pager UI. Internal runtime events (`strict_mode_nudge`, `route_handoff`, `delegation_settled`, `task_board_settle_reminder`, `completion_settle_feedback`, etc.) SHALL NOT leak raw JSON into user/assistant history pages, timeline catalogs, prompt history, or exported transcripts. For child conversations (`conversation_id != "main"`), Grow SHALL extract the delegated `prompt` from `role: "event", event: "delegation_assigned"` records for `SubagentEntry.initial_prompt`, automatic child title generation, child history views, and transcript export.
+
+#### Scenario: Idle-spawned child delegated a task displays its prompt and renders `conversation_delegate` cleanly
+- **WHEN** a parent spawns a child with `conversation_spawn(profileId)` omitting `prompt` and then assigns work via `conversation_delegate(targetId, prompt)`
+- **THEN** Pager renders the parent tool call as `Delegate to conversation → <target>` with activity label `"Delegating to conversation"`, `grow-runtime` extracts the delegated prompt from `delegation_assigned` for `SubagentEntry.initial_prompt`, child title generation, child transcript history, and `grow export`, while excluding non-delegation internal `role: "event"` records from transcripts.

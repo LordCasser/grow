@@ -474,6 +474,7 @@ mod tests {
                 description: Some("核对 OpenSpec 规格和实现状态".into()),
                 initial_prompt: None,
                 model: Some("deepseek/deepseek-flash".into()),
+                effort: None,
                 task_board_rev: None,
                 todos: Vec::new(),
             }),

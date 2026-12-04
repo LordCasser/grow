@@ -632,6 +632,10 @@ fn ensure_child_subagent_inner(
                 info.model = Some(model);
                 meta_changed = true;
             }
+            if info.reasoning_effort != refreshed.reasoning_effort {
+                info.reasoning_effort = refreshed.reasoning_effort;
+                meta_changed = true;
+            }
             if info.prompt.is_none()
                 && let Some(prompt) = refreshed.prompt
             {
@@ -788,11 +792,20 @@ fn ensure_child_subagent_inner(
         if let Some(ref agent_name) = child_agent_name {
             child_view.session.apply_agent_name(Some(agent_name.clone()));
         }
-        if let Some(model_str) = model_for_child {
-            let model_id = ModelId::new(model_str);
-            if child_view.session.models.current.as_ref() != Some(&model_id) {
-                child_view.session.models.set_current(model_id, None);
+        if let Some(entry) = entry_hint {
+            if let Some(model_str) = model_for_child {
+                let model_id = ModelId::new(model_str);
+                if child_view.session.models.current.as_ref() != Some(&model_id) {
+                    child_view.session.models.current = Some(model_id);
+                }
             }
+            // Assign authoritative effort directly (never via `set_current(..., None)`, which
+            // falls back to catalog meta), so `sync_child_control_projection` on child view open
+            // preserves explicit `None` when effort is cleared or unset.
+            child_view.session.models.reasoning_effort = entry
+                .effort
+                .as_deref()
+                .and_then(grow_runtime::config::parse_reasoning_effort);
         }
         if let Some(ref prompt) = prompt_for_child {
             ensure_child_delegated_prompt_block(
@@ -1035,7 +1048,9 @@ fn format_child_tool_activity(tool_name: &str, status: ToolCallLifecycle) -> Str
         "conversation_ask" => "Asking conversation".to_owned(),
         "conversation_send" => "Sending to conversation".to_owned(),
         "conversation_cancel" => "Cancelling conversation".to_owned(),
-        "conversation_close" => "Closing conversation".to_owned(),
+        "conversation_terminate" => "Terminating conversation".to_owned(),
+        "conversation_configure" => "Configuring conversation".to_owned(),
+        "conversation_delegate" => "Delegating to conversation".to_owned(),
         "task_board" => "Updating task board".to_owned(),
         "worktree_land" => "Landing worktree".to_owned(),
         "load_skill" => "Loading skill".to_owned(),
@@ -2993,23 +3008,46 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             for m in model_state.available_models {
                 available.insert(m.model_id.clone(), m);
             }
-            let fallback = Some(model_state.current_model_id);
-            let mut changed = false;
-            for agent in app.agents.values_mut() {
-                let current = agent
-                    .session
-                    .models
-                    .current
-                    .clone()
-                    .filter(|id| available.contains_key(id))
-                    .or_else(|| fallback.clone());
-                agent
-                    .session
-                    .models
-                    .update_catalog(available.clone(), current);
-                changed = true;
+            if target_sid.is_some() {
+                let Some(root_id) = resolve_target_root_agent_id(app, target_sid) else {
+                    return false;
+                };
+                let Some(agent) = app.agents.get_mut(&root_id) else {
+                    return false;
+                };
+                agent.session.models.available = available;
+                agent.session.models.current = Some(model_state.current_model_id);
+                agent.session.models.reasoning_effort = model_state.current_effort;
+                true
+            } else {
+                let fallback = Some(model_state.current_model_id);
+                let mut changed = false;
+                for agent in app.agents.values_mut() {
+                    let current = agent
+                        .session
+                        .models
+                        .current
+                        .clone()
+                        .filter(|id| available.contains_key(id))
+                        .or_else(|| fallback.clone());
+                    let prev_effort = agent.session.models.reasoning_effort;
+                    agent.session.models.available = available.clone();
+                    agent.session.models.current = current;
+                    if let Some(eff) = prev_effort {
+                        let still_supported = agent
+                            .session
+                            .models
+                            .reasoning_effort_options()
+                            .iter()
+                            .any(|opt| opt.effort == eff);
+                        if !still_supported {
+                            agent.session.models.reasoning_effort = None;
+                        }
+                    }
+                    changed = true;
+                }
+                changed
             }
-            changed
         }
 
         RuntimeEvent::ConfigReloaded { .. } | RuntimeEvent::ToolsChanged { .. } => false,
@@ -3514,6 +3552,7 @@ mod tests {
             description: None,
             initial_prompt: None,
             model: None,
+            effort: None,
             task_board_rev: None,
             todos: Vec::new(),
         });
@@ -3877,6 +3916,7 @@ mod tests {
             description: Some("排查 Antigravity 用量同步失败".into()),
             initial_prompt: Some("你负责只读检查仓库代码并追踪同步入口。".into()),
             model: Some("deepseek/deepseek-flash".into()),
+            effort: None,
             task_board_rev: None,
             todos: Vec::new(),
         };
@@ -4211,6 +4251,7 @@ mod tests {
             description: Some("核对 OpenSpec 规格和实现状态".into()),
             initial_prompt: None,
             model: Some("deepseek/deepseek-flash".into()),
+            effort: None,
             task_board_rev: None,
             todos: Vec::new(),
         };
@@ -4225,6 +4266,7 @@ mod tests {
             description: None,
             initial_prompt: None,
             model: Some("magpie/glm-5.4".into()),
+            effort: None,
             task_board_rev: None,
             todos: Vec::new(),
         };
@@ -4304,6 +4346,7 @@ mod tests {
             description: Some("核对 OpenSpec 优先级和实施边界".into()),
             initial_prompt: None,
             model: Some("magpie/glm-5.4".into()),
+            effort: None,
             task_board_rev: None,
             todos: Vec::new(),
         };
@@ -4415,6 +4458,7 @@ label = "X-High"
                     description: Some("Verify record constructor".into()),
                     initial_prompt: Some("Check record constructor".into()),
                     model: None,
+                    effort: None,
                     task_board_rev: None,
                     todos: Vec::new(),
                 }),
@@ -4478,6 +4522,7 @@ label = "X-High"
                     description: Some("Verify record constructor".into()),
                     initial_prompt: Some("Check record constructor".into()),
                     model: None,
+                    effort: None,
                     task_board_rev: None,
                     todos: Vec::new(),
                 }),
@@ -4608,6 +4653,7 @@ label = "X-High"
                     description: None,
                     initial_prompt: None,
                     model: None,
+                    effort: None,
                     task_board_rev: None,
                     todos: Vec::new(),
                 }),
@@ -4628,6 +4674,7 @@ label = "X-High"
                     description: Some("Scan bytecode reader".into()),
                     initial_prompt: Some("Inspect reader".into()),
                     model: None,
+                    effort: None,
                     task_board_rev: None,
                     todos: Vec::new(),
                 }),
@@ -4672,6 +4719,7 @@ label = "X-High"
                     description: Some("Design Java 17 record recovery".into()),
                     initial_prompt: None,
                     model: None,
+                    effort: None,
                     task_board_rev: None,
                     todos: Vec::new(),
                 }),
@@ -5020,8 +5068,16 @@ label = "X-High"
             "Running LSP"
         );
         assert_eq!(
-            format_child_tool_activity("conversation_close", ToolCallLifecycle::Running),
-            "Closing conversation"
+            format_child_tool_activity("conversation_terminate", ToolCallLifecycle::Running),
+            "Terminating conversation"
+        );
+        assert_eq!(
+            format_child_tool_activity("conversation_configure", ToolCallLifecycle::Running),
+            "Configuring conversation"
+        );
+        assert_eq!(
+            format_child_tool_activity("conversation_delegate", ToolCallLifecycle::Running),
+            "Delegating to conversation"
         );
         assert_eq!(
             format_child_tool_activity("plan_control", ToolCallLifecycle::Running),
@@ -5050,6 +5106,7 @@ label = "X-High"
             todos: Vec::new(),
             initial_prompt: Some("work".into()),
             model: Some("openai/gpt-5".into()),
+            effort: None,
             worktree_path: None,
         };
         handle_runtime_event(
@@ -5368,6 +5425,7 @@ label = "X-High"
                         description: Some("Coder worker".into()),
                         initial_prompt: None,
                         model: None,
+                        effort: None,
                         task_board_rev: stale_rev,
                         todos: vec![mk("Stale item", TodoStatus::Pending)],
                     }),
@@ -5416,6 +5474,7 @@ label = "X-High"
                 description: Some("Coder worker".into()),
                 initial_prompt: None,
                 model: None,
+                effort: None,
                 task_board_rev: Some(2),
                 todos: vec![
                     mk("Child rewound 1", TodoStatus::Completed),
@@ -5464,5 +5523,259 @@ label = "X-High"
         assert_eq!(child_info.active_headline.as_deref(), Some("Post-rewind live step"));
         assert_eq!(child_info.task_board_counts.completed, 2);
         assert_eq!(child_info.task_board_counts.blocked, 0);
+    }
+
+    #[test]
+    fn subagent_updated_syncs_and_clears_reasoning_effort_across_child_view_open() {
+        use tool_types::ReasoningEffort;
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        // Give parent a non-None reasoning effort so cloning into child_session would leak it
+        // unless `ensure_child_subagent_inner` overrides it authoritatively.
+        app.agents.get_mut(&id).unwrap().session.models.reasoning_effort =
+            Some(ReasoningEffort::Max);
+
+        // 1. Initial child SubagentUpdated with explicit model + high effort.
+        let initial = SubagentEntry {
+            conversation_id: "conv_eff_1".into(),
+            parent_id: Some("main".into()),
+            profile_id: "coder".into(),
+            lifecycle: "active".into(),
+            phase: Some("Sampling".into()),
+            worktree_path: None,
+            active_headline: None,
+            description: Some("Effort worker".into()),
+            initial_prompt: Some("Refactor module".into()),
+            model: Some("openai/gpt-5".into()),
+            effort: Some("high".into()),
+            task_board_rev: None,
+            todos: Vec::new(),
+        };
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::SubagentUpdated(initial.clone()),
+            ),
+            &mut app,
+        );
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_eff_1"].reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            app.agents[&id].subagent_views["conv_eff_1"]
+                .session
+                .models
+                .current
+                .as_ref()
+                .map(|m| m.0.as_ref()),
+            Some("openai/gpt-5")
+        );
+        assert_eq!(
+            app.agents[&id].subagent_views["conv_eff_1"]
+                .session
+                .models
+                .reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+
+        // 2. Placeholder streaming event (`entry_hint: None`) must NOT overwrite effort.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TextDelta {
+                    conversation_id: "conv_eff_1".into(),
+                    turn_id: "t1".into(),
+                    request_ref: None,
+                    attempt: None,
+                    delta: "working...".into(),
+                },
+            ),
+            &mut app,
+        );
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_eff_1"].reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            app.agents[&id].subagent_views["conv_eff_1"]
+                .session
+                .models
+                .reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
+
+        // 3. Mid-flight `conversation_configure(effort: null)` clears effort to None on both
+        //    SubagentInfo and child_view.session.models, surviving `sync_child_control_projection`.
+        let cleared = SubagentEntry {
+            model: Some("openai/gpt-5-mini".into()),
+            effort: None,
+            ..initial
+        };
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::SubagentUpdated(cleared),
+            ),
+            &mut app,
+        );
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_eff_1"].model.as_deref(),
+            Some("openai/gpt-5-mini")
+        );
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_eff_1"].reasoning_effort,
+            None
+        );
+        assert_eq!(
+            app.agents[&id].subagent_views["conv_eff_1"]
+                .session
+                .models
+                .reasoning_effort,
+            None
+        );
+
+        // Opening child view triggers `sync_child_control_projection`: must preserve None!
+        sync_child_control_projection(app.agents.get_mut(&id).unwrap(), "conv_eff_1");
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_eff_1"].model.as_deref(),
+            Some("openai/gpt-5-mini")
+        );
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_eff_1"].reasoning_effort,
+            None
+        );
+    }
+
+    #[test]
+    fn session_scoped_models_updated_syncs_effort_fallback_and_isolates_tabs() {
+        use grow_runtime::types::{ModelInfo, SessionModelState};
+        use tool_types::ReasoningEffort;
+
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id_a = AgentId(0);
+        let sid_a = app.agents[&id_a].session.session_id.clone().unwrap();
+
+        // Add a second tab (AgentId(1)) bound to a different session `sid_b`.
+        let id_b = AgentId(1);
+        let mut agent_b = crate::app::agent_view::test_agent_view(
+            Some("session-peer-b"),
+            std::path::PathBuf::from("/tmp"),
+        );
+        agent_b.session.models.current = Some(ModelId::new("peer/stay-model"));
+        agent_b.session.models.reasoning_effort = Some(ReasoningEffort::Low);
+        app.agents.insert(id_b, agent_b);
+
+        let make_model = |id: &str, efforts: &[ReasoningEffort]| {
+            let mut m = ModelInfo::new(id, id);
+            m.reasoning_efforts = efforts
+                .iter()
+                .copied()
+                .map(grow_runtime::types::ReasoningEffortOption::from_effort)
+                .collect();
+            m
+        };
+        let catalog = vec![
+            make_model("mock/m-default", &[ReasoningEffort::Low, ReasoningEffort::High]),
+            make_model("mock/m-pro", &[ReasoningEffort::High, ReasoningEffort::Max]),
+            make_model("mock/m-lite", &[]),
+        ];
+
+        // 1. Model rename fallback preserving compatible `Max` effort (even though ModelInfo.meta
+        //    has no `"reasoningEffort"` default key).
+        let mut ms_rename = SessionModelState::new("mock/m-pro", catalog.clone());
+        ms_rename.current_effort = Some(ReasoningEffort::Max);
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid_a.0.to_string(),
+                RuntimeEvent::ModelsUpdated(ms_rename),
+            ),
+            &mut app,
+        ));
+        assert_eq!(
+            app.agents[&id_a].session.models.current,
+            Some(ModelId::new("mock/m-pro"))
+        );
+        assert_eq!(
+            app.agents[&id_a].session.models.reasoning_effort,
+            Some(ReasoningEffort::Max)
+        );
+        // Peer tab B must remain completely untouched!
+        assert_eq!(
+            app.agents[&id_b].session.models.current,
+            Some(ModelId::new("peer/stay-model"))
+        );
+        assert_eq!(
+            app.agents[&id_b].session.models.reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+
+        // 2. EffortUnsupported clears effort to `None` on unchanged model `mock/m-pro`.
+        let mut ms_effort_cleared = SessionModelState::new("mock/m-pro", catalog.clone());
+        ms_effort_cleared.current_effort = None;
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid_a.0.to_string(),
+                RuntimeEvent::ModelsUpdated(ms_effort_cleared),
+            ),
+            &mut app,
+        ));
+        assert_eq!(
+            app.agents[&id_a].session.models.current,
+            Some(ModelId::new("mock/m-pro"))
+        );
+        assert_eq!(app.agents[&id_a].session.models.reasoning_effort, None);
+
+        // 3. Switch between two available models (`mock/m-pro` -> `mock/m-default` + `Low`)
+        //    even though `mock/m-pro` remains in `available`.
+        let mut ms_switch = SessionModelState::new("mock/m-default", catalog);
+        ms_switch.current_effort = Some(ReasoningEffort::Low);
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid_a.0.to_string(),
+                RuntimeEvent::ModelsUpdated(ms_switch),
+            ),
+            &mut app,
+        ));
+        assert_eq!(
+            app.agents[&id_a].session.models.current,
+            Some(ModelId::new("mock/m-default"))
+        );
+        assert_eq!(
+            app.agents[&id_a].session.models.reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        // Peer tab B still isolated.
+        assert_eq!(
+            app.agents[&id_b].session.models.current,
+            Some(ModelId::new("peer/stay-model"))
+        );
+        assert_eq!(
+            app.agents[&id_b].session.models.reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+
+        // 4. Unscoped global catalog reload with narrowed reasoning efforts clears removed tier
+        //    while preserving valid model/effort on other tabs.
+        let narrowed_catalog = vec![
+            make_model("mock/m-default", &[ReasoningEffort::High]),
+            make_model("peer/stay-model", &[ReasoningEffort::Low, ReasoningEffort::High]),
+        ];
+        let ms_global = SessionModelState::new("mock/m-default", narrowed_catalog);
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::global(RuntimeEvent::ModelsUpdated(ms_global)),
+            &mut app,
+        ));
+        assert_eq!(
+            app.agents[&id_a].session.models.reasoning_effort, None,
+            "removed tier `low` must be cleared on unscoped catalog shrink"
+        );
+        assert_eq!(
+            app.agents[&id_b].session.models.reasoning_effort,
+            Some(ReasoningEffort::Low),
+            "still-supported tier `low` must be preserved on peer tab"
+        );
     }
 }

@@ -19,7 +19,6 @@
 | `pty_e2e_config_ui` 剩余 v2→v3 用例对齐 | `/plugins` 已移除、`reasoning_efforts` 取消自定义标签、`prompt_suggestion` mock probe、`verb_group_streaming_fold_pty` 节奏断言 | `pty_e2e_smoke` 已 29/29 全绿，`pty_e2e_config_ui` 11/15 通过；其余 4 项属 v2 功能移除或测试节奏漂移，需按 v3 契约单独清理或改写。 |
 | `pager-pty-harness` 与剩余 v2→v3 PTY 用例迁移 | `plan_approval_resume.rs` / `prompt_history_durable_quit.rs`（仍读取已删除的 v2 `sessions/<cwd>/<sid>/timeline.jsonl`）、`resize_preserves_scroll_position`、`queued_bash_promotion_renders_output_pty`、`minimal_parked_plan_commits_to_scrollback`、`minimal_parked_plan_survives_quit`、`minimal_ctrl_d_confirms_and_quits`、`crates/codegen/cli/tests/update_notice_pty.rs`（仍等待 `"grow · Mock"`） | v3 会话已迁至 Solaris `$GROW_HOME/state/sessions/<sid>/journal.jsonl`，且 minimal 模式 parked-plan / Ctrl+C 清除确认与旧 mock 标头存在 v2→v3 漂移；上述 PTY 用例需按 v3 存储与 UI 契约单独迁写，未迁写前不纳入 `core-regression` 阻断门禁。 |
 | `local-coordination` 主规范 v2 残留条文对账 | `openspec/specs/local-coordination/spec.md` 与 `docs/architecture/local-coordination.md` | 仍保留 v2 `crates/codegen/shell` 跨进程 peer IPC / ACP 协调条文与已删除的 `scripts/test_local_coordination.py` 引用；待 v3 多会话/跨会话协调边界稳定后独立清理对账。 |
-| `compaction_plan_schema` OpenAI `strict: true` 合规性 | `solaris-agent` `runtime/context/compaction_plan.rs`、`runtime/sideband.rs` 与 `llm/openai_responses.rs` | `compaction_plan_schema()` 缺少 `additionalProperties: false` 且 `spans.items.required` 未包含可选 `summary`/`preservedRefs`，而 `sideband.rs`/`openai_responses.rs` 硬编码 `strict: true`。需协调本地 `argument_violation` 校验与测试样例后独立修复。 |
 
 ## 明确暂缓的方向
 

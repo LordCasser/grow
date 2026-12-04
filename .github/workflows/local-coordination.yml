@@ -103,7 +103,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::live_runtime_target_closed_hint_and_conversation_close_slot_reclamation
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::live_runtime_target_closed_hint_and_conversation_terminate_slot_reclamation
           python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::single_logical_provider_uses_solaris_v0_14_per_model_overrides_and_canonical_spawn
           python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::permission_downgrade_clears_session_edits_and_subagent_profiles_enforce_boundaries
           python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::query_prompt_status_resolves_child_conversation_and_builds_subagent_metadata

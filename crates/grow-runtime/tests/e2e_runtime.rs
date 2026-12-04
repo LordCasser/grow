@@ -952,7 +952,7 @@ async fn e2e_subagent_spawn_metadata_and_custom_subagent_profile() {
     let spawn_args = serde_json::to_string(&json!({
         "profileId": "audit-helper",
         "conversationId": "child-audit",
-        "initialMessage": "Audit this repository"
+        "prompt": "Audit this repository"
     }))
     .unwrap();
 
@@ -2626,7 +2626,7 @@ async fn e2e_v0_10_0_warm_index_lock_free_inspect_long_prompt_and_fault_tolerant
     let inspector = ctrl_b.inspect_session("sess-v10").await.unwrap();
     let view = inspector.view().unwrap();
     assert_eq!(view.session_id, "sess-v10");
-    assert_eq!(view.schema_version, 6);
+    assert_eq!(view.schema_version, 7);
     inspector.close();
 
     // Offline read seam on `ctrl_b` succeeds lock-free even while `ctrl_a` is open!

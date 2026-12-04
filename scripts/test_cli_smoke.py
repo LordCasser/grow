@@ -160,7 +160,7 @@ class MockModelHandler(http.server.BaseHTTPRequestHandler):
                 tool_call = (
                     "call_smoke_spawn",
                     "conversation_spawn",
-                    {"profileId": "explore", "initialMessage": CHILD_TASK_PROMPT},
+                    {"profileId": "explore", "prompt": CHILD_TASK_PROMPT},
                 )
             elif not any(CHILD_ANSWER in text for text in tool_texts):
                 cid = extract_spawned_conversation_id(tool_texts)

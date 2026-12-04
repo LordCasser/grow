@@ -589,11 +589,16 @@ mod tests {
             let head = primary.render_with_renderer(&renderer).unwrap();
             assert!(head.contains("<conversation_coordination>"), "{head}");
             assert!(head.contains("`conversation_spawn`"), "{head}");
+            assert!(head.contains("`conversation_configure("), "{head}");
+            assert!(head.contains("`conversation_delegate("), "{head}");
             assert!(head.contains("`conversation_observe`"), "{head}");
             assert!(head.contains("`conversation_ask`"), "{head}");
             assert!(head.contains("`conversation_send`"), "{head}");
             assert!(head.contains("`conversation_cancel`"), "{head}");
-            assert!(head.contains("`conversation_close`"), "{head}");
+            assert!(head.contains("`conversation_terminate`"), "{head}");
+            assert!(!head.contains("conversation_close"), "{head}");
+            assert!(head.contains("autoWake"), "{head}");
+            assert!(!head.contains("wakeMode"), "{head}");
             assert!(head.contains("retention: \"persistent\""), "{head}");
             assert!(head.contains("worktree_land"), "{head}");
             assert!(head.contains("A wait ending is not proof"), "{head}");

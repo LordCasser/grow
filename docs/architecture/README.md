@@ -7,7 +7,7 @@ cli (`grow` 组合根)
  └── pager / pager-minimal / pager-render / headless (`grow -p`)
       └── grow-runtime (薄本地 Coding 宿主编排层)
            ├── agent / tools / mcp / hooks / sandbox / fast-worktree / hunk-tracker
-           └── solaris-agent v0.16.0 (PerSessionDir 存储、会话级锁、惰性前缀冷开、索引分页/摘要、无锁只读检视、单逻辑多协议 Per-Model 覆写、解耦式 L2 中转兼容 SSE 流解码与封闭枚举 invalid-stream 诊断、有界自动重试与结构化传输诊断、工具参数 256 KiB 完整保真与非破坏 Anthropic 回放、按模型窗口 10% 自适应工具输出配额、异步 ReAct、动态工具组/纯数据 Skills、TaskBoard、CompletionGate 与多对话树内核)
+           └── solaris-agent v0.20.0 (Schema v7 原生 `role: "event"`、PerSessionDir 存储、会话级锁、惰性前缀冷开、索引分页/摘要、无锁只读检视、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Per-Model 覆写、有界自动重试与结构化传输诊断、异步 ReAct、动态工具组/纯数据 Skills、TaskBoard、CompletionGate 与多对话树内核)
 ```
 
 ## 核心设计不变量
@@ -30,7 +30,7 @@ cli (`grow` 组合根)
    - 普通工具由 Solaris `ToolScheduler`（`ConcurrentPool` / `ExclusiveSerial`）异步重叠调度；主会话与可写子代理原生启用 Lane-1 `TaskBoard`，Pager 只读聚合子代理任务树；
    - `Stop`/`SubagentStop` Hooks 与轮内 `Goal` 验证在 `CompletionGate.on_before_settle` / `settle_presets` 内执行（无虚假 `Idle`；到达 `max_settle_bounces` 直接结算避免重复计数，基于真实 `session.usage()` 累计用量与根对话真实工具进展信号判定预算与连续阻塞，并支持可选 `[goal].verify_completion` 同模型有界超时 fail-open 单次 `ctx.probe()` 完成度审计，零 `SidebandCommit`）；
    - 多步子代理经 `ConversationRegistry` 与 `AgentServerOptions.resolve_spawn` 绑定动态隔离 `cwd` / worktree（git 仓库创建失败 fail-closed，内置编辑工具硬拦截绝对路径越界写入 `403 worktree-escape-denied`），主对话通过 `worktree_land(diff | apply | discard)` 审阅并按 shadow-git 检查点保护落地变更；支持 `/tasks steer <id> <message>` 轻量纠偏与并发 `question_queue` / `permission_queue` 队列化审批；
-   - `Monitor`、`/loop` 定时任务与跨安全点 `Goal` 续跑经 `Session::post_event(...)` 注入非用户 `Inbox` 合成事件唤醒主循环。
+   - `Monitor`、`/loop` 定时任务与跨安全点 `Goal` 续跑经 `Session::post_to_inbox(...)` 注入非用户 `Inbox` 事件唤醒主循环。
 6. **非侵入式旁路（100% 共享前缀 KV Cache）**：
    - `Auto` 权限安全分类器、`/btw` 侧问与 `/recap` 回顾统一走 Solaris `ConversationHandle::probe()`，零主时间线污染。
 7. **异步后台 MCP、三层配置模型与多会话热更新（[`live_config.rs`](../../crates/grow-runtime/src/live_config.rs)）**：

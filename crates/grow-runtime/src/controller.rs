@@ -1,4 +1,4 @@
-//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v0.16.0.
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v0.20.0.
 //!
 //! Manages:
 //! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes
@@ -35,17 +35,18 @@ use mcp::{McpPool, McpPoolEvent};
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, AgentServerOptions, ArtifactSource, ArtifactSourceKind, CompactOptions,
+    AgentServer, AgentServerOptions, ArtifactSource, ArtifactSourceKind, BindingFallbackContext,
+    BindingFallbackDecision, BindingFallbackPolicy, BindingFallbackReason, CompactOptions,
     CompactionOptions, CompletionPolicy, ContentPart, ContextOptions, CreateSessionOptions,
-    DelegationOptions, DirectiveOptions, ForkSessionOptions, HumanInteractionOptions,
-    InheritSkillsMode, MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
-    MessagesPageOptions, OverrideScope, PostEventOptions, ProfileDefinition, ProfileOptions,
-    Protocol, ResolveSpawnFn, RetentionPolicy, Session, SessionInspector, SessionOverridesPatch,
-    SessionSummary, SessionToolEntry, SettleCandidate, SettleDecision, SettlePolicyFn,
-    SpawnResolution, SpawnResolveContext, TaskBoardConfig, ToolFactsByRefsOptions,
-    ToolFactsByRefsResult, ToolOverrideState, ToolPoolConfig, ToolSchedulingOptions, ToolStatus,
-    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, create_agent_server,
-    define_profile,
+    DelegationOptions, DirectiveOptions, EffortOverride, ForkSessionOptions,
+    HumanInteractionOptions, InheritSkillsMode, MessageSummariesOptions, MessageSummary,
+    MessageSummaryPage, MessagesPage, MessagesPageOptions, OverrideScope, PostToInboxOptions,
+    ProfileDefinition, ProfileOptions, Protocol, ResolveSpawnFn, RetentionPolicy, Session,
+    SessionInspector, SessionOverridesPatch, SessionSummary, SessionToolEntry, SettleCandidate,
+    SettleDecision, SettlePolicyFn, SpawnResolution, SpawnResolveContext, TaskBoardConfig,
+    ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolOverrideState, ToolPoolConfig,
+    ToolSchedulingOptions, ToolStatus, TurnSettleContext, UpdateMetadataOptions,
+    UpdateSurfacePatch, create_agent_server, define_profile,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -333,7 +334,9 @@ struct ActiveSessionState {
     hooks: Arc<RuntimeHooks>,
     overlay: Arc<RwLock<SessionOverlay>>,
     live_models: Arc<RwLock<IndexMap<String, ResolvedModelEntry>>>,
-    retained_models: RwLock<IndexMap<String, ResolvedModelEntry>>,
+    /// Additive credential cache covering every model ever live in this session so in-flight
+    /// `pinned_core` turns can still resolve their credentials after a model is removed from disk.
+    known_credentials: Arc<RwLock<IndexMap<String, ResolvedModelEntry>>>,
     draft_queue: Arc<RwLock<DraftQueue>>,
     goal: Arc<RwLock<Option<GoalState>>>,
     behavior: Arc<RwLock<BehaviorId>>,
@@ -344,7 +347,7 @@ struct ActiveSessionState {
     active_agent: RwLock<AgentDefinition>,
     agent_defs: RwLock<Vec<AgentDefinition>>,
     primary_presets: RwLock<BTreeMap<String, String>>,
-    subagent_entries: RwLock<Vec<SubagentProfileSpec>>,
+    subagent_entries: Arc<RwLock<Vec<SubagentProfileSpec>>>,
     agents_md_section: RwLock<Option<String>>,
     available_skills: RwLock<Vec<SkillInfo>>,
     template_renderer: TemplateRenderer,
@@ -411,7 +414,7 @@ impl SessionPoolState {
 pub struct RuntimeController {
     grow_home: PathBuf,
     base_cwd: RwLock<PathBuf>,
-    config: RwLock<RuntimeConfig>,
+    config: Arc<RwLock<RuntimeConfig>>,
     config_revision: AtomicU64,
     prompt_catalog_cache: RwLock<Option<CachedPromptCatalog>>,
     domain_hashes: RwLock<ConfigDomainHashes>,
@@ -439,7 +442,7 @@ impl RuntimeController {
         let ctrl = Arc::new(Self {
             grow_home,
             base_cwd: RwLock::new(cwd),
-            config: RwLock::new(config),
+            config: Arc::new(RwLock::new(config)),
             config_revision: AtomicU64::new(1),
             prompt_catalog_cache: RwLock::new(None),
             domain_hashes: RwLock::new(hashes),
@@ -1635,8 +1638,7 @@ impl RuntimeController {
         let (skill_defs, skills_knowledge) = build_skills_surface(&skills);
         *state.available_skills.write() = skills;
 
-        let merged_models = effective_models_for_surface(&cfg, &state.retained_models.read());
-        let profile_default_model = resolve_profile_default_model(&cfg, &merged_models);
+        let profile_default_model = resolve_profile_default_model(&cfg, &cfg.models);
         let default_root_agent = state
             .agent_defs
             .read()
@@ -1651,7 +1653,7 @@ impl RuntimeController {
             &state.subagent_entries.read(),
             &profile_default_model,
             &cfg,
-            &merged_models,
+            &cfg.models,
             &state.all_tool_names,
             &state.read_only_tool_names,
             &state.serial_tool_names,
@@ -1781,8 +1783,18 @@ impl RuntimeController {
             )
         });
         if needs_surface_update {
+            let models_changed = changed_domains.contains(&ConfigDomain::Models);
             let skills_changed = changed_domains.contains(&ConfigDomain::Skills);
             let agents_changed = changed_domains.contains(&ConfigDomain::Agents);
+            let available_models_snapshot: Vec<ModelInfo> = if models_changed {
+                next_cfg
+                    .models
+                    .values()
+                    .map(ModelInfo::from_resolved)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for state in &open_sessions {
                 let _guard = self.reconcile_lock.lock().await;
                 let overlay = state.overlay.read().clone();
@@ -1790,15 +1802,19 @@ impl RuntimeController {
                     .gate
                     .set_goal_verify_completion(next_cfg.goal_verify_completion);
 
-                // Merge active retained models so removing a model still referenced on this
-                // open session's live branch never triggers Solaris `409 model-in-use`.
-                let merged_models =
-                    effective_models_for_surface(&next_cfg, &state.retained_models.read());
-                *state.live_models.write() = merged_models.clone();
+                if models_changed {
+                    // Additively retain credentials so in-flight `pinned_core` turns can still
+                    // authenticate against a removed model until their active turn settles.
+                    let mut creds = state.known_credentials.write();
+                    for (k, entry) in &next_cfg.models {
+                        creds.insert(k.clone(), entry.clone());
+                    }
+                }
+                *state.live_models.write() = next_cfg.models.clone();
                 let provider_defaults = next_cfg.provider_default_groups();
-                let providers = build_runtime_providers(&merged_models, &provider_defaults);
+                let providers = build_runtime_providers(&next_cfg.models, &provider_defaults);
 
-                if agents_changed || skills_changed {
+                if models_changed || agents_changed || skills_changed {
                     let active_agent_snap = state.active_agent.read().clone();
                     let catalog = build_session_prompt_catalog_in(
                         &self.grow_home,
@@ -1822,7 +1838,7 @@ impl RuntimeController {
 
                 let (skill_defs, skills_knowledge) =
                     build_skills_surface(&state.available_skills.read());
-                let profile_default_model = resolve_profile_default_model(&next_cfg, &merged_models);
+                let profile_default_model = resolve_profile_default_model(&next_cfg, &next_cfg.models);
                 let default_root_agent = state
                     .agent_defs
                     .read()
@@ -1837,7 +1853,7 @@ impl RuntimeController {
                     &state.subagent_entries.read(),
                     &profile_default_model,
                     &next_cfg,
-                    &merged_models,
+                    &next_cfg.models,
                     &state.all_tool_names,
                     &state.read_only_tool_names,
                     &state.serial_tool_names,
@@ -1855,7 +1871,7 @@ impl RuntimeController {
                 )?;
 
                 let mut patch = UpdateSurfacePatch::new().with_profiles(profiles);
-                if changed_domains.contains(&ConfigDomain::Models) {
+                if models_changed {
                     patch = patch.with_providers(providers);
                 }
                 if agents_changed {
@@ -1869,21 +1885,38 @@ impl RuntimeController {
                     .update_surface(patch)
                     .await
                     .map_err(|e| anyhow::anyhow!("update_surface failed ({}): {e}", e.code))?;
+
+                if models_changed {
+                    if has_stale_open_binding(&state.session, &next_cfg.models) {
+                        // Ignore `session-busy` when a turn is in-flight; Solaris's
+                        // `BindingFallbackPolicy` already handles boundary/surface materialization.
+                        let _ = state.session.rebind(None, None).await;
+                    }
+                    sync_main_binding_into_state(state, &self.event_tx.scoped(&state.session_id))
+                        .await;
+                    let mut per_session_models = SessionModelState::new(
+                        state.current_model.read().clone(),
+                        available_models_snapshot.clone(),
+                    );
+                    per_session_models.current_effort = *state.current_effort.read();
+                    let _ = self.event_tx.send_for(
+                        &state.session_id,
+                        RuntimeEvent::ModelsUpdated(per_session_models),
+                    );
+                }
             }
 
-            if changed_domains.contains(&ConfigDomain::Models) {
+            if models_changed {
+                // Unscoped catalog broadcast keeps unbound welcome tabs synchronized;
+                // bound sessions already received their authoritative session-scoped update above.
                 let cur_model = active_state
                     .as_ref()
                     .map(|s| s.current_model.read().clone())
                     .or_else(|| next_cfg.default_model.clone())
                     .or_else(|| next_cfg.models.keys().next().cloned())
                     .unwrap_or_default();
-                let available_models: Vec<ModelInfo> = next_cfg
-                    .models
-                    .values()
-                    .map(ModelInfo::from_resolved)
-                    .collect();
-                let mut model_state = SessionModelState::new(cur_model, available_models);
+                let mut model_state =
+                    SessionModelState::new(cur_model, available_models_snapshot);
                 model_state.current_effort = active_state
                     .as_ref()
                     .and_then(|s| *s.current_effort.read());
@@ -2313,6 +2346,7 @@ impl RuntimeController {
                 .await
                 .map_err(|e| anyhow::anyhow!("rewind failed ({}): {e}", e.code))?;
             state.recap_gate.bump_epoch();
+            sync_main_binding_into_state(&state, &self.event_tx.scoped(&state.session_id)).await;
         }
 
         let restored_files = if rewind_files {
@@ -2918,7 +2952,7 @@ impl RuntimeController {
         let opts = CompactOptions {
             focus,
             model: compaction_model,
-            tools_mode: None,
+            ..CompactOptions::default()
         };
         state
             .session
@@ -3084,11 +3118,11 @@ impl RuntimeController {
                         "[Goal Started]\nObjective: {rest}\n\
                          Begin working toward this objective now. Execute concrete steps and verify your results before calling `update_goal` with `status = \"completed\"`."
                     );
-                    let mut post_opts = PostEventOptions::new("goal", start_prompt);
+                    let mut post_opts = PostToInboxOptions::new("goal", start_prompt);
                     post_opts.conversation_id = Some("main".to_owned());
                     post_opts.coalesce_key = Some("goal:start".to_owned());
                     post_opts.wake = Some("always".to_owned());
-                    let _ = state.session.post_event(post_opts).await;
+                    let _ = state.session.post_to_inbox(post_opts).await;
                 }
                 Ok(format!("Goal set: {rest}"))
             }
@@ -3176,11 +3210,11 @@ impl RuntimeController {
                         "[Goal Resumed]\nObjective: {objective}\n\
                          Resume pursuing this objective from current workspace evidence. Execute the next concrete step and verify before calling `update_goal` with `status = \"completed\"`."
                     );
-                    let mut post_opts = PostEventOptions::new("goal", resume_prompt);
+                    let mut post_opts = PostToInboxOptions::new("goal", resume_prompt);
                     post_opts.conversation_id = Some("main".to_owned());
                     post_opts.coalesce_key = Some("goal:resume".to_owned());
                     post_opts.wake = Some("always".to_owned());
-                    let _ = state.session.post_event(post_opts).await;
+                    let _ = state.session.post_to_inbox(post_opts).await;
                 }
                 Ok("Goal resumed.".to_owned())
             }
@@ -4104,6 +4138,7 @@ impl RuntimeController {
         if extra_rules.as_deref().is_some_and(|r| !r.trim().is_empty()) {
             let agents_md_section = state.agents_md_section.read().clone();
             let available_skills = state.available_skills.read().clone();
+            let models_snap = self.config.read().models.clone();
             let rendered = render_agent_system_prompt_with_rules(
                 &active_def,
                 PromptAudience::Primary,
@@ -4114,6 +4149,7 @@ impl RuntimeController {
                 agents_md_section.as_deref(),
                 &available_skills,
                 extra_rules.as_deref(),
+                Some(&models_snap),
             )
             .await;
             actions.push(json!({"type": "instructions", "instructions": rendered}));
@@ -4648,13 +4684,7 @@ impl RuntimeController {
             .unwrap_or_else(|| TemplateRenderer::new(Default::default(), Default::default()));
 
         let live_models = Arc::new(RwLock::new(cfg.models.clone()));
-        let mut retained_models_init = IndexMap::new();
-        if let Some(entry) = cfg.models.get(&profile_default_model).cloned() {
-            retained_models_init.insert(profile_default_model.clone(), entry);
-        }
-        if let Some(entry) = cfg.models.get(&selected_model).cloned() {
-            retained_models_init.insert(selected_model.clone(), entry);
-        }
+        let known_credentials = Arc::new(RwLock::new(cfg.models.clone()));
         let provider_defaults = cfg.provider_default_groups();
         let providers = build_runtime_providers(&cfg.models, &provider_defaults);
         let cache_key = cli_agents.is_empty().then(|| PromptCatalogCacheKey {
@@ -4719,19 +4749,9 @@ impl RuntimeController {
         meta.reasoning_effort = effective_effort;
         let shared_meta = Arc::new(RwLock::new(meta));
 
-        let worktree_profiles: HashSet<String> = prompt_catalog
-            .subagent_entries
-            .iter()
-            .filter(|s| s.isolate_worktree)
-            .map(|s| s.profile_id.clone())
-            .collect();
-        let subagent_agent_names: BTreeMap<String, String> = prompt_catalog
-            .subagent_entries
-            .iter()
-            .map(|s| (s.profile_id.clone(), s.agent_name.clone()))
-            .collect();
+        let subagent_entries = Arc::new(RwLock::new(prompt_catalog.subagent_entries));
 
-        // Register enabled skills directly on the Solaris v0.9.0 server surface (zero `_skills/` disk I/O).
+        // Register enabled skills directly on the Solaris server surface (zero `_skills/` disk I/O).
         let (skill_defs, skills_knowledge) =
             build_skills_surface(&prompt_catalog.available_skills);
 
@@ -4741,7 +4761,7 @@ impl RuntimeController {
         let profiles = build_runtime_profiles(
             &default_root_agent.name,
             prompt_catalog.primary_presets.clone(),
-            &prompt_catalog.subagent_entries,
+            &subagent_entries.read(),
             &profile_default_model,
             &cfg,
             &cfg.models,
@@ -4761,7 +4781,7 @@ impl RuntimeController {
             session_event_tx.clone(),
         )?;
 
-        let models_for_creds = Arc::clone(&live_models);
+        let models_for_creds = Arc::clone(&known_credentials);
         let cred_resolver: solaris_agent::CredentialResolverFn =
             Arc::new(move |cred_ref: String| {
                 let models = models_for_creds.read().clone();
@@ -4793,14 +4813,16 @@ impl RuntimeController {
         let spawn_resolver = build_spawn_resolver(
             session_id.clone(),
             cwd.clone(),
-            worktree_profiles,
-            subagent_agent_names,
+            Arc::clone(&self.config),
+            Arc::clone(&live_models),
+            Arc::clone(&subagent_entries),
         );
 
         let sessions_root = sessions_root_in(&self.grow_home);
         let mut srv_opts = AgentServerOptions::new(sessions_root, profiles, providers)
             .with_storage(grow_storage_options())
-            .with_skills(skill_defs);
+            .with_skills(skill_defs)
+            .with_binding_fallback(build_binding_fallback_policy(Arc::clone(&self.config)));
         srv_opts.registered_tools = built_tools.registered_tools;
         srv_opts.tool_groups = initial_mcp_tool_groups;
         srv_opts.resolve_credential = Some(cred_resolver);
@@ -4856,9 +4878,10 @@ impl RuntimeController {
                     let rendered = if behavior == BehaviorId::Orchestrator {
                         render_orchestrator_system_prompt(
                             &cwd,
-                            &prompt_catalog.subagent_entries,
+                            &subagent_entries.read(),
                             prompt_catalog.agents_md_section.as_deref(),
                             extra_rules.as_deref(),
+                            Some(&cfg.models),
                         )
                     } else {
                         render_agent_system_prompt_with_rules(
@@ -4871,6 +4894,7 @@ impl RuntimeController {
                             prompt_catalog.agents_md_section.as_deref(),
                             &prompt_catalog.available_skills,
                             extra_rules.as_deref(),
+                            Some(&cfg.models),
                         )
                         .await
                     };
@@ -4911,265 +4935,41 @@ impl RuntimeController {
                 .await
                 .map_err(|e| map_runtime_storage_error(&session_id, e))?;
             // Recover interrupted active turns first so conversations settle to idle/paused
-            // before compatibility rebinding or binding-only migration directives run.
+            // before native Solaris v0.20.0 `BindingFallbackPolicy::Custom` rebinding runs.
             let _ = s.recover().await;
-            // Rebind cleanly if host-side AGENTS.md / .grow/agents/*.md / config / SDK presets
-            // changed between restarts (`implementation.compatible == false`).
-            if s.view()
+            let needs_rebind = s
+                .view()
                 .ok()
-                .and_then(|v| v.pointer("/implementation/compatible").and_then(Value::as_bool))
+                .and_then(|v| {
+                    v.pointer("/implementation/compatible")
+                        .and_then(Value::as_bool)
+                })
                 == Some(false)
-            {
-                if let Err(rebind_err) = s.rebind(None, None).await {
-                    // When a persisted conversation still references a removed/renamed model key
-                    // (e.g., deleted from config.toml or pre-v0.14.0 split-protocol key), Solaris
-                    // rejects `rebind` with model-not-found while `directive`/`submit` require
-                    // compatibility first. Break the Catch-22 cleanly via sanctioned public APIs:
-                    // temporary bridge surface -> rebind -> binding-only followUp directives on
-                    // non-closed conversations -> restore clean surface -> final rebind.
-                    let stale_convs: Vec<(String, String, String, Option<String>)> = s
-                        .conversations()
-                        .list()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|c| {
-                            let cid = c.get("conversationId")?.as_str()?.to_owned();
-                            let lifecycle = c
-                                .get("lifecycle")
-                                .and_then(Value::as_str)
-                                .unwrap_or("idle")
-                                .to_owned();
-                            let model = c
-                                .pointer("/activeBinding/model")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|m| !m.is_empty() && !cfg.models.contains_key(*m))?
-                                .to_owned();
-                            let effort = c
-                                .pointer("/activeBinding/effort")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|e| !e.is_empty())
-                                .map(str::to_owned);
-                            Some((cid, lifecycle, model, effort))
-                        })
-                        .collect();
-
-                    if stale_convs.is_empty() {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            error = %rebind_err,
-                            "session rebind on reopen failed"
-                        );
-                    } else {
-                        let mut bridge_entries: IndexMap<String, ResolvedModelEntry> =
-                            IndexMap::new();
-                        let mut closed_stale_keys: HashSet<String> = HashSet::new();
-                        let mut migrations: Vec<(String, String, Option<String>)> = Vec::new();
-
-                        for (cid, lifecycle, raw_model, existing_effort) in &stale_convs {
-                            let Some((raw_prov, raw_slug)) = raw_model
-                                .split_once('/')
-                                .filter(|(p, sl)| !p.is_empty() && !sl.is_empty())
-                            else {
-                                continue;
-                            };
-                            let Some(replacement_key) = resolve_stale_model_replacement(
-                                cid,
-                                raw_model,
-                                &selected_model,
-                                &profile_default_model,
-                                &cfg,
-                            ) else {
-                                continue;
-                            };
-                            let Some(target_entry) = cfg.models.get(&replacement_key) else {
-                                continue;
-                            };
-                            let bridge = bridge_entries
-                                .entry(raw_model.clone())
-                                .or_insert_with(|| {
-                                    let mut cloned = target_entry.clone();
-                                    cloned.key = raw_model.clone();
-                                    cloned.provider_id = raw_prov.to_owned();
-                                    cloned.display_name = raw_slug.to_owned();
-                                    cloned
-                                });
-                            if let Some(eff_str) = existing_effort.as_deref()
-                                && let Some(parsed_eff) = parse_reasoning_effort(eff_str)
-                                && !bridge.reasoning_efforts.contains(&parsed_eff)
-                            {
-                                bridge.reasoning_efforts.push(parsed_eff);
-                            }
-                            if lifecycle == "closed" {
-                                closed_stale_keys.insert(raw_model.clone());
-                            } else {
-                                migrations.push((
-                                    cid.clone(),
-                                    replacement_key,
-                                    existing_effort.clone(),
-                                ));
-                            }
-                        }
-
-                        if !bridge_entries.is_empty() {
-                            let mut bridged_models = cfg.models.clone();
-                            for (k, entry) in &bridge_entries {
-                                bridged_models.insert(k.clone(), entry.clone());
-                            }
-                            let bridged_providers =
-                                build_runtime_providers(&bridged_models, &provider_defaults);
-                            let bridged_profiles = build_runtime_profiles(
-                                &default_root_agent.name,
-                                prompt_catalog.primary_presets.clone(),
-                                &prompt_catalog.subagent_entries,
-                                &profile_default_model,
-                                &cfg,
-                                &bridged_models,
-                                &built_tools.all_tool_names,
-                                &built_tools.read_only_tool_names,
-                                &built_tools.serial_tool_names,
-                                cli_tools.as_deref(),
-                                cli_disallowed_tools.as_deref(),
-                                output_schema_override.clone(),
-                                skills_knowledge.clone(),
-                                max_turns_override,
-                                Arc::clone(&hooks),
-                                Arc::clone(&draft_queue),
-                                Arc::clone(&goal),
-                                Arc::clone(&shared_meta),
-                                Arc::clone(&gate),
-                                session_event_tx.clone(),
-                            );
-                            if let Ok(b_profs) = bridged_profiles
-                                && server
-                                    .update_surface(
-                                        UpdateSurfacePatch::new()
-                                            .with_providers(bridged_providers)
-                                            .with_profiles(b_profs),
-                                    )
-                                    .await
-                                    .is_ok()
-                                && s.rebind(None, None).await.is_ok()
-                            {
-                                let mut unmigrated_live_keys: HashSet<String> = HashSet::new();
-                                for (cid, replacement_key, existing_effort) in &migrations {
-                                    let mut actions = vec![json!({
-                                        "type": "model",
-                                        "model": replacement_key,
-                                    })];
-                                    let mut cleared_effort = false;
-                                    if let Some(eff_str) = existing_effort.as_deref() {
-                                        let supported = parse_reasoning_effort(eff_str).is_some_and(
-                                            |e| {
-                                                cfg.models
-                                                    .get(replacement_key)
-                                                    .is_some_and(|m| m.reasoning_efforts.contains(&e))
-                                            },
-                                        );
-                                        if !supported {
-                                            actions.push(json!({
-                                                "type": "effort",
-                                                "effort": Value::Null,
-                                            }));
-                                            cleared_effort = true;
-                                        }
-                                    }
-                                    let mut d_opts = DirectiveOptions::new();
-                                    d_opts.conversation_id = Some(cid.clone());
-                                    if let Err(dir_err) =
-                                        s.directive("followUp", actions, d_opts).await
-                                    {
-                                        tracing::warn!(
-                                            session_id = %session_id,
-                                            conversation_id = %cid,
-                                            error = %dir_err,
-                                            "failed to migrate stale conversation model binding on reopen"
-                                        );
-                                        if let Some((_, _, raw_m, _)) =
-                                            stale_convs.iter().find(|(c, _, _, _)| c == cid)
-                                        {
-                                            unmigrated_live_keys.insert(raw_m.clone());
-                                        }
-                                    } else if cid == "main" {
-                                        selected_model = replacement_key.clone();
-                                        if cleared_effort {
-                                            effective_effort = None;
-                                        }
-                                        let mut m = shared_meta.write();
-                                        m.model = Some(selected_model.clone());
-                                        if cleared_effort {
-                                            m.reasoning_effort = None;
-                                        }
-                                    }
-                                }
-
-                                let keep_keys: HashSet<String> = closed_stale_keys
-                                    .into_iter()
-                                    .chain(unmigrated_live_keys)
-                                    .collect();
-                                let mut final_models = cfg.models.clone();
-                                for k in &keep_keys {
-                                    if let Some(entry) = bridge_entries.get(k) {
-                                        final_models.insert(k.clone(), entry.clone());
-                                        retained_models_init.insert(k.clone(), entry.clone());
-                                    }
-                                }
-                                if !keep_keys.is_empty() {
-                                    *live_models.write() = final_models.clone();
-                                }
-                                let final_providers =
-                                    build_runtime_providers(&final_models, &provider_defaults);
-                                if let Ok(final_profiles) = build_runtime_profiles(
-                                    &default_root_agent.name,
-                                    prompt_catalog.primary_presets.clone(),
-                                    &prompt_catalog.subagent_entries,
-                                    &profile_default_model,
-                                    &cfg,
-                                    &final_models,
-                                    &built_tools.all_tool_names,
-                                    &built_tools.read_only_tool_names,
-                                    &built_tools.serial_tool_names,
-                                    cli_tools.as_deref(),
-                                    cli_disallowed_tools.as_deref(),
-                                    output_schema_override.clone(),
-                                    skills_knowledge.clone(),
-                                    max_turns_override,
-                                    Arc::clone(&hooks),
-                                    Arc::clone(&draft_queue),
-                                    Arc::clone(&goal),
-                                    Arc::clone(&shared_meta),
-                                    Arc::clone(&gate),
-                                    session_event_tx.clone(),
-                                ) {
-                                    if server
-                                        .update_surface(
-                                            UpdateSurfacePatch::new()
-                                                .with_providers(final_providers)
-                                                .with_profiles(final_profiles),
-                                        )
-                                        .await
-                                        .is_ok()
-                                    {
-                                        let _ = s.rebind(None, None).await;
-                                    }
-                                }
-                            } else {
-                                tracing::warn!(
-                                    session_id = %session_id,
-                                    error = %rebind_err,
-                                    "stale-model bridge rebind on reopen failed"
-                                );
-                            }
-                        } else {
-                            tracing::warn!(
-                                session_id = %session_id,
-                                error = %rebind_err,
-                                "session rebind on reopen failed"
-                            );
-                        }
-                    }
+                || has_stale_open_binding(&s, &cfg.models);
+            if needs_rebind && let Err(rebind_err) = s.rebind(None, None).await {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %rebind_err,
+                    "session rebind on reopen failed"
+                );
+            }
+            // Synchronize authoritative post-rebind `main` binding back into runtime state & metadata.
+            if let Ok(main_rec) = s.conversation("main").and_then(|h| h.record()) {
+                if let Some(live_model) = main_rec
+                    .pointer("/activeBinding/model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    selected_model = live_model.to_owned();
                 }
+                effective_effort = main_rec
+                    .pointer("/activeBinding/effort")
+                    .and_then(Value::as_str)
+                    .and_then(parse_reasoning_effort);
+                let mut m = shared_meta.write();
+                m.model = Some(selected_model.clone());
+                m.reasoning_effort = effective_effort;
             }
             *gate.file_snapshots.lock() = ShadowGitCheckpoints::open(
                 &self.grow_home,
@@ -5315,7 +5115,7 @@ impl RuntimeController {
             hooks,
             overlay,
             live_models,
-            retained_models: RwLock::new(retained_models_init),
+            known_credentials,
             draft_queue: Arc::clone(&draft_queue),
             goal: Arc::clone(&goal),
             behavior: shared_behavior,
@@ -5326,7 +5126,7 @@ impl RuntimeController {
             active_agent: RwLock::new(selected_agent),
             agent_defs: RwLock::new(prompt_catalog.agent_defs),
             primary_presets: RwLock::new(prompt_catalog.primary_presets),
-            subagent_entries: RwLock::new(prompt_catalog.subagent_entries),
+            subagent_entries,
             agents_md_section: RwLock::new(prompt_catalog.agents_md_section),
             available_skills: RwLock::new(prompt_catalog.available_skills),
             template_renderer: prompt_catalog.renderer,
@@ -5394,21 +5194,95 @@ impl RuntimeController {
 fn build_spawn_resolver(
     grow_session_id: String,
     base_cwd: PathBuf,
-    worktree_profiles: HashSet<String>,
-    subagent_agent_names: BTreeMap<String, String>,
+    config: Arc<RwLock<RuntimeConfig>>,
+    live_models: Arc<RwLock<IndexMap<String, ResolvedModelEntry>>>,
+    subagent_entries: Arc<RwLock<Vec<SubagentProfileSpec>>>,
 ) -> ResolveSpawnFn {
     Arc::new(move |ctx: SpawnResolveContext| {
         let grow_session_id = grow_session_id.clone();
         let fallback_cwd = base_cwd.clone();
-        let should_isolate = worktree_profiles.contains(&ctx.profile_id);
-        let canonical_agent_name = subagent_agent_names
-            .get(&ctx.profile_id)
-            .cloned()
+        let cfg = config.read().clone();
+        let models = live_models.read().clone();
+        let spec_snapshot = subagent_entries
+            .read()
+            .iter()
+            .find(|s| s.profile_id == ctx.profile_id)
+            .cloned();
+        let should_isolate = spec_snapshot.as_ref().is_some_and(|s| s.isolate_worktree);
+        let canonical_agent_name = spec_snapshot
+            .as_ref()
+            .map(|s| s.agent_name.clone())
             .unwrap_or_else(|| ctx.profile_id.replace("__", "/"));
+        let authored_effort: Option<ReasoningEffort> = spec_snapshot
+            .as_ref()
+            .and_then(|s| s.definition.effort)
+            .and_then(|e| {
+                let s: &'static str = e.into();
+                parse_reasoning_effort(s)
+            });
 
         Box::pin(async move {
-            // For the root conversation (`main`), the session's live `fallback_cwd` is authoritative
-            // (so `/fork --worktree` never inherits stale `conversation:main.metadata.cwd` from parent).
+            // 1. Resolve target model & effort BEFORE creating any isolated git worktree so
+            //    invalid explicit effort fails fast with zero leaked worktrees.
+            let (target_model_key, res_model): (String, Option<String>) =
+                if let Some(ref req) = ctx.requested_model {
+                    (req.clone(), None)
+                } else if let Some(ref sub) = cfg.subagent_model
+                    && models.contains_key(sub)
+                {
+                    (sub.clone(), Some(sub.clone()))
+                } else if !ctx.parent_model.is_empty() && models.contains_key(&ctx.parent_model) {
+                    (ctx.parent_model.clone(), Some(ctx.parent_model.clone()))
+                } else {
+                    (resolve_profile_default_model(&cfg, &models), None)
+                };
+
+            let supported_efforts: Vec<&'static str> = models
+                .get(&target_model_key)
+                .map(|m| m.reasoning_efforts.iter().map(|e| e.as_str()).collect())
+                .unwrap_or_default();
+
+            let res_effort: EffortOverride = match &ctx.requested_effort {
+                EffortOverride::Clear => EffortOverride::Clear,
+                EffortOverride::Set(eff) => {
+                    if models.contains_key(&target_model_key)
+                        && !supported_efforts.contains(&eff.as_str())
+                    {
+                        let supported_display = if supported_efforts.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            supported_efforts.join(", ")
+                        };
+                        return Err(solaris_agent::Error::new("effort-not-allowed", 400)
+                            .with_details(json!({
+                                "message": format!(
+                                    "effort-not-allowed: model '{target_model_key}' does not support reasoning effort '{eff}' (supported: {supported_display})"
+                                ),
+                                "model": target_model_key,
+                                "effort": eff,
+                                "supportedEfforts": supported_efforts,
+                            })));
+                    }
+                    // Solaris preserves `opts.effort` when `SpawnResolution.effort == Unspecified`.
+                    EffortOverride::Unspecified
+                }
+                EffortOverride::Unspecified => {
+                    if let Some(a_eff) = authored_effort
+                        && supported_efforts.contains(&a_eff.as_str())
+                    {
+                        EffortOverride::Set(a_eff.as_str().to_owned())
+                    } else if let Some(ref p_eff) = ctx.parent_effort
+                        && supported_efforts.contains(&p_eff.as_str())
+                    {
+                        EffortOverride::Set(p_eff.clone())
+                    } else {
+                        EffortOverride::Clear
+                    }
+                }
+            };
+
+            // 2. For the root conversation (`main`), the session's live `fallback_cwd` is authoritative
+            //    (so `/fork --worktree` never inherits stale `conversation:main.metadata.cwd` from parent).
             let parent_cwd = if ctx.parent_conversation_id == "main" {
                 fallback_cwd
             } else {
@@ -5453,14 +5327,27 @@ fn build_spawn_resolver(
                 (parent_cwd, false)
             };
 
-            Ok(Some(SpawnResolution::new().with_metadata(json!({
+            let mut resolution = SpawnResolution::new().with_metadata(json!({
                 "growSessionId": grow_session_id,
                 "parentConversationId": ctx.parent_conversation_id,
                 "profileId": ctx.profile_id,
                 "agentName": canonical_agent_name,
                 "cwd": resolved_cwd.to_string_lossy(),
                 "isolatedWorktree": isolated_worktree,
-            }))))
+            }));
+            if let Some(m) = res_model {
+                resolution = resolution.with_model(m);
+            }
+            match res_effort {
+                EffortOverride::Set(eff) => {
+                    resolution = resolution.with_effort(eff);
+                }
+                EffortOverride::Clear => {
+                    resolution = resolution.clear_effort();
+                }
+                EffortOverride::Unspecified => {}
+            }
+            Ok(Some(resolution))
         })
     })
 }
@@ -5805,49 +5692,194 @@ fn sanitize_endpoint_headers(
     out
 }
 
-fn resolve_stale_model_replacement(
-    conversation_id: &str,
-    stale_model: &str,
-    selected_model: &str,
-    profile_default_model: &str,
-    cfg: &RuntimeConfig,
-) -> Option<String> {
-    if let Some((raw_prov, raw_slug)) = stale_model.split_once('/')
-        && !raw_prov.is_empty()
-        && !raw_slug.is_empty()
-    {
-        if let Some((base_prov, _)) = raw_prov.split_once("--")
-            && !base_prov.is_empty()
-        {
-            let candidate = format!("{base_prov}/{raw_slug}");
-            if cfg.models.contains_key(&candidate) {
-                return Some(candidate);
+/// Build Grow's native Solaris v0.20.0 `BindingFallbackPolicy::Custom`.
+///
+/// Resolves candidate models strictly against `ctx.live_defaults` (and `profile.allowed_models`)
+/// so the callback never emits `400 invalid-fallback-binding`, preserves compatible
+/// `ctx.current_effort()` across model renames/replacements, and cleanly clears unsupported effort.
+fn build_binding_fallback_policy(config: Arc<RwLock<RuntimeConfig>>) -> BindingFallbackPolicy {
+    BindingFallbackPolicy::custom(move |ctx: &BindingFallbackContext| match ctx.reason {
+        BindingFallbackReason::EffortUnsupported => {
+            BindingFallbackDecision::fallback().clear_effort()
+        }
+        BindingFallbackReason::ModelUnavailable => {
+            let profile = ctx.live_defaults.profiles.get(&ctx.profile_id);
+            let is_allowed = |candidate: &str| -> bool {
+                if !ctx.live_defaults.models.contains_key(candidate) {
+                    return false;
+                }
+                match profile {
+                    Some(p) => p.allowed_models.iter().any(|m| m == candidate),
+                    None => true,
+                }
+            };
+
+            let cfg = config.read();
+            let mut replacement: Option<String> = None;
+
+            // 1. Legacy `provider--variant/slug` -> `provider/slug`
+            if let Some(stale) = ctx.current_model()
+                && let Some((raw_prov, raw_slug)) = stale.split_once('/')
+                && !raw_prov.is_empty()
+                && !raw_slug.is_empty()
+            {
+                if let Some((base_prov, _)) = raw_prov.split_once("--")
+                    && !base_prov.is_empty()
+                {
+                    let candidate = format!("{base_prov}/{raw_slug}");
+                    if is_allowed(&candidate) {
+                        replacement = Some(candidate);
+                    }
+                }
+                // 2. Unique `/<slug>` match across allowed `ctx.live_defaults.models`
+                if replacement.is_none() {
+                    let suffix = format!("/{raw_slug}");
+                    let mut matches = ctx
+                        .live_defaults
+                        .models
+                        .keys()
+                        .filter(|k| k.ends_with(&suffix) && is_allowed(k));
+                    if let Some(first) = matches.next()
+                        && matches.next().is_none()
+                    {
+                        replacement = Some(first.clone());
+                    }
+                }
+            }
+
+            // 3. For child conversations: `cfg.subagent_model` preference hint
+            if replacement.is_none()
+                && ctx.conversation_id != "main"
+                && let Some(ref sub_m) = cfg.subagent_model
+                && is_allowed(sub_m)
+            {
+                replacement = Some(sub_m.clone());
+            }
+
+            // 4. `cfg.default_model` -> `profile.default_model` -> first allowed model
+            if replacement.is_none()
+                && let Some(ref def_m) = cfg.default_model
+                && is_allowed(def_m)
+            {
+                replacement = Some(def_m.clone());
+            }
+            if replacement.is_none()
+                && let Some(p) = profile
+                && is_allowed(&p.default_model)
+            {
+                replacement = Some(p.default_model.clone());
+            }
+            if replacement.is_none() {
+                replacement = ctx
+                    .live_defaults
+                    .models
+                    .keys()
+                    .find(|k| is_allowed(k))
+                    .cloned();
+            }
+            drop(cfg);
+
+            let Some(target_model) = replacement else {
+                return BindingFallbackDecision::reject();
+            };
+
+            let decision = BindingFallbackDecision::fallback().with_model(target_model.clone());
+            if let Some(cur_eff) = ctx.current_effort()
+                && ctx
+                    .live_defaults
+                    .models
+                    .get(&target_model)
+                    .is_some_and(|cap| cap.reasoning_efforts.iter().any(|e| e == cur_eff))
+            {
+                decision.with_effort(cur_eff)
+            } else {
+                decision.clear_effort()
             }
         }
-        if conversation_id == "main" && cfg.models.contains_key(selected_model) {
-            return Some(selected_model.to_owned());
-        }
-        let suffix = format!("/{raw_slug}");
-        let mut slug_matches = cfg.models.keys().filter(|k| k.ends_with(&suffix));
-        if let Some(first) = slug_matches.next()
-            && slug_matches.next().is_none()
-        {
-            return Some(first.clone());
-        }
+    })
+}
+
+/// Returns `true` if any non-closed conversation in `session` holds a missing model or an
+/// unsupported non-empty reasoning effort against `live_models`.
+fn has_stale_open_binding(
+    session: &Arc<Session>,
+    live_models: &IndexMap<String, ResolvedModelEntry>,
+) -> bool {
+    session
+        .conversations()
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .any(|c| {
+            if c.get("lifecycle").and_then(Value::as_str) == Some("closed") {
+                return false;
+            }
+            let Some(model) = c
+                .pointer("/activeBinding/model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            else {
+                return false;
+            };
+            let Some(entry) = live_models.get(model) else {
+                return true;
+            };
+            if let Some(eff_str) = c
+                .pointer("/activeBinding/effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                return parse_reasoning_effort(eff_str)
+                    .is_none_or(|parsed| !entry.reasoning_efforts.contains(&parsed));
+            }
+            false
+        })
+}
+
+/// Sync `"main"`'s authoritative live `activeBinding.{model, effort}` into `ActiveSessionState`,
+/// persisting updated metadata and broadcasting `ContextUpdated` if changed.
+async fn sync_main_binding_into_state(
+    state: &ActiveSessionState,
+    session_event_tx: &RuntimeEventSender,
+) {
+    let Ok(main_rec) = state.session.conversation("main").and_then(|h| h.record()) else {
+        return;
+    };
+    let Some(next_model) = main_rec
+        .pointer("/activeBinding/model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let next_effort = main_rec
+        .pointer("/activeBinding/effort")
+        .and_then(Value::as_str)
+        .and_then(parse_reasoning_effort);
+    let changed = {
+        let cur_model = state.current_model.read();
+        let cur_effort = state.current_effort.read();
+        *cur_model != next_model || *cur_effort != next_effort
+    };
+    if !changed {
+        return;
     }
-    if conversation_id != "main"
-        && let Some(ref sub_m) = cfg.subagent_model
-        && cfg.models.contains_key(sub_m)
-    {
-        return Some(sub_m.clone());
-    }
-    if cfg.models.contains_key(selected_model) {
-        return Some(selected_model.to_owned());
-    }
-    if cfg.models.contains_key(profile_default_model) {
-        return Some(profile_default_model.to_owned());
-    }
-    cfg.models.keys().next().cloned()
+    *state.current_model.write() = next_model.clone();
+    *state.current_effort.write() = next_effort;
+    let meta_snap = {
+        let mut m = state.meta.write();
+        m.model = Some(next_model);
+        m.reasoning_effort = next_effort;
+        m.clone()
+    };
+    persist_session_metadata(&state.session, &meta_snap).await;
+    let _ = session_event_tx.send(RuntimeEvent::ContextUpdated(read_context_info(
+        &state.session,
+    )));
 }
 
 fn auth_scheme_for_protocol(protocol: ProviderProtocol) -> &'static str {
@@ -5987,17 +6019,6 @@ fn apply_skill_overlay(skills: &mut [SkillInfo], overlay: &SessionOverlay) {
     }
 }
 
-fn effective_models_for_surface(
-    cfg: &RuntimeConfig,
-    retained: &IndexMap<String, ResolvedModelEntry>,
-) -> IndexMap<String, ResolvedModelEntry> {
-    let mut merged = cfg.models.clone();
-    for (k, entry) in retained {
-        merged.entry(k.clone()).or_insert_with(|| entry.clone());
-    }
-    merged
-}
-
 fn resolve_profile_default_model(
     cfg: &RuntimeConfig,
     merged_models: &IndexMap<String, ResolvedModelEntry>,
@@ -6058,9 +6079,11 @@ fn build_runtime_profiles(
             background_trigger_ratio: None,
             blocking_limit_ratio: None,
             model: compaction_model,
-            // Leave `tools_mode` unset so Solaris uses `SidebandToolsMode::Inherit`
-            // and shares the main conversation's prompt-cache prefix during compaction.
+            // Leave `tools_mode`, `max_output_tokens`, and `effort` unset so Solaris uses
+            // `SidebandToolsMode::Inherit` and its adaptive 1M compaction defaults.
             tools_mode: None,
+            max_output_tokens: None,
+            effort: None,
         }),
         ..ContextOptions::default()
     };
@@ -6181,9 +6204,10 @@ fn build_runtime_profiles(
     root_opts.delegation = Some(DelegationOptions {
         allowed_profiles: allowed_subagent_profile_ids,
         max_depth: 3,
-        max_active_children: 16,
+        max_open_children: 16,
         default_retention: None,
         allow_communication: Some(true),
+        allow_configure: Some(true),
         inherit_skills: InheritSkillsMode::default(),
     });
     root_opts.human_interaction = Some(HumanInteractionOptions {
@@ -6261,10 +6285,10 @@ pub(crate) fn extract_tool_call_output(tool_val: &Value) -> Option<Value> {
     }
     if let Some(obj) = tool_val.as_object()
         && !obj.is_empty()
-        && (obj.contains_key("artifactRef")
-            || obj.contains_key("nextOffset")
-            || obj.contains_key("totalBytes")
-            || obj.contains_key("text"))
+        && !obj.contains_key("rawArguments")
+        && !obj.contains_key("prepared")
+        && !obj.contains_key("receiptContent")
+        && !obj.contains_key("callRef")
     {
         return Some(tool_val.clone());
     }
@@ -6794,6 +6818,7 @@ async fn commit_control_updates_locked(
     if updates.agent.is_some() || behavior_changed_or_plan_unlock {
         let agents_md_section = state.agents_md_section.read().clone();
         let available_skills = state.available_skills.read().clone();
+        let live_models_snap = state.live_models.read().clone();
         let rendered = if next_behavior == BehaviorId::Orchestrator {
             let subagents = state.subagent_entries.read().clone();
             render_orchestrator_system_prompt(
@@ -6801,6 +6826,7 @@ async fn commit_control_updates_locked(
                 &subagents,
                 agents_md_section.as_deref(),
                 state.extra_rules.as_deref(),
+                Some(&live_models_snap),
             )
         } else {
             render_agent_system_prompt_with_rules(
@@ -6813,6 +6839,7 @@ async fn commit_control_updates_locked(
                 agents_md_section.as_deref(),
                 &available_skills,
                 state.extra_rules.as_deref(),
+                Some(&live_models_snap),
             )
             .await
         };
@@ -6888,12 +6915,6 @@ async fn commit_control_updates_locked(
         .map_err(|e| anyhow::anyhow!("session control directive failed: {e}"))?;
 
     if model_changed_explicit {
-        if let Some(entry) = state.live_models.read().get(&next_model).cloned() {
-            state
-                .retained_models
-                .write()
-                .insert(next_model.clone(), entry);
-        }
         *state.current_model.write() = next_model.clone();
     }
     if emit_effort {
@@ -7375,7 +7396,11 @@ async fn project_watch_event(
 
     if cid != "main" {
         let first_seen = !seen_subagents.contains(&cid);
-        if (first_seen || matches!(ev_type, "turn_started" | "conversation_state"))
+        if (first_seen
+            || matches!(
+                ev_type,
+                "turn_started" | "conversation_state" | "conversation_binding"
+            ))
             && let Some(entry) = build_subagent_entry_by_id(session, gate, &cid, first_seen)
         {
             if entry.initial_prompt.is_some() || !entry.profile_id.is_empty() {
@@ -7952,12 +7977,54 @@ async fn project_watch_event(
                     }
                     let _ = event_tx.send(RuntimeEvent::GoalUpdated(updated_goal));
                     if let ContinuationDecision::Continue { prompt } = decision {
-                        let mut post_opts = PostEventOptions::new("goal", prompt);
+                        let mut post_opts = PostToInboxOptions::new("goal", prompt);
                         post_opts.conversation_id = Some("main".to_owned());
                         post_opts.coalesce_key = Some("goal:continue".to_owned());
                         post_opts.wake = Some("always".to_owned());
-                        let _ = session.post_event(post_opts).await;
+                        let _ = session.post_to_inbox(post_opts).await;
                     }
+                }
+            }
+        }
+        "conversation_binding" => {
+            if cid == "main"
+                && let Some(next_model) = ev
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                && let Some(state) = state_weak.upgrade()
+            {
+                let next_effort = ev
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .and_then(parse_reasoning_effort);
+                let changed = {
+                    let cur_model = state.current_model.read();
+                    let cur_effort = state.current_effort.read();
+                    *cur_model != next_model || *cur_effort != next_effort
+                };
+                if changed {
+                    *state.current_model.write() = next_model.clone();
+                    *state.current_effort.write() = next_effort;
+                    let meta_snap = {
+                        let mut m = state.meta.write();
+                        m.model = Some(next_model.clone());
+                        m.reasoning_effort = next_effort;
+                        m.clone()
+                    };
+                    persist_session_metadata(session, &meta_snap).await;
+                    let available_models: Vec<ModelInfo> = state
+                        .live_models
+                        .read()
+                        .values()
+                        .map(ModelInfo::from_resolved)
+                        .collect();
+                    let mut model_state = SessionModelState::new(next_model, available_models);
+                    model_state.current_effort = next_effort;
+                    let _ = event_tx.send(RuntimeEvent::ModelsUpdated(model_state));
+                    let _ = event_tx.send(RuntimeEvent::ContextUpdated(read_context_info(session)));
                 }
             }
         }
@@ -8345,7 +8412,7 @@ fn spawn_goal_command_driver(
 
 /// Bridge `SubagentEvent` requests emitted by `SchedulerActor` when a scheduled `/loop` fires.
 /// `SchedulerActor` then emits `ToolNotification::ScheduledTaskFired`, which
-/// `spawn_tool_notification_pump` turns into a Solaris `post_event("schedule", wake: "always")`.
+/// `spawn_tool_notification_pump` turns into a Solaris `post_to_inbox("schedule", wake: "always")`.
 fn spawn_scheduler_subagent_bridge(
     mut rx: mpsc::UnboundedReceiver<SubagentEvent>,
     cancel: CancellationToken,
@@ -8492,11 +8559,28 @@ fn estimate_transcript_message_bytes(msg: &TranscriptMessage) -> usize {
         + 128
 }
 
+/// Extract the delegated task prompt from a Schema v7 `role: "event"` `delegation_assigned` record.
+fn extract_delegation_assigned_prompt(msg: &Value) -> Option<String> {
+    if msg.get("role").and_then(Value::as_str) != Some("event")
+        || msg.get("event").and_then(Value::as_str) != Some("delegation_assigned")
+    {
+        return None;
+    }
+    let raw = msg.get("content").and_then(Value::as_str)?;
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    parsed
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
 /// Convert only the selected positions inside `raw_msgs` into [`TranscriptMessage`]s, pairing
 /// `role == "tool"` results strictly for `callId`s referenced within the selected page.
 fn convert_raw_positions_to_transcript(
     raw_msgs: &[Value],
     positions: &[usize],
+    conversation_id: &str,
 ) -> Vec<TranscriptMessage> {
     let mut needed_call_ids: HashSet<&str> = HashSet::new();
     for &pos in positions {
@@ -8530,8 +8614,16 @@ fn convert_raw_positions_to_transcript(
         .iter()
         .map(|&pos| {
             let m = &raw_msgs[pos];
-            let role = m["role"].as_str().unwrap_or("user").to_owned();
-            let text = extract_message_text(m).unwrap_or_default();
+            let (role, text) = if conversation_id != "main"
+                && let Some(delegated_prompt) = extract_delegation_assigned_prompt(m)
+            {
+                ("user".to_owned(), delegated_prompt)
+            } else {
+                (
+                    m["role"].as_str().unwrap_or("user").to_owned(),
+                    extract_message_text(m).unwrap_or_default(),
+                )
+            };
             let reasoning = extract_message_reasoning(m);
             let images_count = m
                 .get("parts")
@@ -8572,7 +8664,7 @@ fn convert_raw_positions_to_transcript(
                 reasoning,
                 images_count,
                 tool_calls,
-                synthetic: m["synthetic"].as_bool().unwrap_or(false),
+                synthetic: false,
                 created_at: m
                     .get("createdAt")
                     .and_then(Value::as_str)
@@ -8659,6 +8751,7 @@ impl IndexedHistoryReader for SessionInspector {
 }
 
 const NON_TOOL_ROLES: [&str; 3] = ["user", "assistant", "system"];
+const NON_TOOL_ROLES_WITH_EVENT: [&str; 4] = ["user", "assistant", "system", "event"];
 const MESSAGES_PAGE_CHUNK: usize = 500;
 const SUMMARIES_PAGE_CHUNK: usize = 1000;
 
@@ -8821,7 +8914,15 @@ fn read_messages_page_indexed<R: IndexedHistoryReader>(
     query: HistoryPageQuery,
     max_bytes: Option<usize>,
 ) -> anyhow::Result<HistoryPage> {
-    let non_tool = collect_message_summaries(reader, conversation_id, &NON_TOOL_ROLES, 0)?;
+    let roles: &[&str] = if conversation_id == "main" {
+        &NON_TOOL_ROLES
+    } else {
+        &NON_TOOL_ROLES_WITH_EVENT
+    };
+    let mut non_tool = collect_message_summaries(reader, conversation_id, roles, 0)?;
+    if conversation_id != "main" {
+        non_tool.retain(|s| s.role != "event" || s.event.as_deref() == Some("delegation_assigned"));
+    }
     let total_messages = non_tool.len();
     if total_messages == 0 {
         return Ok(HistoryPage {
@@ -8918,7 +9019,7 @@ fn read_messages_page_indexed<R: IndexedHistoryReader>(
         })
         .map(|(pos, _)| pos)
         .collect();
-    let mut messages = convert_raw_positions_to_transcript(&raw_msgs, &positions);
+    let mut messages = convert_raw_positions_to_transcript(&raw_msgs, &positions, conversation_id);
     enrich_transcript_read_artifacts(reader, &mut messages);
 
     if let Some(budget) = max_bytes
@@ -8975,16 +9076,41 @@ fn read_timeline_catalog_indexed<R: IndexedHistoryReader>(
     reader: &R,
     conversation_id: &str,
 ) -> anyhow::Result<Vec<TimelineCatalogEntry>> {
-    let summaries = collect_message_summaries(reader, conversation_id, &["user"], 256)?;
+    let roles: &[&str] = if conversation_id == "main" {
+        &["user"]
+    } else {
+        &["user", "event"]
+    };
+    let summaries = collect_message_summaries(reader, conversation_id, roles, 256)?;
     let mut entries = Vec::with_capacity(summaries.len());
     for s in summaries {
-        if s.synthetic {
-            continue;
-        }
-        let mut preview = single_line_preview(&s.preview, 160);
-        if s.content_bytes > s.preview.len() && !preview.ends_with('…') {
-            preview.push('…');
-        }
+        let preview = if s.role == "event" {
+            if s.event.as_deref() != Some("delegation_assigned") {
+                continue;
+            }
+            let prompt = reader
+                .messages_page(
+                    MessagesPageOptions::around(s.index, 0, 0)
+                        .with_conversation_id(conversation_id),
+                )
+                .ok()
+                .and_then(|page| {
+                    page.items
+                        .into_iter()
+                        .find(|m| m["index"].as_u64() == Some(s.index))
+                        .and_then(|m| extract_delegation_assigned_prompt(&m))
+                });
+            let Some(prompt) = prompt else {
+                continue;
+            };
+            single_line_preview(&prompt, 160)
+        } else {
+            let mut p = single_line_preview(&s.preview, 160);
+            if s.content_bytes > s.preview.len() && !p.ends_with('…') {
+                p.push('…');
+            }
+            p
+        };
         let ordinal = entries.len() as u64;
         entries.push(TimelineCatalogEntry {
             ordinal,
@@ -9002,7 +9128,7 @@ fn read_prompt_history_indexed<R: IndexedHistoryReader>(
     let summaries = collect_message_summaries(reader, "main", &["user"], 512)?;
     let mut prompts = Vec::with_capacity(summaries.len());
     for s in summaries {
-        if s.synthetic || s.content_bytes == 0 {
+        if s.content_bytes == 0 {
             continue;
         }
         let full_text = if s.preview.len() == s.content_bytes {
@@ -9043,10 +9169,13 @@ pub(crate) fn read_all_messages_with_last_model_indexed<R: IndexedHistoryReader>
     let positions: Vec<usize> = raw_msgs
         .iter()
         .enumerate()
-        .filter(|(_, m)| m["role"].as_str() != Some("tool"))
+        .filter(|(_, m)| {
+            matches!(m["role"].as_str(), Some("user" | "assistant" | "system"))
+                || (conversation_id != "main" && extract_delegation_assigned_prompt(m).is_some())
+        })
         .map(|(idx, _)| idx)
         .collect();
-    let mut messages = convert_raw_positions_to_transcript(&raw_msgs, &positions);
+    let mut messages = convert_raw_positions_to_transcript(&raw_msgs, &positions, conversation_id);
     enrich_transcript_read_artifacts(reader, &mut messages);
     Ok((messages, last_model))
 }
@@ -9150,13 +9279,15 @@ fn extract_message_text(msg: &Value) -> Option<String> {
 
 fn read_conversation_initial_user_prompt(session: &Session, conversation_id: &str) -> Option<String> {
     let page = session
-        .messages_page(MessagesPageOptions::around(0, 0, 2).with_conversation_id(conversation_id))
+        .messages_page(MessagesPageOptions::around(0, 0, 4).with_conversation_id(conversation_id))
         .ok()?;
-    page.items
-        .iter()
-        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-        .and_then(extract_message_text)
-        .filter(|s| !s.trim().is_empty())
+    page.items.iter().find_map(|m| {
+        if m.get("role").and_then(Value::as_str) == Some("user") {
+            extract_message_text(m).filter(|s| !s.trim().is_empty())
+        } else {
+            extract_delegation_assigned_prompt(m)
+        }
+    })
 }
 
 fn build_subagent_entry_from_conv(
@@ -9221,6 +9352,13 @@ fn build_subagent_entry_from_conv(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let effort = c
+        .pointer("/activeBinding/effort")
+        .or_else(|| c.pointer("/binding/effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let initial_prompt = read_conversation_initial_user_prompt(session, &cid);
     let explicit_desc = gate
         .get_child_title(&cid)
@@ -9255,6 +9393,7 @@ fn build_subagent_entry_from_conv(
         description,
         initial_prompt,
         model,
+        effort,
         task_board_rev,
         todos,
     }
@@ -9303,7 +9442,7 @@ fn read_history_meta_indexed<R: IndexedHistoryReader>(
         let total_turns = first
             .items
             .iter()
-            .filter(|s| s.role == "user" && !s.synthetic)
+            .filter(|s| s.role == "user")
             .count();
         let latest_index = first.items.last().map(|s| s.index);
         return HistoryMeta {
@@ -9326,7 +9465,7 @@ fn read_history_meta_indexed<R: IndexedHistoryReader>(
         .and_then(|p| p.items.last().map(|s| s.index));
 
     let total_turns = collect_message_summaries(reader, conversation_id, &["user"], 0)
-        .map(|items| items.into_iter().filter(|s| !s.synthetic).count())
+        .map(|items| items.len())
         .unwrap_or(0);
 
     HistoryMeta {
@@ -12333,7 +12472,7 @@ context_window = 128000
             c_opts.parent_id = Some("main".to_owned());
             c_opts.model = Some("removed/old-child".to_owned());
             let child = st.session.conversations().create(c_opts).await.unwrap();
-            let _ = child.close().await.unwrap();
+            let _ = child.terminate().await.unwrap();
         }
         ctrl1.shutdown().await;
 
@@ -12381,6 +12520,11 @@ reasoning_efforts = ["high", "max"]
         let snap_a = ctrl2.load_session(&sid_main_only).await.unwrap();
         assert_eq!(snap_a.model_state.current_model_id.as_str(), "magpie/glm-5.4");
         assert_eq!(
+            snap_a.model_state.current_effort,
+            Some(ReasoningEffort::Max),
+            "compatible effort must be preserved across native BindingFallbackPolicy model healing"
+        );
+        assert_eq!(
             snap_a.context.total, 1_000_000,
             "context budget must reflect healed magpie/glm-5.4 window rather than 200K fallback"
         );
@@ -12406,10 +12550,10 @@ reasoning_efforts = ["high", "max"]
                 .map(str::to_owned);
             assert_eq!(main_model.as_deref(), Some("magpie/glm-5.4"));
             assert!(
-                !st.retained_models
+                !st.live_models
                     .read()
                     .contains_key("magpie--anthropic-messages/glm-5.4"),
-                "temporary bridge must be removed once main is migrated"
+                "live surface must remain pure canonical without zombie bridge entries"
             );
         }
         ctrl2
@@ -13481,7 +13625,7 @@ context_window = 200000
                             }
                             // Turn 1 Step 2: finish Turn 1 cleanly in Normal mode (zero background races).
                             1 => sse_text(&backend_owned, "Task board seeded."),
-                            // Post-compaction Goal Step 1 (woken via `/goal set` `post_event`, ZERO raw user msgs!):
+                            // Post-compaction Goal Step 1 (woken via `/goal set` `post_to_inbox`, ZERO raw user msgs!):
                             // verify compacted anchor + `task_board_notice(reason="compacted")`, then complete task + Goal.
                             2 => {
                                 if plain_text.contains("Earlier progress summarized cleanly.")
@@ -13639,7 +13783,7 @@ reasoning_efforts = ["low", "medium", "high"]
                 "compaction sideband must run once on {backend}"
             );
 
-            // 3. Start Goal via `/goal set` (`post_event("goal", "[Goal Started]...")` with ZERO new user msg!).
+            // 3. Start Goal via `/goal set` (`post_to_inbox("goal", "[Goal Started]...")` with ZERO new user msg!).
             //    Post-compaction turn must carry `compacted_context_anchor` + `task_board_notice(reason="compacted")`,
             //    pass strict wire validation, run the real Goal critic, and settle to `GoalStatus::Completed`.
             ctrl.execute_goal_slash_for(None, "set Finish post-compaction objective")
@@ -13713,16 +13857,16 @@ reasoning_efforts = ["low", "medium", "high"]
     }
 
     #[tokio::test]
-    async fn live_runtime_target_closed_hint_and_conversation_close_slot_reclamation() {
+    async fn live_runtime_target_closed_hint_and_conversation_terminate_slot_reclamation() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use solaris_agent::{ModelStream, Protocol};
 
-        struct MockCloseProtocol {
+        struct MockTerminateProtocol {
             main_step: AtomicUsize,
         }
 
         #[async_trait::async_trait]
-        impl Protocol for MockCloseProtocol {
+        impl Protocol for MockTerminateProtocol {
             async fn stream(&self, req: Value) -> solaris_agent::Result<ModelStream> {
                 let msgs = req["payload"]["messages"]
                     .as_array()
@@ -13774,7 +13918,7 @@ reasoning_efforts = ["low", "medium", "high"]
                         0 => tool_res(
                             "sp_e",
                             "conversation_spawn",
-                            "{\"profileId\":\"explore\",\"conversationId\":\"c_exp\",\"initialMessage\":\"inspect\"}",
+                            "{\"profileId\":\"explore\",\"conversationId\":\"c_exp\",\"prompt\":\"inspect\"}",
                         ),
                         1 => tool_res(
                             "obs_e",
@@ -13789,7 +13933,7 @@ reasoning_efforts = ["low", "medium", "high"]
                         3 => tool_res(
                             "sp_c",
                             "conversation_spawn",
-                            "{\"profileId\":\"coder\",\"conversationId\":\"c_cod\",\"initialMessage\":\"edit\"}",
+                            "{\"profileId\":\"coder\",\"conversationId\":\"c_cod\",\"prompt\":\"edit\"}",
                         ),
                         4 => tool_res(
                             "obs_c",
@@ -13797,8 +13941,8 @@ reasoning_efforts = ["low", "medium", "high"]
                             "{\"conversationIds\":[\"c_cod\"],\"wait\":true,\"timeoutMs\":3000}",
                         ),
                         5 => tool_res(
-                            "close_c",
-                            "conversation_close",
+                            "terminate_c",
+                            "conversation_terminate",
                             "{\"targetId\":\"c_cod\"}",
                         ),
                         _ => vec![
@@ -13843,7 +13987,7 @@ max_output_tokens = 4096
         .unwrap();
 
         let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
-        let proto: Arc<dyn Protocol> = Arc::new(MockCloseProtocol {
+        let proto: Arc<dyn Protocol> = Arc::new(MockTerminateProtocol {
             main_step: AtomicUsize::new(0),
         });
         let ctrl = RuntimeController::new(ws, Some(home), cfg, Some(proto));
@@ -13856,19 +14000,31 @@ max_output_tokens = 4096
         .await
         .unwrap();
 
-        // Root profile mounts `conversation_close`.
-        let root_has_close = {
+        // Root profile mounts `conversation_terminate`, `conversation_configure`, and `conversation_delegate`.
+        let root_tools: Vec<String> = {
             let st = ctrl.require_active().await.unwrap();
             st.session
                 .list_tools(Some("main"), None)
                 .unwrap()
-                .iter()
-                .any(|t| t.name == "conversation_close")
+                .into_iter()
+                .map(|t| t.name)
+                .collect()
         };
-        assert!(root_has_close, "root Grow profile must mount conversation_close");
+        assert!(
+            root_tools.iter().any(|t| t == "conversation_terminate"),
+            "root Grow profile must mount conversation_terminate"
+        );
+        assert!(
+            root_tools.iter().any(|t| t == "conversation_configure"),
+            "root Grow profile must mount conversation_configure"
+        );
+        assert!(
+            root_tools.iter().any(|t| t == "conversation_delegate"),
+            "root Grow profile must mount conversation_delegate"
+        );
 
         ctrl.submit_prompt(
-            vec![ContentPart::text("exercise target-closed and close")],
+            vec![ContentPart::text("exercise target-closed and terminate")],
             false,
         )
         .await
@@ -13925,22 +14081,30 @@ max_output_tokens = 4096
         );
         assert!(
             saw_coder_closed,
-            "conversation_close must transition persistent coder child to lifecycle=closed"
+            "conversation_terminate must transition persistent coder child to lifecycle=closed"
         );
 
-        // Leaf profiles (`explore` and `coder`) must NOT mount `conversation_close`.
+        // Leaf profiles (`explore` and `coder`) must NOT mount `conversation_terminate`,
+        // `conversation_configure`, or `conversation_delegate`.
         let st = ctrl.require_active().await.unwrap();
         for leaf_cid in ["c_exp", "c_cod"] {
-            let has_close = st
+            let leaf_tools: Vec<String> = st
                 .session
                 .list_tools(Some(leaf_cid), None)
                 .unwrap()
-                .iter()
-                .any(|t| t.name == "conversation_close");
-            assert!(
-                !has_close,
-                "leaf profile conversation '{leaf_cid}' must NOT mount conversation_close"
-            );
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            for forbidden in [
+                "conversation_terminate",
+                "conversation_configure",
+                "conversation_delegate",
+            ] {
+                assert!(
+                    !leaf_tools.iter().any(|t| t == forbidden),
+                    "leaf profile conversation '{leaf_cid}' must NOT mount {forbidden}"
+                );
+            }
             assert_eq!(
                 st.session
                     .conversation(leaf_cid)
@@ -13950,6 +14114,705 @@ max_output_tokens = 4096
                 json!("closed")
             );
         }
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_runtime_subagent_spawn_inheritance_overrides_and_midflight_configure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use solaris_agent::{ModelStream, Protocol};
+
+        struct MockSubagentControlProtocol {
+            main_step: AtomicUsize,
+            cfg_child_step: AtomicUsize,
+            cfg_child_in_step0: Arc<tokio::sync::Notify>,
+            cfg_child_release_step0: Arc<tokio::sync::Notify>,
+            main_sys_prompt: parking_lot::Mutex<Option<String>>,
+            child_wire_calls: parking_lot::Mutex<Vec<(String, String, Option<String>)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Protocol for MockSubagentControlProtocol {
+            async fn stream(&self, req: Value) -> solaris_agent::Result<ModelStream> {
+                let msgs = req["payload"]["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let last_msg = msgs
+                    .last()
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str);
+                if last_msg.is_some_and(|s| s.contains("generating the session title")) {
+                    let text = r#"{"session_title":"Subagent model control test"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": text})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": text,
+                            "stop": "stop",
+                            "usage": {"input": 0, "output": 0}
+                        })),
+                    ])));
+                }
+                if last_msg.is_some_and(|s| s.contains("<delegated_task>")) {
+                    let text = r#"{"child_title":"Scripted child"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": text})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": text,
+                            "stop": "stop",
+                            "usage": {"input": 0, "output": 0}
+                        })),
+                    ])));
+                }
+                let sys = msgs
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                let is_main = sys.contains("<conversation_coordination>");
+                let wire_model = req["payload"]["model"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let wire_effort = req["payload"]
+                    .get("reasoningEffort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+
+                if !is_main {
+                    let first_user = msgs
+                        .iter()
+                        .find(|m| m["role"].as_str() == Some("user"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.child_wire_calls.lock().push((
+                        first_user.clone(),
+                        wire_model,
+                        wire_effort,
+                    ));
+                    if first_user == "cfg_active_prompt" {
+                        let cstep = self.cfg_child_step.fetch_add(1, Ordering::SeqCst);
+                        if cstep == 0 {
+                            self.cfg_child_in_step0.notify_one();
+                            self.cfg_child_release_step0.notified().await;
+                            // Execute one fast tool call so Solaris crosses a safe step boundary
+                            // and drains the queued `conversation_configure` before step 1!
+                            return Ok(Box::pin(futures::stream::iter(vec![Ok(json!({
+                                "type": "result",
+                                "text": "",
+                                "toolCalls": [{
+                                    "id": "cfg_child_ls",
+                                    "name": "list_dir",
+                                    "arguments": "{\"target_directory\":\".\"}"
+                                }],
+                                "stop": "tools",
+                                "usage": {"input": 10, "output": 5}
+                            }))])));
+                        }
+                    }
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": "child ok"})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": "child ok",
+                            "stop": "stop",
+                            "usage": {"input": 10, "output": 5}
+                        })),
+                    ])));
+                }
+
+                {
+                    let mut slot = self.main_sys_prompt.lock();
+                    if slot.is_none() {
+                        *slot = Some(sys.to_owned());
+                    }
+                }
+                let step = self.main_step.fetch_add(1, Ordering::SeqCst);
+                let tool_res = |id: &str, name: &str, args: &str| {
+                    vec![Ok(json!({
+                        "type": "result",
+                        "text": "",
+                        "toolCalls": [{"id": id, "name": name, "arguments": args}],
+                        "stop": "tools",
+                        "usage": {"input": 20, "output": 10}
+                    }))]
+                };
+                let events = match step {
+                    // 0. Spawn without model/effort -> inherits live parent (`mock/m-pro`, `max`).
+                    0 => tool_res(
+                        "sp_inherit",
+                        "conversation_spawn",
+                        "{\"profileId\":\"coder\",\"conversationId\":\"c_inherit\",\"prompt\":\"inherit_prompt\"}",
+                    ),
+                    // 1. Explicit model + effort override (`mock/m-default`, `low`).
+                    1 => tool_res(
+                        "sp_override",
+                        "conversation_spawn",
+                        "{\"profileId\":\"explore\",\"conversationId\":\"c_override\",\"model\":\"mock/m-default\",\"effort\":\"low\",\"prompt\":\"override_prompt\"}",
+                    ),
+                    // 2. Explicit model + effort: null (clears effort).
+                    2 => tool_res(
+                        "sp_clear",
+                        "conversation_spawn",
+                        "{\"profileId\":\"explore\",\"conversationId\":\"c_clear\",\"model\":\"mock/m-default\",\"effort\":null,\"prompt\":\"clear_prompt\"}",
+                    ),
+                    // 3. Invalid effort on explicit non-reasoning model (Phase 1 preflight).
+                    3 => tool_res(
+                        "sp_bad",
+                        "conversation_spawn",
+                        "{\"profileId\":\"explore\",\"conversationId\":\"c_bad\",\"model\":\"mock/m-lite\",\"effort\":\"high\",\"prompt\":\"bad_prompt\"}",
+                    ),
+                    // 4. Omit `model` with `effort: "low"` on worktree-isolated `coder`:
+                    //    Solaris Phase 1 passes against profile default (`mock/m-default` supports `low`),
+                    //    then `build_spawn_resolver` redirects to `parent_model` (`mock/m-pro` only supports
+                    //    `medium`/`max`) and fails fast BEFORE creating any worktree!
+                    4 => tool_res(
+                        "sp_bad_redirect",
+                        "conversation_spawn",
+                        "{\"profileId\":\"coder\",\"conversationId\":\"c_bad_redirect\",\"effort\":\"low\",\"prompt\":\"bad_redirect_prompt\"}",
+                    ),
+                    // 5. Spawn persistent coder on `mock/m-default` + `low`, pausing inside step 0.
+                    5 => tool_res(
+                        "sp_cfg",
+                        "conversation_spawn",
+                        "{\"profileId\":\"coder\",\"conversationId\":\"c_cfg\",\"model\":\"mock/m-default\",\"effort\":\"low\",\"prompt\":\"cfg_active_prompt\"}",
+                    ),
+                    // 6. Wait until `c_cfg` is genuinely active mid-turn, then queue `conversation_configure`!
+                    6 => {
+                        self.cfg_child_in_step0.notified().await;
+                        tool_res(
+                            "cfg_queued",
+                            "conversation_configure",
+                            "{\"targetId\":\"c_cfg\",\"model\":\"mock/m-pro\",\"effort\":\"max\"}",
+                        )
+                    }
+                    // 7. Release `c_cfg` so it crosses step boundary onto `mock/m-pro` + `max`,
+                    //    and wait specifically on `c_cfg` until it settles to `idle`.
+                    7 => {
+                        self.cfg_child_release_step0.notify_one();
+                        tool_res(
+                            "obs_cfg",
+                            "conversation_observe",
+                            "{\"conversationIds\":[\"c_cfg\"],\"wait\":true,\"timeoutMs\":5000}",
+                        )
+                    }
+                    // 8. While `c_cfg` is now idle, apply immediate `conversation_configure` clearing effort.
+                    8 => tool_res(
+                        "cfg_immediate",
+                        "conversation_configure",
+                        "{\"targetId\":\"c_cfg\",\"model\":\"mock/m-lite\",\"effort\":null}",
+                    ),
+                    _ => vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": "control flow complete"})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": "control flow complete",
+                            "stop": "stop",
+                            "usage": {"input": 20, "output": 10}
+                        })),
+                    ],
+                };
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[models]
+default = "mock/m-default"
+
+[provider.mock]
+api_backend = "chat_completions"
+
+[provider.mock.options]
+api_key = "test-key"
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.mock.models."m-default"]
+model = "m-default"
+context_window = 128000
+max_output_tokens = 4096
+reasoning_efforts = ["low", "high"]
+
+[provider.mock.models."m-pro"]
+model = "m-pro"
+context_window = 256000
+max_output_tokens = 8192
+reasoning_efforts = ["medium", "max"]
+
+[provider.mock.models."m-lite"]
+model = "m-lite"
+context_window = 64000
+max_output_tokens = 4096
+reasoning_efforts = []
+"#,
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let proto = Arc::new(MockSubagentControlProtocol {
+            main_step: AtomicUsize::new(0),
+            cfg_child_step: AtomicUsize::new(0),
+            cfg_child_in_step0: Arc::new(tokio::sync::Notify::new()),
+            cfg_child_release_step0: Arc::new(tokio::sync::Notify::new()),
+            main_sys_prompt: parking_lot::Mutex::new(None),
+            child_wire_calls: parking_lot::Mutex::new(Vec::new()),
+        });
+        let proto_ref = Arc::clone(&proto);
+        let ctrl = RuntimeController::new(ws, Some(home), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+        ctrl.new_session(NewSessionParams {
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            behavior: Some(BehaviorId::Normal),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Switch main to `mock/m-pro` + `ReasoningEffort::Max` before submitting prompt.
+        ctrl.switch_model("mock/m-pro", Some(ReasoningEffort::Max))
+            .await
+            .unwrap();
+
+        ctrl.submit_prompt(
+            vec![ContentPart::text("exercise subagent model and effort control")],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut main_completed = false;
+        let mut bad_effort_err: Option<String> = None;
+        let mut bad_redirect_err: Option<String> = None;
+        let mut queued_cfg_out: Option<Value> = None;
+        let mut immediate_cfg_out: Option<Value> = None;
+        let mut subagent_updates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        while tokio::time::Instant::now() < deadline && !main_completed {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Ok(env)) => match env.event {
+                    RuntimeEvent::ToolCallState {
+                        conversation_id,
+                        call_id,
+                        status: ToolCallLifecycle::Failed,
+                        output_text,
+                        ..
+                    } if conversation_id == "main" && call_id == "sp_bad" => {
+                        bad_effort_err = output_text;
+                    }
+                    RuntimeEvent::ToolCallState {
+                        conversation_id,
+                        call_id,
+                        status: ToolCallLifecycle::Failed,
+                        output_text,
+                        ..
+                    } if conversation_id == "main" && call_id == "sp_bad_redirect" => {
+                        bad_redirect_err = output_text;
+                    }
+                    RuntimeEvent::ToolCallState {
+                        conversation_id,
+                        call_id,
+                        status: ToolCallLifecycle::Completed,
+                        raw_output,
+                        ..
+                    } if conversation_id == "main" && call_id == "cfg_queued" => {
+                        queued_cfg_out = raw_output;
+                    }
+                    RuntimeEvent::ToolCallState {
+                        conversation_id,
+                        call_id,
+                        status: ToolCallLifecycle::Completed,
+                        raw_output,
+                        ..
+                    } if conversation_id == "main" && call_id == "cfg_immediate" => {
+                        immediate_cfg_out = raw_output;
+                    }
+                    RuntimeEvent::SubagentUpdated(entry) => {
+                        subagent_updates.push((
+                            entry.conversation_id,
+                            entry.model,
+                            entry.effort,
+                        ));
+                    }
+                    RuntimeEvent::TurnCompleted { conversation_id, .. }
+                        if conversation_id == "main" =>
+                    {
+                        main_completed = true;
+                    }
+                    RuntimeEvent::TurnFailed {
+                        conversation_id,
+                        code,
+                        message,
+                        ..
+                    } if conversation_id == "main" => {
+                        panic!("main turn failed unexpectedly: [{code}] {message}");
+                    }
+                    _ => {}
+                },
+                _ => break,
+            }
+        }
+
+        assert!(main_completed, "main turn must complete cleanly");
+
+        // 1. Verify primary system prompt discloses configured models & reasoning efforts.
+        let sys_prompt = proto_ref
+            .main_sys_prompt
+            .lock()
+            .clone()
+            .expect("main system prompt must be captured");
+        assert!(sys_prompt.contains("## Available Models & Reasoning Efforts"));
+        assert!(sys_prompt.contains("`mock/m-default`"));
+        assert!(sys_prompt.contains("`mock/m-pro` (efforts: medium, max)"));
+        assert!(sys_prompt.contains("`mock/m-lite` (no reasoning effort)"));
+
+        // 2. Verify wire calls across inheritance, explicit override, explicit null clear, and safe-boundary switch.
+        let wire_calls = proto_ref.child_wire_calls.lock().clone();
+        assert!(
+            wire_calls.contains(&(
+                "inherit_prompt".to_owned(),
+                "m-pro".to_owned(),
+                Some("max".to_owned()),
+            )),
+            "child omitting model/effort must inherit parent's live (m-pro, max), got {wire_calls:?}"
+        );
+        assert!(
+            wire_calls.contains(&(
+                "override_prompt".to_owned(),
+                "m-default".to_owned(),
+                Some("low".to_owned()),
+            )),
+            "child with explicit model/effort must use (m-default, low), got {wire_calls:?}"
+        );
+        assert!(
+            wire_calls.contains(&(
+                "clear_prompt".to_owned(),
+                "m-default".to_owned(),
+                None,
+            )),
+            "child with effort=null must omit reasoningEffort on wire, got {wire_calls:?}"
+        );
+        let cfg_calls: Vec<(String, Option<String>)> = wire_calls
+            .iter()
+            .filter(|(p, _, _)| p == "cfg_active_prompt")
+            .map(|(_, m, e)| (m.clone(), e.clone()))
+            .collect();
+        assert_eq!(
+            cfg_calls,
+            vec![
+                ("m-default".to_owned(), Some("low".to_owned())),
+                ("m-pro".to_owned(), Some("max".to_owned())),
+            ],
+            "queued conversation_configure must switch active child at safe step boundary"
+        );
+
+        // 3. Verify fast-fail `effort-not-allowed` (both Phase 1 and `build_spawn_resolver`
+        //    pre-worktree redirect validation), `applied: "queued"`, and `applied: "immediate"`.
+        let err_str = bad_effort_err.expect("sp_bad must fail with effort-not-allowed");
+        assert!(
+            err_str.contains("effort-not-allowed"),
+            "expected effort-not-allowed error, got: {err_str}"
+        );
+        let redirect_err = bad_redirect_err
+            .expect("sp_bad_redirect must hit build_spawn_resolver pre-worktree effort validation");
+        assert!(
+            redirect_err.contains("effort-not-allowed") && redirect_err.contains("mock/m-pro"),
+            "expected resolver effort-not-allowed against redirected mock/m-pro, got: {redirect_err}"
+        );
+        assert_eq!(
+            queued_cfg_out
+                .as_ref()
+                .and_then(|v| v.get("applied"))
+                .and_then(Value::as_str),
+            Some("queued"),
+            "active child configure must report applied=queued, got: {queued_cfg_out:?}"
+        );
+        assert_eq!(
+            immediate_cfg_out
+                .as_ref()
+                .and_then(|v| v.get("applied"))
+                .and_then(Value::as_str),
+            Some("immediate"),
+            "idle child configure must report applied=immediate, got: {immediate_cfg_out:?}"
+        );
+
+        // 4. Verify WatchStream emitted SubagentUpdated with updated (model, effort) including clear to None.
+        assert!(
+            subagent_updates.iter().any(|(cid, m, e)| {
+                cid == "c_cfg" && m.as_deref() == Some("mock/m-pro") && e.as_deref() == Some("max")
+            }),
+            "WatchStream must emit SubagentUpdated when boundary configure takes effect: {subagent_updates:?}"
+        );
+        assert!(
+            subagent_updates.iter().any(|(cid, m, e)| {
+                cid == "c_cfg" && m.as_deref() == Some("mock/m-lite") && e.is_none()
+            }),
+            "WatchStream must emit SubagentUpdated when immediate configure clears effort to None: {subagent_updates:?}"
+        );
+
+        // 5. Verify final persisted record on `c_cfg` and absence of `c_bad_redirect`.
+        let st = ctrl.require_active().await.unwrap();
+        assert!(
+            st.session.conversation("c_bad_redirect").is_err(),
+            "rejected pre-worktree spawn must not create child conversation"
+        );
+        let rec = st.session.conversation("c_cfg").unwrap().record().unwrap();
+        assert_eq!(rec.pointer("/activeBinding/model"), Some(&json!("mock/m-lite")));
+        assert!(
+            rec.pointer("/activeBinding/effort")
+                .is_none_or(Value::is_null),
+            "c_cfg effort must be cleared, got: {:?}",
+            rec.pointer("/activeBinding/effort")
+        );
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_runtime_idle_spawn_and_conversation_delegate_projects_delegation_assigned_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use solaris_agent::{ModelStream, Protocol};
+
+        struct MockDelegateProtocol {
+            main_step: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Protocol for MockDelegateProtocol {
+            async fn stream(&self, req: Value) -> solaris_agent::Result<ModelStream> {
+                let msgs = req["payload"]["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let last_msg = msgs
+                    .last()
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str);
+                if last_msg.is_some_and(|s| s.contains("generating the session title")) {
+                    let text = r#"{"session_title":"Delegation projection test"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": text})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": text,
+                            "stop": "stop",
+                            "usage": {"input": 0, "output": 0}
+                        })),
+                    ])));
+                }
+                if last_msg.is_some_and(|s| s.contains("<delegated_task>")) {
+                    let text = r#"{"child_title":"Delegated child"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": text})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": text,
+                            "stop": "stop",
+                            "usage": {"input": 0, "output": 0}
+                        })),
+                    ])));
+                }
+                let sys = msgs
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                let is_main = sys.contains("<conversation_coordination>");
+                if !is_main {
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": "Delegated analysis complete."})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": "Delegated analysis complete.",
+                            "stop": "stop",
+                            "usage": {"input": 15, "output": 10}
+                        })),
+                    ])));
+                }
+                let step = self.main_step.fetch_add(1, Ordering::SeqCst);
+                let tool_res = |id: &str, name: &str, args: &str| {
+                    vec![Ok(json!({
+                        "type": "result",
+                        "text": "",
+                        "toolCalls": [{"id": id, "name": name, "arguments": args}],
+                        "stop": "tools",
+                        "usage": {"input": 20, "output": 10}
+                    }))]
+                };
+                let events = match step {
+                    // 0. Spawn idle child WITHOUT `prompt`.
+                    0 => tool_res(
+                        "sp_idle",
+                        "conversation_spawn",
+                        "{\"profileId\":\"coder\",\"conversationId\":\"c_idle\"}",
+                    ),
+                    // 1. Formally delegate tracked work via `conversation_delegate`.
+                    1 => tool_res(
+                        "del_1",
+                        "conversation_delegate",
+                        "{\"targetId\":\"c_idle\",\"prompt\":\"Investigate schema v7 delegation\"}",
+                    ),
+                    // 2. Observe child completion.
+                    2 => tool_res(
+                        "obs_1",
+                        "conversation_observe",
+                        "{\"conversationIds\":[\"c_idle\"],\"wait\":true,\"timeoutMs\":5000}",
+                    ),
+                    _ => vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": "Delegation verified."})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": "Delegation verified.",
+                            "stop": "stop",
+                            "usage": {"input": 20, "output": 10}
+                        })),
+                    ],
+                };
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[models]
+default = "mock/m-1"
+
+[provider.mock]
+api_backend = "chat_completions"
+
+[provider.mock.options]
+api_key = "test-key"
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.mock.models."m-1"]
+model = "m-1"
+context_window = 128000
+max_output_tokens = 4096
+"#,
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let proto: Arc<dyn Protocol> = Arc::new(MockDelegateProtocol {
+            main_step: AtomicUsize::new(0),
+        });
+        let ctrl = RuntimeController::new(ws, Some(home), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+        let snap = ctrl
+            .new_session(NewSessionParams {
+                permission_mode: Some(PermissionMode::AlwaysApprove),
+                behavior: Some(BehaviorId::Normal),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap.session_id.clone();
+
+        ctrl.submit_prompt(vec![ContentPart::text("delegate to idle worker")], false)
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut main_completed = false;
+        while tokio::time::Instant::now() < deadline && !main_completed {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Ok(env)) => match env.event {
+                    RuntimeEvent::TurnCompleted { conversation_id, .. }
+                        if conversation_id == "main" =>
+                    {
+                        main_completed = true;
+                    }
+                    RuntimeEvent::TurnFailed {
+                        conversation_id,
+                        code,
+                        message,
+                        ..
+                    } if conversation_id == "main" => {
+                        panic!("main turn failed unexpectedly: [{code}] {message}");
+                    }
+                    _ => {}
+                },
+                _ => break,
+            }
+        }
+        assert!(main_completed, "main turn must complete cleanly");
+
+        // 1. Child initial prompt & SubagentEntry description extract `delegation_assigned` prompt.
+        let st = ctrl.require_active().await.unwrap();
+        assert_eq!(
+            read_conversation_initial_user_prompt(&st.session, "c_idle").as_deref(),
+            Some("Investigate schema v7 delegation")
+        );
+
+        // 2. Paginated history projects child `delegation_assigned` as `role == "user"` and
+        //    never leaks raw `role == "event"` records on either child or main!
+        let child_page = ctrl
+            .read_messages_page(&sid, "c_idle", HistoryPageQuery::Latest { limit: 10 }, None)
+            .await
+            .unwrap();
+        assert!(
+            child_page.messages.iter().any(|m| {
+                m.role == "user" && m.text == "Investigate schema v7 delegation"
+            }),
+            "child history page must project delegation_assigned prompt as user message: {:?}",
+            child_page.messages
+        );
+        assert!(
+            child_page.messages.iter().all(|m| m.role != "event"),
+            "raw role=event must never leak into child history page: {:?}",
+            child_page.messages
+        );
+
+        let main_page = ctrl
+            .read_messages_page(&sid, "main", HistoryPageQuery::Latest { limit: 20 }, None)
+            .await
+            .unwrap();
+        assert!(
+            main_page.messages.iter().all(|m| m.role != "event"),
+            "internal runtime events must never leak into main history page: {:?}",
+            main_page.messages
+        );
+
+        // 3. Timeline catalog for child surfaces the delegated prompt.
+        let child_catalog = ctrl.read_timeline_catalog(&sid, "c_idle").await.unwrap();
+        assert!(
+            child_catalog
+                .iter()
+                .any(|e| e.preview.contains("Investigate schema v7 delegation")),
+            "child timeline catalog must include delegated prompt: {child_catalog:?}"
+        );
+
+        // 4. Full transcript export path (`read_all_messages_with_last_model_indexed`) matches.
+        let (child_all, _) =
+            read_all_messages_with_last_model_indexed(&*st.session, "c_idle").unwrap();
+        assert!(
+            child_all.iter().any(|m| {
+                m.role == "user" && m.text == "Investigate schema v7 delegation"
+            }),
+            "offline export path must project child delegation_assigned prompt: {child_all:?}"
+        );
+        let (main_all, _) =
+            read_all_messages_with_last_model_indexed(&*st.session, "main").unwrap();
+        assert!(
+            main_all.iter().all(|m| m.role != "event"),
+            "offline export path must filter out internal runtime events on main: {main_all:?}"
+        );
 
         ctrl.shutdown().await;
     }

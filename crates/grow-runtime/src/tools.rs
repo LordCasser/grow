@@ -1,5 +1,5 @@
 //! Domain tool, MCP pool, dynamic approval gate, multimodal projection, and
-//! `ToolNotification` → Solaris `post_event` bridge for `grow-runtime`.
+//! `ToolNotification` → Solaris `post_to_inbox` bridge for `grow-runtime`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use mcp::{McpPool, McpToolDescriptor};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use solaris_agent::{
-    ApprovalDecision, ApprovalEvaluationContext, ApprovalPolicy, ContentPart, PostEventOptions,
+    ApprovalDecision, ApprovalEvaluationContext, ApprovalPolicy, ContentPart, PostToInboxOptions,
     RESERVED_TOOL_NAMES, Session, ToolContext, ToolDefinition, ToolDelivery, ToolGroupUpdate,
     ToolOptions, define_tool,
 };
@@ -1661,7 +1661,7 @@ fn build_approval_metadata(tool_name: &str, args: &Value, cwd: &Path) -> Value {
 
 /// Spawn the background pump that bridges `ToolNotification`s (`BashOutputChunk`,
 /// `MonitorEvent`, `ScheduledTaskFired`, `TaskCompleted`) into `RuntimeEvent`s and
-/// Solaris `Session::post_event(...)` wakes.
+/// Solaris `Session::post_to_inbox(...)` wakes.
 pub fn spawn_tool_notification_pump(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<AcknowledgedToolNotification>,
     session: Arc<Session>,
@@ -1749,7 +1749,7 @@ pub fn spawn_tool_notification_pump(
                     };
                     let _ = event_tx.send(RuntimeEvent::BackgroundTasksUpdated(snapshot));
                     if let Some((task_id, cmd, code)) = unexpected_service_failure {
-                        let mut opts = PostEventOptions::new(
+                        let mut opts = PostToInboxOptions::new(
                             "service",
                             format!(
                                 "Detached background task '{task_id}' (`{cmd}`) exited unexpectedly with code {code}."
@@ -1758,7 +1758,7 @@ pub fn spawn_tool_notification_pump(
                         opts.conversation_id = Some("main".to_owned());
                         opts.data = Some(json!({ "taskId": task_id, "exitCode": code }));
                         opts.wake = Some("always".to_owned());
-                        let _ = session.post_event(opts).await;
+                        let _ = session.post_to_inbox(opts).await;
                     }
                 }
                 ToolNotification::MonitorEvent(ev) => {
@@ -1767,14 +1767,14 @@ pub fn spawn_tool_notification_pump(
                         description: ev.description.clone(),
                         raw_text: ev.raw_text.clone(),
                     });
-                    let mut opts = PostEventOptions::new("monitor", ev.event_text);
+                    let mut opts = PostToInboxOptions::new("monitor", ev.event_text);
                     opts.conversation_id = Some("main".to_owned());
                     opts.data = Some(json!({
                         "taskId": ev.task_id,
                         "description": ev.description,
                     }));
                     opts.wake = Some("always".to_owned());
-                    if let Err(err) = session.post_event(opts).await
+                    if let Err(err) = session.post_to_inbox(opts).await
                         && matches!(err.code.as_str(), "target-closed" | "session-closed")
                     {
                         let _ = terminal.kill_task(&ev.task_id).await;
@@ -1808,7 +1808,7 @@ pub fn spawn_tool_notification_pump(
                         let list = map.values().cloned().collect::<Vec<_>>();
                         let _ = event_tx.send(RuntimeEvent::ScheduledTasksUpdated(list));
                     }
-                    let mut opts = PostEventOptions::new(
+                    let mut opts = PostToInboxOptions::new(
                         "schedule",
                         format!(
                             "[Scheduled loop '{}' ({})]\n{}",
@@ -1822,7 +1822,7 @@ pub fn spawn_tool_notification_pump(
                         "schedule": fired.human_schedule,
                     }));
                     opts.wake = Some("always".to_owned());
-                    let _ = session.post_event(opts).await;
+                    let _ = session.post_to_inbox(opts).await;
                 }
                 ToolNotification::LspServerCrashed(_)
                 | ToolNotification::LspServerFailed(_)

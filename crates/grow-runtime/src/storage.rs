@@ -505,6 +505,9 @@ pub fn map_runtime_storage_error(session_id: &str, err: solaris_agent::Error) ->
         }
         "session-not-found" => StorageError::NotFound(session_id.to_owned()),
         "invalid-session-id" => StorageError::InvalidSessionId(session_id.to_owned()),
+        "session-schema-unsupported" => StorageError::Backend(format!(
+            "session-schema-unsupported: session '{session_id}' uses an unsupported storage schema version (v7 required)"
+        )),
         _ => StorageError::Backend(format!("{} ({}): {}", err.code, err.status, err)),
     }
 }

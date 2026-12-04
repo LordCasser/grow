@@ -382,25 +382,40 @@ pub struct SessionUsageResponse {
     pub by_purpose: Vec<UsageBreakdownEntry>,
 }
 
-/// Parse one Solaris `UsageBucket` JSON object (`{ "attempts": N, "tokens": { input, output, cacheRead, cacheWrite, reasoning, total } }`).
+/// Parse one Solaris `usage-statistics@0.4.0` `UsageBucket` JSON object
+/// (`{ "attempts": N, "incompleteAttempts": M, "tokens": { input: { observed, ... }, ... }, "cache": { ... } }`).
 pub fn parse_usage_bucket(bucket: &serde_json::Value) -> PromptUsageModel {
     let tokens = &bucket["tokens"];
-    let input = tokens["input"].as_u64().unwrap_or(0);
-    let output = tokens["output"].as_u64().unwrap_or(0);
-    let cache_read = tokens["cacheRead"].as_u64().unwrap_or(0);
-    let cache_write = tokens["cacheWrite"].as_u64().unwrap_or(0);
-    let reasoning = tokens["reasoning"].as_u64().unwrap_or(0);
+    let observed = |key: &str| {
+        tokens[key]["observed"]
+            .as_u64()
+            .or_else(|| tokens[key].as_u64())
+            .unwrap_or(0)
+    };
+    let input = observed("input");
+    let output = observed("output");
+    let cache_write = observed("cacheWrite");
+    let reasoning = observed("reasoning");
+    let cache = &bucket["cache"];
+    let cache_read = cache["hitTokens"]
+        .as_u64()
+        .unwrap_or_else(|| observed("cacheRead"));
     let total = tokens["total"]
         .as_u64()
         .unwrap_or_else(|| input.saturating_add(output));
     let attempts = bucket["attempts"].as_u64().unwrap_or(0);
+    let eligible_attempts = cache["eligibleAttempts"].as_u64().unwrap_or(0);
+    let eligible_input = cache["eligibleInputTokens"].as_u64().unwrap_or(0);
+    let cache_write_final = tokens["cacheWrite"]["finalAttempts"].as_u64().unwrap_or(0);
     PromptUsageModel {
         input_tokens: input,
         output_tokens: output,
         total_tokens: total,
         cached_read_tokens: cache_read,
         cache_creation_tokens: cache_write,
-        cache_read_known_input_tokens: if cache_read > 0 || input > 0 { input } else { 0 },
+        cache_read_known_input_tokens: eligible_input,
+        cache_read_unknown_calls: attempts.saturating_sub(eligible_attempts),
+        cache_write_unknown_calls: attempts.saturating_sub(cache_write_final),
         reasoning_tokens: reasoning,
         model_calls: attempts,
         ..Default::default()
@@ -416,6 +431,7 @@ pub fn parse_total_tokens(val: &serde_json::Value) -> u64 {
 /// Parse a Solaris `Session::usage` JSON payload into [`PromptUsage`] (including `model_usage`).
 pub fn parse_prompt_usage(val: &serde_json::Value) -> PromptUsage {
     let totals = parse_usage_bucket(&val["totals"]);
+    let usage_is_incomplete = val["totals"]["incompleteAttempts"].as_u64().unwrap_or(0) > 0;
     let mut model_usage = IndexMap::new();
     if let Some(entries) = val["byModel"].as_array() {
         for entry in entries {
@@ -427,6 +443,7 @@ pub fn parse_prompt_usage(val: &serde_json::Value) -> PromptUsage {
     PromptUsage {
         totals,
         model_usage,
+        usage_is_incomplete,
         ..Default::default()
     }
 }
@@ -826,67 +843,108 @@ mod tests {
 
     #[test]
     fn parses_canonical_solaris_five_dimensional_usage() {
-        let raw = json!({
-            "totals": {
-                "attempts": 4,
+        // Matches real Solaris v0.20.0 `usage-statistics@0.4.0` wire contract:
+        // - `tokens.total` is `null` whenever `incompleteAttempts > 0`
+        // - `cache.hitTokens` is `0` when `eligibleAttempts == 0` even if `cacheRead.observed > 0`
+        // - unreported metrics emit `"observed": null`
+        let bucket = |attempts: u64,
+                      incomplete: u64,
+                      input: u64,
+                      output: u64,
+                      cache_read_observed: u64,
+                      cache_hit_tokens: u64,
+                      cache_write_observed: Option<u64>,
+                      reasoning: u64,
+                      eligible_attempts: u64,
+                      eligible_input: u64,
+                      write_final: u64| {
+            let total_json = if incomplete > 0 {
+                serde_json::Value::Null
+            } else {
+                json!(input + output)
+            };
+            json!({
+                "attempts": attempts,
+                "incompleteAttempts": incomplete,
                 "tokens": {
-                    "input": 1200,
-                    "output": 300,
-                    "cacheRead": 800,
-                    "cacheWrite": 150,
-                    "reasoning": 90,
-                    "total": 1500
+                    "input": { "observed": input, "reportedAttempts": attempts, "finalAttempts": attempts - incomplete },
+                    "output": { "observed": output, "reportedAttempts": attempts, "finalAttempts": attempts - incomplete },
+                    "cacheRead": { "observed": cache_read_observed, "reportedAttempts": attempts, "finalAttempts": eligible_attempts },
+                    "cacheWrite": { "observed": cache_write_observed, "reportedAttempts": write_final, "finalAttempts": write_final },
+                    "reasoning": { "observed": reasoning, "reportedAttempts": attempts, "finalAttempts": attempts - incomplete },
+                    "total": total_json
+                },
+                "cache": {
+                    "eligibleAttempts": eligible_attempts,
+                    "eligibleInputTokens": eligible_input,
+                    "hitTokens": cache_hit_tokens,
+                    "hitRate": if eligible_input > 0 { Some(cache_hit_tokens as f64 / eligible_input as f64) } else { None },
+                    "attemptCoverage": if attempts > 0 { Some(eligible_attempts as f64 / attempts as f64) } else { None },
+                    "inputCoverage": if input > 0 { Some(eligible_input as f64 / input as f64) } else { None },
+                    "nonReadInputTokens": eligible_input.saturating_sub(cache_hit_tokens)
                 }
-            },
+            })
+        };
+
+        let raw = json!({
+            "totals": bucket(4, 1, 1200, 300, 800, 700, Some(150), 90, 3, 1000, 3),
             "byModel": [
                 {
                     "model": "anthropic/claude",
-                    "usage": {
-                        "attempts": 3,
-                        "tokens": { "input": 1000, "output": 250, "cacheRead": 700, "cacheWrite": 150, "reasoning": 80, "total": 1250 }
-                    }
+                    "usage": bucket(3, 0, 1000, 250, 700, 700, Some(150), 80, 3, 1000, 3)
                 },
                 {
                     "model": "openai/gpt-5-mini",
-                    "usage": {
-                        "attempts": 1,
-                        "tokens": { "input": 200, "output": 50, "cacheRead": 100, "cacheWrite": 0, "reasoning": 10, "total": 250 }
-                    }
+                    "usage": bucket(1, 1, 200, 50, 100, 0, None, 10, 0, 0, 0)
                 }
             ],
             "byConversation": [
                 {
                     "conversationId": "main",
-                    "usage": { "attempts": 3, "tokens": { "input": 900, "output": 200, "cacheRead": 600, "cacheWrite": 150, "reasoning": 70, "total": 1100 } }
+                    "usage": bucket(3, 0, 900, 200, 600, 600, Some(150), 70, 3, 900, 3)
                 },
                 {
                     "conversationId": "child-1",
-                    "usage": { "attempts": 1, "tokens": { "input": 300, "output": 100, "cacheRead": 200, "cacheWrite": 0, "reasoning": 20, "total": 400 } }
+                    "usage": bucket(1, 0, 300, 100, 200, 200, Some(0), 20, 1, 300, 1)
                 }
             ],
             "byPurpose": [
                 {
                     "purpose": "turn",
-                    "usage": { "attempts": 3, "tokens": { "input": 1000, "output": 250, "cacheRead": 700, "cacheWrite": 150, "reasoning": 80, "total": 1250 } }
+                    "usage": bucket(3, 0, 1000, 250, 700, 700, Some(150), 80, 3, 1000, 3)
                 },
                 {
                     "purpose": "probe",
-                    "usage": { "attempts": 1, "tokens": { "input": 200, "output": 50, "cacheRead": 100, "cacheWrite": 0, "reasoning": 10, "total": 250 } }
+                    "usage": bucket(1, 0, 200, 50, 100, 100, Some(0), 10, 1, 200, 1)
                 }
             ]
         });
 
         assert_eq!(parse_total_tokens(&raw), 1500);
         let resp = parse_usage_response(&raw);
+        assert!(resp.usage.usage_is_incomplete);
         assert_eq!(resp.usage.totals.input_tokens, 1200);
         assert_eq!(resp.usage.totals.output_tokens, 300);
         assert_eq!(resp.usage.totals.total_tokens, 1500);
-        assert_eq!(resp.usage.totals.cached_read_tokens, 800);
+        // `cached_read_tokens` uses `cache.hitTokens` (700) to stay paired with `eligibleInputTokens` (1000).
+        assert_eq!(resp.usage.totals.cached_read_tokens, 700);
         assert_eq!(resp.usage.totals.cache_creation_tokens, 150);
+        assert_eq!(resp.usage.totals.cache_read_known_input_tokens, 1000);
+        assert_eq!(resp.usage.totals.cache_read_unknown_calls, 1);
+        assert_eq!(resp.usage.totals.cache_write_unknown_calls, 1);
         assert_eq!(resp.usage.totals.reasoning_tokens, 90);
         assert_eq!(resp.usage.totals.model_calls, 4);
         assert_eq!(resp.usage.model_usage.len(), 2);
         assert_eq!(resp.usage.model_usage["anthropic/claude"].model_calls, 3);
+        assert_eq!(resp.usage.model_usage["anthropic/claude"].cache_read_unknown_calls, 0);
+        // Incomplete model with `total: null`, `cacheWrite.observed: null`, `hitTokens: 0`:
+        let mini = &resp.usage.model_usage["openai/gpt-5-mini"];
+        assert_eq!(mini.total_tokens, 250);
+        assert_eq!(mini.cached_read_tokens, 0);
+        assert_eq!(mini.cache_creation_tokens, 0);
+        assert_eq!(mini.cache_read_known_input_tokens, 0);
+        assert_eq!(mini.cache_read_unknown_calls, 1);
+        assert_eq!(mini.cache_write_unknown_calls, 1);
         assert_eq!(resp.by_conversation.len(), 2);
         assert_eq!(resp.by_conversation[0].label, "main");
         assert_eq!(resp.by_conversation[1].usage.total_tokens, 400);
