@@ -781,10 +781,17 @@ mod tests {
             let out = git_cmd_in(dir)
                 .env("GIT_AUTHOR_NAME", "Grow Test")
                 .env("GIT_AUTHOR_EMAIL", "test@grow.local")
+                .env("GIT_COMMITTER_NAME", "Grow Test")
+                .env("GIT_COMMITTER_EMAIL", "test@grow.local")
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "git {:?} failed", args);
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
 
         run(&main_repo, &["init", "-q"]);
