@@ -701,6 +701,9 @@ mod tests {
 
     #[test]
     fn resume_search_uses_picker_grapheme_viewport_at_narrow_width() {
+        let _theme_guard = pager::theme::cache::test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let grapheme = "👩🏽\u{200d}💻";
         let combining = "e\u{301}";
         let mut agent = with_resume(vec![session_entry("match")]);

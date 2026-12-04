@@ -579,6 +579,152 @@ pub async fn read_session_meta_via_server(
     .ok_or_else(|| StorageError::NotFound(session_id.to_owned()))
 }
 
+/// Hydrated active-branch conversation transcript inspected lock-free from Solaris storage.
+#[derive(Debug, Clone)]
+pub struct InspectedConversationTranscript {
+    pub conversation_id: String,
+    pub parent_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub created_at: Option<String>,
+    pub messages: Vec<crate::events::TranscriptMessage>,
+}
+
+/// Complete lock-free point-in-time transcript snapshot of a persisted Solaris session.
+#[derive(Debug, Clone)]
+pub struct InspectedSessionTranscript {
+    pub session_id: String,
+    pub meta: Option<GrowSessionMeta>,
+    pub conversations: Vec<InspectedConversationTranscript>,
+}
+
+/// Lock-free inspection of a persisted Solaris session's active-branch conversations
+/// and hydrated messages (resolving `responseRef`, `blocks` reasoning, tool calls/results,
+/// and offloaded read-artifact sources via `SessionInspector`).
+pub async fn inspect_session_transcript_via_server(
+    server: &AgentServer,
+    session_id: &str,
+) -> Result<InspectedSessionTranscript, StorageError> {
+    validate_session_id(session_id)?;
+    let inspector = server
+        .inspect_session(session_id)
+        .await
+        .map_err(|e| map_runtime_storage_error(session_id, e))?;
+    let sid = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let res = (|| -> Result<InspectedSessionTranscript, StorageError> {
+            let view = inspector
+                .view()
+                .map_err(|e| map_runtime_storage_error(&sid, e))?;
+            let meta = GrowSessionMeta::from_session_metadata(
+                &view.session_id,
+                view.created_at.as_deref(),
+                view.updated_at.as_deref(),
+                view.metadata.as_ref(),
+            );
+            let raw_convs = inspector
+                .conversations()
+                .map_err(|e| map_runtime_storage_error(&sid, e))?;
+            let mut conversations = Vec::with_capacity(raw_convs.len());
+            for c in raw_convs {
+                let Some(cid) = c
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let (messages, last_model) =
+                    crate::controller::read_all_messages_with_last_model_indexed(&inspector, &cid)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?;
+                let parent_id = c
+                    .get("parentId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let profile_id = c
+                    .pointer("/metadata/agentName")
+                    .or_else(|| c.get("profileKey"))
+                    .or_else(|| c.get("profileId"))
+                    .or_else(|| c.pointer("/metadata/profileId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let title = c
+                    .pointer("/metadata/title")
+                    .or_else(|| c.pointer("/metadata/description"))
+                    .or_else(|| c.get("title"))
+                    .or_else(|| c.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        meta.as_ref()
+                            .and_then(|m| m.child_titles.get(&cid))
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    });
+                let model = c
+                    .pointer("/activeBinding/model")
+                    .or_else(|| c.pointer("/binding/model"))
+                    .or_else(|| c.pointer("/metadata/model"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or(last_model);
+                let created_at = c
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| messages.first().and_then(|m| m.created_at.clone()));
+                conversations.push(InspectedConversationTranscript {
+                    conversation_id: cid,
+                    parent_id,
+                    profile_id,
+                    title,
+                    model,
+                    created_at,
+                    messages,
+                });
+            }
+            Ok(InspectedSessionTranscript {
+                session_id: sid,
+                meta,
+                conversations,
+            })
+        })();
+        inspector.close();
+        res
+    })
+    .await
+    .map_err(|_| StorageError::Backend("inspect_session_transcript worker panicked".to_owned()))?
+}
+
+/// Synchronously inspect one persisted session's active-branch transcript lock-free via
+/// Solaris `AgentServer::inspect_session`.
+pub fn inspect_session_transcript_in(
+    grow_home: &Path,
+    session_id: &str,
+) -> Result<InspectedSessionTranscript, StorageError> {
+    validate_session_id(session_id)?;
+    let vol = session_volume_dir_in(grow_home, session_id)?;
+    if !vol.is_dir() {
+        return Err(StorageError::NotFound(session_id.to_owned()));
+    }
+    let home = grow_home.to_path_buf();
+    let sid = session_id.to_owned();
+    run_maintenance_async(move || async move {
+        let server = open_maintenance_server(&home)?;
+        let res = inspect_session_transcript_via_server(&server, &sid).await;
+        server.close().await;
+        res
+    })
+}
+
 /// Synchronously read one session's metadata lock-free via Solaris `inspect_session`.
 pub fn read_session_meta_in(
     grow_home: &Path,

@@ -1,0 +1,39 @@
+# Change: Align Grow v3 CI Workflows, Release Contracts, and Test Suites
+
+## Why
+
+Grow v3 migrated to an in-process single-binary architecture (`cli` → `pager` / `pager-minimal` → `grow-runtime` → `solaris-agent`) and removed the v2 `shell` ACP server, leader daemon, `chat-state`, `sampling-types`, `sampler`, `memory`, `workflow`, `grow-http`, and `third_party/sqlite-vec` components. However, the CI workflows, release validation tooling, and several test harnesses still reference those deleted v2 crates, flags, and paths:
+
+1. **`.github/workflows/core-regression.yml`** fails immediately because it checks dependency boundaries for deleted crates (`sampling-types`, `grow-http`, `workspace`, `sampler`, `shell`), compiles removed `third_party/sqlite-vec/tests/native_boundaries.c`, runs `cargo test --lib` on 6 deleted crates, invokes deleted `shell --test test_session_protocol_recovery`, and runs deleted leader-daemon / v2-persistence PTY targets (`leader::ownership_tests`, `leader_pty_e2e`, `suspend_nested_task_tree`, `ctrl_d_suspend_and_continue`, `repair_session_resume_presentation`, `timeline_history_direct_seek`).
+2. **`.github/workflows/local-coordination.yml` & `.github/workflows/build-one.yml`** fail because both invoke `scripts/test_local_coordination.py`, which spawns the deleted v2 ACP entrypoint `grow agent --no-leader stdio`, and `local-coordination.yml` runs `cargo test -p shell` and removed test filters (`observation_boundary_tests`, `trajectory_cmd::tests::...`).
+3. **`.github/workflows/windows-session-storage.yml`** watches deleted `crates/codegen/shell/**` and `crates/codegen/chat-state/**` paths and runs 9 deleted `--package shell` unit tests.
+4. **`.github/workflows/release.yml` & `scripts/validate-release.sh`** resolve release notes from the deleted `crates/codegen/shell/changelogs/${version}.md` path, while `scripts/tests/test_release_regression_contract.py` does not guard against stale crate/path/notes/cache-scrub references.
+5. **Local verification, adversarial plan review, and the new real-binary smoke test uncovered five concrete CI-blocking defects**:
+   - `crates/codegen/pager/src/local_drafts.rs`: `rename_no_replace` on `#[cfg(windows)]` calls `std::fs::rename` (which uses `MOVEFILE_REPLACE_EXISTING` and `FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS`), silently overwriting existing files and empty directories instead of failing closed on Windows.
+   - `crates/codegen/pager-minimal/src/commit_tests.rs`: 8 `Theme::current()` tests/helpers race under `--test-threads=4` with sibling tests that toggle `terminal_native_lock` because they do not acquire `pager::theme::cache::test_lock()`.
+   - `crates/codegen/pager/tests/settings_e2e.rs` & `settings_interaction_coverage/mod.rs`: 6 exhaustive-registry tests (plus hardcoded Bool count `26` → `27`) fail because `edit_expanded_by_default` was added to `SettingsRegistry::defaults()` without updating `settings_e2e`.
+   - `crates/codegen/pager/tests/pty_e2e/`: `MINIMAL_ARGS` and 2 minimal tests / 3 scenario YAMLs still pass removed `--no-leader`, and `continue_resumes_session_with_history` still waits for v2 `"grow · Mock"` instead of v3 `"grow · test-model"`.
+   - `crates/codegen/pager/src/transcript_projection.rs` & `crates/grow-runtime/src/{storage,controller}.rs`: `TranscriptSnapshot::capture_in` (used by `grow export`, `grow replay`, and subagent history inspection) bypassed Solaris `SessionInspector` and hand-parsed raw `journal.jsonl`, dropping all `responseRef`-deduplicated Solaris `v0.16.0` assistant replies and `blocks`-based reasoning (and using POSIX-only `/` separator checks on fallback traces).
+
+## What Changes
+
+- **Delta spec (`openspec/specs/development-workflow/spec.md`)**:
+  - Replace the obsolete v2 leader-daemon core gate requirement with `Release core gates execute v3 runtime ownership and diagnostics regressions` (v3 dependency boundaries, active v3 workspace library suites + `cli --bin grow`, `grow-runtime --test e2e_runtime`, `crash-handler --test ownership`, `pager --test settings_e2e`, and verified v3 PTY regressions including `background_task_reaped_on_quit`).
+  - Add requirements for the v3 single-process cross-platform smoke & native coordination gate (`scripts/test_cli_smoke.py`), v3 Windows session-storage gate (`grow-runtime::storage`, `pager::local_drafts`, `pager::export_cmd`, `config::fs_atomic`), and crate-independent release notes path (`changelogs/${version}.md`) with fail-closed workflow contract checks.
+- **CI workflows & release tooling**:
+  - Update `.github/workflows/core-regression.yml`, `.github/workflows/local-coordination.yml`, `.github/workflows/windows-session-storage.yml`, `.github/workflows/build-one.yml`, `.github/workflows/release.yml`, and `scripts/validate-release.sh`.
+  - Add hermetic stdlib-only `scripts/test_cli_smoke.py` exercising the real `grow` binary with exact `solaris-agent v0.16.0` tool schemas (`read_file` `target_file`, `conversation_spawn` `profileId`/`initialMessage`, `conversation_observe` `conversationIds`/`wait`/`timeoutMs`), `sessions list`, `--resume`, and `export` with no-replace rejection; delete dead v2-only `scripts/test_local_coordination.py`, `scripts/test_agent_messages.py`, and `scripts/test_trajectory_ui.cjs`.
+  - Strengthen `scripts/tests/test_release_regression_contract.py` to fail closed on deleted crate names, invalid Cargo/cross/`run_exact_cargo_test.py` package targets (including `--lib` target existence), dead Windows path filters, missing smoke scripts, missing `--scrub-cache` `if: always()` guards, YAML syntax errors (fail-closed on POSIX), and `release.yml`/`validate-release.sh` notes-path drift.
+  - Clean stale v2 comments/lines in `scripts/build-ohos.sh` and `docs/development.md`.
+- **CI-blocking bug & test alignment**:
+  - Fix Windows `rename_no_replace` in `crates/codegen/pager/src/local_drafts.rs` (and `crates/codegen/pager/Cargo.toml` `windows-sys` features) to call Win32 `MoveFileExW(..., 0)`.
+  - Guard all `Theme::current()` tests/helpers in `crates/codegen/pager-minimal/src/commit_tests.rs` with `pager::theme::cache::test_lock()`.
+  - Add `edit_expanded_by_default` coverage to `crates/codegen/pager/tests/settings_e2e.rs` and update the Bool count (`26` → `27`) in `crates/codegen/pager/tests/settings_interaction_coverage/mod.rs`.
+  - Remove stale `--no-leader` args from `crates/codegen/pager/tests/pty_e2e/{common.rs,minimal/*}` and 3 minimal YAML scenarios (and stale doc comment in `embedded_mode_boots_without_hanging_on_blocked_backend.rs`); align `continue_resumes_session_with_history.rs` to `"grow · test-model"`.
+  - Add lock-free Solaris transcript inspection (`grow_runtime::storage::inspect_session_transcript_in` / `inspect_session_transcript_via_server`, plus `blocks` reasoning hydration and `read_artifact` enrichment in `grow_runtime::controller`) and wire `TranscriptSnapshot::capture_in` to it (preserving bounded synthetic-fixture fallback and normalizing Windows `\` path separators), covered by `e2e_runtime::inspect_session_transcript_hydrates_response_ref_text_reasoning_and_tools` and `scripts/test_cli_smoke.py`.
+  - Log out-of-scope v2→v3 debt (`plan_approval_resume`, `prompt_history_durable_quit`, `resize_preserves_scroll_position`, `queued_bash_promotion_renders_output_pty`, `minimal_parked_plan_commits_to_scrollback`, `minimal_parked_plan_survives_quit`, `minimal_ctrl_d_confirms_and_quits`, and v2 `local-coordination` spec reconciliation) in `openspec/backlog.md`.
+
+## Scope Boundaries
+
+- **Pure Grow-side only**: zero edits to `solaris-agent`, zero changes to `openspec/changes/restore-subagent-model-effort-control/`, and **no GitHub release / tag creation / workflow publication** (release remains paused pending `solaris-agent` `v0.19.0` and Change D).
+- Does **not** create a premature `changelogs/3.0.0.md` before `v3.0.0` scope freezes.

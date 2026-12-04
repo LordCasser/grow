@@ -8519,7 +8519,7 @@ fn convert_raw_positions_to_transcript(
                 && let Some(cid) = m["callId"].as_str()
                 && needed_call_ids.contains(cid)
             {
-                let content = m["content"].as_str().unwrap_or_default().to_owned();
+                let content = extract_message_text(m).unwrap_or_default();
                 let is_err = m["isError"].as_bool().unwrap_or(false);
                 tool_results.insert(cid, (content, is_err));
             }
@@ -8532,10 +8532,7 @@ fn convert_raw_positions_to_transcript(
             let m = &raw_msgs[pos];
             let role = m["role"].as_str().unwrap_or("user").to_owned();
             let text = extract_message_text(m).unwrap_or_default();
-            let reasoning = m
-                .get("thinking")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let reasoning = extract_message_reasoning(m);
             let images_count = m
                 .get("parts")
                 .and_then(Value::as_array)
@@ -8585,7 +8582,7 @@ fn convert_raw_positions_to_transcript(
         .collect()
 }
 
-trait IndexedHistoryReader {
+pub(crate) trait IndexedHistoryReader {
     fn messages_page(&self, options: MessagesPageOptions) -> solaris_agent::Result<MessagesPage>;
     fn message_summaries(
         &self,
@@ -9028,18 +9025,37 @@ fn read_prompt_history_indexed<R: IndexedHistoryReader>(
     Ok(prompts)
 }
 
-fn read_all_messages_indexed<R: IndexedHistoryReader>(
+pub(crate) fn read_all_messages_with_last_model_indexed<R: IndexedHistoryReader>(
     reader: &R,
     conversation_id: &str,
-) -> anyhow::Result<Vec<TranscriptMessage>> {
+) -> anyhow::Result<(Vec<TranscriptMessage>, Option<String>)> {
     let raw_msgs = fetch_raw_index_range(reader, conversation_id, 0, None)?;
+    let last_model = raw_msgs
+        .iter()
+        .rev()
+        .find_map(|m| {
+            m.get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
     let positions: Vec<usize> = raw_msgs
         .iter()
         .enumerate()
         .filter(|(_, m)| m["role"].as_str() != Some("tool"))
         .map(|(idx, _)| idx)
         .collect();
-    Ok(convert_raw_positions_to_transcript(&raw_msgs, &positions))
+    let mut messages = convert_raw_positions_to_transcript(&raw_msgs, &positions);
+    enrich_transcript_read_artifacts(reader, &mut messages);
+    Ok((messages, last_model))
+}
+
+fn read_all_messages_indexed<R: IndexedHistoryReader>(
+    reader: &R,
+    conversation_id: &str,
+) -> anyhow::Result<Vec<TranscriptMessage>> {
+    read_all_messages_with_last_model_indexed(reader, conversation_id).map(|(msgs, _)| msgs)
 }
 
 fn format_prompt_display_text(parts: &[ContentPart]) -> Option<String> {
@@ -9076,6 +9092,34 @@ fn subagent_description_from_prompt(prompt: &str) -> Option<String> {
         .unwrap_or(cleaned);
     let preview = single_line_preview(cleaned, 120);
     (!preview.is_empty()).then_some(preview)
+}
+
+fn extract_message_reasoning(msg: &Value) -> Option<String> {
+    if let Some(s) = msg
+        .get("thinking")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_owned());
+    }
+    if let Some(blocks) = msg.get("blocks").and_then(Value::as_array) {
+        let parts: Vec<&str> = blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.get("type").and_then(Value::as_str),
+                    Some("reasoning" | "thinking")
+                )
+            })
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
 }
 
 fn extract_message_text(msg: &Value) -> Option<String> {

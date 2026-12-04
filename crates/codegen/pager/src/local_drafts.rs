@@ -536,9 +536,41 @@ pub(crate) fn rename_no_replace(source: &Path, target: &Path) -> io::Result<()> 
     }
     #[cfg(windows)]
     {
-        // Windows MoveFile semantics used by std::fs::rename fail when the
-        // destination exists, so the target cannot replace a retained entry.
-        return fs::rename(source, target);
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+        fn encode_wide_no_nul(path: &Path, label: &str) -> io::Result<Vec<u16>> {
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("NUL in {label} path"),
+                ));
+            }
+            wide.push(0);
+            Ok(wide)
+        }
+
+        let src = encode_wide_no_nul(source, "source")?;
+        let dst = encode_wide_no_nul(target, "target")?;
+        // SAFETY: both buffers are NUL-terminated UTF-16 strings valid for the
+        // duration of the call. Flags = 0 omits MOVEFILE_REPLACE_EXISTING so an
+        // existing destination (file, empty dir, or non-empty dir) fails closed
+        // instead of being overwritten by std::fs::rename's replace/POSIX path.
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok())
+            .is_some_and(|code| code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS)
+        {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, error));
+        }
+        Err(error)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {

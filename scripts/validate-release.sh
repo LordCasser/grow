@@ -46,13 +46,13 @@ if [[ "$tag_commit" != "$head_commit" ]]; then
   exit 1
 fi
 
-version="$({ cargo metadata --locked --no-deps --format-version 1; } \
+version="$({ cargo metadata --locked --no-deps --offline --format-version 1; } \
   | python3 -c 'import json, sys; data=json.load(sys.stdin); print(next(p["version"] for p in data["packages"] if p["name"] == "cli"))')"
 if [[ "${release_tag#v}" != "$version" ]]; then
   echo "release tag $release_tag does not match cli / workspace $version" >&2
   exit 1
 fi
-release_notes="crates/codegen/shell/changelogs/${version}.md"
+release_notes="changelogs/${version}.md"
 if [[ ! -s "$release_notes" ]]; then
   echo "release notes are missing or empty: $release_notes" >&2
   exit 1
@@ -146,10 +146,10 @@ if re.search(r"\bACT\b|act-release", release + build):
     raise SystemExit("official workflows must not carry a local ACT execution branch")
 PY
 
-bash -n scripts/build-ohos.sh scripts/validate-release.sh
+bash -n scripts/build-ohos.sh scripts/validate-release.sh scripts/fetch-cargo-deps.sh
 if command -v ruby >/dev/null 2>&1; then
   ruby -e 'require "yaml"; ARGV.each { |path| YAML.parse_file(path) }' \
-    "$release_workflow" "$build_workflow"
+    .github/workflows/*.yml
 fi
 git diff --check
 

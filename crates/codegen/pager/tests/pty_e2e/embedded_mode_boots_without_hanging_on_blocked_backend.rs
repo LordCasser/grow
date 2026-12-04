@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use super::common::*;
 
-/// 1a. **Embedded mode (`--no-leader`) boots without hanging on a blocked backend.**
+/// 1a. **Single-process pager boots without hanging on a blocked backend.**
 ///
 /// Enterprise deployments set `[cli] use_leader = false` and point at their own
 /// backend, often with the service.example.com proxy blocked. A TCP listener that accepts

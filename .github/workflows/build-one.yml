@@ -419,7 +419,7 @@ jobs:
           actual_version="$("$bin" --version)"
           echo "$actual_version"
           test "$actual_version" = "grow ${GROW_VERSION} (${RELEASE_COMMIT:0:7})"
-          python scripts/test_local_coordination.py --binary "$bin"
+          python scripts/test_cli_smoke.py --binary "$bin"
 
       - name: Smoke-test native binary
         if: ${{ inputs.smoke && inputs.builder == 'windows' }}
@@ -463,7 +463,7 @@ jobs:
           $version = & $bin --version
           $expected = "grow $env:GROW_VERSION ($($env:RELEASE_COMMIT.Substring(0, 7)))"
           if ($version -ne $expected) { throw "unexpected version: $version (expected $expected)" }
-          python scripts/test_local_coordination.py --binary $bin
+          python scripts/test_cli_smoke.py --binary $bin
           if ($LASTEXITCODE -ne 0) { throw "native process regression failed: $LASTEXITCODE" }
 
       - name: Package Unix release asset

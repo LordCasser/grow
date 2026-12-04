@@ -66,7 +66,7 @@ async fn continue_resumes_session_with_history() {
             Duration::from_millis(500),
             |h| {
                 h.contains_text(&turn_sentinel(1))
-                    && h.contains_text("grow · Mock")
+                    && h.contains_text("grow · test-model")
                     && !h.contains_text("Loading session")
             },
         )

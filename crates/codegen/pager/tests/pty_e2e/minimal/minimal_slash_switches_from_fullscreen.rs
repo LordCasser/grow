@@ -26,7 +26,7 @@ async fn minimal_slash_switches_from_fullscreen() {
         DEFAULT_ROWS,
         DEFAULT_COLS,
         &content,
-        &["--no-leader"],
+        &[],
         Some(project.path()),
     )
     .expect("spawn fullscreen pager");

@@ -14,7 +14,6 @@
 - **本地能力模块**：
   - `crates/codegen/tools` / `crates/codegen/agent`：本地文件读写编辑（含 `concise` / `hashline`）、`bash`、`LSP`、`skills`、`web_fetch` 与角色提示组装。
   - `crates/codegen/mcp`：基于 `rmcp` 的非阻塞异步后台 `stdio` + `Streamable HTTP` MCP 客户端池（支持 `tools/list_changed` 动态刷新）。
-  - `crates/codegen/memory`：跨会话 Markdown 记忆存储与 SQLite FTS5/向量混合检索。
   - `crates/codegen/hooks` / `crates/codegen/sandbox`：本地命令/HTTP 生命周期 Hooks 与 OS 级沙箱配置。
   - `crates/codegen/fast-worktree` / `crates/codegen/hunk-tracker` / `crates/codegen/ptyctl`：Git worktree 管理、块级变更追踪与 PTY 控制库。
 
@@ -32,17 +31,21 @@ cargo test -p pager-render --lib
 cargo test -p pager --lib
 cargo test -p pager --test settings_e2e
 cargo test -p pager-minimal
-cargo test -p cli --lib
+cargo test -p cli --bin grow
 
-# 4. 构建完整 CLI 二进制并冒烟检查
+# 4. 构建完整 CLI 二进制并执行单进程冒烟检查
 cargo build -p cli --bin grow
 ./target/debug/grow --version
 ./target/debug/grow doctor
+python3 scripts/test_cli_smoke.py --binary target/debug/grow
+
+# 5. CI 与发布契约脚本单测
+python3 -m unittest discover -s scripts/tests
 ```
 
 ## 调试与本地可观测性
 
-- **会话轨迹检视**：在 TUI 中执行 `/trajectory` 或在命令行执行 `grow trajectory <session_id>`，在本地浏览器查看 Solaris `$GROW_HOME/sessions/<sid>/journal.jsonl` 的完整因果记录。
+- **会话轨迹检视**：在 TUI 中执行 `/trajectory` 或在命令行执行 `grow trajectory <session_id>`，在本地浏览器查看 Solaris `$GROW_HOME/state/sessions/<sid>/journal.jsonl` 的完整因果记录。
 - **调试日志**：通过 `--debug` 或 `--debug-file <path>`（或环境变量 `GROW_DEBUG_LOG=1`）开启本地诊断日志；所有会话与诊断数据仅保存在 `$GROW_HOME`（默认 `~/.grow`）本地目录。
 - **本地联动调试私有依赖 `solaris-agent`**：主仓 `Cargo.toml` 锁定了私有仓库 `LordCasser/solaris-agent` 的 commit（CI 通过只读 Deploy Key `SOLARIS_AGENT_DEPLOY_KEY` 配合 [scripts/fetch-cargo-deps.sh](../scripts/fetch-cargo-deps.sh) 拉取，并在缓存保存前清理私有依赖）。本地需联动修改同级目录 `../solaris-agent/rust` 时，可在命令中临时叠加 Cargo patch 覆写（无需修改已跟踪的 `Cargo.toml`；注意该命令会改写工作区 `Cargo.lock`，提交前请还原 `Cargo.lock`）：
   ```sh

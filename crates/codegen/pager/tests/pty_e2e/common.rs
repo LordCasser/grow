@@ -809,10 +809,8 @@ pub(crate) fn seed_read_file_tool_call(
 
 // ── Minimal (scrollback-native) mode e2e helpers ────────────────────────
 
-/// Args that launch the pager in the experimental scrollback-native minimal
-/// mode, standalone — minimal is single-session (K14: no leader/multi-client),
-/// so `--no-leader` keeps the test off the shared-daemon path.
-pub(crate) const MINIMAL_ARGS: &[&str] = &["--minimal", "--no-leader"];
+/// Args that launch the pager in the scrollback-native minimal mode.
+pub(crate) const MINIMAL_ARGS: &[&str] = &["--minimal"];
 
 /// Idle status-line text minimal renders at the prompt (see
 /// `crate::minimal::live::render_status`). Distinct from the running status

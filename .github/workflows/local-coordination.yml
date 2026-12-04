@@ -99,22 +99,22 @@ jobs:
           SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
         run: bash scripts/fetch-cargo-deps.sh
       - if: ${{ !inputs.process_only }}
-        run: cargo test --locked -p shell --lib local_ipc -- --nocapture
-      - if: ${{ !inputs.process_only }}
-        run: cargo test --locked -p shell --lib coordination -- --nocapture
+        name: Run cross-platform v3 runtime coordination and trajectory regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::live_runtime_target_closed_hint_and_conversation_close_slot_reclamation
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::single_logical_provider_uses_solaris_v0_14_per_model_overrides_and_canonical_spawn
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::permission_downgrade_clears_session_edits_and_subagent_profiles_enforce_boundaries
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::query_prompt_status_resolves_child_conversation_and_builds_subagent_metadata
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::snapshot_and_watch_project_per_conversation_task_boards_with_rev
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib trajectory::tests::trajectory_server_serves_solaris_jsonl_records
+          python scripts/run_exact_cargo_test.py --package grow-runtime --test e2e_runtime e2e_subagent_spawn_metadata_and_custom_subagent_profile
+          python scripts/run_exact_cargo_test.py --package grow-runtime --test e2e_runtime e2e_multi_session_pool_inplace_fork_and_strict_session_routing
       - if: ${{ !inputs.process_only }}
         run: cargo test --locked -p pager --lib coordination -- --nocapture
       - if: ${{ !inputs.process_only }}
         run: cargo test --locked -p pager-minimal --lib coordination -- --nocapture
-      - if: ${{ !inputs.process_only }}
-        name: Run subagent observation and cancellation boundaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p tools --lib observation_boundary_tests -- --test-threads=1
-          cargo test --locked -p tools --lib implementations::grow_build::kill_task -- --test-threads=1
-          cargo test --locked -p shell --lib subagent_observation_boundary_tests -- --test-threads=1
-          cargo test --locked -p shell --lib project_discovery_startup_tests -- --test-threads=1
       - if: ${{ !inputs.process_only }}
         name: Run cross-platform production transcript export tests
         shell: bash
@@ -122,8 +122,9 @@ jobs:
           set -euo pipefail
           python scripts/run_exact_cargo_test.py --package pager --lib export_cmd::tests::tree_export_keeps_parent_and_child_conversations_separate
           python scripts/run_exact_cargo_test.py --package pager --lib export_cmd::tests::directory_sync_skips_only_unsupported_directory_handles
-          python scripts/run_exact_cargo_test.py --package pager --lib trajectory_cmd::tests::transcript_download_http_uses_production_export_archive
-      - name: Build coordination CLI
+          python scripts/run_exact_cargo_test.py --package pager --lib export_cmd::tests::directory_publication_rejects_every_existing_target_kind
+          python scripts/run_exact_cargo_test.py --package pager --lib export_cmd::tests::export_write_failure_keeps_old_content_and_cleans_temp
+      - name: Build CLI binary
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
@@ -133,12 +134,12 @@ jobs:
           else
             cargo build --locked -p cli --bin grow
           fi
-      - name: Real independent process regression
+      - name: Real single-process CLI smoke and multi-conversation regression
         shell: bash
         run: |
           binary=target/debug/grow
           if [[ "$RUNNER_OS" == "Windows" ]]; then binary=target/debug/grow.exe; fi
-          python scripts/test_local_coordination.py --binary "$binary"
+          python scripts/test_cli_smoke.py --binary "$binary"
       - name: Scrub private solaris-agent cache before cache save
         if: always()
         shell: bash

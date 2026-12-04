@@ -1,0 +1,23 @@
+# Tasks
+
+## 1. OpenSpec & Adversarial Plan Review
+- [x] 1.1 Write `proposal.md`, delta spec (`specs/development-workflow/spec.md`), `design.md`, and `tasks.md`; validate with `openspec validate --all --strict --no-interactive`.
+- [x] 1.2 Dispatch independent adversarial plan review (`software-architect` subagent) covering workflow contracts, Windows/cross-platform test safety, `scripts/test_cli_smoke.py` determinism, release notes migration, and targeted test fixes; incorporate all 5 Blocking + 6 Important + 3 Minor findings and re-validate.
+
+## 2. Targeted CI-Blocking Bug & Test Fixes + Backlog Recording
+- [x] 2.1 Fix `#[cfg(windows)] rename_no_replace` in `crates/codegen/pager/src/local_drafts.rs` to call Win32 `MoveFileExW(..., 0)` (with `Win32_Foundation` + `Win32_Storage_FileSystem` on `crates/codegen/pager/Cargo.toml`'s `windows-sys` dependency).
+- [x] 2.2 Guard all 8 `Theme::current()` tests/helpers in `crates/codegen/pager-minimal/src/commit_tests.rs` (plus `panel.rs`) with `pager::theme::cache::test_lock().lock()`.
+- [x] 2.3 Add `edit_expanded_by_default` coverage (exhaustive matrices, keyboard/mouse tests, Appearance order) in `crates/codegen/pager/tests/settings_e2e.rs` and update the Bool count (`26` → `27`) in `crates/codegen/pager/tests/settings_interaction_coverage/mod.rs`.
+- [x] 2.4 Remove deleted `--no-leader` from `crates/codegen/pager/tests/pty_e2e/{common.rs,minimal/minimal_cli_screen_mode_does_not_persist.rs,minimal/minimal_slash_switches_from_fullscreen.rs,embedded_mode_boots_without_hanging_on_blocked_backend.rs}` and the 3 minimal scenario YAMLs; update `"grow · Mock"` → `"grow · test-model"` in `continue_resumes_session_with_history.rs`; verify which minimal/persistence/smoke PTY tests pass deterministically against `target/debug/grow`.
+- [x] 2.5 Add lock-free Solaris `SessionInspector` transcript hydration (`grow-runtime::storage::inspect_session_transcript_in`, `blocks` reasoning extraction, and `TranscriptSnapshot::capture_in` fail-closed primary path with `e2e_runtime` and `transcript_projection` regression tests) so `grow export` recovers `responseRef` assistant replies cleanly.
+- [x] 2.6 Record out-of-scope v2→v3 debt (`plan_approval_resume`, `prompt_history_durable_quit`, `resize_preserves_scroll_position`, `queued_bash_promotion_renders_output_pty`, `minimal_parked_plan_commits_to_scrollback`, `minimal_parked_plan_survives_quit`, `minimal_ctrl_d_confirms_and_quits`, `update_notice_pty.rs`, and v2 `local-coordination` spec reconciliation) in `openspec/backlog.md`.
+
+## 3. Hermetic v3 Real-Binary Smoke Script & CI / Release Contract Alignment
+- [x] 3.1 Implement stdlib-only `scripts/test_cli_smoke.py` (exact `solaris-agent v0.16.0` tool schemas, strict role-aware routing, Windows UTF-8 & proxy hygiene) and verify it passes end-to-end against `target/debug/grow`; remove dead v2-only `scripts/test_local_coordination.py`, `scripts/test_agent_messages.py`, and `scripts/test_trajectory_ui.cjs`.
+- [x] 3.2 Update `.github/workflows/core-regression.yml`, `.github/workflows/local-coordination.yml`, `.github/workflows/windows-session-storage.yml`, `.github/workflows/build-one.yml`, `.github/workflows/release.yml`, `scripts/validate-release.sh`, `scripts/build-ohos.sh`, and `docs/development.md`.
+- [x] 3.3 Strengthen `scripts/tests/test_release_regression_contract.py` to enforce `changelogs/${version}.md` consistency, Cargo/cross/`run_exact_cargo_test.py` package & `--lib` target existence, Windows path filter validity, smoke script wiring, `if: always()` `--scrub-cache` guards, fail-closed POSIX YAML validation, and zero stale v2 crate/script references.
+
+## 4. Local Verification, Independent Code Review & Archive
+- [x] 4.1 Run local verification mirroring all CI gates: `python3 -m unittest discover -s scripts/tests -v`, `scripts/test_cli_smoke.py --binary target/debug/grow`, `core-regression` dependency boundary script, all `--lib` crates + `cli --bin grow` + `e2e_runtime` + `ownership` + `settings_e2e`, every exact `run_exact_cargo_test.py` invocation referenced in `core-regression.yml`, `local-coordination.yml`, and `windows-session-storage.yml`, YAML & shell syntax checks, and `openspec validate --all --strict --no-interactive`.
+- [x] 4.2 Dispatch independent code review (`software-architect` subagent); fix any findings until LGTM.
+- [x] 4.3 Record verification evidence in `verification.md`, check off all tasks, archive via `openspec archive align-v3-ci-and-release-contracts --yes`, run `openspec validate --all --strict --no-interactive` and `openspec validate --archived --no-interactive`, and commit cleanly on `refactor/v3.0` (without pushing tags or triggering any release).

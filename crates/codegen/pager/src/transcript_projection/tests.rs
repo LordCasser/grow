@@ -689,3 +689,69 @@ fn from_trace_unpacks_solaris_v1_changes_journal_and_projects_delegated_child_pr
         other => panic!("expected delegated UserPrompt at index 0, got {other:?}"),
     }
 }
+
+#[test]
+fn capture_in_fails_closed_on_corrupted_or_unsupported_solaris_v1_journals() {
+    use grow_runtime::storage::session_volume_dir_in;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut meta = GrowSessionMeta::new("corrupt-solaris-v1", Path::new("/repo"));
+    meta.title = Some("Valid Meta Line 1".into());
+
+    // 1. Valid Solaris v1 line 1 (`session:meta`) + corrupted line 2 MUST fail closed.
+    let corrupt_dir = session_volume_dir_in(home.path(), "corrupt-solaris-v1").unwrap();
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    let line1 = serde_json::json!({
+        "version": 1,
+        "seq": 1,
+        "changes": [{
+            "id": "session:meta",
+            "value": {
+                "createdAt": "2026-12-02T13:38:00Z",
+                "updatedAt": "2026-12-02T13:38:00Z",
+                "metadata": meta.to_metadata_value()
+            }
+        }]
+    });
+    std::fs::write(
+        corrupt_dir.join("journal.jsonl"),
+        format!("{line1}\n{{\"version\":1,\"seq\":2,\"changes\":\"not-an-array\"\n"),
+    )
+    .unwrap();
+    let corrupt_err = TranscriptSnapshot::capture_in(home.path(), "corrupt-solaris-v1")
+        .expect_err("corrupted Solaris v1 journal must fail closed instead of falling back");
+    assert!(
+        corrupt_err.to_string().contains("failed to inspect session"),
+        "unexpected error: {corrupt_err:#}"
+    );
+
+    // 2. Solaris v1 journal declaring unsupported future schemaVersion MUST fail closed.
+    let unsupported_dir = session_volume_dir_in(home.path(), "future-schema-v99").unwrap();
+    std::fs::create_dir_all(&unsupported_dir).unwrap();
+    let mut future_meta = GrowSessionMeta::new("future-schema-v99", Path::new("/repo"));
+    future_meta.title = Some("Future Schema".into());
+    let future_line1 = serde_json::json!({
+        "version": 1,
+        "seq": 1,
+        "changes": [{
+            "id": "session:meta",
+            "value": {
+                "schemaVersion": 99,
+                "createdAt": "2026-12-02T13:38:00Z",
+                "updatedAt": "2026-12-02T13:38:00Z",
+                "metadata": future_meta.to_metadata_value()
+            }
+        }]
+    });
+    std::fs::write(
+        unsupported_dir.join("journal.jsonl"),
+        format!("{future_line1}\n"),
+    )
+    .unwrap();
+    let future_err = TranscriptSnapshot::capture_in(home.path(), "future-schema-v99")
+        .expect_err("unsupported schemaVersion journal must fail closed");
+    assert!(
+        future_err.to_string().contains("failed to inspect session"),
+        "unexpected error: {future_err:#}"
+    );
+}

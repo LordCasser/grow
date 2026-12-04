@@ -41,7 +41,7 @@ async fn minimal_cli_screen_mode_does_not_persist() {
         DEFAULT_ROWS,
         DEFAULT_COLS,
         &content,
-        &["--no-leader"],
+        &[],
         Some(project.path()),
     )
     .expect("spawn plain pager");

@@ -62,6 +62,7 @@ const ALL_SETTINGS_EXERCISED: &[&str] = &[
     "prompt_suggestions",
     "group_tool_verbs",
     "respect_manual_folds",
+    "edit_expanded_by_default",
     "hunk_tracker_mode",
     // Contextual-hints group + its per-tip child toggles (exercised via the
     // group sub-sheet, not as top-level rows).
@@ -262,6 +263,12 @@ fn assert_set_bool_action(outcome: SettingsKeyOutcome, key: &str, expected: bool
             assert_eq!(
                 b, expected,
                 "SetRespectManualFolds value differs from expected"
+            )
+        }
+        ("edit_expanded_by_default", Action::SetEditExpandedByDefault(b)) => {
+            assert_eq!(
+                b, expected,
+                "SetEditExpandedByDefault value differs from expected"
             )
         }
         ("show_thinking_blocks", Action::SetShowThinkingBlocks(b)) => {
@@ -1816,6 +1823,7 @@ fn registry_kind_membership_through_pr_14() {
         bool_keys,
         vec![
             "compact_mode",
+            "edit_expanded_by_default",
             "group_tool_verbs",
             "invert_scroll",
             "display_refresh_auto_cadence",
@@ -1997,6 +2005,7 @@ fn defaults_round_trip_through_registry() {
             "prompt_suggestions" => SettingValue::Bool(true),
             "group_tool_verbs" => SettingValue::Bool(true),
             "respect_manual_folds" => SettingValue::Bool(false),
+            "edit_expanded_by_default" => SettingValue::Bool(false),
             // Per-tip contextual-hint children default ON (inherit → true).
             "contextual_hints.undo" => SettingValue::Bool(true),
             "contextual_hints.plan_mode" => SettingValue::Bool(true),
@@ -2076,6 +2085,7 @@ fn settings_value_payload_matches_kind() {
             | SettingsKeyOutcome::Action(Action::SetShowTips(_))
             | SettingsKeyOutcome::Action(Action::SetAutoUpdate(_))
             | SettingsKeyOutcome::Action(Action::SetRespectManualFolds(_))
+            | SettingsKeyOutcome::Action(Action::SetEditExpandedByDefault(_))
             | SettingsKeyOutcome::Action(Action::SetShowThinkingBlocks(_))
             | SettingsKeyOutcome::Action(Action::SetPromptSuggestions(_))
             | SettingsKeyOutcome::Action(Action::SetGroupToolVerbs(_))
@@ -6489,7 +6499,8 @@ fn group_tool_verbs_renders_under_appearance_category_shell_owned() {
         SettingKind::Bool { default } => assert!(*default, "default must be true"),
         other => panic!("expected Bool kind for group_tool_verbs, got {other:?}"),
     }
-    // Must sit immediately below respect_manual_folds in the registry order.
+    // Must sit immediately below edit_expanded_by_default (which sits immediately
+    // below respect_manual_folds) in the registry order.
     let keys: Vec<&str> = reg
         .all()
         .iter()
@@ -6500,16 +6511,52 @@ fn group_tool_verbs_renders_under_appearance_category_shell_owned() {
         .iter()
         .position(|k| *k == "respect_manual_folds")
         .expect("respect_manual_folds in Appearance");
+    let edit_expanded_idx = keys
+        .iter()
+        .position(|k| *k == "edit_expanded_by_default")
+        .expect("edit_expanded_by_default in Appearance");
     let group_idx = keys
         .iter()
         .position(|k| *k == "group_tool_verbs")
         .expect("group_tool_verbs in Appearance");
     assert_eq!(
         respect_idx + 1,
-        group_idx,
-        "group_tool_verbs must be immediately below respect_manual_folds; \
+        edit_expanded_idx,
+        "edit_expanded_by_default must be immediately below respect_manual_folds; \
          Appearance order: {keys:?}"
     );
+    assert_eq!(
+        edit_expanded_idx + 1,
+        group_idx,
+        "group_tool_verbs must be immediately below edit_expanded_by_default; \
+         Appearance order: {keys:?}"
+    );
+}
+
+#[test]
+fn edit_expanded_by_default_keyboard_and_mouse_toggle() {
+    let mut s = make_state();
+    navigate_to(&mut s, "edit_expanded_by_default");
+    let outcome = handle_settings_key(&mut s, &press(KeyCode::Char(' ')));
+    assert_set_bool_action(outcome, "edit_expanded_by_default", true);
+
+    let mut s = make_state();
+    synth_rects(&mut s);
+    let row_y = row_idx_for(&s, "edit_expanded_by_default") as u16;
+    let first = handle_settings_mouse(
+        &mut s,
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        10,
+        row_y,
+    );
+    assert!(matches!(first, SettingsKeyOutcome::Changed));
+    let second = handle_settings_mouse(
+        &mut s,
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        10,
+        row_y,
+    );
+    assert_set_bool_action(second, "edit_expanded_by_default", true);
 }
 
 #[test]

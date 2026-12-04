@@ -2995,3 +2995,111 @@ async fn e2e_plain_enter_draft_steers_at_tool_step_boundary_and_respects_edit_ho
 
     ctrl.shutdown().await;
 }
+
+#[tokio::test]
+async fn inspect_session_transcript_hydrates_response_ref_text_reasoning_and_tools() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let sample_path = workspace.path().join("note.txt");
+    std::fs::write(&sample_path, "INSPECT_FIXTURE_SENTINEL\n").unwrap();
+
+    let read_args = serde_json::to_string(&json!({
+        "target_file": sample_path.to_string_lossy(),
+    }))
+    .unwrap();
+    let proto = ScriptedProtocol::new(vec![
+        json!({
+            "thinking": "Need to read note.txt first.",
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_inspect_read",
+                "name": "read_file",
+                "arguments": read_args,
+            }],
+        }),
+        json!({
+            "thinking": "Reasoned step carefully.",
+            "text": "Hydrated final answer.",
+            "blocks": [
+                { "type": "reasoning", "text": "Reasoned step carefully." },
+                { "type": "text", "text": "Hydrated final answer." }
+            ],
+            "stop": "stop",
+        }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto),
+    );
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-inspect-hydrated".to_owned()),
+        permission_mode: Some(PermissionMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Read note.txt and answer.")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    // Lock-free inspection MUST succeed even while the live session still holds `.lock`.
+    let live_inspected = grow_runtime::storage::inspect_session_transcript_in(
+        grow_home.path(),
+        "sess-inspect-hydrated",
+    )
+    .expect("lock-free inspect while open");
+    let main_live = live_inspected
+        .conversations
+        .iter()
+        .find(|c| c.conversation_id == "main")
+        .expect("main conversation present");
+    assert!(
+        main_live
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.text.contains("Hydrated final answer.")),
+        "expected responseRef-hydrated assistant text, got {:?}",
+        main_live.messages
+    );
+    assert!(
+        main_live.messages.iter().any(|m| {
+            m.role == "assistant"
+                && m.reasoning
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Reasoned step carefully."))
+        }),
+        "expected blocks-hydrated reasoning, got {:?}",
+        main_live.messages
+    );
+    assert!(
+        main_live.messages.iter().any(|m| {
+            m.tool_calls.iter().any(|tc| {
+                tc.name == "read_file"
+                    && tc
+                        .result_text
+                        .as_deref()
+                        .is_some_and(|res| res.contains("INSPECT_FIXTURE_SENTINEL"))
+            })
+        }),
+        "expected paired read_file result, got {:?}",
+        main_live.messages
+    );
+
+    ctrl.shutdown().await;
+
+    // Missing session fails closed with StorageError::NotFound.
+    let err = grow_runtime::storage::inspect_session_transcript_in(
+        grow_home.path(),
+        "sess-does-not-exist",
+    )
+    .unwrap_err();
+    assert!(matches!(err, StorageError::NotFound(_)));
+}

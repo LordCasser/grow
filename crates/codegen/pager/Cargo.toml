@@ -147,7 +147,11 @@ core-foundation = { workspace = true }
 # events so only the relaunched child handles them. Version matches the other
 # in-repo consumers (for example crash-handler).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
 same-file = "1.0.6"
 
 [dev-dependencies]

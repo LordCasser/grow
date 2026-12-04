@@ -16,14 +16,11 @@
 #      mirror unless the user already configured a mirror. Downloads are wrapped
 #      in a bounded retry loop (CARGO_NET_RETRY + outer attempts).
 #   4. C deps need the OHOS SDK clang (aarch64-unknown-linux-ohos-clang) +
-#      sysroot; aws-lc-sys additionally needs OHOS_NDK_HOME + the SDK's cmake.
+#      sysroot + OHOS_NDK_HOME + the SDK's cmake.
 #   5. jemalloc's configure doesn't know the `aarch64-unknown-linux-ohos`
 #      triplet -> build with --no-default-features
 #      --features release-dist,sandbox-enforce.
-#   6. nix 0.26.4 (pprof -> shell-base chain) predates OHOS; the repo vendors
-#      the patched `third_party/nix-ohos` via [patch.crates-io]. nix 0.28/0.30
-#      support OHOS natively and stay on the registry.
-#   7. The resulting binary links libz.so + libtime_service_ndk.so at runtime
+#   6. The resulting binary links libz.so + libtime_service_ndk.so at runtime
 #      (SDK clang defaults). Minimal rootfs (DockerHarmony/ci-runner) lacks
 #      them under those names; --smoke copies them from the SDK sysroot.
 #
@@ -306,6 +303,4 @@ readelf -l "$BIN" 2>/dev/null | grep -E "interpreter" | head -1 || true
 readelf -d "$BIN" 2>/dev/null | grep NEEDED | head -8 || true
 
 log "Done. Binary: $BIN"
-echo "Next: commit third_party/nix-ohos + Cargo.toml/Cargo.lock (if not yet),"
-echo "      then see docs/ohos-porting.md §9 for the roadmap (updater,"
-echo "      release matrix and real-device gates)."
+echo "See docs/ohos-porting.md for OHOS verification and release notes."

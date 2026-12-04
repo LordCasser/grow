@@ -21,10 +21,15 @@ on:
       - "scripts/fetch-cargo-deps.sh"
       - "scripts/run_exact_cargo_test.py"
       - "scripts/tests/**"
-      - "crates/codegen/shell/src/session/storage/**"
-      - "crates/codegen/shell/src/session/persistence.rs"
-      - "crates/codegen/shell/src/session/input_inbox.rs"
-      - "crates/codegen/chat-state/**"
+      - "crates/grow-runtime/src/storage.rs"
+      - "crates/grow-runtime/tests/e2e_runtime.rs"
+      - "crates/codegen/pager/Cargo.toml"
+      - "crates/codegen/pager/src/local_drafts.rs"
+      - "crates/codegen/pager/src/export_cmd.rs"
+      - "crates/codegen/pager/src/transcript_projection.rs"
+      - "crates/codegen/config/src/fs_atomic.rs"
+      - "crates/codegen/config/src/paths.rs"
+      - "crates/codegen/paths/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -35,10 +40,15 @@ on:
       - "scripts/fetch-cargo-deps.sh"
       - "scripts/run_exact_cargo_test.py"
       - "scripts/tests/**"
-      - "crates/codegen/shell/src/session/storage/**"
-      - "crates/codegen/shell/src/session/persistence.rs"
-      - "crates/codegen/shell/src/session/input_inbox.rs"
-      - "crates/codegen/chat-state/**"
+      - "crates/grow-runtime/src/storage.rs"
+      - "crates/grow-runtime/tests/e2e_runtime.rs"
+      - "crates/codegen/pager/Cargo.toml"
+      - "crates/codegen/pager/src/local_drafts.rs"
+      - "crates/codegen/pager/src/export_cmd.rs"
+      - "crates/codegen/pager/src/transcript_projection.rs"
+      - "crates/codegen/config/src/fs_atomic.rs"
+      - "crates/codegen/config/src/paths.rs"
+      - "crates/codegen/paths/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -98,20 +108,25 @@ jobs:
           SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
         run: bash scripts/fetch-cargo-deps.sh
 
-      - name: Exercise the complete session creation boundary
+      - name: Exercise the complete v3 session storage and atomic publication boundary
         shell: bash
         run: |
           set -euo pipefail
           python -m unittest discover -s scripts/tests
-          python scripts/run_exact_cargo_test.py --package shell --lib session::storage::jsonl::tests::session_creation_round_trip_commits_and_reopens_the_timeline
-          python scripts/run_exact_cargo_test.py --package shell --lib session::storage::jsonl::tests::child_history_stream_coexists_with_delete_capable_publication_handle
-          python scripts/run_exact_cargo_test.py --package shell --lib session::storage::jsonl::tests::long_windows_cwds_roundtrip_under_long_storage_root
-          python scripts/run_exact_cargo_test.py --package shell --lib session::storage::jsonl::tests::scan_opened_sessions_skips_non_sessions_and_invalid_summaries
-          python scripts/run_exact_cargo_test.py --package shell --lib session::storage::tests::contained_no_replace_rename_preserves_both_existing_entities
-          python scripts/run_exact_cargo_test.py --package shell --lib session::storage::tests::pinned_child_capability_publishes_without_reopening_source
-          python scripts/run_exact_cargo_test.py --package shell --lib session::input_inbox::tests::long_profile_payload_round_trip_preserves_immutable_artifacts
-          python scripts/run_exact_cargo_test.py --package shell --lib session::storage::tests::publication_preserves_exact_names_across_buffer_alignments
-          python scripts/run_exact_cargo_test.py --package shell --lib coordination::manifest::tests::windows_long_home_supports_private_manifests_and_replacement
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib storage::tests::per_session_dir_metadata_search_rename_trace_and_locked_delete_respect_solaris_ownership
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib storage::tests::metadata_serialization_clamps_within_solaris_16kib_limit
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib storage::tests::shadow_git_checkpoints_rewind_multi_turn_edits_bash_and_preserve_gitignore
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib storage::tests::shadow_git_checkpoints_fork_shares_history_and_delete_prunes_only_target_session
+          python scripts/run_exact_cargo_test.py --package grow-runtime --test e2e_runtime e2e_per_session_dir_concurrent_sessions_historical_fork_and_atomic_delete
+          python scripts/run_exact_cargo_test.py --package pager --lib local_drafts::tests::store_round_trips_and_isolates_keys
+          python scripts/run_exact_cargo_test.py --package pager --lib local_drafts::tests::quarantine_rename_never_replaces_an_existing_entry
+          python scripts/run_exact_cargo_test.py --package pager --lib local_drafts::tests::cwd_record_is_atomically_rekeyed_to_session
+          python scripts/run_exact_cargo_test.py --package pager --lib export_cmd::tests::directory_publication_rejects_every_existing_target_kind
+          python scripts/run_exact_cargo_test.py --package pager --lib export_cmd::tests::directory_sync_skips_only_unsupported_directory_handles
+          python scripts/run_exact_cargo_test.py --package config --lib fs_atomic::tests::collision_preserves_unowned_temp_and_destination
+          python scripts/run_exact_cargo_test.py --package config --lib fs_atomic::tests::publication_failure_removes_only_created_temp
+          python scripts/run_exact_cargo_test.py --package config --lib fs_atomic::tests::public_writer_replaces_complete_state_with_requested_mode
+          python scripts/run_exact_cargo_test.py --package config --lib fs_atomic::tests::config_file_lock_serializes_concurrent_writers
 
       - name: Scrub private solaris-agent cache before cache save
         if: always()
