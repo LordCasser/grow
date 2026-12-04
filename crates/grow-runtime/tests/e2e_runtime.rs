@@ -1464,8 +1464,8 @@ async fn e2e_skills_knowledge_file_toolset_hashline_webfetch_and_headless_clamps
         "web_fetch_enabled must register web_fetch tool: {tool_names:?}"
     );
     assert!(
-        tool_names.contains(&"load_skill") && tool_names.contains(&"search_skills"),
-        "Solaris ProfileOptions.knowledge must register native load_skill & search_skills: {tool_names:?}"
+        tool_names.contains(&"load_skill"),
+        "Solaris ProfileOptions.knowledge must register native load_skill (search_skills is only added when SkillDisclosureMode::Auto exceeds the inline catalog budget): {tool_names:?}"
     );
     assert!(
         !tool_names.contains(&"bash") && !tool_names.contains(&"run_terminal_command"),
