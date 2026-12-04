@@ -591,7 +591,7 @@ pub(crate) fn format_subagent_title(info: &SubagentInfo) -> String {
 
 /// Maximum characters for a conversation target label rendered in scrollback headers
 /// (`Send to conversation → …`, `Ask conversation → …`, `Cancel conversation → …`,
-/// `Worktree … → …`, `Consulted by …`).
+/// `Close conversation → …`, `Worktree … → …`, `Consulted by …`).
 const MAX_CONVERSATION_TARGET_HEADER_CHARS: usize = 72;
 
 pub(crate) fn clamp_conversation_target_header(s: &str) -> String {

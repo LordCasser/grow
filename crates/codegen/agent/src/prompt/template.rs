@@ -51,6 +51,7 @@ mod tests {
             "conversation_ask",
             "conversation_send",
             "conversation_cancel",
+            "conversation_close",
         ] {
             assert!(
                 PRIMARY_AUDIENCE_PROMPT.contains(solaris_tool),

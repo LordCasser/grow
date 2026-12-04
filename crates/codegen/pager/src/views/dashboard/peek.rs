@@ -418,6 +418,7 @@ pub fn extract_last_response_type(agent: &AgentView) -> String {
                             || b.name.starts_with("Send to conversation")
                             || b.name.starts_with("Consulted by")
                             || b.name.starts_with("Cancel conversation")
+                            || b.name.starts_with("Close conversation")
                             || b.name.starts_with("Worktree ")
                         {
                             Some("Conversation")
@@ -737,6 +738,21 @@ mod tests {
             "root questions must keep surfacing in the top-level peek"
         );
         assert!(top_fields.question.is_some());
+    }
+
+    #[test]
+    fn extract_last_response_type_classifies_close_conversation_as_conversation() {
+        use crate::scrollback::{RenderBlock, ToolCallBlock};
+        let mut agent =
+            crate::app::agent_view::test_agent_view(None, std::path::PathBuf::from("/tmp"));
+        agent.scrollback.push_block(RenderBlock::ToolCall(ToolCallBlock::Other(
+            crate::scrollback::blocks::tool::OtherToolCallBlock::new(
+                "Close conversation → worker",
+                "Closed",
+            )
+            .with_system_action(),
+        )));
+        assert_eq!(extract_last_response_type(&agent), "Conversation");
     }
 
     // Real `extract_recent_lines` coverage lives in dispatch.rs tests

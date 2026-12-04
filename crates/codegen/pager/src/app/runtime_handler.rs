@@ -650,8 +650,13 @@ fn ensure_child_subagent_inner(
                 if !info.finished && info.duration_ms.is_none() && info.turns.unwrap_or(0) > 0 {
                     info.duration_ms = Some(info.started_at.elapsed().as_millis() as u64);
                 }
+                let preserve_terminal_status = info.finished
+                    && matches!(info.status.as_deref(), Some("cancelled" | "failed"))
+                    && refreshed.status.as_deref() == Some("completed");
                 info.finished = true;
-                info.status = refreshed.status;
+                if !preserve_terminal_status {
+                    info.status = refreshed.status;
+                }
                 info.activity_label = None;
             } else {
                 info.finished = false;
@@ -1030,6 +1035,7 @@ fn format_child_tool_activity(tool_name: &str, status: ToolCallLifecycle) -> Str
         "conversation_ask" => "Asking conversation".to_owned(),
         "conversation_send" => "Sending to conversation".to_owned(),
         "conversation_cancel" => "Cancelling conversation".to_owned(),
+        "conversation_close" => "Closing conversation".to_owned(),
         "task_board" => "Updating task board".to_owned(),
         "worktree_land" => "Landing worktree".to_owned(),
         "load_skill" => "Loading skill".to_owned(),
@@ -5014,12 +5020,115 @@ label = "X-High"
             "Running LSP"
         );
         assert_eq!(
+            format_child_tool_activity("conversation_close", ToolCallLifecycle::Running),
+            "Closing conversation"
+        );
+        assert_eq!(
             format_child_tool_activity("plan_control", ToolCallLifecycle::Running),
             "Updating plan"
         );
         assert_eq!(infer_tool_kind("list_dir"), event_model::ToolKind::Other);
         assert_eq!(infer_tool_kind("lsp"), event_model::ToolKind::Other);
         assert_eq!(infer_tool_kind("hashline_edit"), event_model::ToolKind::Edit);
+    }
+
+    #[test]
+    fn closing_cancelled_child_preserves_cancelled_status_on_closed_snapshot() {
+        let mut app = crate::app::root::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        let running_entry = SubagentEntry {
+            conversation_id: "conv_close_1".into(),
+            parent_id: Some("main".into()),
+            profile_id: "coder".into(),
+            lifecycle: "active".into(),
+            phase: Some("Sampling".into()),
+            description: Some("Worker".into()),
+            active_headline: None,
+            task_board_rev: None,
+            todos: Vec::new(),
+            initial_prompt: Some("work".into()),
+            model: Some("openai/gpt-5".into()),
+            worktree_path: None,
+        };
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::SubagentUpdated(running_entry.clone()),
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnCancelled {
+                    conversation_id: "conv_close_1".into(),
+                    turn_id: "t1".into(),
+                },
+            ),
+            &mut app,
+        );
+        let closed_entry = SubagentEntry {
+            lifecycle: "closed".into(),
+            ..running_entry.clone()
+        };
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::SubagentUpdated(closed_entry),
+            ),
+            &mut app,
+        );
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_close_1"]
+                .status
+                .as_deref(),
+            Some("cancelled"),
+            "subsequent closed snapshot must not overwrite cancelled status with completed"
+        );
+
+        // Likewise, TurnFailed followed by SubagentUpdated(lifecycle="closed") must preserve "failed".
+        let failing_entry = SubagentEntry {
+            conversation_id: "conv_fail_1".into(),
+            ..running_entry
+        };
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::SubagentUpdated(failing_entry.clone()),
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnFailed {
+                    conversation_id: "conv_fail_1".into(),
+                    turn_id: "t2".into(),
+                    code: "model-error".into(),
+                    message: "upstream failed".into(),
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::SubagentUpdated(SubagentEntry {
+                    lifecycle: "closed".into(),
+                    ..failing_entry
+                }),
+            ),
+            &mut app,
+        );
+        assert_eq!(
+            app.agents[&id].session.subagent_sessions["conv_fail_1"]
+                .status
+                .as_deref(),
+            Some("failed"),
+            "subsequent closed snapshot must not overwrite failed status with completed"
+        );
     }
 
     #[test]

@@ -593,6 +593,9 @@ mod tests {
             assert!(head.contains("`conversation_ask`"), "{head}");
             assert!(head.contains("`conversation_send`"), "{head}");
             assert!(head.contains("`conversation_cancel`"), "{head}");
+            assert!(head.contains("`conversation_close`"), "{head}");
+            assert!(head.contains("retention: \"persistent\""), "{head}");
+            assert!(head.contains("worktree_land"), "{head}");
             assert!(head.contains("A wait ending is not proof"), "{head}");
             assert!(!head.contains("ask_subagent"), "{head}");
             assert!(!head.contains("send_subagent_message"), "{head}");

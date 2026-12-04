@@ -2333,6 +2333,11 @@ fn system_tool_activity_description(tc: &event_model::ToolCall) -> Option<String
             let target = format_conversation_target(label.as_deref(), target_id.as_deref());
             Some(clamp_activity_subject(&format!("Cancelling {target}")))
         }
+        "conversation_close" => {
+            let target_id = extract_raw_field(tc, "targetId");
+            let target = format_conversation_target(label.as_deref(), target_id.as_deref());
+            Some(clamp_activity_subject(&format!("Closing {target}")))
+        }
         "worktree_land" => {
             let action = extract_raw_field(tc, "action").unwrap_or_else(|| "land".to_owned());
             let target_id = extract_raw_field(tc, "conversation_id");
@@ -2449,6 +2454,12 @@ fn communication_result(tc: &event_model::ToolCall) -> CommunicationResult {
         };
     };
     let Some(object) = raw.as_object() else {
+        if tc.status == event_model::ToolCallStatus::Failed {
+            return CommunicationResult {
+                error: json_text(raw),
+                ..Default::default()
+            };
+        }
         return CommunicationResult {
             answer: json_text(raw),
             ..Default::default()
@@ -2789,6 +2800,26 @@ fn system_control_tool_call_to_block(tc: &event_model::ToolCall) -> Option<Other
                 target_id,
             )
         }
+        "conversation_close" => {
+            let target_id = extract_raw_field(tc, "targetId")
+                .or_else(|| extract_raw_field(tc, "conversationId"));
+            let target = format_conversation_target(label.as_deref(), target_id.as_deref());
+            let status = if pending {
+                async_react_status_label(tc).unwrap_or("Closing")
+            } else if cancelled {
+                "Cancelled"
+            } else if failed {
+                "Failed"
+            } else {
+                "Closed"
+            };
+            (
+                format!("Close conversation → {target}"),
+                status.to_owned(),
+                true,
+                target_id,
+            )
+        }
         "worktree_land" => {
             let action = extract_raw_field(tc, "action").unwrap_or_else(|| "land".to_owned());
             let target_id = extract_raw_field(tc, "conversation_id");
@@ -3108,11 +3139,26 @@ fn system_control_tool_call_to_block(tc: &event_model::ToolCall) -> Option<Other
             }
             block.error = Some("Cancelled".to_owned());
         } else {
-            block.error = Some(if ct.is_empty() {
-                "Failed".to_owned()
-            } else {
-                ct
-            });
+            let structured_err = tc
+                .raw_output
+                .as_ref()
+                .and_then(|v| {
+                    v.as_object()
+                        .and_then(|obj| {
+                            obj.get("error")
+                                .filter(|e| !e.is_null())
+                                .and_then(json_text)
+                        })
+                        .or_else(|| (!v.is_object()).then(|| json_text(v)).flatten())
+                })
+                .filter(|s| !s.trim().is_empty());
+            block.error = Some(structured_err.unwrap_or_else(|| {
+                if ct.is_empty() {
+                    "Failed".to_owned()
+                } else {
+                    ct
+                }
+            }));
         }
     } else if let Some(slice_text) = artifact_slice_text {
         block.set_output_text(slice_text);
@@ -9173,6 +9219,132 @@ mod tests {
         assert!(cblock.is_system_action());
         assert_eq!(cblock.name, "Cancel conversation → conv_9");
         assert_eq!(cblock.summary, "Cancelled");
+
+        // conversation_close: system action, live title refresh, activity label, and replay JSON error extraction.
+        let close_pending = event_model::ToolCall::new(event_model::ToolCallId::new("cl0"), "conversation_close")
+            .kind(event_model::ToolKind::Other)
+            .status(event_model::ToolCallStatus::InProgress)
+            .raw_input(Some(serde_json::json!({"targetId": "conv_9"})));
+        assert_eq!(
+            system_tool_activity_description(&close_pending).as_deref(),
+            Some("Closing conv_9")
+        );
+        let RenderBlock::ToolCall(ToolCallBlock::Other(mut close_ok)) = tool_call_to_block(
+            &event_model::ToolCall::new(event_model::ToolCallId::new("cl1"), "conversation_close")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Completed)
+                .raw_input(Some(serde_json::json!({"targetId": "conv_9"}))),
+            None,
+        ) else {
+            panic!("expected system close row");
+        };
+        assert!(close_ok.is_system_action());
+        assert_eq!(close_ok.name, "Close conversation → conv_9");
+        assert_eq!(close_ok.summary, "Closed");
+        assert_eq!(close_ok.target_conversation_id.as_deref(), Some("conv_9"));
+        assert!(close_ok.retarget_conversation_label("Audit parser"));
+        assert_eq!(close_ok.name, "Close conversation → Audit parser");
+
+        let close_replay_err = event_model::ToolCall::new(event_model::ToolCallId::new("cl2"), "conversation_close")
+            .kind(event_model::ToolKind::Other)
+            .status(event_model::ToolCallStatus::Failed)
+            .raw_input(Some(serde_json::json!({"targetId": "main"})))
+            .raw_output(Some(serde_json::json!({
+                "error": {
+                    "code": "not-descendant",
+                    "message": "Target is not a strict descendant."
+                }
+            })));
+        let RenderBlock::ToolCall(ToolCallBlock::Other(close_err_block)) =
+            tool_call_to_block(&close_replay_err, None)
+        else {
+            panic!("expected failed close row");
+        };
+        assert_eq!(close_err_block.summary, "Failed");
+        assert_eq!(
+            close_err_block.error.as_deref(),
+            Some("Target is not a strict descendant.")
+        );
+
+        // Failed conversation_send must render solely under Error (never duplicated as Answer).
+        let live_failed = event_model::ToolCall::new(event_model::ToolCallId::new("s-live"), "conversation_send")
+            .kind(event_model::ToolKind::Other)
+            .status(event_model::ToolCallStatus::Failed)
+            .raw_input(Some(serde_json::json!({
+                "targetId": "conv_ephem",
+                "content": "Apply patch"
+            })))
+            .raw_output(Some(serde_json::Value::String("target-closed".to_owned())));
+        let RenderBlock::ToolCall(ToolCallBlock::Other(live_block)) =
+            tool_call_to_block(&live_failed, None)
+        else {
+            panic!("expected communication row");
+        };
+        assert_eq!(live_block.summary, "Failed");
+        assert_eq!(live_block.error.as_deref(), Some("target-closed"));
+        let live_details = live_block.output.as_deref().unwrap_or("");
+        assert!(!live_details.contains("Answer:"), "must not duplicate error as Answer: {live_details}");
+        assert!(live_details.contains("Error: target-closed"), "{live_details}");
+
+        let hint = "Conversation 'conv_ephem' used ephemeral retention and permanently auto-closed.";
+        let replay_failed = event_model::ToolCall::new(event_model::ToolCallId::new("s-replay"), "conversation_send")
+            .kind(event_model::ToolKind::Other)
+            .status(event_model::ToolCallStatus::Failed)
+            .raw_input(Some(serde_json::json!({
+                "targetId": "conv_ephem",
+                "content": "Apply patch"
+            })))
+            .raw_output(Some(serde_json::json!({
+                "error": {
+                    "code": "target-closed",
+                    "message": hint,
+                    "details": {
+                        "conversationId": "conv_ephem",
+                        "retention": "ephemeral",
+                        "canAsk": true,
+                        "hint": hint
+                    }
+                }
+            })));
+        let RenderBlock::ToolCall(ToolCallBlock::Other(replay_block)) =
+            tool_call_to_block(&replay_failed, None)
+        else {
+            panic!("expected communication row");
+        };
+        assert_eq!(replay_block.summary, "Failed");
+        assert_eq!(replay_block.error.as_deref(), Some(hint));
+        let replay_details = replay_block.output.as_deref().unwrap_or("");
+        assert!(!replay_details.contains("Answer:"), "must not render Answer on failure: {replay_details}");
+        assert!(replay_details.contains(hint), "{replay_details}");
+
+        // Verify actual rendered BlockContent::output in BOTH Collapsed and Expanded modes never renders `A:`.
+        use crate::appearance::AppearanceConfig;
+        use crate::scrollback::block::BlockContent;
+        use crate::scrollback::state::ScrollbackState;
+        for (label, blk, expected_err) in [
+            ("live", live_block, "target-closed"),
+            ("replay", replay_block, hint),
+        ] {
+            let mut sb = ScrollbackState::new();
+            sb.push_block(RenderBlock::ToolCall(ToolCallBlock::Other(blk)));
+            for expanded in [false, true] {
+                if expanded {
+                    sb.set_selected(Some(0));
+                    sb.expand_selected();
+                }
+                let entry = sb.entry(0).unwrap();
+                let ctx = entry.context(120, &AppearanceConfig::default(), None);
+                let rendered = format!("{:?}", entry.block.output(&ctx));
+                assert!(
+                    !rendered.contains("\"A: \""),
+                    "{label} (expanded={expanded}) rendered duplicate A: line: {rendered}"
+                );
+                assert!(
+                    rendered.contains(expected_err),
+                    "{label} (expanded={expanded}) missing error text {expected_err}: {rendered}"
+                );
+            }
+        }
 
         let search_skills = event_model::ToolCall::new(event_model::ToolCallId::new("s1"), "search_skills")
             .kind(event_model::ToolKind::Other)

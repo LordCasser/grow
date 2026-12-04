@@ -13667,4 +13667,246 @@ reasoning_efforts = ["low", "medium", "high"]
             let _ = srv_thread.join();
         }
     }
+
+    #[tokio::test]
+    async fn live_runtime_target_closed_hint_and_conversation_close_slot_reclamation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use solaris_agent::{ModelStream, Protocol};
+
+        struct MockCloseProtocol {
+            main_step: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Protocol for MockCloseProtocol {
+            async fn stream(&self, req: Value) -> solaris_agent::Result<ModelStream> {
+                let msgs = req["payload"]["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let last_msg = msgs
+                    .last()
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str);
+                if last_msg.is_some_and(|s| s.contains("generating the session title")) {
+                    let text = r#"{"session_title":"Target closed test"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": text})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": text,
+                            "stop": "stop",
+                            "usage": {"input": 0, "output": 0}
+                        })),
+                    ])));
+                }
+                let sys = msgs
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                let is_main = sys.contains("<conversation_coordination>");
+                let events = if !is_main {
+                    vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": "child finished"})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": "child finished",
+                            "stop": "stop",
+                            "usage": {"input": 20, "output": 10}
+                        })),
+                    ]
+                } else {
+                    let step = self.main_step.fetch_add(1, Ordering::SeqCst);
+                    let tool_res = |id: &str, name: &str, args: &str| {
+                        vec![Ok(json!({
+                            "type": "result",
+                            "text": "",
+                            "toolCalls": [{"id": id, "name": name, "arguments": args}],
+                            "stop": "tools",
+                            "usage": {"input": 20, "output": 10}
+                        }))]
+                    };
+                    match step {
+                        0 => tool_res(
+                            "sp_e",
+                            "conversation_spawn",
+                            "{\"profileId\":\"explore\",\"conversationId\":\"c_exp\",\"initialMessage\":\"inspect\"}",
+                        ),
+                        1 => tool_res(
+                            "obs_e",
+                            "conversation_observe",
+                            "{\"conversationIds\":[\"c_exp\"],\"wait\":true,\"timeoutMs\":3000}",
+                        ),
+                        2 => tool_res(
+                            "send_closed_e",
+                            "conversation_send",
+                            "{\"targetId\":\"c_exp\",\"content\":\"follow up\"}",
+                        ),
+                        3 => tool_res(
+                            "sp_c",
+                            "conversation_spawn",
+                            "{\"profileId\":\"coder\",\"conversationId\":\"c_cod\",\"initialMessage\":\"edit\"}",
+                        ),
+                        4 => tool_res(
+                            "obs_c",
+                            "conversation_observe",
+                            "{\"conversationIds\":[\"c_cod\"],\"wait\":true,\"timeoutMs\":3000}",
+                        ),
+                        5 => tool_res(
+                            "close_c",
+                            "conversation_close",
+                            "{\"targetId\":\"c_cod\"}",
+                        ),
+                        _ => vec![
+                            Ok(json!({"type": "delta", "kind": "text", "text": "all done"})),
+                            Ok(json!({
+                                "type": "result",
+                                "text": "all done",
+                                "stop": "stop",
+                                "usage": {"input": 20, "output": 10}
+                            })),
+                        ],
+                    }
+                };
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[models]
+default = "mock/m-1"
+
+[provider.mock]
+api_backend = "chat_completions"
+
+[provider.mock.options]
+api_key = "test-key"
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.mock.models."m-1"]
+model = "m-1"
+context_window = 128000
+max_output_tokens = 4096
+"#,
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let proto: Arc<dyn Protocol> = Arc::new(MockCloseProtocol {
+            main_step: AtomicUsize::new(0),
+        });
+        let ctrl = RuntimeController::new(ws, Some(home), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+        ctrl.new_session(NewSessionParams {
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            behavior: Some(BehaviorId::Normal),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Root profile mounts `conversation_close`.
+        let root_has_close = {
+            let st = ctrl.require_active().await.unwrap();
+            st.session
+                .list_tools(Some("main"), None)
+                .unwrap()
+                .iter()
+                .any(|t| t.name == "conversation_close")
+        };
+        assert!(root_has_close, "root Grow profile must mount conversation_close");
+
+        ctrl.submit_prompt(
+            vec![ContentPart::text("exercise target-closed and close")],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut main_completed = false;
+        let mut send_closed_error: Option<String> = None;
+        let mut saw_coder_closed = false;
+        while tokio::time::Instant::now() < deadline && !main_completed {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Ok(env)) => match env.event {
+                    RuntimeEvent::ToolCallState {
+                        conversation_id,
+                        tool_name,
+                        status: ToolCallLifecycle::Failed,
+                        output_text,
+                        is_error: true,
+                        ..
+                    } if conversation_id == "main" && tool_name == "conversation_send" => {
+                        send_closed_error = output_text;
+                    }
+                    RuntimeEvent::SubagentUpdated(entry)
+                        if entry.conversation_id == "c_cod" && entry.lifecycle == "closed" =>
+                    {
+                        saw_coder_closed = true;
+                    }
+                    RuntimeEvent::TurnCompleted { conversation_id, .. }
+                        if conversation_id == "main" =>
+                    {
+                        main_completed = true;
+                    }
+                    RuntimeEvent::TurnFailed {
+                        conversation_id,
+                        code,
+                        message,
+                        ..
+                    } if conversation_id == "main" => {
+                        panic!("main turn failed unexpectedly: [{code}] {message}");
+                    }
+                    _ => {}
+                },
+                _ => break,
+            }
+        }
+
+        assert!(main_completed, "main turn must complete cleanly");
+        let err_msg = send_closed_error
+            .expect("RuntimeEvent::ToolCallState must surface failed conversation_send error");
+        assert!(
+            err_msg.contains("ephemeral") && err_msg.contains("conversation_ask"),
+            "Watch projection must surface structured target-closed hint, got: {err_msg}"
+        );
+        assert!(
+            saw_coder_closed,
+            "conversation_close must transition persistent coder child to lifecycle=closed"
+        );
+
+        // Leaf profiles (`explore` and `coder`) must NOT mount `conversation_close`.
+        let st = ctrl.require_active().await.unwrap();
+        for leaf_cid in ["c_exp", "c_cod"] {
+            let has_close = st
+                .session
+                .list_tools(Some(leaf_cid), None)
+                .unwrap()
+                .iter()
+                .any(|t| t.name == "conversation_close");
+            assert!(
+                !has_close,
+                "leaf profile conversation '{leaf_cid}' must NOT mount conversation_close"
+            );
+            assert_eq!(
+                st.session
+                    .conversation(leaf_cid)
+                    .unwrap()
+                    .record()
+                    .unwrap()["lifecycle"],
+                json!("closed")
+            );
+        }
+
+        ctrl.shutdown().await;
+    }
 }

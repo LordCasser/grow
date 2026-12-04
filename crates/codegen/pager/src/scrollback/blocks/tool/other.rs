@@ -133,14 +133,15 @@ pub struct OtherToolCallBlock {
     /// Complete protocol result/input data shown only in the detail viewer.
     communication_data: Option<String>,
     /// True for Solaris SDK / host system control primitives (`conversation_ask`,
-    /// `conversation_send`, `conversation_cancel`, `conversation_consulted`,
-    /// `worktree_land`, `search_skills`, `recall_context`, `read_artifact`).
+    /// `conversation_send`, `conversation_cancel`, `conversation_close`,
+    /// `conversation_consulted`, `worktree_land`, `search_skills`, `recall_context`,
+    /// `read_artifact`).
     /// System actions render with `theme.accent_system` cues and are never folded
     /// into ordinary `"Running N tools"` verb groups.
     pub system_action: bool,
     /// Target conversation ID for cross-conversation / worktree system rows
     /// (`conversation_send`, `conversation_ask`, `conversation_consulted`,
-    /// `conversation_cancel`, `worktree_land`), enabling live title refresh
+    /// `conversation_cancel`, `conversation_close`, `worktree_land`), enabling live title refresh
     /// when sideband summarization settles or historical replay hydrates.
     pub target_conversation_id: Option<String>,
     /// Image references detected in the tool output.

@@ -747,11 +747,11 @@ pub fn render_orchestrator_system_prompt(
     let mut roster = String::new();
     for spec in subagents {
         let mode = if spec.read_only {
-            "read-only"
+            "read-only, ephemeral by default"
         } else if spec.isolate_worktree {
-            "isolated git worktree"
+            "isolated git worktree, persistent"
         } else {
-            "read-write"
+            "read-write, persistent"
         };
         let desc = spec
             .definition
@@ -763,7 +763,7 @@ pub fn render_orchestrator_system_prompt(
         roster.push_str(&format!("- `{}` ({mode}): {desc}\n", spec.profile_id));
     }
     if roster.is_empty() {
-        roster.push_str("- `explore` (read-only): codebase inspection\n- `coder` (isolated git worktree): implementation & verification\n");
+        roster.push_str("- `explore` (read-only, ephemeral by default): codebase inspection\n- `coder` (isolated git worktree, persistent): implementation & verification\n");
     }
 
     let mut prompt = format!(
@@ -772,10 +772,10 @@ pub fn render_orchestrator_system_prompt(
          ## Delegatable Agent Profiles (`conversation_spawn`)\n\
          {}\n\
          ## Coordination Rules\n\
-         1. Never perform heavy coding or shell commands directly in the foreground; delegate work to specialized child conversations via `conversation_spawn`.\n\
+         1. Never perform heavy coding or shell commands directly in the foreground; delegate work to specialized child conversations via `conversation_spawn`. Check `retention`: read-only profiles default to `ephemeral` and permanently auto-close when their turn finishes (pass `retention: \"persistent\"` upfront if multi-turn follow-up may be needed).\n\
          2. Batch independent research or isolated worktree coding tasks in parallel, then explicitly wait for convergence with `conversation_observe(conversationIds: [...], wait: true)` (never summarize child work before observing completion).\n\
-         3. Use `conversation_ask` for non-intrusive status checks on running children, `conversation_send` to refine instructions, and `conversation_cancel` to stop obsolete work.\n\
-         4. After a worktree-isolated child completes, inspect its diff with `worktree_land(action=\"diff\", conversation_id=...)` and land clean changes serially with `worktree_land(action=\"apply\", conversation_id=...)` (or discard via `action=\"discard\"`).\n\
+         3. Use `conversation_ask` for non-intrusive read-only questions (including on permanently `closed` children), `conversation_send` only on non-closed (`acceptsSend: true`) children (never retry `conversation_send` on `target-closed`; use `conversation_ask` or `conversation_spawn`), `conversation_cancel` to stop obsolete turns, and `conversation_close` to permanently retire finished `persistent` children and reclaim `max_active_children` slots.\n\
+         4. After a worktree-isolated child completes, inspect its diff with `worktree_land(action=\"diff\", conversation_id=...)`, land clean changes serially with `worktree_land(action=\"apply\", conversation_id=...)` (or discard via `action=\"discard\"`), and then call `conversation_close(targetId=...)` to release its slot (`conversation_close` alone leaves the git worktree intact on disk).\n\
          5. Keep your own `task_board` clean before finishing a turn so you do not trigger unnecessary settle bounces.\n",
         cwd.display(),
         behavior_overlay_prompt(BehaviorId::Orchestrator),
@@ -801,7 +801,7 @@ pub fn behavior_overlay_prompt(behavior: BehaviorId) -> &'static str {
         }
         BehaviorId::Orchestrator => {
             "## Collaboration Mode: Orchestrator\n\
-             You are the foreground coordinator. Your direct tools are limited to lightweight read-only inspection, cross-conversation orchestration (`conversation_spawn`, `conversation_observe`, `conversation_ask`, `conversation_send`, `conversation_cancel`), `task_board`, `ask_user`, `get_goal`/`update_goal`, and `worktree_land`. Delegate implementation and heavy verification to specialized child conversations and land verified worktrees serially. When calling `conversation_spawn`, start the first line of `prompt` with `Title: <concise 4–10 word task title>` (in the user's language, no CLI flags) so the UI displays a clear task title."
+             You are the foreground coordinator. Your direct tools are limited to lightweight read-only inspection, cross-conversation orchestration (`conversation_spawn`, `conversation_observe`, `conversation_ask`, `conversation_send`, `conversation_cancel`, `conversation_close`), `task_board`, `ask_user`, `get_goal`/`update_goal`, and `worktree_land`. Delegate implementation and heavy verification to specialized child conversations and land verified worktrees serially. When calling `conversation_spawn`, start the first line of `prompt` with `Title: <concise 4–10 word task title>` (in the user's language, no CLI flags) so the UI displays a clear task title."
         }
         BehaviorId::Plan => {
             "## Collaboration Mode: Plan\n\
@@ -1210,9 +1210,11 @@ mod tests {
             },
         ];
         let prompt = render_orchestrator_system_prompt(Path::new("/tmp/repo"), &specs, None, None);
-        assert!(prompt.contains("`explore`"));
-        assert!(prompt.contains("`custom__sec`"));
+        assert!(prompt.contains("`explore` (read-only, ephemeral by default)"));
+        assert!(prompt.contains("`custom__sec` (isolated git worktree, persistent)"));
         assert!(prompt.contains("conversation_observe"));
+        assert!(prompt.contains("conversation_close"));
+        assert!(prompt.contains("target-closed"));
         assert!(prompt.contains("worktree_land"));
     }
 
