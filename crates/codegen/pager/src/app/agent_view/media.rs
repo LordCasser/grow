@@ -26,7 +26,7 @@ impl InlineMediaWorkerPermit {
     fn try_acquire() -> Option<Self> {
         use std::sync::atomic::Ordering;
         INLINE_MEDIA_WORKERS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < INLINE_MEDIA_MAX_WORKERS).then_some(active + 1)
             })
             .ok()

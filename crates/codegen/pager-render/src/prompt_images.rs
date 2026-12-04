@@ -40,7 +40,7 @@ impl ViewerBudget {
 
     fn reserve(self: &Arc<Self>, bytes: usize) -> Option<ViewerBudgetLease> {
         self.used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|total| *total <= self.limit)
             })
             .ok()?;
@@ -70,7 +70,7 @@ impl ViewerBudgetLease {
         if self
             .budget
             .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(extra)
                     .filter(|total| *total <= self.budget.limit)
             })

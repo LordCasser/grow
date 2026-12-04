@@ -612,7 +612,15 @@ fn build_linux_bwrap_args(
         for g in &glob_deny {
             crate::deny::validate_deny_glob(g)?;
         }
-        denied_targets.extend(expand_deny_globs(&spec.workspace, &glob_deny));
+        let expanded = expand_deny_globs(
+            &spec.workspace,
+            &glob_deny,
+            crate::deny::DENY_GLOB_MAX_DEPTH,
+            crate::deny::DENY_GLOB_MAX_MATCHES,
+            crate::deny::DENY_GLOB_MAX_ENTRIES,
+        )
+        .ok_or_else(|| anyhow::anyhow!("sandbox deny glob expansion failed (fail-closed)"))?;
+        denied_targets.extend(expanded.into_iter().map(PathBuf::from));
     }
 
     if !denied_targets.is_empty() {
