@@ -4091,8 +4091,9 @@ mod tests {
     #[test]
     fn test_try_btrfs_remove_symlink_to_non_btrfs_target() {
         // A symlink whose target is not a btrfs subvolume: try_btrfs_remove
-        // should remove the symlink and fall through (Ok(None) overall once the
-        // now-removed path is no longer a btrfs subvolume).
+        // must fall through (Ok(None)) and leave the symlink for the ordinary
+        // unlink path in remove_worktree, which propagates unlink errors and
+        // never inspects the target's Git metadata.
         let tmp = tempfile::TempDir::new().unwrap();
         let target = tmp.path().join("plain-target");
         std::fs::create_dir(&target).unwrap();
@@ -4108,8 +4109,15 @@ mod tests {
             "should fall through for non-btrfs"
         );
         assert!(
+            link.is_symlink(),
+            "non-btrfs symlink should be left for the ordinary unlink path"
+        );
+
+        let report = remove_worktree(&link).unwrap();
+        assert!(!report.used_btrfs_delete);
+        assert!(
             link.symlink_metadata().is_err(),
-            "non-btrfs symlink should be removed before falling through"
+            "ordinary unlink path should remove the non-btrfs symlink"
         );
         // The target itself is untouched by the symlink removal.
         assert!(target.exists());
