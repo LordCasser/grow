@@ -118,3 +118,20 @@ fn worktree_failure_message_hint_follows_threaded_provenance() {
         "couldn't resume worktree session: restore failed"
     );
 }
+
+#[test]
+fn goal_only_session_matches_by_title() {
+    let mut meta = GrowSessionMeta::new("goal-id", Path::new("/ws"));
+    meta.goal_state = Some(grow_runtime::GoalState::new(
+        "Advance OpenSpec verification",
+        None,
+    ));
+    let s = [SessionListEntry {
+        meta,
+        volume_dir: PathBuf::from("/ws/state/sessions/goal-id"),
+    }];
+    assert_eq!(
+        id_of(select_by_title("advance openspec verification", &s).unwrap()),
+        "goal-id"
+    );
+}

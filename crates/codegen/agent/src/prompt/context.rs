@@ -695,6 +695,10 @@ mod tests {
                 head.contains("<capability_authority>"),
                 audience == PromptAudience::Subagent
             );
+            assert!(
+                head.contains("<skills>") && head.contains("Base directory for this skill"),
+                "{audience:?} prompt head must include <skills> companion file guidance"
+            );
         }
     }
     /// Verify that AGENTS.md file paths rewritten to the display cwd are

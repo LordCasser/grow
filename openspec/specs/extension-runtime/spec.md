@@ -599,37 +599,6 @@ Grow SHALL use its existing startup and refresh catalog as the only skill index.
 - **WHEN** an Agent initialization declaration loads a skill body
 - **THEN** its catalog identity remains available for later name-based resource loads.
 
-### Requirement: Skill resources load progressively through the same tool
-load_skill SHALL accept an optional resource relative to the selected skill root. Without resource it SHALL load only the main skill instructions. With resource it SHALL load only that UTF-8 file through normal authorization, cancellation and durable SkillLoad publication, without executing scripts, expanding templates, or recursively loading references. Resources SHALL respect the same enabled/caller policy, 1 MiB source bound and gitignore policy as main loads, and SHALL reject args combined with resource.
-
-#### Scenario: Main instructions followed by a needed reference
-- **WHEN** the model first calls load_skill by name and later requests references/api.md
-- **THEN** the first result contains only the main instructions and the second contains only that reference with its skill/resource identity; neither includes sibling files.
-
-#### Scenario: Resource cannot be combined with template arguments
-- **WHEN** a load_skill request supplies both a resource and args
-- **THEN** the request fails before reading or publishing either body; resource reads do not apply skill template arguments.
-
-#### Scenario: Invalid or escaping resource
-- **WHEN** resource is absolute, contains parent traversal, has a Windows drive or UNC spelling, or resolves through a symlink outside the skill root
-- **THEN** loading fails with no resource guidance published and no fallback path read.
-
-#### Scenario: Resource permissions and file identity
-- **WHEN** a resource request reaches authorization or its resolved path changes before execution
-- **THEN** authorization covers the actual resource file and changed identity fails before reading instead of reusing permission for SKILL.md.
-
-#### Scenario: Missing, oversized, non-UTF-8 or cancelled resource
-- **WHEN** the resource is unavailable, exceeds 1 MiB, is not UTF-8 or preparation is cancelled
-- **THEN** loading fails without publishing a partial body or claiming Loaded.
-
-#### Scenario: Skill has no accessible resource root
-- **WHEN** a resource is requested from a URI-backed or frozen-only skill without an accessible local resource root
-- **THEN** loading returns an explicit resource-unavailable error without resolving a fallback path or publishing content.
-
-#### Scenario: Resource result survives suspension
-- **WHEN** a resource result was durably admitted before suspension
-- **THEN** replay uses the committed resource body and existing SkillLoad identity without reopening the current file or recursively loading more material.
-
 ### Requirement: Skill file inspection follows ordinary read bounds
 Reading SKILL.md or Markdown under a skills directory through a file tool SHALL remain ordinary file inspection, honoring requested line windows and the normal token cap. Full skill guidance SHALL be loaded through load_skill and its explicit preparation/publication boundaries.
 
@@ -900,3 +869,14 @@ MCP tool invocations MUST evaluate approvals against the effective conversation 
 #### Scenario: Adding and removing hook sources persists cleanly in grow_home
 - **WHEN** `HooksAction::Add` and `HooksAction::Remove` run on a `RuntimeHooks` instance bound to a custom `grow_home`
 - **THEN** the source path is discovered on reload and persisted/removed in `<grow_home>/config.toml` without mutating the user's global home directory
+
+### Requirement: Skill companion resources are read via ordinary file tools after load_skill
+在 Grow v3（Solaris 内置工具面）中，`load_skill` SHALL 仅按 `{ id }` 加载所选技能的主 `SKILL.md` 正文（不含额外 `resource` 参数），并在返回正文中附带技能的宿主基准目录说明与已解析的技能内绝对路径链接；随附参考文档与脚本（如 `references/*`、`scripts/*`、`assets/*`）SHALL 由模型按需通过常规文件读取工具（`read_file` / `hashline_read`）按绝对路径读取，不经由 `load_skill` 额外拉取兄弟文件、不执行脚本也不隐式递归加载。读取仍遵守既有权限边界与普通文件读取上限。
+
+#### Scenario: 主指令加载后按需读取随附参考文档
+- **WHEN** 模型先调用 `load_skill({ id })` 获取技能主指令，随后需要其中引用的 `references/rust.md`
+- **THEN** `load_skill` 仅返回主指令（带 `Base directory for this skill` 头部与解析后的绝对路径），不包含未请求的兄弟文件内容；模型随后使用常规文件读取工具按绝对路径读取 `references/rust.md`。
+
+#### Scenario: 技能无宿主机目录时仅返回主指令
+- **WHEN** 所选技能为 synthetic 内存快照（无宿主机目录）
+- **THEN** `load_skill` 返回其主指令且不伪造 `Base directory for this skill` 路径。

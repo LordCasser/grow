@@ -99,6 +99,7 @@ pub enum EffectiveProvenance {
 #[serde(rename_all = "snake_case")]
 pub enum ConfigDomain {
     Models,
+    Retry,
     Mcp,
     Skills,
     Hooks,
@@ -455,6 +456,7 @@ impl ConfigEchoGuard {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigDomainHashes {
     pub models: blake3::Hash,
+    pub retry: blake3::Hash,
     pub mcp: blake3::Hash,
     pub skills_cfg: blake3::Hash,
     pub permissions: blake3::Hash,
@@ -475,6 +477,10 @@ impl ConfigDomainHashes {
             "compaction": cfg.compaction_model,
             "session_title": cfg.session_title_model,
             "models": cfg.models,
+        }));
+        let retry = hash_json(serde_json::json!({
+            "model_retry": cfg.model_retry,
+            "stream_idle_timeout_ms": cfg.stream_idle_timeout_ms,
         }));
         let mcp = hash_json(serde_json::json!({
             "servers": cfg.mcp_servers,
@@ -505,6 +511,7 @@ impl ConfigDomainHashes {
         );
         Self {
             models,
+            retry,
             mcp,
             skills_cfg,
             permissions,
@@ -517,6 +524,9 @@ impl ConfigDomainHashes {
         let mut out = Vec::new();
         if self.models != other.models {
             out.push(ConfigDomain::Models);
+        }
+        if self.retry != other.retry {
+            out.push(ConfigDomain::Retry);
         }
         if self.mcp != other.mcp {
             out.push(ConfigDomain::Mcp);
@@ -974,5 +984,15 @@ mod tests {
         let mut c4 = base.clone();
         c4.file_toolset = crate::config::FileToolsetMode::Hashline;
         assert!(h0.diff_domains(&ConfigDomainHashes::from_config(&c4)).contains(&ConfigDomain::Agents));
+
+        let mut c5 = base.clone();
+        c5.model_retry.max_attempts = 6;
+        let d5 = h0.diff_domains(&ConfigDomainHashes::from_config(&c5));
+        assert_eq!(d5, vec![ConfigDomain::Retry]);
+
+        let mut c6 = base.clone();
+        c6.stream_idle_timeout_ms = None;
+        let d6 = h0.diff_domains(&ConfigDomainHashes::from_config(&c6));
+        assert_eq!(d6, vec![ConfigDomain::Retry]);
     }
 }

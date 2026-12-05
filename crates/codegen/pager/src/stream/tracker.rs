@@ -5,7 +5,6 @@
 //! Each `handle_update()` call processes one event and mutates the scrollback.
 use crate::stream::meta::{NotificationMeta, user_message_chunk_meta, user_prompt_meta};
 use crate::scrollback::block::RenderBlock;
-use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::blocks::communication::{CommunicationBody, CommunicationSectionKind};
 use crate::scrollback::blocks::tool::list_dir::ListDirToolCallBlock;
 use crate::scrollback::blocks::tool::search::{
@@ -227,6 +226,8 @@ pub enum TurnActivity {
         attempt: u32,
         /// Maximum number of retries allowed.
         max_retries: u32,
+        /// Scheduled backoff delay before the next attempt in milliseconds (`0` omits wait text).
+        delay_ms: u64,
         /// Human-readable reason for the retry.
         reason: String,
     },
@@ -247,13 +248,51 @@ impl TurnActivity {
         }
     }
 }
-#[derive(Debug, Clone)]
-pub struct PendingCompaction {
-    pub event_id: Option<String>,
-    pub tokens_before: u64,
-    pub estimate_after: u64,
-    pub elapsed_ms: Option<i64>,
-    pub last_used: Option<u64>,
+/// Format a retry backoff wait in compact human form (`"750ms"`, `"8s"`, `"1m"`, `"1m5s"`).
+/// Returns `None` when `delay_ms == 0`.
+pub fn format_retry_delay_short(delay_ms: u64) -> Option<String> {
+    if delay_ms == 0 {
+        return None;
+    }
+    if delay_ms < 1_000 {
+        return Some(format!("{delay_ms}ms"));
+    }
+    let secs = delay_ms.saturating_add(500) / 1_000;
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            Some(format!("{mins}m"))
+        } else {
+            Some(format!("{mins}m{rem}s"))
+        }
+    }
+}
+
+/// Shared compact retry activity formatter used by both turn status and child activity labels.
+pub fn format_retry_activity_core(
+    attempt: u32,
+    max_retries: u32,
+    delay_ms: u64,
+    reason: &str,
+) -> String {
+    let progress = if max_retries > 0 {
+        format!("{attempt}/{max_retries}")
+    } else {
+        format!("attempt {attempt}")
+    };
+    let timing = match format_retry_delay_short(delay_ms) {
+        Some(delay) => format!("{progress} in {delay}"),
+        None => progress,
+    };
+    let reason = reason.trim();
+    if reason.is_empty() {
+        format!("Retrying ({timing})")
+    } else {
+        format!("Retrying ({timing} · {reason})")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,10 +373,9 @@ pub struct StreamUpdateTracker {
     /// Set from [`AgentSession::cwd`]; not used for execution.
     session_cwd: Option<PathBuf>,
     /// Compaction-related activity override.
-    /// Set by `set_compaction_activity()` from ExtNotification events,
+    /// Set by `set_compaction_activity()` from compaction events,
     /// cleared by `finish_turn()`.
     compaction_activity: Option<TurnActivity>,
-    pending_compaction: Option<PendingCompaction>,
     /// Retry-related activity override.
     /// Set by `set_retry_activity()` from ExtNotification `RetryState::Retrying`,
     /// auto-cleared when normal streaming data resumes (in `handle_update`)
@@ -817,25 +855,51 @@ impl StreamUpdateTracker {
     pub fn set_compaction_activity(&mut self, activity: Option<TurnActivity>) {
         self.compaction_activity = activity;
     }
-    pub fn defer_compaction(
+    /// Record a completed compaction notice in scrollback immediately in chronological order.
+    ///
+    /// When background compaction settles concurrently with an actively open uncommitted
+    /// streaming preview (`current_thinking` or `current_agent_msg`), inserts before the
+    /// earliest contiguous uncommitted preview entry of the active sampling attempt so
+    /// `current_agent_msg` stays at `is_last == true` in `pager-minimal` (preventing premature
+    /// print-once commits, dropped trailing deltas, or permanently printed retry-discarded
+    /// drafts) without ever jumping backwards across earlier completed tool calls or committed
+    /// blocks. Otherwise appends immediately at the scrollback tail.
+    pub fn record_compaction_block(
         &mut self,
-        tokens_before: u64,
-        estimate_after: u64,
-        elapsed_ms: Option<i64>,
-        event_id: Option<String>,
+        block: RenderBlock,
+        scrollback: &mut ScrollbackState,
     ) {
-        self.pending_compaction = Some(PendingCompaction {
-            event_id,
-            tokens_before,
-            estimate_after,
-            elapsed_ms,
-            last_used: None,
-        });
-    }
-    pub fn note_context_used(&mut self, used: u64) {
-        if let Some(pending) = self.pending_compaction.as_mut() {
-            pending.last_used = Some(used);
+        let active_anchor = [self.current_thinking, self.current_agent_msg]
+            .into_iter()
+            .flatten()
+            .filter(|&id| !scrollback.is_committed(id))
+            .filter_map(|id| scrollback.index_of_id(id).map(|idx| (idx, id)))
+            .min_by_key(|(idx, _)| *idx);
+
+        let Some((mut anchor_idx, mut anchor_id)) = active_anchor else {
+            scrollback.push_block(block);
+            return;
+        };
+
+        if let Some(preview_ids) = self
+            .sampling_attempt
+            .as_ref()
+            .and_then(|key| self.sampling_preview_entries.get(key))
+        {
+            while anchor_idx > 0 {
+                let prev_idx = anchor_idx - 1;
+                let Some(prev_entry) = scrollback.get(prev_idx) else {
+                    break;
+                };
+                if scrollback.is_committed(prev_entry.id) || !preview_ids.contains(&prev_entry.id) {
+                    break;
+                }
+                anchor_idx = prev_idx;
+                anchor_id = prev_entry.id;
+            }
         }
+
+        scrollback.insert_block_before(anchor_id, block);
     }
     /// Set a retry-related activity override.
     ///
@@ -1506,16 +1570,6 @@ impl StreamUpdateTracker {
             if let Some(entry_id) = pending.entry_id {
                 scrollback.finish_running(entry_id);
             }
-        }
-        if let Some(pending) = self.pending_compaction.take() {
-            scrollback.push_block(RenderBlock::session_event_with_id(
-                SessionEvent::CompactionCompleted {
-                    tokens_before: pending.tokens_before,
-                    tokens_after: pending.last_used.unwrap_or(pending.estimate_after),
-                    elapsed_ms: pending.elapsed_ms,
-                },
-                pending.event_id,
-            ));
         }
         self.last_thinking_elapsed_ms = None;
         self.last_stream_start_ms = None;

@@ -23,13 +23,7 @@ fn title_key(s: &str) -> String {
 }
 
 fn entry_display_title(entry: &SessionListEntry) -> &str {
-    entry
-        .meta
-        .title
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| entry.meta.last_prompt.as_deref().filter(|s| !s.trim().is_empty()))
-        .unwrap_or("")
+    entry.meta.resolved_title().unwrap_or("")
 }
 
 /// Hint appended to every terminal failure for a non-id resume target.

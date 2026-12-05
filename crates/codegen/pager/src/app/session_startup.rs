@@ -310,9 +310,8 @@ async fn most_recent_session_id(cwd: &str) -> anyhow::Result<(String, Option<Str
     })?;
     let title = first
         .meta
-        .title
-        .clone()
-        .or_else(|| first.meta.last_prompt.clone());
+        .resolved_title()
+        .and_then(crate::views::session_title::clean_single_line_session_title);
     Ok((first.meta.id.clone(), title))
 }
 
@@ -520,9 +519,8 @@ async fn resolve_session_by_title(
     let id = chosen.meta.id.clone();
     let title = chosen
         .meta
-        .title
-        .clone()
-        .or_else(|| chosen.meta.last_prompt.clone());
+        .resolved_title()
+        .and_then(crate::views::session_title::clean_single_line_session_title);
     tracing::info!(session_id = %id, "Session resolved by title");
     eprintln!("Resuming session {} (matched by title)", id);
     Ok(Some(ResolvedExisting {

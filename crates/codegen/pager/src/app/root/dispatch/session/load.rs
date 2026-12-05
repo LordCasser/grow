@@ -590,7 +590,8 @@ pub(in crate::app::root::dispatch) fn handle_session_loaded(
         }
         let snapshot_has_title = snapshot
             .as_deref()
-            .is_some_and(|s| !s.title.trim().is_empty() && s.title != "Untitled session");
+            .and_then(crate::views::session_title::usable_snapshot_title)
+            .is_some();
         let snapshot_has_agent_name = snapshot
             .as_deref()
             .is_some_and(|s| !s.agent_name.trim().is_empty());

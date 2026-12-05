@@ -32,8 +32,8 @@ pub mod ui_settings;
 pub mod worktree;
 
 pub use config::{
-    FileToolsetMode, PermissionMode, PermissionRules, ProviderProtocol, ResolvedModelEntry,
-    RuntimeConfig,
+    FileToolsetMode, ModelRetryConfig, PermissionMode, PermissionRules, ProviderProtocol,
+    ResolvedModelEntry, RuntimeConfig,
 };
 pub use controller::{
     ControlApplyOutcome, ControlWatermark, DEFAULT_ROOT_PROFILE_ID, NewSessionParams,

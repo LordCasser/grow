@@ -1826,19 +1826,12 @@ impl AgentSession {
         self.tracker.set_compaction_activity(activity);
     }
 
-    pub fn defer_compaction(
+    pub fn record_compaction_block(
         &mut self,
-        tokens_before: u64,
-        estimate_after: u64,
-        elapsed_ms: Option<i64>,
-        event_id: Option<String>,
+        block: crate::scrollback::RenderBlock,
+        scrollback: &mut ScrollbackState,
     ) {
-        self.tracker
-            .defer_compaction(tokens_before, estimate_after, elapsed_ms, event_id);
-    }
-
-    pub fn note_context_used(&mut self, used: u64) {
-        self.tracker.note_context_used(used);
+        self.tracker.record_compaction_block(block, scrollback);
     }
 
     pub fn set_retry_activity(&mut self, activity: Option<TurnActivity>) {

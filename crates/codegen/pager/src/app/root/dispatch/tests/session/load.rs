@@ -2379,6 +2379,7 @@ fn session_loaded_with_lightweight_snapshot_triggers_off_thread_paging_and_skips
     let snap = grow_runtime::SessionRuntimeSnapshot {
         session_id: "sess-paged".into(),
         title: "Saved Snapshot Title".into(),
+        manual_title: false,
         cwd: PathBuf::from("/tmp"),
         worktree_path: None,
         model_state: grow_runtime::types::SessionModelState::new(

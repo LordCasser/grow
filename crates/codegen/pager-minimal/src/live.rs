@@ -1134,13 +1134,18 @@ mod tests {
             &Some(TurnActivity::Retrying {
                 attempt: 2,
                 max_retries: 3,
+                delay_ms: 8_000,
                 reason: "transient error".to_string(),
             }),
             None,
             &theme,
             pager::motion::FrameStamp::default(),
         );
-        assert!(read(&buf).contains("Retrying"), "retry: {:?}", read(&buf));
+        let retry_text = read(&buf);
+        assert!(
+            retry_text.contains("Retrying (2/3 in 8s"),
+            "retry: {retry_text:?}"
+        );
     }
     #[test]
     fn minimal_status_shows_idle_watching_cue() {

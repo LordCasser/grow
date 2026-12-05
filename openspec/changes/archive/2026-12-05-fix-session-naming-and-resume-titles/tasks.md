@@ -1,0 +1,9 @@
+# Tasks: fix-session-naming-and-resume-titles
+
+- [x] 1. Author OpenSpec proposal, design, delta specs (`client-surfaces` & `session-timeline`), and tasks and validate strict OpenSpec schema
+- [x] 2. Run independent `software-architect` adversarial design review and incorporate all Blocking/Important findings (B1-B7, B2-residual, I1-I5, M1-M2)
+- [x] 3. Implement `usable_title_str`, `GrowSessionMeta::{resolved_title, has_manual_title, to_non_title_update_patch}`, updated `display_title()`, `pub(crate) clamp_utf8_bytes`, and Goal-objective fast search in `crates/grow-runtime/src/storage.rs` + `fallback_title_seed` in `sideband.rs`
+- [x] 4. Add `manual_title` to `SessionRuntimeSnapshot` (`events.rs`), add per-session `title_persist_mutex` + title-only partial merge-patch persistence, unify `seed_and_spawn_session_title` across `submit_prompt_for` (plus image-only `last_prompt`), active `set_goal_for`, and `GoalCommand::Create`, and update `build_runtime_snapshot` and `rename_session` in `crates/grow-runtime/src/controller.rs`
+- [x] 5. Unify all Pager/CLI session title consumers (`helpers.rs`, `effects/mod.rs` including `FetchSessionList`/`FetchDashboardSessions`/`DeepSearchSessions`/`ShowSessionInfo`/`HydrateSessionTitleFromDisk`, `runtime_handler.rs`, `load.rs`, `app/mod.rs`, `session_startup.rs`, `sessions_cmd.rs`, `session_title_resolve.rs`, `transcript_projection.rs`, `views/dashboard/row.rs`, `views/session_title.rs`) onto `resolved_title()`, shared single-line cleaning, `usable_snapshot_title`, and cold-resume `manual_title` hydration
+- [x] 6. Add comprehensive unit tests in `grow-runtime` and `pager` and run Rust `1.93.1` verification suites
+- [x] 7. Perform independent `software-architect` code review, fix any findings, and archive OpenSpec change with full validation

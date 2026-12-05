@@ -97,7 +97,7 @@ pub struct GrowSessionMeta {
     pub child_titles: BTreeMap<String, String>,
 }
 
-fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> String {
+pub(crate) fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
     }
@@ -141,6 +141,15 @@ fn parse_rfc3339_ms(raw: Option<&str>) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
+/// Return `s` when its trimmed form is non-empty and not the internal `"Untitled session"`
+/// placeholder. Preserves the raw borrowed slice (including newlines) for exact-match callers.
+pub(crate) fn usable_title_str(s: Option<&str>) -> Option<&str> {
+    s.filter(|t| {
+        let trimmed = t.trim();
+        !trimmed.is_empty() && trimmed != "Untitled session"
+    })
+}
+
 impl GrowSessionMeta {
     pub fn new(id: impl Into<String>, cwd: &Path) -> Self {
         let now = Utc::now().timestamp_millis();
@@ -169,30 +178,47 @@ impl GrowSessionMeta {
         }
     }
 
+    /// Single authoritative session title resolution across runtime snapshots, listings,
+    /// search, CLI `--resume` / `--continue`, and export projections.
+    ///
+    /// Precedence: persisted `title` -> `goal_state.objective` -> `last_prompt`, skipping
+    /// blank strings and the internal `"Untitled session"` placeholder while preserving raw
+    /// borrowed content (newlines intact for exact-match/Debug-escape callers).
+    pub fn resolved_title(&self) -> Option<&str> {
+        usable_title_str(self.title.as_deref())
+            .or_else(|| usable_title_str(self.goal_state.as_ref().map(|g| g.objective.as_str())))
+            .or_else(|| usable_title_str(self.last_prompt.as_deref()))
+    }
+
+    /// True when the session has an explicit manual rename with a usable title.
+    pub fn has_manual_title(&self) -> bool {
+        self.manual_title && usable_title_str(self.title.as_deref()).is_some()
+    }
+
     pub fn display_title(&self) -> &str {
-        self.title
-            .as_deref()
-            .or(self.last_prompt.as_deref())
-            .unwrap_or("New session")
+        self.resolved_title().unwrap_or("New session")
     }
 
     /// Build the compact engine metadata payload for `CreateSessionOptions` / `ForkSessionOptions`,
     /// guaranteed to fit within Solaris's 16 KiB `session:meta.metadata` UTF-8 byte limit.
     pub fn to_metadata_value(&self) -> Value {
-        self.build_metadata_object(false)
+        self.build_metadata_object(false, true)
     }
 
-    /// Build a top-level merge-patch JSON object for `Session::update_metadata`, explicitly
-    /// emitting `null` for cleared optional keys so Solaris deletes them cleanly.
-    pub fn to_update_patch(&self) -> Value {
-        self.build_metadata_object(true)
+    /// Build a top-level merge-patch JSON object for non-title `Session::update_metadata` writes,
+    /// explicitly emitting `null` for cleared optional keys while **omitting** `"title"` and
+    /// `"manualTitle"` so non-title metadata updates can never revert concurrent auto/manual titles.
+    pub fn to_non_title_update_patch(&self) -> Value {
+        self.build_metadata_object(true, false)
     }
 
-    fn build_metadata_object(&self, emit_nulls: bool) -> Value {
+    fn build_metadata_object(&self, emit_nulls: bool, include_title: bool) -> Value {
         let mut map = Map::new();
         map.insert("growSessionId".to_owned(), Value::String(self.id.clone()));
         map.insert("cwd".to_owned(), Value::String(self.cwd.clone()));
-        map.insert("manualTitle".to_owned(), Value::Bool(self.manual_title));
+        if include_title {
+            map.insert("manualTitle".to_owned(), Value::Bool(self.manual_title));
+        }
         map.insert(
             "behavior".to_owned(),
             serde_json::to_value(self.behavior).unwrap_or_else(|_| json!("normal")),
@@ -212,12 +238,14 @@ impl GrowSessionMeta {
             None => {}
         };
 
-        insert_opt(
-            "title",
-            self.title
-                .as_deref()
-                .map(|t| Value::String(clamp_utf8_bytes(t, 512))),
-        );
+        if include_title {
+            insert_opt(
+                "title",
+                self.title
+                    .as_deref()
+                    .map(|t| Value::String(clamp_utf8_bytes(t, 512))),
+            );
+        }
         insert_opt(
             "worktreeBranch",
             self.worktree_branch
@@ -820,6 +848,46 @@ pub fn list_sessions_in(
     })
 }
 
+/// Match a `journal.jsonl` line against a lowercased search needle while stripping
+/// `session:meta` payloads and mirrored `conversation:main.metadata` objects (which are
+/// already evaluated cleanly in the metadata fast path, preventing poisoned placeholder
+/// metadata like `"title":"Untitled session"` from false-matching).
+fn journal_line_matches_non_meta(line: &str, needle: &str) -> bool {
+    if !line.to_ascii_lowercase().contains(needle) {
+        return false;
+    }
+    if !line.contains("\"session:meta\"") && !line.contains("\"conversation:main\"") {
+        return true;
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(line) else {
+        return true;
+    };
+    let strip_conv_meta = |v: &mut Value| {
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("metadata");
+        }
+    };
+    if let Some(ws) = val.get_mut("workingSet").and_then(Value::as_object_mut) {
+        ws.remove("session:meta");
+        if let Some(main_conv) = ws.get_mut("conversation:main") {
+            strip_conv_meta(main_conv);
+        }
+    }
+    if let Some(changes) = val.get_mut("changes").and_then(Value::as_array_mut) {
+        changes.retain(|ch| ch.get("id").and_then(Value::as_str) != Some("session:meta"));
+        for ch in changes.iter_mut() {
+            if ch.get("id").and_then(Value::as_str) == Some("conversation:main")
+                && let Some(v) = ch.get_mut("value")
+            {
+                strip_conv_meta(v);
+            }
+        }
+    }
+    serde_json::to_string(&val)
+        .map(|s| s.to_ascii_lowercase().contains(needle))
+        .unwrap_or(false)
+}
+
 /// Case-insensitive content search across Solaris `session:meta.metadata` and `journal.jsonl`.
 pub fn search_sessions_in(
     grow_home: &Path,
@@ -834,15 +902,17 @@ pub fn search_sessions_in(
     let mut matched = Vec::new();
     for entry in all {
         if entry.meta.id.to_ascii_lowercase().contains(&needle)
-            || entry
-                .meta
-                .title
-                .as_deref()
+            || usable_title_str(entry.meta.title.as_deref())
                 .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-            || entry
-                .meta
-                .last_prompt
-                .as_deref()
+            || usable_title_str(
+                entry
+                    .meta
+                    .goal_state
+                    .as_ref()
+                    .map(|g| g.objective.as_str()),
+            )
+            .is_some_and(|g| g.to_ascii_lowercase().contains(&needle))
+            || usable_title_str(entry.meta.last_prompt.as_deref())
                 .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
         {
             matched.push(entry);
@@ -855,7 +925,7 @@ pub fn search_sessions_in(
             let reader = BufReader::new(file);
             let mut hit = false;
             for line in reader.lines().map_while(Result::ok) {
-                if line.to_ascii_lowercase().contains(&needle) {
+                if journal_line_matches_non_meta(&line, &needle) {
                     hit = true;
                     break;
                 }
@@ -1954,5 +2024,110 @@ mod tests {
         let restored_wt = child_wt.rewind_to_point("sp1").unwrap();
         assert_eq!(restored_wt.len(), 1);
         assert_eq!(std::fs::read_to_string(wt_work.join("file.txt")).unwrap(), "v0");
+    }
+
+    #[tokio::test]
+    async fn resolved_title_display_title_non_title_patch_and_goal_search_contract() {
+        let mut meta = GrowSessionMeta::new("s-title", Path::new("/ws"));
+        assert_eq!(meta.resolved_title(), None);
+        assert_eq!(meta.display_title(), "New session");
+        assert!(!meta.has_manual_title());
+
+        // Blank and "Untitled session" titles fall through to lower-precedence sources.
+        meta.title = Some("   \t\n ".to_owned());
+        meta.manual_title = true;
+        assert_eq!(meta.resolved_title(), None);
+        assert!(!meta.has_manual_title());
+
+        meta.title = Some("Untitled session".to_owned());
+        assert_eq!(meta.resolved_title(), None);
+        assert!(!meta.has_manual_title());
+
+        meta.last_prompt = Some("Fallback prompt\nline 2".to_owned());
+        assert_eq!(meta.resolved_title(), Some("Fallback prompt\nline 2"));
+        assert_eq!(meta.display_title(), "Fallback prompt\nline 2");
+        meta.title = Some("   ".to_owned());
+        assert_eq!(meta.resolved_title(), Some("Fallback prompt\nline 2"));
+
+        // Goal objective takes precedence over last_prompt when title is absent/placeholder.
+        meta.goal_state = Some(GoalState::new("Ship OpenSpec milestone\nphase 2", None));
+        assert_eq!(
+            meta.resolved_title(),
+            Some("Ship OpenSpec milestone\nphase 2")
+        );
+
+        // Usable persisted title wins over Goal objective and last_prompt.
+        meta.title = Some("Canonical Session Title".to_owned());
+        assert_eq!(meta.resolved_title(), Some("Canonical Session Title"));
+        assert!(meta.has_manual_title());
+
+        // `to_metadata_value` includes title & manualTitle; `to_non_title_update_patch` omits both.
+        let full = meta.to_metadata_value();
+        assert_eq!(full.get("title").and_then(Value::as_str), Some("Canonical Session Title"));
+        assert_eq!(full.get("manualTitle").and_then(Value::as_bool), Some(true));
+        let non_title = meta.to_non_title_update_patch();
+        assert!(non_title.get("title").is_none());
+        assert!(non_title.get("manualTitle").is_none());
+
+        // `search_sessions_in` matches Goal objective fast-path and does NOT false-match
+        // a poisoned `"Untitled session"` title on query `"untitled"`.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("grow-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let server = open_maintenance_server(&home).unwrap();
+
+        let mut goal_meta = GrowSessionMeta::new("sess-goal-only", Path::new("/ws"));
+        goal_meta.goal_state = Some(GoalState::new("Audit solaris compaction order", None));
+        let mut opts1 = solaris_agent::CreateSessionOptions::new("maintenance");
+        opts1.session_id = Some("sess-goal-only".to_owned());
+        opts1.metadata = Some(goal_meta.to_metadata_value());
+        let s1 = server.create_session(opts1).await.unwrap();
+        s1.close().await;
+
+        let mut poisoned_meta = GrowSessionMeta::new("sess-poisoned", Path::new("/ws"));
+        poisoned_meta.title = Some("Untitled session".to_owned());
+        let mut opts2 = solaris_agent::CreateSessionOptions::new("maintenance");
+        opts2.session_id = Some("sess-poisoned".to_owned());
+        opts2.metadata = Some(poisoned_meta.to_metadata_value());
+        let s2 = server.create_session(opts2).await.unwrap();
+        s2.close().await;
+
+        let mut poisoned_with_goal = GrowSessionMeta::new("sess-poisoned-goal", Path::new("/ws"));
+        poisoned_with_goal.title = Some("Untitled session".to_owned());
+        poisoned_with_goal.goal_state = Some(GoalState::new("Real goal behind placeholder", None));
+        let mut opts3 = solaris_agent::CreateSessionOptions::new("maintenance");
+        opts3.session_id = Some("sess-poisoned-goal".to_owned());
+        opts3.metadata = Some(poisoned_with_goal.to_metadata_value());
+        let s3 = server.create_session(opts3).await.unwrap();
+        s3.close().await;
+        server.close().await;
+
+        let goal_hits = search_sessions_in(&home, "compaction order").unwrap();
+        assert_eq!(goal_hits.len(), 1);
+        assert_eq!(goal_hits[0].meta.id, "sess-goal-only");
+        assert_eq!(
+            goal_hits[0].meta.resolved_title(),
+            Some("Audit solaris compaction order")
+        );
+
+        // Searching "untitled" must NOT false-match either pure or Goal-bearing poisoned
+        // `"Untitled session"` records via metadata fast-path OR `journal.jsonl` scan!
+        let untitled_hits = search_sessions_in(&home, "untitled").unwrap();
+        assert!(
+            untitled_hits.is_empty(),
+            "search_sessions_in(\"untitled\") must not false-match poisoned placeholders: {:?}",
+            untitled_hits
+                .iter()
+                .map(|e| &e.meta.id)
+                .collect::<Vec<_>>()
+        );
+        // Goal objective behind the placeholder still resolves & matches cleanly.
+        let behind_hits = search_sessions_in(&home, "behind placeholder").unwrap();
+        assert_eq!(behind_hits.len(), 1);
+        assert_eq!(behind_hits[0].meta.id, "sess-poisoned-goal");
+        assert_eq!(
+            behind_hits[0].meta.resolved_title(),
+            Some("Real goal behind placeholder")
+        );
     }
 }

@@ -1380,11 +1380,15 @@ async fn e2e_skills_knowledge_file_toolset_hashline_webfetch_and_headless_clamps
     let grow_home = tempfile::tempdir().unwrap();
 
     // Seed a workspace skill under `<workspace>/.grow/skills/rust-lint/SKILL.md`
+    // along with a companion reference file linked via relative Markdown path.
     let skill_dir = workspace.path().join(".grow").join("skills").join("rust-lint");
-    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::create_dir_all(skill_dir.join("references")).unwrap();
+    std::fs::write(skill_dir.join("references/rules.md"), "# Clippy Rules\n").unwrap();
     std::fs::write(
         skill_dir.join("SKILL.md"),
-        "---\nname: rust-lint\ndescription: Enforce strict clippy lints\n---\n# Rust Lint Skill\n\nRUST_LINT_SKILL_SECRET_BODY\n",
+        "---\nname: rust-lint\ndescription: Enforce strict clippy lints\n---\n\
+         # Rust Lint Skill\n\nRUST_LINT_SKILL_SECRET_BODY\n\n\
+         See [Rules](references/rules.md#clippy) and `${SKILL_DIR}/check.sh`.\n",
     )
     .unwrap();
 
@@ -1481,12 +1485,79 @@ async fn e2e_skills_knowledge_file_toolset_hashline_webfetch_and_headless_clamps
         req0_str.contains("hashline_edit"),
         "TemplateRenderer must render hashline guidance into system prompt"
     );
-
-    // Step 2 (after Solaris native load_skill): skill body must be injected into context!
-    let req1_str = reqs[1].to_string();
     assert!(
-        req1_str.contains("RUST_LINT_SKILL_SECRET_BODY"),
-        "Solaris native load_skill must inject materialized skill body into subsequent model request"
+        req0_str.contains("<skills>") && req0_str.contains("Base directory for this skill"),
+        "mandatory-core <skills> guidance must be injected into system prompt"
+    );
+
+    // Step 2 (after Solaris native load_skill): extract decoded message strings from `/payload/messages`
+    // (unwrapping nested JSON tool-result strings) so assertions are cross-OS (no JSON backslash
+    // double-escaping) and verify contiguous absolute paths!
+    fn collect_decoded_strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                out.push(s.clone());
+                if s.starts_with('{')
+                    && let Ok(parsed) = serde_json::from_str::<Value>(s)
+                {
+                    collect_decoded_strings(&parsed, out);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_decoded_strings(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    collect_decoded_strings(val, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let canon_skill_dir = dunce::canonicalize(&skill_dir).unwrap();
+    let mut decoded_parts = Vec::new();
+    if let Some(payload_msgs) = reqs[1].pointer("/payload/messages") {
+        collect_decoded_strings(payload_msgs, &mut decoded_parts);
+    }
+    let decoded_receipt = decoded_parts.join("\n");
+    assert!(
+        decoded_receipt.contains("RUST_LINT_SKILL_SECRET_BODY"),
+        "Solaris native load_skill must inject materialized skill body into subsequent model request: {decoded_receipt}"
+    );
+    assert!(
+        decoded_receipt.contains(&format!(
+            "Base directory for this skill: {}",
+            canon_skill_dir.display()
+        )),
+        "load_skill receipt must include the skill base directory header: {decoded_receipt}"
+    );
+    let expected_rules_link = {
+        let joined = canon_skill_dir.join("references").join("rules.md");
+        let raw = format!("{}#clippy", joined.display());
+        let escaped = if raw.contains('\\') {
+            raw.replace('\\', "\\\\")
+        } else {
+            raw.clone()
+        };
+        if raw.chars().any(char::is_whitespace) {
+            format!("[Rules](<{escaped}>)")
+        } else {
+            format!("[Rules]({escaped})")
+        }
+    };
+    assert!(
+        decoded_receipt.contains(&expected_rules_link),
+        "load_skill receipt must resolve relative Markdown links to contiguous absolute paths preserving #fragment: {decoded_receipt}"
+    );
+    assert!(
+        decoded_receipt.contains(&format!("{}/check.sh", canon_skill_dir.display())),
+        "load_skill receipt must expand ${{SKILL_DIR}} statically: {decoded_receipt}"
+    );
+    assert!(
+        !decoded_receipt.contains("description: Enforce strict clippy lints"),
+        "load_skill receipt must strip YAML frontmatter: {decoded_receipt}"
     );
 
     ctrl.shutdown().await;
@@ -3102,4 +3173,238 @@ async fn inspect_session_transcript_hydrates_response_ref_text_reasoning_and_too
     )
     .unwrap_err();
     assert!(matches!(err, StorageError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn e2e_model_retry_exceeds_solaris_default_and_recovers_after_five_transport_errors() {
+    struct FlakyProtocol {
+        fail_count: std::sync::atomic::AtomicUsize,
+        seen: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Protocol for FlakyProtocol {
+        async fn stream(&self, request: Value) -> solaris_agent::Result<ModelStream> {
+            let raw_payload = request["payload"].to_string();
+            if raw_payload.contains("generating the session title") {
+                let events = vec![Ok(json!({
+                    "type": "result",
+                    "text": r#"{"session_title":"Retry resilience test"}"#,
+                    "stop": "stop",
+                    "usage": { "input": 10, "output": 5 }
+                }))];
+                return Ok(Box::pin(futures::stream::iter(events)));
+            }
+            let attempt_idx = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fail_count = self.fail_count.load(std::sync::atomic::Ordering::SeqCst);
+            if attempt_idx < fail_count {
+                return Err(
+                    solaris_agent::Error::model("transport", true).with_details(json!({
+                        "transport": {
+                            "source": "sse-error-token",
+                            "elapsedMs": 120,
+                            "bytes": 1071
+                        }
+                    })),
+                );
+            }
+            let events = vec![
+                Ok(json!({ "type": "delta", "kind": "text", "text": "Recovered cleanly." })),
+                Ok(json!({
+                    "type": "result",
+                    "text": "Recovered cleanly.",
+                    "stop": "stop",
+                    "usage": { "input": 42, "output": 12 }
+                })),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let cfg_path = grow_home.path().join("config.toml");
+    let base_toml = r#"
+[models]
+default = "mock/m1"
+
+[provider.mock]
+api_backend = "chat_completions"
+[provider.mock.options]
+api_key = "test-key"
+base_url = "http://127.0.0.1:1/v1"
+
+[provider.mock.models.m1]
+name = "Mock 1"
+context_window = 200000
+"#;
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{base_toml}\n[retry]\nmax_attempts = 8\ninitial_delay_ms = 0\nmax_delay_ms = 0\nretry_on_mid_stream = true\n"
+        ),
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig::load_in(grow_home.path(), Some(workspace.path())).unwrap();
+    assert_eq!(cfg.model_retry.max_attempts, 8);
+
+    let proto = Arc::new(FlakyProtocol {
+        fail_count: std::sync::atomic::AtomicUsize::new(5),
+        seen: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        cfg,
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+
+    ctrl.new_session(NewSessionParams {
+        session_id: Some("sess-retry-resilience".to_owned()),
+        permission_mode: Some(PermissionMode::AlwaysApprove),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Run through transient outage")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    let mut retry_events = Vec::new();
+    let mut completed = false;
+    let mut failed = false;
+    while let Ok(env) = rx.try_recv() {
+        match env.event {
+            RuntimeEvent::AttemptRetry {
+                purpose,
+                failed_attempt,
+                next_attempt,
+                max_attempts,
+                code,
+                ..
+            } if purpose == "turn" => {
+                retry_events.push((failed_attempt, next_attempt, max_attempts, code));
+            }
+            RuntimeEvent::TurnCompleted {
+                conversation_id, ..
+            } if conversation_id == "main" => {
+                completed = true;
+            }
+            RuntimeEvent::TurnFailed {
+                conversation_id, ..
+            } if conversation_id == "main" => {
+                failed = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(completed && !failed, "turn must recover cleanly on attempt 6");
+    assert_eq!(
+        retry_events,
+        vec![
+            (1, 2, 8, "transport".to_owned()),
+            (2, 3, 8, "transport".to_owned()),
+            (3, 4, 8, "transport".to_owned()),
+            (4, 5, 8, "transport".to_owned()),
+            (5, 6, 8, "transport".to_owned()),
+        ],
+        "expected 5 retry events exceeding Solaris's default 4-attempt ceiling"
+    );
+    assert!(
+        proto.seen.load(std::sync::atomic::Ordering::SeqCst) >= 6,
+        "protocol must have been invoked at least 6 times"
+    );
+
+    // Hot-reload `[retry]` on disk: MUST classify exclusively under `ConfigDomain::Retry`,
+    // MUST NOT emit `RuntimeEvent::ModelsUpdated`, and MUST update the open session's effective
+    // retry budget via profile-only `AgentServer::update_surface`.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{base_toml}\n[retry]\nmax_attempts = 7\ninitial_delay_ms = 0\nmax_delay_ms = 0\nretry_on_mid_stream = true\n"
+        ),
+    )
+    .unwrap();
+    let changed_domains = ctrl.reconcile_from_disk().await.unwrap();
+    assert!(
+        changed_domains.contains(&grow_runtime::ConfigDomain::Retry),
+        "expected ConfigDomain::Retry in changed domains: {changed_domains:?}"
+    );
+    assert!(
+        !changed_domains.contains(&grow_runtime::ConfigDomain::Models),
+        "retry-only edit must NOT mark ConfigDomain::Models dirty: {changed_domains:?}"
+    );
+
+    let mut saw_models_updated = false;
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.event, RuntimeEvent::ModelsUpdated(_)) {
+            saw_models_updated = true;
+        }
+    }
+    assert!(
+        !saw_models_updated,
+        "ConfigDomain::Retry hot-reload must NOT emit RuntimeEvent::ModelsUpdated"
+    );
+
+    proto.seen.store(0, std::sync::atomic::Ordering::SeqCst);
+    proto
+        .fail_count
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    ctrl.submit_prompt(vec![ContentPart::text("Verify reloaded retry cap")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    let mut reload_retries = Vec::new();
+    let mut reload_completed = false;
+    let mut reload_failed = false;
+    while let Ok(env) = rx.try_recv() {
+        match env.event {
+            RuntimeEvent::AttemptRetry {
+                purpose,
+                failed_attempt,
+                next_attempt,
+                max_attempts,
+                code,
+                ..
+            } if purpose == "turn" => {
+                reload_retries.push((failed_attempt, next_attempt, max_attempts, code));
+            }
+            RuntimeEvent::TurnCompleted {
+                conversation_id, ..
+            } if conversation_id == "main" => {
+                reload_completed = true;
+            }
+            RuntimeEvent::TurnFailed {
+                conversation_id, ..
+            } if conversation_id == "main" => {
+                reload_failed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        reload_completed && !reload_failed,
+        "post-reload turn must recover cleanly on attempt 3"
+    );
+    assert_eq!(
+        reload_retries,
+        vec![
+            (1, 2, 7, "transport".to_owned()),
+            (2, 3, 7, "transport".to_owned()),
+        ],
+        "open session must immediately pick up hot-reloaded max_attempts = 7"
+    );
+
+    ctrl.shutdown().await;
 }

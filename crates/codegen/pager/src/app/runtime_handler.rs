@@ -38,6 +38,7 @@ use crate::app::subagent::{
 };
 use crate::event_model;
 use crate::scrollback::block::RenderBlock;
+use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::blocks::{
     NoticeBlock, NoticeCategory, NoticeTone, SubagentBlock,
 };
@@ -852,12 +853,13 @@ pub(crate) fn apply_snapshot_to_agent(
     agent.session.set_worktree(snap.worktree_path.is_some());
     agent.session.tracker.set_session_cwd(&snap.cwd);
 
-    let trimmed_title = snap.title.trim();
-    if !trimmed_title.is_empty()
-        && trimmed_title != "Untitled session"
+    if let Some(clean_title) = crate::views::session_title::usable_snapshot_title(snap)
         && agent.display_name.is_none()
     {
-        agent.generated_session_title = Some(trimmed_title.to_owned());
+        if snap.manual_title {
+            agent.display_name = Some(clean_title.clone());
+        }
+        agent.generated_session_title = Some(clean_title);
     }
 
     let available: indexmap::IndexMap<ModelId, grow_runtime::types::ModelInfo> = snap
@@ -1671,6 +1673,7 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             failed_attempt,
             next_attempt,
             max_attempts,
+            delay_ms,
             code,
             had_delta,
             detail,
@@ -1689,6 +1692,7 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             let retry_activity = TurnActivity::Retrying {
                 attempt: next_attempt,
                 max_retries: max_attempts,
+                delay_ms,
                 reason: reason.clone(),
             };
             if conversation_id == "main" {
@@ -1709,11 +1713,14 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             } else {
                 ensure_child_subagent(root, &conversation_id, None);
                 if let Some(info) = root.session.subagent_sessions.get_mut(&conversation_id) {
-                    info.activity_label = Some(if reason.is_empty() {
-                        format!("Retrying ({next_attempt}/{max_attempts})")
-                    } else {
-                        format!("Retrying ({next_attempt}/{max_attempts} · {reason})")
-                    });
+                    info.activity_label = Some(
+                        crate::stream::tracker::format_retry_activity_core(
+                            next_attempt,
+                            max_attempts,
+                            delay_ms,
+                            &reason,
+                        ),
+                    );
                     info.last_progress_at = Instant::now();
                 }
                 if let Some(child) = root.subagent_views.get_mut(&conversation_id) {
@@ -2593,16 +2600,26 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 if compacted {
                     let before = before_tokens.unwrap_or(0);
                     let after = after_tokens.unwrap_or(0);
-                    if before > 0 || after > 0 {
-                        agent.session.defer_compaction(before, after, None, None);
+                    let block = if before > 0 || after > 0 {
+                        RenderBlock::session_event_with_id(
+                            SessionEvent::CompactionCompleted {
+                                tokens_before: before,
+                                tokens_after: after,
+                                elapsed_ms: None,
+                            },
+                            None,
+                        )
                     } else {
-                        agent.scrollback.push_block(RenderBlock::typed_notice(
+                        RenderBlock::typed_notice(
                             NoticeTone::Info,
                             NoticeCategory::Lifecycle,
                             "Conversation context compacted".to_owned(),
                             None,
-                        ));
-                    }
+                        )
+                    };
+                    agent
+                        .session
+                        .record_compaction_block(block, &mut agent.scrollback);
                 }
             }
             true
@@ -2809,12 +2826,12 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             else {
                 return false;
             };
-            let trimmed = title.trim();
-            if trimmed.is_empty() || trimmed == "Untitled session" {
+            let Some(clean) =
+                crate::views::session_title::clean_single_line_session_title(&title)
+            else {
                 return false;
-            }
+            };
             if let Some(root) = app.agents.get_mut(&root_id) {
-                let clean = trimmed.to_owned();
                 root.generated_session_title = Some(clean.clone());
                 if is_manual {
                     root.display_name = Some(clean);
@@ -3296,6 +3313,7 @@ mod tests {
         let mut snap = grow_runtime::SessionRuntimeSnapshot {
             session_id: sid.0.to_string(),
             title: "Untitled session".into(),
+            manual_title: false,
             cwd: PathBuf::from("/tmp"),
             worktree_path: None,
             behavior: tools::types::BehaviorId::Normal,
@@ -3361,10 +3379,48 @@ mod tests {
         // Non-placeholder title on snapshot hydrates generated_session_title when display_name is absent.
         app.agents.get_mut(&id).unwrap().display_name = None;
         snap.title = "Resumed topic".into();
+        snap.manual_title = false;
         apply_snapshot_to_agent(app.agents.get_mut(&id).unwrap(), &snap, false);
         assert_eq!(
             app.agents[&id].generated_session_title.as_deref(),
             Some("Resumed topic")
+        );
+        assert_eq!(app.agents[&id].display_name, None);
+
+        // Cold resume with `manual_title = true` restores both display_name and generated_session_title.
+        snap.title = "Manual Cold Title".into();
+        snap.manual_title = true;
+        apply_snapshot_to_agent(app.agents.get_mut(&id).unwrap(), &snap, false);
+        assert_eq!(
+            app.agents[&id].display_name.as_deref(),
+            Some("Manual Cold Title")
+        );
+        assert_eq!(
+            app.agents[&id].generated_session_title.as_deref(),
+            Some("Manual Cold Title")
+        );
+
+        // Existing live display_name must never be clobbered by a subsequent snapshot.
+        snap.title = "Older Snapshot Title".into();
+        snap.manual_title = true;
+        apply_snapshot_to_agent(app.agents.get_mut(&id).unwrap(), &snap, false);
+        assert_eq!(
+            app.agents[&id].display_name.as_deref(),
+            Some("Manual Cold Title")
+        );
+        assert_eq!(
+            crate::views::session_title::usable_snapshot_title(&snap).as_deref(),
+            Some("Older Snapshot Title")
+        );
+        snap.title = "  Untitled session  ".into();
+        assert_eq!(
+            crate::views::session_title::usable_snapshot_title(&snap),
+            None
+        );
+        snap.title = "Line 1\n  Line 2".into();
+        assert_eq!(
+            crate::views::session_title::usable_snapshot_title(&snap).as_deref(),
+            Some("Line 1 Line 2")
         );
     }
 
@@ -3779,6 +3835,7 @@ mod tests {
         let mut snap = grow_runtime::SessionRuntimeSnapshot {
             session_id: sid.0.to_string(),
             title: "Test".into(),
+            manual_title: false,
             cwd: PathBuf::from("/tmp"),
             worktree_path: None,
             behavior: tools::types::BehaviorId::Normal,
@@ -4913,6 +4970,7 @@ label = "X-High"
             Some(TurnActivity::Retrying {
                 attempt: 2,
                 max_retries: 4,
+                delay_ms: 750,
                 reason: "stream-read-exception".into(),
             })
         );
@@ -4994,6 +5052,7 @@ label = "X-High"
             Some(TurnActivity::Retrying {
                 attempt: 2,
                 max_retries: 4,
+                delay_ms: 1500,
                 reason: "rate-limit".into(),
             })
         );
@@ -5036,13 +5095,533 @@ label = "X-High"
             app.agents[&id].session.subagent_sessions["conv_retry_1"]
                 .activity_label
                 .as_deref(),
-            Some("Retrying (2/4 · http-5xx, HTTP 502)")
+            Some("Retrying (2/4 in 800ms · http-5xx, HTTP 502)")
         );
         let child_has_partial = app.agents[&id].subagent_views["conv_retry_1"]
             .scrollback
             .iter_entries()
             .any(|(_, e)| matches!(&e.block, RenderBlock::AgentMessage(m) if m.text().contains("partial child text")));
         assert!(!child_has_partial, "child failed attempt draft must be removed");
+    }
+
+    #[test]
+    fn format_retry_activity_core_handles_all_delay_and_reason_combinations() {
+        use crate::stream::tracker::{format_retry_activity_core, format_retry_delay_short};
+
+        assert_eq!(format_retry_delay_short(0), None);
+        assert_eq!(format_retry_delay_short(750).as_deref(), Some("750ms"));
+        assert_eq!(format_retry_delay_short(1_000).as_deref(), Some("1s"));
+        assert_eq!(format_retry_delay_short(8_000).as_deref(), Some("8s"));
+        assert_eq!(format_retry_delay_short(59_500).as_deref(), Some("1m"));
+        assert_eq!(format_retry_delay_short(60_000).as_deref(), Some("1m"));
+        assert_eq!(format_retry_delay_short(65_000).as_deref(), Some("1m5s"));
+        assert!(format_retry_delay_short(u64::MAX).is_some());
+
+        assert_eq!(
+            format_retry_activity_core(2, 10, 8_000, "sse-error-token"),
+            "Retrying (2/10 in 8s · sse-error-token)"
+        );
+        assert_eq!(
+            format_retry_activity_core(2, 4, 0, "rate-limit"),
+            "Retrying (2/4 · rate-limit)"
+        );
+        assert_eq!(
+            format_retry_activity_core(3, 10, 60_000, ""),
+            "Retrying (3/10 in 1m)"
+        );
+        assert_eq!(
+            format_retry_activity_core(3, 0, 0, ""),
+            "Retrying (attempt 3)"
+        );
+    }
+
+    #[test]
+    fn compaction_settled_renders_chronologically_across_multi_compaction_turn_and_later_failure() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnStarted {
+                    conversation_id: "main".into(),
+                    turn_id: "t-comp-order".into(),
+                },
+            ),
+            &mut app,
+        );
+        // Step 1 streams tagged reasoning + text, invokes a tool call (which closes active
+        // streaming previews without clearing `sampling_preview_entries`), then Compaction #1
+        // settles. In fullscreen TUI nothing is marked committed; Compaction #1 MUST still
+        // append after the tool call instead of jumping ahead of Step 1's thinking/text.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::ReasoningDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-comp-order".into(),
+                    request_ref: Some("req-step-1".into()),
+                    attempt: Some(1),
+                    delta: "analyzing workspace".into(),
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TextDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-comp-order".into(),
+                    request_ref: Some("req-step-1".into()),
+                    attempt: Some(1),
+                    delta: "reading a.rs".into(),
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::ToolCallState {
+                    conversation_id: "main".into(),
+                    turn_id: "t-comp-order".into(),
+                    call_id: "c1".into(),
+                    call_ref: "r1".into(),
+                    tool_name: "read".into(),
+                    status: ToolCallLifecycle::Completed,
+                    raw_input: Some(json!({"path": "a.rs"})),
+                    raw_output: Some(json!("ok")),
+                    output_text: Some("ok".into()),
+                    diff_preview: None,
+                    schedule: None,
+                    is_error: false,
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::CompactionSettled {
+                    conversation_id: "main".into(),
+                    trigger: "blocking".into(),
+                    compacted: true,
+                    before_tokens: Some(400_000),
+                    after_tokens: Some(20_000),
+                },
+            ),
+            &mut app,
+        );
+        // Step 2 produces another tool call, then Compaction #2 settles.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::ToolCallState {
+                    conversation_id: "main".into(),
+                    turn_id: "t-comp-order".into(),
+                    call_id: "c2".into(),
+                    call_ref: "r2".into(),
+                    tool_name: "read".into(),
+                    status: ToolCallLifecycle::Completed,
+                    raw_input: Some(json!({"path": "b.rs"})),
+                    raw_output: Some(json!("ok")),
+                    output_text: Some("ok".into()),
+                    diff_preview: None,
+                    schedule: None,
+                    is_error: false,
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::CompactionSettled {
+                    conversation_id: "main".into(),
+                    trigger: "blocking".into(),
+                    compacted: true,
+                    before_tokens: Some(492_500),
+                    after_tokens: Some(15_400),
+                },
+            ),
+            &mut app,
+        );
+        // Post-compaction work succeeds, then a later unrelated TurnFailed occurs.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::ToolCallState {
+                    conversation_id: "main".into(),
+                    turn_id: "t-comp-order".into(),
+                    call_id: "c3".into(),
+                    call_ref: "r3".into(),
+                    tool_name: "read".into(),
+                    status: ToolCallLifecycle::Completed,
+                    raw_input: Some(json!({"path": "c.rs"})),
+                    raw_output: Some(json!("ok")),
+                    output_text: Some("ok".into()),
+                    diff_preview: None,
+                    schedule: None,
+                    is_error: false,
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnFailed {
+                    conversation_id: "main".into(),
+                    turn_id: "t-comp-order".into(),
+                    code: "transport".into(),
+                    message: "sse-error-token, 1071 B, 17.2s".into(),
+                },
+            ),
+            &mut app,
+        );
+
+        let kinds: Vec<&'static str> = app.agents[&id]
+            .scrollback
+            .iter_entries()
+            .map(|(_, e)| match &e.block {
+                RenderBlock::Thinking(_) => "thinking",
+                RenderBlock::AgentMessage(_) => "agent",
+                RenderBlock::ToolCall(_) => "tool",
+                RenderBlock::SessionEvent(se) => match &se.event {
+                    SessionEvent::CompactionCompleted {
+                        tokens_before: 400_000,
+                        tokens_after: 20_000,
+                        ..
+                    } => "compact-1",
+                    SessionEvent::CompactionCompleted {
+                        tokens_before: 492_500,
+                        tokens_after: 15_400,
+                        ..
+                    } => "compact-2",
+                    SessionEvent::TurnFailed { .. } => "turn-failed",
+                    _ => "other-event",
+                },
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "thinking",
+                "agent",
+                "tool",
+                "compact-1",
+                "tool",
+                "compact-2",
+                "tool",
+                "turn-failed",
+            ],
+            "compactions must stay in chronological order after Step 1 thinking/text/tool and ahead of post-compaction tools and later TurnFailed"
+        );
+    }
+
+    #[test]
+    fn compaction_settled_mid_stream_inserts_before_uncommitted_preview_preserving_minimal_tail_and_retry_discard() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnStarted {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-comp".into(),
+                },
+            ),
+            &mut app,
+        );
+        // Attempt 1 streams thinking (already committed in pager-minimal) and active AgentMessage.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::ReasoningDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-comp".into(),
+                    request_ref: Some("req-bg".into()),
+                    attempt: Some(1),
+                    delta: "initial thought".into(),
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TextDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-comp".into(),
+                    request_ref: Some("req-bg".into()),
+                    attempt: Some(1),
+                    delta: "part 1 ".into(),
+                },
+            ),
+            &mut app,
+        );
+
+        // Simulate pager-minimal having already committed the finished Thinking block while
+        // AgentMessage remains uncommitted at the tail (`is_last == true`).
+        let thinking_idx = app.agents[&id]
+            .scrollback
+            .iter_entries()
+            .enumerate()
+            .find_map(|(idx, (_, e))| matches!(e.block, RenderBlock::Thinking(_)).then_some(idx))
+            .expect("thinking entry");
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .scrollback
+            .mark_committed(thinking_idx);
+
+        // Background compaction settles mid-stream: MUST insert before uncommitted AgentMessage
+        // (and after committed Thinking), keeping AgentMessage as the final entry!
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::CompactionSettled {
+                    conversation_id: "main".into(),
+                    trigger: "background".into(),
+                    compacted: true,
+                    before_tokens: Some(360_000),
+                    after_tokens: Some(18_000),
+                },
+            ),
+            &mut app,
+        );
+
+        // Trailing delta still appends into the same uncommitted final AgentMessage.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TextDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-comp".into(),
+                    request_ref: Some("req-bg".into()),
+                    attempt: Some(1),
+                    delta: "part 2".into(),
+                },
+            ),
+            &mut app,
+        );
+
+        let entries_mid: Vec<(&'static str, Option<String>)> = app.agents[&id]
+            .scrollback
+            .iter_entries()
+            .map(|(_, e)| match &e.block {
+                RenderBlock::Thinking(_) => ("thinking", None),
+                RenderBlock::SessionEvent(se)
+                    if matches!(se.event, SessionEvent::CompactionCompleted { .. }) =>
+                {
+                    ("compact", None)
+                }
+                RenderBlock::AgentMessage(m) => ("agent", Some(m.text().to_owned())),
+                _ => ("other", None),
+            })
+            .collect();
+        assert_eq!(
+            entries_mid,
+            vec![
+                ("thinking", None),
+                ("compact", None),
+                ("agent", Some("part 1 part 2".to_owned())),
+            ],
+            "mid-stream background compaction must stay ahead of uncommitted final AgentMessage"
+        );
+
+        // Mid-stream AttemptRetry still discards the uncommitted AgentMessage draft cleanly
+        // while keeping the settled CompactionCompleted block intact.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::AttemptRetry {
+                    conversation_id: "main".into(),
+                    turn_id: Some("t-bg-comp".into()),
+                    request_ref: "req-bg".into(),
+                    purpose: "turn".into(),
+                    model: "magpie/gpt-6.2-sol".into(),
+                    failed_attempt: 1,
+                    next_attempt: 2,
+                    max_attempts: 10,
+                    delay_ms: 2_000,
+                    code: "transport".into(),
+                    had_delta: true,
+                    detail: Some("sse-error-token, 1071 B, 17.2s".into()),
+                },
+            ),
+            &mut app,
+        );
+        let has_compaction = app.agents[&id].scrollback.iter_entries().any(|(_, e)| {
+            matches!(
+                &e.block,
+                RenderBlock::SessionEvent(se)
+                    if matches!(se.event, SessionEvent::CompactionCompleted { .. })
+            )
+        });
+        let has_failed_draft = app.agents[&id].scrollback.iter_entries().any(|(_, e)| {
+            matches!(&e.block, RenderBlock::AgentMessage(m) if m.text().contains("part 1"))
+        });
+        assert!(has_compaction, "compaction record must survive attempt retry");
+        assert!(!has_failed_draft, "failed attempt draft must still be discarded cleanly");
+    }
+
+    #[test]
+    fn compaction_settled_mid_stream_contiguous_uncommitted_thinking_and_zero_token_notice() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnStarted {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-contig".into(),
+                },
+            ),
+            &mut app,
+        );
+        // Earlier text + tool call under the same `(request_ref, attempt)` creates a non-preview
+        // barrier that contiguous backward walking must NOT jump across.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TextDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-contig".into(),
+                    request_ref: Some("req-c".into()),
+                    attempt: Some(1),
+                    delta: "pre-tool".into(),
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::ToolCallState {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-contig".into(),
+                    call_id: "tc-1".into(),
+                    call_ref: "rc-1".into(),
+                    tool_name: "read".into(),
+                    status: ToolCallLifecycle::Completed,
+                    raw_input: Some(json!({"path": "x.rs"})),
+                    raw_output: Some(json!("ok")),
+                    output_text: Some("ok".into()),
+                    diff_preview: None,
+                    schedule: None,
+                    is_error: false,
+                },
+            ),
+            &mut app,
+        );
+        // Active streaming phase with BOTH uncommitted Thinking and uncommitted AgentMessage.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::ReasoningDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-contig".into(),
+                    request_ref: Some("req-c".into()),
+                    attempt: Some(1),
+                    delta: "post-tool thought".into(),
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TextDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-contig".into(),
+                    request_ref: Some("req-c".into()),
+                    attempt: Some(1),
+                    delta: "hello ".into(),
+                },
+            ),
+            &mut app,
+        );
+        // 1. Token-bearing mid-stream compaction inserts before uncommitted Thinking, AFTER Tool.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::CompactionSettled {
+                    conversation_id: "main".into(),
+                    trigger: "background".into(),
+                    compacted: true,
+                    before_tokens: Some(300_000),
+                    after_tokens: Some(15_000),
+                },
+            ),
+            &mut app,
+        );
+        // 2. Zero-token mid-stream compaction notice also routes through `record_compaction_block`,
+        //    staying ahead of uncommitted Thinking + AgentMessage so AgentMessage remains last.
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::CompactionSettled {
+                    conversation_id: "main".into(),
+                    trigger: "background".into(),
+                    compacted: true,
+                    before_tokens: None,
+                    after_tokens: None,
+                },
+            ),
+            &mut app,
+        );
+        handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TextDelta {
+                    conversation_id: "main".into(),
+                    turn_id: "t-bg-contig".into(),
+                    request_ref: Some("req-c".into()),
+                    attempt: Some(1),
+                    delta: "world".into(),
+                },
+            ),
+            &mut app,
+        );
+
+        let entries: Vec<(&'static str, Option<String>)> = app.agents[&id]
+            .scrollback
+            .iter_entries()
+            .map(|(_, e)| match &e.block {
+                RenderBlock::AgentMessage(m) => ("agent", Some(m.text().to_owned())),
+                RenderBlock::ToolCall(_) => ("tool", None),
+                RenderBlock::Thinking(_) => ("thinking", None),
+                RenderBlock::SessionEvent(se)
+                    if matches!(se.event, SessionEvent::CompactionCompleted { .. }) =>
+                {
+                    ("compact", None)
+                }
+                RenderBlock::Notice(n) if n.text.contains("Conversation context compacted") => {
+                    ("compact-notice", None)
+                }
+                _ => ("other", None),
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("agent", Some("pre-tool".to_owned())),
+                ("tool", None),
+                ("compact", None),
+                ("compact-notice", None),
+                ("thinking", None),
+                ("agent", Some("hello world".to_owned())),
+            ],
+            "contiguous walk must insert before uncommitted Thinking without crossing ToolCall, keeping active AgentMessage at tail"
+        );
     }
 
     #[test]
@@ -5447,6 +6026,7 @@ label = "X-High"
         let snap = grow_runtime::SessionRuntimeSnapshot {
             session_id: sid.0.to_string(),
             title: "Rewound session".into(),
+            manual_title: false,
             cwd: PathBuf::from("/tmp"),
             worktree_path: None,
             behavior: tools::types::BehaviorId::Normal,

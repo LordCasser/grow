@@ -7,7 +7,7 @@ cli (`grow` 组合根)
  └── pager / pager-minimal / pager-render / headless (`grow -p`)
       └── grow-runtime (薄本地 Coding 宿主编排层)
            ├── agent / tools / mcp / hooks / sandbox / fast-worktree / hunk-tracker
-           └── solaris-agent v0.20.0 (Schema v7 原生 `role: "event"`、PerSessionDir 存储、会话级锁、惰性前缀冷开、索引分页/摘要、无锁只读检视、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Per-Model 覆写、有界自动重试与结构化传输诊断、异步 ReAct、动态工具组/纯数据 Skills、TaskBoard、CompletionGate 与多对话树内核)
+           └── solaris-agent v1.0.0 (Schema v7 原生 `role: "event"`、PerSessionDir 存储、会话级锁、惰性前缀冷开、索引分页/摘要、无锁只读检视、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Per-Model 覆写、有界自动重试与结构化传输诊断、异步 ReAct、动态工具组/纯数据 Skills、TaskBoard、CompletionGate 与多对话树内核)
 ```
 
 ## 核心设计不变量
@@ -35,7 +35,7 @@ cli (`grow` 组合根)
    - `Auto` 权限安全分类器、`/btw` 侧问与 `/recap` 回顾统一走 Solaris `ConversationHandle::probe()`，零主时间线污染。
 7. **异步后台 MCP、三层配置模型与多会话热更新（[`live_config.rs`](../../crates/grow-runtime/src/live_config.rs)）**：
    - 进程级 `McpPool` 后台非阻塞并发握手（取所有已打开会话的并集启用配置，单会话 MCP 与核心内置工具覆盖经 Solaris 分支级 `OverrideScope::Session` 持久隔离于会话日志中，跨 `--resume`/`/fork`/`/rewind` 自动回填并按需连接全局禁用但本会话启用的 MCP server）并通过动态工具组（`mcp:<server>`）热注入所有活跃会话，支持 `notifications/tools/list_changed` 增量刷新与顶部状态栏进度提示；
-   - 配置单一权威收口至 `$GROW_HOME/config.toml`（与已信任项目 `<cwd>/.grow/config.toml`），统一承载 `[pager]`、`[sandbox.profiles.<name>]`、`[mcp_servers.<name>]`、`[lsp.servers.<name>]` 与 `[hooks].disabled`，并按显式逐键分层策略阻止项目配置覆写用户安全与终端偏好（`sandbox.profile`、`permissions.mode`、`permissions.deny` 仅做并集、`hooks.disabled`、`folder_trust`、`ui`/`pager`/`dashboard`）；易失机器 UI 状态（`slash_mru`、`dashboard` 布局、`hints`）独占写入 `$GROW_HOME/state/ui.json`，不回写人类 `config.toml`；
+   - 配置单一权威收口至 `$GROW_HOME/config.toml`（与已信任项目 `<cwd>/.grow/config.toml`），统一承载 `[pager]`、`[retry]`、`[sandbox.profiles.<name>]`、`[mcp_servers.<name>]`、`[lsp.servers.<name>]` 与 `[hooks].disabled`，并按显式逐键分层策略阻止项目配置覆写用户安全、网络重试与终端偏好（`sandbox.profile`、`permissions.mode`、`permissions.deny` 仅做并集、`hooks.disabled`、`folder_trust`、`retry`、`ui`/`pager`/`dashboard`）；默认在根与所有子代理 Profile 上配置 Solaris 指数退避重试（`max_attempts = 10`、`initial_delay_ms = 1_000`、`max_delay_ms = 60_000`、`retry_on_mid_stream = true`）与 `stream_idle_timeout_ms = 300_000`（`0` 可禁用，按语义事件间隔计时且受单会话 `/limits` 覆盖优先），编辑 `[retry]` 经独立 `ConfigDomain::Retry` 热更新 Profile；易失机器 UI 状态（`slash_mru`、`dashboard` 布局、`hints`）独占写入 `$GROW_HOME/state/ui.json`，不回写人类 `config.toml`；
    - 配置在运行期分为磁盘快照（`DiskConfigSnapshot`）、会话覆盖（`SessionOverlay`：MCP/核心工具映射 Solaris `OverrideScope::Session` 分支持久化，Skills/Hooks 驻留会话内存并随 `/fork` 继承）与生效投影（`EffectiveConfig = Disk ⊕ SessionOverlay`）三层；TUI `/extensions` 内联作用域选择器区分当前会话（`Session`）与原子落盘（`GlobalDisk`），并额外提供 `/limits` 封装 Solaris 持久正整数硬上限 `Session::update_limits`（与可重置软性 Goal 预算解耦）；所有 TOML 写回受跨进程文件锁与语法校验保护；
    - 子进程动态 OS 沙箱与宿主受保护路径门控：启动时仅校验并安装子进程沙箱策略（宿主保留自身 `$GROW_HOME/state/`、日志与 LLM 网络权限），对全部派生子进程（`bash`、命令型 Hooks、stdio MCP/LSP）按各自 `effective_cwd`（含分配的工作树及其链接 `git-common-dir`）动态施加内核隔离并强制 `$GROW_HOME` 内核只读；宿主内置文件工具经不可绕过的受保护路径门控：硬拒绝 `trust.toml`/`bin/`/`cache/`/`logs/`/`state/`，对 `config.toml`、`AGENTS.md`、扩展目录及 `<cwd>/.grow/` 强制交互式 Diff 审批，并对已批准的 `config.toml` 写入执行跨进程加锁、TOML 语法校验（异常自动回滚）与原子落盘热更新；
    - 热更新监听器对自有配置文件使用 `blake3` 内容哈希（搭配 `ConfigEchoGuard` 自写回声抑制），对扩展目录树采用纯元数据指纹轮询，并同步广播/刷新池内全部活跃会话与失效 `PromptCatalog` 缓存；详细行为契约见 [OpenSpec 规范索引](../../openspec/README.md)。

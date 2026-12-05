@@ -653,6 +653,8 @@ fn skill_link_destination_text(path: &str, angled: bool) -> String {
     for ch in path.chars() {
         match ch {
             '&' => result.push_str("&amp;"),
+            '\n' => result.push_str("&#10;"),
+            '\r' => result.push_str("&#13;"),
             '\\' | '<' | '>' => {
                 result.push('\\');
                 result.push(ch);
@@ -670,10 +672,280 @@ fn skill_link_destination_text(path: &str, angled: bool) -> String {
     result
 }
 
+/// Strip trivial `Component::CurDir` (`.`) segments without lexically collapsing `..` across symlinks.
+fn normalize_cur_dir_components(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        if !matches!(component, Component::CurDir) {
+            out.push(component.as_os_str());
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+/// Anchor a directory path to an absolute path while preserving `..` on Unix and
+/// handling drive-relative / root-relative paths on Windows via `std::path::absolute`.
+fn anchor_path_absolute(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if path.is_absolute() {
+        return Some(normalize_cur_dir_components(path));
+    }
+    if path.as_os_str().is_empty() {
+        return std::env::current_dir()
+            .ok()
+            .map(|cwd| normalize_cur_dir_components(&cwd));
+    }
+    #[cfg(windows)]
+    {
+        std::path::absolute(path)
+            .ok()
+            .map(|abs| normalize_cur_dir_components(&abs))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::current_dir()
+            .ok()
+            .map(|cwd| normalize_cur_dir_components(&cwd.join(path)))
+    }
+}
+
+/// Anchor a skill directory to an absolute path (normalizing trivial `.` components).
+fn anchor_skill_dir(dir: &std::path::Path) -> std::path::PathBuf {
+    anchor_path_absolute(dir).unwrap_or_else(|| normalize_cur_dir_components(dir))
+}
+
+/// Return the anchored host base directory for a filesystem-backed skill.
+///
+/// Returns `None` for empty or synthetic URI-backed paths (`://`). Bare relative
+/// filenames (e.g. `"SKILL.md"`) anchor to the current working directory.
+pub fn skill_base_dir(skill: &SkillInfo) -> Option<std::path::PathBuf> {
+    if skill.path.is_empty() || skill.path.contains("://") {
+        return None;
+    }
+    let parent = std::path::Path::new(&skill.path).parent()?;
+    anchor_path_absolute(parent)
+}
+
+/// Walk literal chunks and single-pass static skill-location tokens
+/// (`${SKILL_DIR}`, `${GROW_PLUGIN_ROOT}`, `${GROW_PLUGIN_DATA}`), leaving
+/// invocation-time tokens (`$ARGUMENTS`, `$N`, `${SESSION_ID}`) untouched.
+fn walk_static_skill_tokens<'a>(
+    content: &'a str,
+    skill_dir: Option<&'a str>,
+    plugin_root: Option<&'a str>,
+    plugin_data: Option<&'a str>,
+    mut visit: impl FnMut(&'a str) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut cursor = 0usize;
+    while cursor < content.len() {
+        let Some(rel) = content[cursor..].find("${") else {
+            visit(&content[cursor..])?;
+            break;
+        };
+        let start = cursor + rel;
+        if start > cursor {
+            visit(&content[cursor..start])?;
+        }
+        let rest = &content[start..];
+        let matched = if rest.starts_with("${SKILL_DIR}") {
+            Some(("${SKILL_DIR}".len(), skill_dir))
+        } else if rest.starts_with("${GROW_PLUGIN_ROOT}") {
+            Some(("${GROW_PLUGIN_ROOT}".len(), plugin_root))
+        } else if rest.starts_with("${GROW_PLUGIN_DATA}") {
+            Some(("${GROW_PLUGIN_DATA}".len(), plugin_data))
+        } else {
+            None
+        };
+        if let Some((token_len, replacement)) = matched {
+            let end = start + token_len;
+            visit(replacement.unwrap_or(&content[start..end]))?;
+            cursor = end;
+        } else {
+            visit("${")?;
+            cursor = start + 2;
+        }
+    }
+    Ok(())
+}
+
+/// Expand only static skill-location tokens (`${SKILL_DIR}`, `${GROW_PLUGIN_ROOT}`,
+/// `${GROW_PLUGIN_DATA}`) in a single non-cascading pass while bounding the output
+/// byte size before allocating.
+pub fn expand_static_skill_tokens_bounded(
+    body: &str,
+    skill: &SkillInfo,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let skill_dir_owned = skill_base_dir(skill).map(|p| p.to_string_lossy().into_owned());
+    let skill_dir = skill_dir_owned.as_deref();
+    let plugin_root = skill.plugin_root.as_deref();
+    let plugin_data = skill.plugin_data.as_deref();
+
+    let mut total_bytes = 0usize;
+    walk_static_skill_tokens(body, skill_dir, plugin_root, plugin_data, |chunk| {
+        total_bytes = total_bytes
+            .checked_add(chunk.len())
+            .filter(|&n| n <= max_bytes)
+            .ok_or_else(|| {
+                format!(
+                    "Expanded skill '{}' exceeds the maximum body size of {max_bytes} bytes",
+                    skill.name
+                )
+            })?;
+        Ok(())
+    })?;
+
+    let mut output = String::with_capacity(total_bytes);
+    walk_static_skill_tokens(body, skill_dir, plugin_root, plugin_data, |chunk| {
+        output.push_str(chunk);
+        Ok(())
+    })?;
+    Ok(output)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decode a UTF-8 path segment (rejects malformed `%` escapes,
+/// ASCII control bytes including NUL/CR/LF, and invalid UTF-8).
+fn percent_decode_utf8_strict(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_val(*bytes.get(i + 1)?)?;
+            let lo = hex_val(*bytes.get(i + 2)?)?;
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x20 || decoded == 0x7f {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Returns true for paths that are rooted, absolute, or drive-prefixed on either
+/// Unix or Windows (including `/...`, `\...`, and `[A-Za-z]:...`), which MUST NOT
+/// be treated as skill-relative paths.
+fn is_non_relative_link_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.first().is_some_and(|&b| b == b'/' || b == b'\\') {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    let p = std::path::Path::new(path);
+    p.is_absolute()
+        || p.has_root()
+        || matches!(
+            p.components().next(),
+            Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+        )
+}
+
+/// Resolve a relative link destination against `anchored_skill_dir` and return
+/// `(resolved_absolute_path, optional_fragment)` only when the target exists and
+/// canonicalizes strictly within `skill_dir_canonical`.
+fn resolve_contained_skill_target<'a>(
+    url: &'a str,
+    anchored_skill_dir: &std::path::Path,
+    skill_dir_canonical: &std::path::Path,
+) -> Option<(std::path::PathBuf, Option<&'a str>)> {
+    if url.is_empty()
+        || url.contains("://")
+        || url.starts_with('#')
+        || url.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    // 1. Exact literal match wins (handles real filenames containing `#` or `%`).
+    if !is_non_relative_link_path(url) {
+        let exact = anchored_skill_dir.join(url);
+        if exact.exists()
+            && let Ok(canonical) = dunce::canonicalize(&exact)
+            && canonical.starts_with(skill_dir_canonical)
+        {
+            return Some((normalize_cur_dir_components(&exact), None));
+        }
+    }
+
+    // 2. Split optional `#fragment` and resolve the file path portion (raw when `#` was split,
+    //    then strict percent-decoded).
+    let (path_part, fragment) = match url.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (url, None),
+    };
+    if path_part.is_empty() || is_non_relative_link_path(path_part) {
+        return None;
+    }
+
+    if fragment.is_some() {
+        let raw_candidate = anchored_skill_dir.join(path_part);
+        if raw_candidate.exists()
+            && let Ok(canonical) = dunce::canonicalize(&raw_candidate)
+            && canonical.starts_with(skill_dir_canonical)
+        {
+            return Some((normalize_cur_dir_components(&raw_candidate), fragment));
+        }
+    }
+
+    if path_part.contains('%')
+        && let Some(decoded) = percent_decode_utf8_strict(path_part)
+        && !is_non_relative_link_path(&decoded)
+    {
+        let decoded_candidate = anchored_skill_dir.join(&decoded);
+        if decoded_candidate.exists()
+            && let Ok(canonical) = dunce::canonicalize(&decoded_candidate)
+            && canonical.starts_with(skill_dir_canonical)
+        {
+            return Some((normalize_cur_dir_components(&decoded_candidate), fragment));
+        }
+    }
+
+    None
+}
+
 /// Resolve relative markdown link/image targets to absolute paths when
-/// the referenced file exists inside `skill_dir`.
-pub fn resolve_skill_internal_links(body: &str, skill_dir: &std::path::Path) -> String {
+/// the referenced file exists inside `skill_dir`, optionally bounding the
+/// projected output byte length in a single $O(N)$ pass before allocating.
+pub fn resolve_skill_internal_links_bounded(
+    body: &str,
+    skill_dir: &std::path::Path,
+    max_bytes: Option<usize>,
+) -> Result<String, String> {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+
+    if let Some(cap) = max_bytes
+        && body.len() > cap
+    {
+        return Err(format!(
+            "Skill body exceeds the maximum size of {cap} bytes before link resolution"
+        ));
+    }
+
+    let anchored_skill_dir = anchor_skill_dir(skill_dir);
+    let Ok(skill_dir_canonical) = dunce::canonicalize(&anchored_skill_dir) else {
+        return Ok(body.to_string());
+    };
 
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -686,6 +958,9 @@ pub fn resolve_skill_internal_links(body: &str, skill_dir: &std::path::Path) -> 
         .collect();
 
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut seen_ranges: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    let mut projected_len = body.len();
 
     for (event, event_range) in parser.into_offset_iter() {
         let (url, link_type, id) = match &event {
@@ -704,26 +979,11 @@ pub fn resolve_skill_internal_links(body: &str, skill_dir: &std::path::Path) -> 
             _ => continue,
         };
 
-        if url.is_empty() {
+        let Some((resolved, fragment)) =
+            resolve_contained_skill_target(url.as_ref(), &anchored_skill_dir, &skill_dir_canonical)
+        else {
             continue;
-        }
-
-        let resolved = skill_dir.join(url.as_ref());
-        if !resolved.exists() || resolved.to_string_lossy() == url.as_ref() {
-            continue;
-        }
-
-        let canonical = match dunce::canonicalize(&resolved) {
-            Ok(p) => p,
-            Err(_) => continue,
         };
-        let skill_dir_canonical = match dunce::canonicalize(skill_dir) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        if !canonical.starts_with(&skill_dir_canonical) {
-            continue;
-        }
 
         let span = match link_type {
             LinkType::Inline => Some(event_range.clone()),
@@ -738,26 +998,64 @@ pub fn resolve_skill_internal_links(body: &str, skill_dir: &std::path::Path) -> 
         else {
             continue;
         };
+        let range = span.start + destination.start..span.start + destination.end;
+        if !seen_ranges.insert((range.start, range.end)) {
+            continue;
+        }
+        let target_text = match fragment {
+            Some(frag) => format!("{}#{frag}", resolved.to_string_lossy()),
+            None => resolved.to_string_lossy().into_owned(),
+        };
         let replacement = skill_link_destination_text(
-            &resolved.to_string_lossy(),
+            &target_text,
             source[destination.clone()].starts_with('<'),
         );
-        let range = span.start + destination.start..span.start + destination.end;
-        if !edits.iter().any(|(existing, _)| *existing == range) {
-            edits.push((range, replacement));
+        let next_len = projected_len
+            .checked_sub(range.len())
+            .and_then(|n| n.checked_add(replacement.len()));
+        match (next_len, max_bytes) {
+            (Some(n), Some(cap)) if n > cap => {
+                return Err(format!(
+                    "Resolved skill links exceed the maximum body size of {cap} bytes"
+                ));
+            }
+            (None, Some(cap)) => {
+                return Err(format!(
+                    "Resolved skill links exceed the maximum body size of {cap} bytes"
+                ));
+            }
+            (Some(n), _) => projected_len = n,
+            (None, None) => {
+                return Err("Resolved skill body size overflowed".to_string());
+            }
         }
+        edits.push((range, replacement));
     }
 
     if edits.is_empty() {
-        return body.to_string();
+        return Ok(body.to_string());
     }
 
-    edits.sort_by(|a, b| b.0.start.cmp(&a.0.start));
-    let mut result = body.to_string();
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut result = String::with_capacity(projected_len);
+    let mut cursor = 0usize;
     for (range, replacement) in edits {
-        result.replace_range(range, &replacement);
+        if range.start < cursor {
+            continue;
+        }
+        result.push_str(&body[cursor..range.start]);
+        result.push_str(&replacement);
+        cursor = range.end;
     }
-    result
+    result.push_str(&body[cursor..]);
+    Ok(result)
+}
+
+/// Resolve relative markdown link/image targets to absolute paths when
+/// the referenced file exists inside `skill_dir`.
+pub fn resolve_skill_internal_links(body: &str, skill_dir: &std::path::Path) -> String {
+    resolve_skill_internal_links_bounded(body, skill_dir, None)
+        .unwrap_or_else(|_| body.to_string())
 }
 
 /// Split only complete frontmatter delimiter lines, matching the disk reader.
@@ -816,6 +1114,80 @@ async fn read_skill_body_file(path: &std::path::Path) -> Result<String, String> 
 
     String::from_utf8(bytes)
         .map_err(|e| format!("Skill file '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+/// Synchronous counterpart of [`read_skill_body_file`] with the exact same 1 MiB
+/// bounded probe and strict UTF-8 validation.
+fn read_skill_body_file_sync(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to read skill file '{}': {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_SKILL_BODY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read skill file '{}': {e}", path.display()))?;
+
+    if bytes.len() > MAX_SKILL_BODY_FILE_BYTES {
+        return Err(format!(
+            "Skill file '{}' exceeds the maximum body file size of {MAX_SKILL_BODY_FILE_BYTES} bytes (1 MiB)",
+            path.display()
+        ));
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|e| format!("Skill file '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+/// Shared static preparation pipeline for disk-backed skills (on-demand catalog &
+/// agent preloading): strip frontmatter, expand static location tokens under the
+/// 1 MiB cap, then resolve skill-internal Markdown links to absolute paths.
+fn prepare_static_skill_body(raw_source: &str, skill: &SkillInfo) -> Result<String, String> {
+    let stripped = extract_skill_body(raw_source);
+    let expanded =
+        expand_static_skill_tokens_bounded(&stripped, skill, MAX_PREPARED_SKILL_BODY_BYTES)?;
+    match skill_base_dir(skill) {
+        Some(skill_dir) => resolve_skill_internal_links_bounded(
+            &expanded,
+            &skill_dir,
+            Some(MAX_PREPARED_SKILL_BODY_BYTES),
+        )
+        .map_err(|e| format!("Skill '{}': {e}", skill.name)),
+        None => Ok(expanded),
+    }
+}
+
+/// Synchronously load and prepare a skill body for the on-demand runtime catalog
+/// (`build_skills_surface`). Preserves preloaded snapshots (including empty bodies).
+pub fn load_skill_body_for_catalog_sync(skill: &SkillInfo) -> Result<String, String> {
+    if let Some(body) = skill.body.as_ref() {
+        return Ok(body.clone());
+    }
+    if skill.path.is_empty() || skill.path.contains("://") {
+        return Err(format!(
+            "Skill '{}' has no preloaded body (path '{}')",
+            skill.name, skill.path
+        ));
+    }
+    let source = read_skill_body_file_sync(std::path::Path::new(&skill.path))?;
+    prepare_static_skill_body(&source, skill)
+}
+
+/// Asynchronously load and prepare a skill body for agent preloading
+/// (`resolve_preloaded_skills`), sharing the exact static token expansion and
+/// link resolution pipeline used by the on-demand catalog.
+pub async fn load_preloaded_skill_content(skill: &SkillInfo) -> Result<String, String> {
+    if let Some(body) = skill.body.as_ref() {
+        return Ok(body.clone());
+    }
+    if skill.path.is_empty() || skill.path.contains("://") {
+        return Err(format!(
+            "Skill '{}' has no preloaded body (path '{}')",
+            skill.name, skill.path
+        ));
+    }
+    let source = read_skill_body_file(std::path::Path::new(&skill.path)).await?;
+    prepare_static_skill_body(&source, skill)
 }
 
 /// Load skill content from its file, stripping YAML frontmatter.
@@ -1970,5 +2342,427 @@ Review code.
         let body = "See [escape](../../secret.md) here.";
         let result = resolve_skill_internal_links(body, &skill_dir);
         assert_eq!(result, body);
+    }
+
+    #[test]
+    fn resolve_internal_links_supports_fragments_percent_encoding_and_preserves_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let skill_dir = root.join("skills").join("impeccable");
+        let refs = skill_dir.join("reference");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(refs.join("routing.md"), "# Workflow Questions").unwrap();
+        std::fs::write(refs.join("my guide.md"), "# My Guide").unwrap();
+        std::fs::write(refs.join("file#literal.md"), "# Literal Hash").unwrap();
+        std::fs::write(root.join("outside.md"), "# Outside").unwrap();
+
+        let routing_abs = refs.join("routing.md").display().to_string();
+        let spaced_abs = refs.join("my guide.md").display().to_string();
+        let literal_hash_abs = refs.join("file#literal.md").display().to_string();
+
+        let body = format!(
+            "- [Workflow](reference/routing.md#workflow-questions)\n\
+             - [Top](#top)\n\
+             - [Spaced](reference/my%20guide.md#sec)\n\
+             - [LiteralHash](reference/file#literal.md)\n\
+             - [Abs]({routing_abs}#already-abs)\n\
+             - [Web](https://example.com/reference/routing.md#top)\n\
+             - [Escape](../../outside.md#leak)\n\
+             - [PctEscape](%2e%2e/%2e%2e/outside.md)\n"
+        );
+        let resolved = resolve_skill_internal_links(&body, &skill_dir);
+
+        assert!(
+            resolved.contains(&format!("[Workflow]({routing_abs}#workflow-questions)")),
+            "expected fragment link rewritten, got:\n{resolved}"
+        );
+        assert!(resolved.contains("[Top](#top)"));
+        assert!(
+            resolved.contains(&format!("[Spaced](<{spaced_abs}#sec>)")),
+            "expected percent-decoded spaced path wrapped in angle brackets with fragment, got:\n{resolved}"
+        );
+        assert!(
+            resolved.contains(&format!("[LiteralHash]({literal_hash_abs})")),
+            "literal filename with # must win over fragment splitting, got:\n{resolved}"
+        );
+        assert!(
+            resolved.contains(&format!("[Abs]({routing_abs}#already-abs)")),
+            "already-absolute destination with fragment must remain untouched, got:\n{resolved}"
+        );
+        assert!(resolved.contains("[Web](https://example.com/reference/routing.md#top)"));
+        assert!(resolved.contains("[Escape](../../outside.md#leak)"));
+        assert!(resolved.contains("[PctEscape](%2e%2e/%2e%2e/outside.md)"));
+    }
+
+    #[test]
+    fn expand_static_skill_tokens_bounded_single_pass_and_enforces_cap() {
+        let skill = SkillInfo {
+            name: "deploy".into(),
+            path: "/skills/${GROW_PLUGIN_ROOT}/SKILL.md".into(),
+            plugin_root: Some("/plugin/root".into()),
+            plugin_data: Some("/plugin/data".into()),
+            ..Default::default()
+        };
+
+        let body = "dir=${SKILL_DIR} root=${GROW_PLUGIN_ROOT} data=${GROW_PLUGIN_DATA} args=$ARGUMENTS p0=$0 sid=${SESSION_ID}";
+        let out = expand_static_skill_tokens_bounded(body, &skill, 4096).unwrap();
+        assert_eq!(
+            out,
+            "dir=/skills/${GROW_PLUGIN_ROOT} root=/plugin/root data=/plugin/data args=$ARGUMENTS p0=$0 sid=${SESSION_ID}",
+            "inserted SKILL_DIR containing another token must NOT cascade and invocation tokens must stay untouched"
+        );
+
+        let err = expand_static_skill_tokens_bounded("${SKILL_DIR}${SKILL_DIR}", &skill, 16)
+            .unwrap_err();
+        assert!(err.contains("exceeds the maximum body size"));
+    }
+
+    #[test]
+    fn skill_base_dir_handles_absolute_relative_bare_and_synthetic_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        let abs = SkillInfo {
+            path: "/opt/skills/foo/./SKILL.md".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            skill_base_dir(&abs),
+            Some(std::path::PathBuf::from("/opt/skills/foo"))
+        );
+
+        let bare = SkillInfo {
+            path: "SKILL.md".into(),
+            ..Default::default()
+        };
+        assert_eq!(skill_base_dir(&bare), Some(normalize_cur_dir_components(&cwd)));
+
+        let dotted = SkillInfo {
+            path: "./SKILL.md".into(),
+            ..Default::default()
+        };
+        assert_eq!(skill_base_dir(&dotted), Some(normalize_cur_dir_components(&cwd)));
+
+        let synth = SkillInfo {
+            path: "bundled://skill/SKILL.md".into(),
+            ..Default::default()
+        };
+        assert_eq!(skill_base_dir(&synth), None);
+
+        let empty = SkillInfo {
+            path: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(skill_base_dir(&empty), None);
+    }
+
+    #[test]
+    fn load_skill_body_for_catalog_sync_prepares_links_tokens_and_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let skill_dir = root.join("se");
+        std::fs::create_dir_all(skill_dir.join("references")).unwrap();
+        std::fs::write(skill_dir.join("references/rust.md"), "# Rust").unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: se\ndescription: SE rules\n---\n\nSee [Rust](references/rust.md#borrow) and `${SKILL_DIR}/scripts/check.py` and $ARGUMENTS.\n",
+        )
+        .unwrap();
+
+        let skill = SkillInfo {
+            name: "se".into(),
+            description: "SE rules".into(),
+            path: skill_dir.join("SKILL.md").display().to_string(),
+            ..Default::default()
+        };
+        let body = load_skill_body_for_catalog_sync(&skill).unwrap();
+        assert!(!body.contains("description: SE rules"), "frontmatter must be stripped");
+        assert!(body.contains(&format!(
+            "[Rust]({}#borrow)",
+            skill_dir.join("references/rust.md").display()
+        )));
+        assert!(body.contains(&format!("`{}/scripts/check.py`", skill_dir.display())));
+        assert!(body.contains("$ARGUMENTS"));
+
+        // Oversized (> 1 MiB) file must fail closed.
+        let big_dir = root.join("big");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        std::fs::write(big_dir.join("SKILL.md"), "a".repeat(MAX_SKILL_BODY_FILE_BYTES + 1))
+            .unwrap();
+        let big_skill = SkillInfo {
+            name: "big".into(),
+            path: big_dir.join("SKILL.md").display().to_string(),
+            ..Default::default()
+        };
+        assert!(load_skill_body_for_catalog_sync(&big_skill).is_err());
+
+        // Preloaded empty snapshot is preserved.
+        let snapshot = SkillInfo {
+            name: "snap".into(),
+            path: "bundled://snap".into(),
+            body: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(load_skill_body_for_catalog_sync(&snapshot).unwrap(), "");
+
+        // Synthetic skill without preloaded body fails closed.
+        let synth_no_body = SkillInfo {
+            name: "synth-missing".into(),
+            path: "bundled://synth-missing".into(),
+            body: None,
+            ..Default::default()
+        };
+        assert!(load_skill_body_for_catalog_sync(&synth_no_body).is_err());
+
+        // Invalid UTF-8 file fails closed.
+        let bad_utf8_dir = root.join("bad-utf8");
+        std::fs::create_dir_all(&bad_utf8_dir).unwrap();
+        std::fs::write(bad_utf8_dir.join("SKILL.md"), [0xffu8, 0xfe, 0x00]).unwrap();
+        let bad_utf8_skill = SkillInfo {
+            name: "bad-utf8".into(),
+            path: bad_utf8_dir.join("SKILL.md").display().to_string(),
+            ..Default::default()
+        };
+        assert!(load_skill_body_for_catalog_sync(&bad_utf8_skill).is_err());
+
+        // ${SKILL_DIR} expansion bomb exceeding 1 MiB fails closed via load_skill_body_for_catalog_sync.
+        let bomb_dir = root.join("very-long-directory-name-for-static-token-expansion-bomb-check");
+        std::fs::create_dir_all(&bomb_dir).unwrap();
+        // "${SKILL_DIR}" is 12 bytes; bomb_dir is >64 bytes, so 30_000 copies is ~360 KB on disk
+        // but expands to > 1.8 MiB (> 1 MiB cap).
+        std::fs::write(bomb_dir.join("SKILL.md"), "${SKILL_DIR}".repeat(30_000)).unwrap();
+        let bomb_skill = SkillInfo {
+            name: "bomb".into(),
+            path: bomb_dir.join("SKILL.md").display().to_string(),
+            ..Default::default()
+        };
+        assert!(load_skill_body_for_catalog_sync(&bomb_skill).is_err());
+
+        // ${SKILL_DIR} expands before link resolution without cascading into ${GROW_PLUGIN_ROOT},
+        // and already-expanded absolute link with #sec stays untouched.
+        let nocasc_dir = root.join("${GROW_PLUGIN_ROOT}");
+        std::fs::create_dir_all(nocasc_dir.join("references")).unwrap();
+        std::fs::write(nocasc_dir.join("references/rust.md"), "# Rust").unwrap();
+        std::fs::write(
+            nocasc_dir.join("SKILL.md"),
+            "---\nname: nocasc\n---\n[Ref](${SKILL_DIR}/references/rust.md#sec) and [Rel](references/rust.md#ok)\n",
+        )
+        .unwrap();
+        let nocasc_skill = SkillInfo {
+            name: "nocasc".into(),
+            path: nocasc_dir.join("SKILL.md").display().to_string(),
+            plugin_root: Some("/should/not/cascade".into()),
+            ..Default::default()
+        };
+        let nocasc_body = load_skill_body_for_catalog_sync(&nocasc_skill).unwrap();
+        assert!(
+            !nocasc_body.contains("/should/not/cascade"),
+            "expanded SKILL_DIR must not cascade into GROW_PLUGIN_ROOT: {nocasc_body}"
+        );
+        assert!(nocasc_body.contains(&format!(
+            "[Ref]({}/references/rust.md#sec)",
+            nocasc_dir.display()
+        )));
+        assert!(nocasc_body.contains(&format!(
+            "[Rel]({}#ok)",
+            nocasc_dir.join("references/rust.md").display()
+        )));
+    }
+
+    #[tokio::test]
+    async fn load_preloaded_skill_content_matches_static_preparation_and_rejects_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let skill_dir = root.join("preload");
+        std::fs::create_dir_all(skill_dir.join("references")).unwrap();
+        std::fs::write(skill_dir.join("references/guide.md"), "# Guide").unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: preload\n---\nRead [Guide](./references/guide.md#intro) in `${SKILL_DIR}`.\n",
+        )
+        .unwrap();
+        let skill = SkillInfo {
+            name: "preload".into(),
+            path: skill_dir.join("SKILL.md").display().to_string(),
+            ..Default::default()
+        };
+        let loaded = load_preloaded_skill_content(&skill).await.unwrap();
+        assert!(loaded.contains(&format!(
+            "[Guide]({}#intro)",
+            skill_dir.join("references/guide.md").display()
+        )));
+        assert!(!loaded.contains("/./"), "redundant . segment must be stripped: {loaded}");
+        assert!(loaded.contains(&format!("`{}`", skill_dir.display())));
+
+        let synth_missing = SkillInfo {
+            name: "synth".into(),
+            path: "bundled://synth".into(),
+            ..Default::default()
+        };
+        assert!(load_preloaded_skill_content(&synth_missing).await.is_err());
+    }
+
+    #[test]
+    fn resolve_skill_internal_links_security_edges_curdir_percent_control_and_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let skill_dir = root.join("edge-skill");
+        let ref_dir = skill_dir.join("reference");
+        std::fs::create_dir_all(&ref_dir).unwrap();
+        std::fs::write(ref_dir.join("routing.md"), "# Routing").unwrap();
+        std::fs::write(ref_dir.join("100%20literal.md"), "# Literal Percent").unwrap();
+        std::fs::write(root.join("outside.md"), "# Secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("outside.md"), ref_dir.join("escape_link.md"))
+                .unwrap();
+            std::os::unix::fs::symlink(root.join("outside.md"), ref_dir.join("link out.md"))
+                .unwrap();
+        }
+
+        let body = "\
+- [DotRel](./reference/routing.md)
+- [DotFrag](./reference/routing.md#borrow)
+- [SelfDot](.)
+- [LitPct](reference/100%20literal.md)
+- [BadPct1](reference/routing%2.md)
+- [BadPct2](reference/routing%ZZ.md)
+- [NulPct](reference/routing%00.md)
+- [LfPct](reference/routing%0A.md)
+- [CrPct](reference/routing%0D.md)
+- [BadUtf8](reference/%FF.md)
+- [PctRootUnix](%2Fetc/passwd)
+- [PctRootWin](%5Cwindows/system32)
+- [RootSlash](/reference/routing.md#top)
+- [RootBackslash](\\reference\\routing.md)
+- [DriveRel](C:reference/routing.md)
+- [PctDriveRel](C%3Areference/routing.md)
+- [EntityNewline](reference/routing.md#top&#10;injected)
+- [SymBare](reference/escape_link.md)
+- [SymFrag](reference/escape_link.md#sec)
+- [SymPct](reference/link%20out.md)
+";
+
+        let resolved = resolve_skill_internal_links(body, &skill_dir);
+        let routing_abs = ref_dir.join("routing.md").display().to_string();
+        let lit_pct_abs = ref_dir.join("100%20literal.md").display().to_string();
+
+        // Redundant `.` segments stripped cleanly.
+        assert!(
+            resolved.contains(&format!("[DotRel]({routing_abs})")),
+            "expected ./ stripped: {resolved}"
+        );
+        assert!(
+            resolved.contains(&format!("[DotFrag]({routing_abs}#borrow)")),
+            "expected ./ stripped with fragment: {resolved}"
+        );
+        assert!(
+            resolved.contains(&format!("[SelfDot]({})", skill_dir.display())),
+            "expected `.` resolved cleanly without trailing /. : {resolved}"
+        );
+        assert!(!resolved.contains("/./"), "no /./ may remain: {resolved}");
+
+        // Literal `%` filename wins.
+        assert!(resolved.contains(&format!("[LitPct]({lit_pct_abs})")));
+
+        // Malformed percent, control bytes, invalid UTF-8, rooted/drive-relative, entity newline,
+        // and symlinks pointing outside skill_dir MUST remain untouched.
+        for untouched in [
+            "[BadPct1](reference/routing%2.md)",
+            "[BadPct2](reference/routing%ZZ.md)",
+            "[NulPct](reference/routing%00.md)",
+            "[LfPct](reference/routing%0A.md)",
+            "[CrPct](reference/routing%0D.md)",
+            "[BadUtf8](reference/%FF.md)",
+            "[PctRootUnix](%2Fetc/passwd)",
+            "[PctRootWin](%5Cwindows/system32)",
+            "[RootSlash](/reference/routing.md#top)",
+            "[RootBackslash](\\reference\\routing.md)",
+            "[DriveRel](C:reference/routing.md)",
+            "[PctDriveRel](C%3Areference/routing.md)",
+            "[EntityNewline](reference/routing.md#top&#10;injected)",
+            "[SymBare](reference/escape_link.md)",
+            "[SymFrag](reference/escape_link.md#sec)",
+            "[SymPct](reference/link%20out.md)",
+        ] {
+            assert!(
+                resolved.contains(untouched),
+                "expected `{untouched}` to stay untouched, got:\n{resolved}"
+            );
+        }
+
+        // Verify rewritten markdown parses cleanly with pulldown_cmark without breaking links.
+        let mut parsed_urls = Vec::new();
+        for ev in pulldown_cmark::Parser::new(&resolved) {
+            if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) = ev {
+                parsed_urls.push(dest_url.into_string());
+            }
+        }
+        assert!(parsed_urls.iter().any(|u| u == &routing_abs));
+        assert!(parsed_urls.iter().any(|u| u == &format!("{routing_abs}#borrow")));
+        assert!(parsed_urls.iter().any(|u| u == &lit_pct_abs));
+
+        // Relative skill_dir (genuinely relative, without mutating process cwd) anchors cleanly
+        // to an absolute path without redundant `.` segments.
+        let cwd = std::env::current_dir().unwrap();
+        let rel_dir = if let Ok(stripped) = skill_dir.strip_prefix(&cwd) {
+            std::path::PathBuf::from(".").join(stripped)
+        } else {
+            let mut rel = std::path::PathBuf::new();
+            for comp in cwd.components() {
+                if matches!(comp, std::path::Component::Normal(_)) {
+                    rel.push("..");
+                }
+            }
+            for comp in skill_dir.components() {
+                if matches!(comp, std::path::Component::Normal(_)) {
+                    rel.push(comp.as_os_str());
+                }
+            }
+            rel
+        };
+        assert!(rel_dir.is_relative(), "test fixture must be a relative path: {rel_dir:?}");
+        if !cfg!(windows) || rel_dir.exists() {
+            let rel_resolved =
+                resolve_skill_internal_links("[R](./reference/routing.md#h)", &rel_dir);
+            let rel_url = pulldown_cmark::Parser::new(&rel_resolved)
+                .find_map(|ev| match ev {
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => {
+                        Some(dest_url.into_string())
+                    }
+                    _ => None,
+                })
+                .expect("rewritten relative link must parse");
+            let (rel_path_part, rel_frag) = rel_url.split_once('#').expect("fragment preserved");
+            assert_eq!(rel_frag, "h");
+            assert!(
+                std::path::Path::new(rel_path_part).is_absolute(),
+                "relative skill_dir must anchor to an absolute link path: {rel_path_part}"
+            );
+            assert!(
+                !rel_path_part.contains("/./"),
+                "no /./ in anchored path: {rel_path_part}"
+            );
+            assert_eq!(
+                dunce::canonicalize(rel_path_part).unwrap(),
+                ref_dir.join("routing.md")
+            );
+        }
+
+        // Bounded link resolution fails closed before allocating when links amplify beyond cap.
+        let tiny_file = skill_dir.join("a");
+        std::fs::write(&tiny_file, "x").unwrap();
+        let amplified = "[](a)".repeat(100);
+        let err = resolve_skill_internal_links_bounded(&amplified, &skill_dir, Some(1024))
+            .unwrap_err();
+        assert!(err.contains("exceed the maximum body size"));
+
+        // prepare_static_skill_body enforces the 1 MiB cap against link amplification too.
+        let link_bomb = "[](a)".repeat(30_000); // 150 KB on disk, > 1.5 MiB after expansion
+        let skill_with_bomb = SkillInfo {
+            name: "link-bomb".into(),
+            path: skill_dir.join("SKILL.md").display().to_string(),
+            ..Default::default()
+        };
+        assert!(prepare_static_skill_body(&link_bomb, &skill_with_bomb).is_err());
     }
 }

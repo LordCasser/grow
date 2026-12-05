@@ -670,7 +670,7 @@ pub async fn resolve_preloaded_skills(
         if !skill.enabled {
             return Err(skill_unavailable(name, "disabled by configuration"));
         }
-        let body = tools::implementations::skills::skill::load_skill_content(skill)
+        let body = tools::implementations::skills::skill::load_preloaded_skill_content(skill)
             .await
             .map_err(|error| skill_unavailable(name, &error))?;
         let mut loaded = skill.clone();
@@ -751,6 +751,36 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].body.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn preloading_expands_static_tokens_and_fragment_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = dunce::canonicalize(tmp.path()).unwrap().join("my-skill");
+        std::fs::create_dir_all(skill_dir.join("references")).unwrap();
+        std::fs::write(skill_dir.join("references/rust.md"), "# Rust").unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: my-skill\ndescription: Desc\n---\n\nRun ${SKILL_DIR}/check.sh and read [Rust](references/rust.md#ownership).\n",
+        )
+        .unwrap();
+
+        let skill = SkillInfo {
+            name: "my-skill".into(),
+            description: "Desc".into(),
+            path: skill_dir.join("SKILL.md").display().to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let loaded = resolve_preloaded_skills(&["my-skill".into()], &[skill])
+            .await
+            .unwrap();
+        let body = loaded[0].body.as_deref().unwrap();
+        assert!(body.contains(&format!("{}/check.sh", skill_dir.display())));
+        assert!(body.contains(&format!(
+            "[Rust]({}#ownership)",
+            skill_dir.join("references/rust.md").display()
+        )));
     }
     use std::fs;
     use tools::implementations::skills::discovery::{

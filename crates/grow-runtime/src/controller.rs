@@ -1,4 +1,4 @@
-//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v0.20.0.
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.0.0.
 //!
 //! Manages:
 //! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes
@@ -95,15 +95,16 @@ use crate::presets::{
 };
 use crate::queue::{DraftAttachment, DraftQueue, DraftQueueItem};
 use crate::sideband::{
-    RECAP_MIN_IDLE_MS, extract_explicit_child_title, recap_gate, run_btw_probe,
-    run_child_conversation_title, run_session_recap, run_session_title,
+    RECAP_MIN_IDLE_MS, extract_explicit_child_title, fallback_title_seed, recap_gate,
+    run_btw_probe, run_child_conversation_title, run_session_recap, run_session_title,
     should_suppress_auto_recap_display, title_fallback_from_user_text,
 };
 use crate::storage::{
-    GrowSessionMeta, SessionListEntry, ShadowGitCheckpoints, StorageError,
+    GrowSessionMeta, SessionListEntry, ShadowGitCheckpoints, StorageError, clamp_utf8_bytes,
     delete_session_via_server, fork_session_checkpoints, grow_storage_options, list_sessions_in,
     map_runtime_storage_error, open_maintenance_server, read_session_meta_in, rename_session_in,
     search_sessions_in, session_files_dir_in, session_volume_dir_in, sessions_root_in,
+    usable_title_str,
 };
 use crate::tools::{
     LiveToolGateState, RetainedPlanState, build_initial_mcp_tool_groups,
@@ -369,6 +370,7 @@ struct ActiveSessionState {
     scheduler_bridge_cancel: CancellationToken,
     trajectory_server: AsyncMutex<Option<TrajectoryServerHandle>>,
     title_generation_claimed: Arc<AtomicBool>,
+    title_persist_mutex: Arc<AsyncMutex<()>>,
     recap_gate: Arc<RecapGateState>,
     control_mutex: AsyncMutex<()>,
     pending_controls: parking_lot::Mutex<PendingControlUpdates>,
@@ -1775,11 +1777,14 @@ impl RuntimeController {
             let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(mcp_info));
         }
 
-        // 4. Models / Skills / Agents -> atomic `AgentServer::update_surface` across all open sessions.
+        // 4. Models / Retry / Skills / Agents -> atomic `AgentServer::update_surface` across all open sessions.
         let needs_surface_update = changed_domains.iter().any(|d| {
             matches!(
                 d,
-                ConfigDomain::Models | ConfigDomain::Skills | ConfigDomain::Agents
+                ConfigDomain::Models
+                    | ConfigDomain::Retry
+                    | ConfigDomain::Skills
+                    | ConfigDomain::Agents
             )
         });
         if needs_surface_update {
@@ -1802,17 +1807,20 @@ impl RuntimeController {
                     .gate
                     .set_goal_verify_completion(next_cfg.goal_verify_completion);
 
-                if models_changed {
+                let providers = if models_changed {
                     // Additively retain credentials so in-flight `pinned_core` turns can still
                     // authenticate against a removed model until their active turn settles.
                     let mut creds = state.known_credentials.write();
                     for (k, entry) in &next_cfg.models {
                         creds.insert(k.clone(), entry.clone());
                     }
-                }
-                *state.live_models.write() = next_cfg.models.clone();
-                let provider_defaults = next_cfg.provider_default_groups();
-                let providers = build_runtime_providers(&next_cfg.models, &provider_defaults);
+                    drop(creds);
+                    *state.live_models.write() = next_cfg.models.clone();
+                    let provider_defaults = next_cfg.provider_default_groups();
+                    Some(build_runtime_providers(&next_cfg.models, &provider_defaults))
+                } else {
+                    None
+                };
 
                 if models_changed || agents_changed || skills_changed {
                     let active_agent_snap = state.active_agent.read().clone();
@@ -1871,7 +1879,7 @@ impl RuntimeController {
                 )?;
 
                 let mut patch = UpdateSurfacePatch::new().with_profiles(profiles);
-                if models_changed {
+                if let Some(providers) = providers {
                     patch = patch.with_providers(providers);
                 }
                 if agents_changed {
@@ -2426,79 +2434,38 @@ impl RuntimeController {
         // idle window is cancelled instead of landing beneath this newer prompt.
         state.recap_gate.bump_epoch();
 
-        // Update session metadata (`last_prompt`, immediate fallback title, `updated_at_ms`)
-        // inside Solaris engine.
-        let mut emitted_fallback_title: Option<String> = None;
-        let mut spawn_llm_title = false;
+        let display_text = format_prompt_display_text(&parts);
+
+        // Update non-title session metadata (`last_prompt`, `updated_at_ms`) inside Solaris
+        // engine; image-only prompts still record their display summary so the session stays
+        // discoverable in `/resume` and Dashboard without consuming the LLM title slot.
         let meta_snapshot = {
             let mut meta = state.meta.write();
             meta.updated_at_ms = chrono::Utc::now().timestamp_millis();
             if !plain_text.trim().is_empty() {
                 meta.last_prompt = Some(plain_text.chars().take(240).collect());
-                if !meta.manual_title
-                    && meta.title.is_none()
-                    && !state.title_generation_claimed.swap(true, Ordering::AcqRel)
-                {
-                    let fallback = title_fallback_from_user_text(&plain_text);
-                    meta.title = Some(fallback.clone());
-                    emitted_fallback_title = Some(fallback);
-                    spawn_llm_title = true;
-                }
+            } else if let Some(ref disp) = display_text
+                && !disp.trim().is_empty()
+            {
+                meta.last_prompt = Some(disp.chars().take(240).collect());
             }
             meta.clone()
         };
         persist_session_metadata(&state.session, &meta_snapshot).await;
 
-        if let Some(title) = emitted_fallback_title {
-            let _ = self.event_tx.send_for(
-                &state.session_id,
-                RuntimeEvent::SessionTitleUpdated {
-                    session_id: state.session_id.clone(),
-                    title,
-                    is_manual: false,
-                },
-            );
-        }
+        let title_model = self.config.read().session_title_model.clone();
+        seed_and_spawn_session_title(
+            &state.session_id,
+            &state.session,
+            &state.meta,
+            &state.title_generation_claimed,
+            &state.title_persist_mutex,
+            &self.event_tx.scoped(&state.session_id),
+            title_model,
+            &plain_text,
+        )
+        .await;
 
-        if spawn_llm_title {
-            let bg_session = Arc::clone(&state.session);
-            let bg_meta = Arc::clone(&state.meta);
-            let bg_event_tx = self.event_tx.clone();
-            let bg_sid = state.session_id.clone();
-            let bg_prompt = plain_text.clone();
-            let bg_title_model = self.config.read().session_title_model.clone();
-            tokio::spawn(async move {
-                match run_session_title(&bg_session, "main", &bg_prompt, bg_title_model).await {
-                    Ok(generated) => {
-                        let updated_meta = {
-                            let mut meta = bg_meta.write();
-                            if meta.manual_title {
-                                None
-                            } else {
-                                meta.title = Some(generated.clone());
-                                Some(meta.clone())
-                            }
-                        };
-                        if let Some(meta_snap) = updated_meta {
-                            persist_session_metadata(&bg_session, &meta_snap).await;
-                            let _ = bg_event_tx.send_for(
-                                &bg_sid,
-                                RuntimeEvent::SessionTitleUpdated {
-                                    session_id: bg_sid.clone(),
-                                    title: generated,
-                                    is_manual: false,
-                                },
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(session_id = %bg_sid, error = %err, "async session title generation skipped; keeping fallback title");
-                    }
-                }
-            });
-        }
-
-        let display_text = format_prompt_display_text(&parts);
         let is_active = is_root_conversation_active(&state.session);
         if is_active {
             if force_steer {
@@ -3296,29 +3263,31 @@ impl RuntimeController {
             guard.sessions.get(session_id).cloned()
         };
         if let Some(state) = open_state {
-            let meta_snapshot = {
+            let _title_guard = state.title_persist_mutex.lock().await;
+            let clamped = clamp_utf8_bytes(title, 512);
+            let patch = json!({
+                "title": clamped,
+                "manualTitle": true,
+            });
+            state
+                .session
+                .update_metadata(patch, UpdateMetadataOptions::default())
+                .await
+                .map_err(|e| map_runtime_storage_error(session_id, e))?;
+            {
                 let mut meta = state.meta.write();
-                meta.title = Some(title.to_owned());
+                meta.title = Some(clamped.clone());
                 meta.manual_title = true;
                 meta.updated_at_ms = chrono::Utc::now().timestamp_millis();
-                meta.clone()
-            };
+            }
             state
                 .title_generation_claimed
                 .store(true, Ordering::Release);
-            state
-                .session
-                .update_metadata(
-                    meta_snapshot.to_update_patch(),
-                    UpdateMetadataOptions::default(),
-                )
-                .await
-                .map_err(|e| map_runtime_storage_error(session_id, e))?;
             let _ = self.event_tx.send_for(
                 session_id,
                 RuntimeEvent::SessionTitleUpdated {
                     session_id: session_id.to_owned(),
-                    title: title.to_owned(),
+                    title: clamped,
                     is_manual: true,
                 },
             );
@@ -3844,9 +3813,26 @@ impl RuntimeController {
         let meta_snapshot = {
             let mut meta = state.meta.write();
             meta.goal_state = goal.clone();
+            meta.updated_at_ms = chrono::Utc::now().timestamp_millis();
             meta.clone()
         };
         persist_session_metadata(&state.session, &meta_snapshot).await;
+        if let Some(ref active_goal) = goal
+            && is_active_goal
+        {
+            let title_model = self.config.read().session_title_model.clone();
+            seed_and_spawn_session_title(
+                &state.session_id,
+                &state.session,
+                &state.meta,
+                &state.title_generation_claimed,
+                &state.title_persist_mutex,
+                &self.event_tx.scoped(&state.session_id),
+                title_model,
+                &active_goal.objective,
+            )
+            .await;
+        }
         let target_preset = if is_active_goal { "goal" } else { "hooks" };
         let allow_ask_user = if is_active_goal {
             false
@@ -5037,6 +5023,13 @@ impl RuntimeController {
             })
         };
 
+        let initial_title_claimed = {
+            let m = shared_meta.read();
+            m.manual_title || usable_title_str(m.title.as_deref()).is_some()
+        };
+        let title_generation_claimed = Arc::new(AtomicBool::new(initial_title_claimed));
+        let title_persist_mutex = Arc::new(AsyncMutex::new(()));
+
         let goal_task = spawn_goal_command_driver(
             goal_rx,
             session_id.clone(),
@@ -5044,6 +5037,9 @@ impl RuntimeController {
             Arc::clone(&goal),
             Arc::clone(&shared_behavior),
             Arc::clone(&shared_meta),
+            Arc::clone(&title_generation_claimed),
+            Arc::clone(&title_persist_mutex),
+            Arc::clone(&self.config),
             session_event_tx.clone(),
             Arc::clone(&publish_availability),
         );
@@ -5064,11 +5060,6 @@ impl RuntimeController {
             });
         }
 
-        let initial_title_claimed = {
-            let m = shared_meta.read();
-            m.manual_title || m.title.is_some()
-        };
-        let title_generation_claimed = Arc::new(AtomicBool::new(initial_title_claimed));
         let initial_last_turn_ms = if !create_new
             && collect_message_summaries(&*session, "main", &["user"], 0)
                 .map(|v| !v.is_empty())
@@ -5147,6 +5138,7 @@ impl RuntimeController {
             scheduler_bridge_cancel,
             trajectory_server: AsyncMutex::new(None),
             title_generation_claimed,
+            title_persist_mutex,
             recap_gate: Arc::clone(&recap_gate),
             control_mutex: AsyncMutex::new(()),
             pending_controls: parking_lot::Mutex::new(PendingControlUpdates::default()),
@@ -6088,6 +6080,8 @@ fn build_runtime_profiles(
         ..ContextOptions::default()
     };
 
+    let model_retry = cfg.model_retry.to_solaris_options();
+    let stream_idle_timeout_ms = cfg.stream_idle_timeout_ms;
     let mut profiles = Vec::with_capacity(1 + subagent_specs.len());
     let mut allowed_subagent_profile_ids = Vec::with_capacity(subagent_specs.len());
 
@@ -6151,6 +6145,8 @@ fn build_runtime_profiles(
         if let Some(max_turns) = spec.definition.max_turns {
             opts.limits.max_turn_steps = Some(u64::from(max_turns));
         }
+        opts.limits.model_retry = Some(model_retry);
+        opts.limits.stream_idle_timeout_ms = stream_idle_timeout_ms;
         if spec.definition.inherit_skills && skills_knowledge.is_some() {
             opts.knowledge = skills_knowledge.clone();
         }
@@ -6193,6 +6189,8 @@ fn build_runtime_profiles(
     if let Some(max_turns) = max_turns_override {
         root_opts.limits.max_turn_steps = Some(u64::from(max_turns));
     }
+    root_opts.limits.model_retry = Some(model_retry);
+    root_opts.limits.stream_idle_timeout_ms = stream_idle_timeout_ms;
     root_opts.tool_scheduling = Some(ToolSchedulingOptions {
         max_concurrent_tools: Some(8),
         serial_tools: serial_tools.to_vec(),
@@ -8215,6 +8213,9 @@ fn spawn_goal_command_driver(
     goal_state: Arc<RwLock<Option<GoalState>>>,
     behavior: Arc<RwLock<BehaviorId>>,
     meta: Arc<RwLock<GrowSessionMeta>>,
+    title_generation_claimed: Arc<AtomicBool>,
+    title_persist_mutex: Arc<AsyncMutex<()>>,
+    config: Arc<RwLock<RuntimeConfig>>,
     event_tx: RuntimeEventSender,
     publish_availability: Arc<dyn Fn() + Send + Sync>,
 ) -> tokio::task::JoinHandle<()> {
@@ -8309,9 +8310,22 @@ fn spawn_goal_command_driver(
                         let mut m = meta.write();
                         m.goal_state = Some(next.clone());
                         m.behavior = target_behavior;
+                        m.updated_at_ms = chrono::Utc::now().timestamp_millis();
                         m.clone()
                     };
                     persist_session_metadata(&session, &meta_snapshot).await;
+                    let title_model = config.read().session_title_model.clone();
+                    seed_and_spawn_session_title(
+                        &session_id,
+                        &session,
+                        &meta,
+                        &title_generation_claimed,
+                        &title_persist_mutex,
+                        &event_tx,
+                        title_model,
+                        &objective,
+                    )
+                    .await;
                     let control = if is_root_conversation_active(&session) {
                         "steer"
                     } else {
@@ -8513,7 +8527,10 @@ fn draft_item_to_content_parts(item: &DraftQueueItem) -> Vec<ContentPart> {
 
 async fn persist_session_metadata(session: &Session, meta: &GrowSessionMeta) {
     if let Err(err) = session
-        .update_metadata(meta.to_update_patch(), UpdateMetadataOptions::default())
+        .update_metadata(
+            meta.to_non_title_update_patch(),
+            UpdateMetadataOptions::default(),
+        )
         .await
     {
         tracing::warn!(
@@ -8523,6 +8540,106 @@ async fn persist_session_metadata(session: &Session, meta: &GrowSessionMeta) {
             "failed to update Solaris session metadata"
         );
     }
+}
+
+async fn persist_auto_title_patch(session: &Session, session_id: &str, title: &str) {
+    let patch = json!({
+        "title": clamp_utf8_bytes(title, 512),
+    });
+    if let Err(err) = session
+        .update_metadata(patch, UpdateMetadataOptions::default())
+        .await
+    {
+        tracing::warn!(
+            session_id = %session_id,
+            code = %err.code,
+            error = %err,
+            "failed to persist automatic Solaris session title"
+        );
+    }
+}
+
+/// Seed an immediate fallback session title and spawn async tool-free sideband refinement
+/// (`run_session_title`) on the first meaningful prompt or active Goal objective of an
+/// untitled session. All title writes serialize through `title_persist_mutex` using
+/// title-only partial merge-patches so neither concurrent `rename_session` nor concurrent
+/// non-title metadata (`goal_state`, `model`, etc.) can be clobbered.
+#[allow(clippy::too_many_arguments)]
+async fn seed_and_spawn_session_title(
+    session_id: &str,
+    session: &Arc<Session>,
+    meta: &Arc<RwLock<GrowSessionMeta>>,
+    title_generation_claimed: &Arc<AtomicBool>,
+    title_persist_mutex: &Arc<AsyncMutex<()>>,
+    event_tx: &RuntimeEventSender,
+    title_model: Option<String>,
+    seed_text: &str,
+) {
+    let Some(fallback) = fallback_title_seed(seed_text) else {
+        return;
+    };
+    {
+        let _title_guard = title_persist_mutex.lock().await;
+        let claimed_now = {
+            let mut m = meta.write();
+            if m.manual_title
+                || usable_title_str(m.title.as_deref()).is_some()
+                || title_generation_claimed.swap(true, Ordering::AcqRel)
+            {
+                false
+            } else {
+                m.title = Some(fallback.clone());
+                true
+            }
+        };
+        if !claimed_now {
+            return;
+        }
+        persist_auto_title_patch(session, session_id, &fallback).await;
+        let _ = event_tx.send(RuntimeEvent::SessionTitleUpdated {
+            session_id: session_id.to_owned(),
+            title: fallback,
+            is_manual: false,
+        });
+    }
+
+    let bg_session = Arc::clone(session);
+    let bg_meta = Arc::clone(meta);
+    let bg_title_mutex = Arc::clone(title_persist_mutex);
+    let bg_event_tx = event_tx.clone();
+    let bg_sid = session_id.to_owned();
+    let bg_seed = seed_text.to_owned();
+    tokio::spawn(async move {
+        match run_session_title(&bg_session, "main", &bg_seed, title_model).await {
+            Ok(generated) => {
+                let _title_guard = bg_title_mutex.lock().await;
+                let accepted = {
+                    let mut m = bg_meta.write();
+                    if m.manual_title {
+                        false
+                    } else {
+                        m.title = Some(generated.clone());
+                        true
+                    }
+                };
+                if accepted {
+                    persist_auto_title_patch(&bg_session, &bg_sid, &generated).await;
+                    let _ = bg_event_tx.send(RuntimeEvent::SessionTitleUpdated {
+                        session_id: bg_sid,
+                        title: generated,
+                        is_manual: false,
+                    });
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    session_id = %bg_sid,
+                    error = %err,
+                    "async session title generation skipped; keeping fallback title"
+                );
+            }
+        }
+    });
 }
 
 fn read_prompt_usage(
@@ -9566,9 +9683,16 @@ fn build_runtime_snapshot(
         }
     };
 
+    let snapshot_title = usable_title_str(meta.title.as_deref())
+        .map(str::to_owned)
+        .or_else(|| meta.resolved_title().map(title_fallback_from_user_text))
+        .unwrap_or_else(|| "Untitled session".into());
+    let snapshot_manual_title = meta.has_manual_title();
+
     SessionRuntimeSnapshot {
         session_id: state.session_id.clone(),
-        title: meta.title.unwrap_or_else(|| "Untitled session".into()),
+        title: snapshot_title,
+        manual_title: snapshot_manual_title,
         cwd: state.cwd.clone(),
         worktree_path: state.worktree_path.clone(),
         model_state,
@@ -10710,7 +10834,27 @@ context_window = 64000
                     .is_some(),
                 "root profile must enable Solaris automatic compaction"
             );
+            assert_eq!(
+                root_prof.limits.model_retry,
+                Some(ctrl.config_snapshot().model_retry.to_solaris_options()),
+                "root profile must configure resilient Solaris ModelRetryOptions"
+            );
+            assert_eq!(
+                root_prof.limits.stream_idle_timeout_ms,
+                ctrl.config_snapshot().stream_idle_timeout_ms,
+                "root profile must configure stream_idle_timeout_ms"
+            );
             let coder = profiles.iter().find(|p| p.id == "coder").expect("coder profile");
+            assert_eq!(
+                coder.limits.model_retry,
+                Some(ctrl.config_snapshot().model_retry.to_solaris_options()),
+                "subagent profile must inherit resilient Solaris ModelRetryOptions"
+            );
+            assert_eq!(
+                coder.limits.stream_idle_timeout_ms,
+                ctrl.config_snapshot().stream_idle_timeout_ms,
+                "subagent profile must inherit stream_idle_timeout_ms"
+            );
             assert!(
                 coder
                     .context
@@ -14815,5 +14959,581 @@ max_output_tokens = 4096
         );
 
         ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn retry_config_only_watch_reload_updates_profiles_without_models_updated() {
+        let workspace = tempfile::tempdir().unwrap();
+        let grow_home = tempfile::tempdir().unwrap();
+        let cfg_path = grow_home.path().join("config.toml");
+        let base_toml = r#"
+[models]
+default = "mock/m1"
+
+[provider.mock]
+api_backend = "chat_completions"
+[provider.mock.options]
+api_key = "test-key"
+base_url = "http://127.0.0.1:1/v1"
+
+[provider.mock.models.m1]
+name = "Mock 1"
+context_window = 200000
+"#;
+        std::fs::write(
+            &cfg_path,
+            format!("{base_toml}\n[retry]\nmax_attempts = 9\ninitial_delay_ms = 500\nmax_delay_ms = 5000\n"),
+        )
+        .unwrap();
+        let cfg = RuntimeConfig::load_in(grow_home.path(), Some(workspace.path())).unwrap();
+        let ctrl = RuntimeController::new(
+            workspace.path().to_path_buf(),
+            Some(grow_home.path().to_path_buf()),
+            cfg,
+            None,
+        );
+        let mut rx = ctrl.subscribe();
+        ctrl.new_session(NewSessionParams {
+            session_id: Some("sess-retry-watch".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        std::fs::write(
+            &cfg_path,
+            format!("{base_toml}\n[retry]\nmax_attempts = 6\ninitial_delay_ms = 250\nmax_delay_ms = 4000\nstream_idle_timeout_ms = 0\n"),
+        )
+        .unwrap();
+        let domains = ctrl
+            .reconcile_from_disk_with_hint(WatchDiff {
+                config_changed: true,
+                skills_changed: false,
+                hooks_changed: false,
+                agents_changed: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(domains, vec![ConfigDomain::Retry]);
+
+        let mut saw_models_updated = false;
+        while let Ok(env) = rx.try_recv() {
+            if matches!(env.event, RuntimeEvent::ModelsUpdated(_)) {
+                saw_models_updated = true;
+            }
+        }
+        assert!(
+            !saw_models_updated,
+            "config-only Retry reload must NOT emit RuntimeEvent::ModelsUpdated"
+        );
+        let updated_cfg = ctrl.config.read().clone();
+        assert_eq!(updated_cfg.model_retry.max_attempts, 6);
+        assert_eq!(updated_cfg.model_retry.initial_delay_ms, 250);
+        assert_eq!(updated_cfg.model_retry.max_delay_ms, 4000);
+        assert_eq!(updated_cfg.stream_idle_timeout_ms, None);
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn goal_started_image_only_and_concurrent_title_persistence_invariants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg_toml = r#"
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.mock]
+display_name = "Mock"
+context_window = 64000
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+
+        // 1. Active Goal via `/goal set` (`set_goal_for`) immediately seeds fallback title,
+        //    persists to disk, emits `SessionTitleUpdated`, refines via `run_session_title`,
+        //    and agrees across `build_runtime_snapshot` (terminal title) and `list_sessions` (`/resume`).
+        let proto = ScriptedProtocol::new(vec![
+            Ok(json!({ "text": "Working on goal", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "Image reply", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+            Ok(json!({ "text": "Text follow-up reply", "stop": "stop", "usage": { "input": 10, "output": 5 } })),
+        ]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg.clone(), Some(proto));
+        let mut rx = ctrl.subscribe();
+
+        let snap_goal = ctrl
+            .new_session(NewSessionParams {
+                session_id: Some("sess-goal-title".to_owned()),
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap_goal.title, "Untitled session");
+        assert!(!snap_goal.manual_title);
+
+        ctrl.set_goal_for(
+            Some("sess-goal-title"),
+            Some(GoalState::new("Ship v3 session naming consistency", None)),
+        )
+        .await
+        .unwrap();
+
+        let mut goal_titles = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while goal_titles.len() < 2 {
+                if let Ok(env) = rx.recv().await
+                    && env.session_id.as_deref() == Some("sess-goal-title")
+                    && let RuntimeEvent::SessionTitleUpdated {
+                        title, is_manual, ..
+                    } = env.event
+                {
+                    goal_titles.push((title, is_manual));
+                }
+            }
+        })
+        .await
+        .expect("active set_goal_for must emit fallback + async LLM SessionTitleUpdated");
+        assert_eq!(
+            goal_titles[0],
+            ("Ship v3 session naming consistency".to_owned(), false)
+        );
+        assert_eq!(goal_titles[1], ("Scripted session title".to_owned(), false));
+
+        let snap_after_goal = ctrl.snapshot_for(Some("sess-goal-title")).await.unwrap();
+        assert_eq!(snap_after_goal.title, "Scripted session title");
+        assert!(!snap_after_goal.manual_title);
+        let listed = ctrl.list_sessions(Some(&ws)).unwrap();
+        let entry = listed
+            .iter()
+            .find(|e| e.meta.id == "sess-goal-title")
+            .expect("goal session listed");
+        assert_eq!(entry.meta.resolved_title(), Some("Scripted session title"));
+
+        // 2. Non-active Goal (`Paused`) on an untitled session MUST NOT claim title or spawn LLM.
+        ctrl.new_session(NewSessionParams {
+            session_id: Some("sess-paused-goal".to_owned()),
+            cwd: Some(ws.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut paused_goal = GoalState::new("Paused objective should not trigger LLM", None);
+        paused_goal.status = GoalStatus::Paused;
+        ctrl.set_goal_for(Some("sess-paused-goal"), Some(paused_goal))
+            .await
+            .unwrap();
+        let paused_st = ctrl.session_state(Some("sess-paused-goal")).await.unwrap();
+        assert!(
+            !paused_st.title_generation_claimed.load(Ordering::Acquire),
+            "Paused set_goal_for must NOT claim title_generation_claimed"
+        );
+        assert_eq!(paused_st.meta.read().title, None);
+        // Snapshot still resolves the Goal objective as a bounded single-line title instead of "Untitled session".
+        let paused_snap = ctrl.snapshot_for(Some("sess-paused-goal")).await.unwrap();
+        assert_eq!(paused_snap.title, "Paused objective should not trigger LLM");
+        assert!(!paused_snap.manual_title);
+
+        // 3. Disjoint two-domain persistence: stale `persist_session_metadata` (`to_non_title_update_patch`)
+        //    cannot revert a manual rename, and manual rename cannot clobber concurrent `goal_state`.
+        let stale_meta_before_rename = paused_st.meta.read().clone();
+        ctrl.rename_session("sess-paused-goal", "Pinned Manual Name")
+            .await
+            .unwrap();
+        // Simulate a stale non-title writer committing an older snapshot with `title: None, manual_title: false`.
+        persist_session_metadata(&paused_st.session, &stale_meta_before_rename).await;
+        let persisted_after_stale = read_session_meta_in(&grow_home, "sess-paused-goal").unwrap();
+        assert_eq!(persisted_after_stale.title.as_deref(), Some("Pinned Manual Name"));
+        assert!(persisted_after_stale.has_manual_title());
+        assert_eq!(
+            persisted_after_stale.goal_state.as_ref().map(|g| g.status),
+            Some(GoalStatus::Paused),
+            "manual rename title-only patch must preserve goal_state on disk"
+        );
+        let manual_snap = ctrl.snapshot_for(Some("sess-paused-goal")).await.unwrap();
+        assert_eq!(manual_snap.title, "Pinned Manual Name");
+        assert!(manual_snap.manual_title);
+
+        // 4. Image-only prompt records display summary in `last_prompt` without consuming
+        //    `title_generation_claimed`, so a later text prompt still generates an LLM title.
+        ctrl.new_session(NewSessionParams {
+            session_id: Some("sess-image-only".to_owned()),
+            cwd: Some(ws.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        ctrl.submit_prompt_for(
+            Some("sess-image-only"),
+            vec![ContentPart::image(
+                "image/png",
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+            )],
+            false,
+        )
+        .await
+        .unwrap();
+        let img_st = ctrl.session_state(Some("sess-image-only")).await.unwrap();
+        assert!(
+            !img_st.title_generation_claimed.load(Ordering::Acquire),
+            "image-only prompt must NOT consume semantic title claim"
+        );
+        assert!(
+            img_st
+                .meta
+                .read()
+                .last_prompt
+                .as_deref()
+                .is_some_and(|s| s.contains("image")),
+            "image-only prompt must populate last_prompt for /resume visibility: {:?}",
+            img_st.meta.read().last_prompt
+        );
+        let img_meta_disk = read_session_meta_in(&grow_home, "sess-image-only").unwrap();
+        assert!(
+            img_meta_disk.resolved_title().is_some(),
+            "image-only session must resolve a non-empty title on disk"
+        );
+        // Wait for image-only turn to settle, then send a text prompt -> triggers fallback + LLM title.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !is_root_conversation_active(&img_st.session) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        ctrl.submit_prompt_for(
+            Some("sess-image-only"),
+            vec![ContentPart::text("Explain the screenshot error")],
+            false,
+        )
+        .await
+        .unwrap();
+        let mut img_titles = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while img_titles.len() < 2 {
+                if let Ok(env) = rx.recv().await
+                    && env.session_id.as_deref() == Some("sess-image-only")
+                    && let RuntimeEvent::SessionTitleUpdated { title, .. } = env.event
+                {
+                    img_titles.push(title);
+                }
+            }
+        })
+        .await
+        .expect("subsequent text prompt after image-only turn must generate fallback + LLM title");
+        assert_eq!(img_titles[0], "Explain the screenshot error");
+        assert_eq!(img_titles[1], "Scripted session title");
+
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn goal_create_concurrent_in_flight_title_race_and_cold_disk_resume() {
+        struct DelayedTitleProtocol {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            title_reply: String,
+        }
+
+        #[async_trait::async_trait]
+        impl Protocol for DelayedTitleProtocol {
+            async fn stream(
+                &self,
+                request: Value,
+            ) -> solaris_agent::Result<solaris_agent::ModelStream> {
+                let raw = request.to_string();
+                if raw.contains("generating the session title") {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    let txt = json!({"session_title": self.title_reply}).to_string();
+                    return Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"type": "delta", "kind": "text", "text": txt})),
+                        Ok(json!({
+                            "type": "result",
+                            "text": txt,
+                            "stop": "stop",
+                            "usage": {"input": 5, "output": 5}
+                        })),
+                    ])));
+                }
+                Ok(Box::pin(futures::stream::iter(vec![Ok(json!({
+                    "type": "result",
+                    "text": "ok",
+                    "stop": "stop",
+                    "usage": {"input": 5, "output": 5}
+                }))])))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_toml = r#"
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.mock]
+display_name = "Mock"
+context_window = 64000
+"#;
+        std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+
+        // 1. True concurrent race: gated in-flight `run_session_title` racing BOTH `rename_session`
+        //    AND `set_goal_for(Active -> Paused)` MUST NOT clobber `title`, `manualTitle`, or `goalState`
+        //    on disk, and MUST NOT emit a stale `SessionTitleUpdated`.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let delayed_proto = Arc::new(DelayedTitleProtocol {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            title_reply: "Late LLM Loser".to_owned(),
+        });
+        let ctrl_race = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            cfg.clone(),
+            Some(delayed_proto),
+        );
+        let mut rx_race = ctrl_race.subscribe();
+        ctrl_race
+            .new_session(NewSessionParams {
+                session_id: Some("sess-race".to_owned()),
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        ctrl_race
+            .set_goal_for(
+                Some("sess-race"),
+                Some(GoalState::new("Race goal objective", None)),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("in-flight run_session_title must start");
+
+        // While `run_session_title` is paused mid-flight, rename AND pause the Goal.
+        ctrl_race
+            .rename_session("sess-race", "Manual Race Winner")
+            .await
+            .unwrap();
+        let mut paused = GoalState::new("Race goal objective", None);
+        paused.status = GoalStatus::Paused;
+        ctrl_race
+            .set_goal_for(Some("sess-race"), Some(paused))
+            .await
+            .unwrap();
+        while rx_race.try_recv().is_ok() {}
+
+        // Release the late sideband completion and wait briefly for it to run and abort cleanly.
+        release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let mut late_emitted = false;
+        while let Ok(env) = rx_race.try_recv() {
+            if matches!(
+                env.event,
+                RuntimeEvent::SessionTitleUpdated { ref title, .. } if title == "Late LLM Loser"
+            ) {
+                late_emitted = true;
+            }
+        }
+        assert!(
+            !late_emitted,
+            "late in-flight run_session_title must NOT emit after manual rename"
+        );
+        let race_disk = read_session_meta_in(&grow_home, "sess-race").unwrap();
+        assert_eq!(race_disk.title.as_deref(), Some("Manual Race Winner"));
+        assert!(race_disk.has_manual_title());
+        assert_eq!(
+            race_disk.goal_state.as_ref().map(|g| g.status),
+            Some(GoalStatus::Paused)
+        );
+
+        // 2. Non-active `GoalStatus::Completed` and `GoalStatus::Blocked` in `set_goal_for`
+        //    must NOT consume `title_generation_claimed`.
+        for (sid, status) in [
+            ("sess-completed-goal", GoalStatus::Completed),
+            ("sess-blocked-goal", GoalStatus::Blocked),
+        ] {
+            ctrl_race
+                .new_session(NewSessionParams {
+                    session_id: Some(sid.to_owned()),
+                    cwd: Some(ws.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let mut g = GoalState::new("Non-active goal objective", None);
+            g.status = status;
+            ctrl_race.set_goal_for(Some(sid), Some(g)).await.unwrap();
+            let st = ctrl_race.session_state(Some(sid)).await.unwrap();
+            assert!(
+                !st.title_generation_claimed.load(Ordering::Acquire),
+                "{status:?} set_goal_for must NOT claim title_generation_claimed"
+            );
+            assert_eq!(st.meta.read().title, None);
+        }
+
+        // 3. `GoalCommand::Create` driver path: untitled session seeds + refines title;
+        //    manually renamed session preserves its manual title.
+        let ctrl_create = RuntimeController::new(
+            ws.clone(),
+            Some(grow_home.clone()),
+            cfg.clone(),
+            Some(ScriptedProtocol::new(Vec::new())),
+        );
+        ctrl_create
+            .new_session(NewSessionParams {
+                session_id: Some("sess-create-goal".to_owned()),
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let st_create = ctrl_create
+            .session_state(Some("sess-create-goal"))
+            .await
+            .unwrap();
+        let (goal_tx, goal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut rx_create = ctrl_create.subscribe();
+        let driver = spawn_goal_command_driver(
+            goal_rx,
+            st_create.session_id.clone(),
+            Arc::clone(&st_create.session),
+            Arc::clone(&st_create.goal),
+            Arc::clone(&st_create.behavior),
+            Arc::clone(&st_create.meta),
+            Arc::clone(&st_create.title_generation_claimed),
+            Arc::clone(&st_create.title_persist_mutex),
+            Arc::clone(&ctrl_create.config),
+            ctrl_create.event_tx.scoped(&st_create.session_id),
+            Arc::new(|| {}),
+        );
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        goal_tx
+            .send(GoalCommand::Create {
+                input: tools::implementations::grow_build::CreateGoalInput {
+                    objective: "Create goal via tool driver".to_owned(),
+                    token_budget: None,
+                },
+                authority: GoalMutationAuthority {
+                    prompt_id: "p1".to_owned(),
+                    prompt_index: 0,
+                    control_revision: 0,
+                    goal: None,
+                },
+                respond_to: resp_tx,
+            })
+            .unwrap();
+        resp_rx.await.unwrap().unwrap();
+        let mut create_titles = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while create_titles.len() < 2 {
+                if let Ok(env) = rx_create.recv().await
+                    && env.session_id.as_deref() == Some("sess-create-goal")
+                    && let RuntimeEvent::SessionTitleUpdated { title, .. } = env.event
+                {
+                    create_titles.push(title);
+                }
+            }
+        })
+        .await
+        .expect("GoalCommand::Create must emit fallback + LLM SessionTitleUpdated");
+        assert_eq!(create_titles[0], "Create goal via tool driver");
+        assert_eq!(create_titles[1], "Scripted session title");
+
+        // Second `GoalCommand::Create` after manual rename must NOT overwrite `manual_title`.
+        ctrl_create
+            .rename_session("sess-create-goal", "Keep Manual Goal Title")
+            .await
+            .unwrap();
+        let (resp_tx2, resp_rx2) = tokio::sync::oneshot::channel();
+        goal_tx
+            .send(GoalCommand::Create {
+                input: tools::implementations::grow_build::CreateGoalInput {
+                    objective: "Another goal objective".to_owned(),
+                    token_budget: None,
+                },
+                authority: GoalMutationAuthority {
+                    prompt_id: "p1".to_owned(),
+                    prompt_index: 0,
+                    control_revision: 0,
+                    goal: None,
+                },
+                respond_to: resp_tx2,
+            })
+            .unwrap();
+        resp_rx2.await.unwrap().unwrap();
+        assert_eq!(
+            st_create.meta.read().title.as_deref(),
+            Some("Keep Manual Goal Title")
+        );
+        drop(goal_tx);
+        let _ = driver.await;
+
+        ctrl_race.shutdown().await;
+        ctrl_create.shutdown().await;
+
+        // 4. Cold disk resume via `load_session` on a fresh `RuntimeController`:
+        //    - Legacy Goal-only session (`title = None`, `last_prompt = None`) gets clean
+        //      single-line `snapshot.title`, `manual_title = false`, and unclaimed title slot.
+        //    - Manually renamed disk session (`sess-race`) gets `snapshot.manual_title = true`.
+        let srv = open_maintenance_server(&grow_home).unwrap();
+        let mut legacy_meta = GrowSessionMeta::new("sess-legacy-goal", &ws);
+        legacy_meta.goal_state = Some(GoalState::new("Legacy Goal\n  Line 2", None));
+        let mut create_opts = solaris_agent::CreateSessionOptions::new("maintenance");
+        create_opts.session_id = Some("sess-legacy-goal".to_owned());
+        create_opts.metadata = Some(legacy_meta.to_metadata_value());
+        let legacy_sess = srv.create_session(create_opts).await.unwrap();
+        legacy_sess.close().await;
+        srv.close().await;
+
+        let ctrl_cold = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, None);
+        let legacy_snap = ctrl_cold
+            .load_session("sess-legacy-goal")
+            .await
+            .unwrap();
+        assert_eq!(legacy_snap.title, "Legacy Goal Line 2");
+        assert!(!legacy_snap.manual_title);
+        let legacy_st = ctrl_cold
+            .session_state(Some("sess-legacy-goal"))
+            .await
+            .unwrap();
+        assert!(
+            !legacy_st.title_generation_claimed.load(Ordering::Acquire),
+            "legacy Goal-only session with title = None must keep title_generation_claimed false on cold load"
+        );
+
+        let manual_snap = ctrl_cold
+            .load_session("sess-race")
+            .await
+            .unwrap();
+        assert_eq!(manual_snap.title, "Manual Race Winner");
+        assert!(manual_snap.manual_title);
+        let manual_st = ctrl_cold.session_state(Some("sess-race")).await.unwrap();
+        assert!(manual_st.title_generation_claimed.load(Ordering::Acquire));
+
+        ctrl_cold.shutdown().await;
     }
 }

@@ -50,10 +50,9 @@ pub async fn run(args: SessionsArgs) -> Result<()> {
             for hit in &hits {
                 let title = hit
                     .meta
-                    .title
-                    .as_deref()
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or("(untitled)");
+                    .resolved_title()
+                    .and_then(crate::views::session_title::clean_single_line_session_title)
+                    .unwrap_or_else(|| "(untitled)".to_owned());
                 let time = chrono::DateTime::from_timestamp_millis(hit.meta.updated_at_ms)
                     .map(|dt| {
                         dt.with_timezone(&chrono::Local)
@@ -61,7 +60,8 @@ pub async fn run(args: SessionsArgs) -> Result<()> {
                             .to_string()
                     })
                     .unwrap_or_default();
-                let snippet = hit.meta.last_prompt.as_deref().unwrap_or("");
+                let snippet = crate::views::session_title::session_search_snippet(&hit.meta)
+                    .unwrap_or_default();
                 println!("{}\t{}\n  {}\n  {}", hit.meta.id, time, title, snippet);
             }
             println!("\nTotal: {}", hits.len());
@@ -118,10 +118,9 @@ fn print_sessions_grouped(sessions: &[SessionListEntry]) {
         for s in members {
             let summary = s
                 .meta
-                .title
-                .as_deref()
-                .or(s.meta.last_prompt.as_deref())
-                .unwrap_or("(untitled)");
+                .resolved_title()
+                .and_then(crate::views::session_title::clean_single_line_session_title)
+                .unwrap_or_else(|| "(untitled)".to_owned());
             let truncated: String = summary.chars().take(50).collect();
             let created = format_date_short(s.meta.created_at_ms);
             let updated = format_date_short(s.meta.updated_at_ms);

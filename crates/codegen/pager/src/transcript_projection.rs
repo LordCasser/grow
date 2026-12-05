@@ -184,7 +184,7 @@ impl TranscriptSnapshot {
     ) -> Self {
         let root_title = meta
             .as_ref()
-            .and_then(|m| m.title.clone().or_else(|| m.last_prompt.clone()));
+            .and_then(|m| m.resolved_title().map(str::to_owned));
 
         let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (cid, conv) in &parsed {

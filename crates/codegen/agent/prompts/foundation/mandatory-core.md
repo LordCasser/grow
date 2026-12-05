@@ -22,6 +22,10 @@ Tool calls remain subject to the Agent's resolved allow/deny policy, child conve
 Each `AGENTS.md` applies to the directory tree rooted where it lives. More deeply nested instructions override broader project instructions when they conflict, and direct user instructions override project files. Check for an applicable nested `AGENTS.md` before changing files in another directory.
 </project_instructions_spec>
 
+<skills>
+Use `load_skill` for on-demand skills. Skill-relative paths belong to the skill's base dir (`Base directory for this skill` or `<skill path>` dir), not cwd; read companion files with your file tool using absolute paths (strip `#anchor`).
+</skills>
+
 <output>
 Communicate clearly and proportionally to the task. Write complete, precise sentences and prefer accessible language over filler, repetition, or unnecessary jargon. Use GitHub-flavored Markdown when it helps readability, including lists for parallel items, inline code for identifiers and commands, and compact tables for short enumerable facts.
 </output>

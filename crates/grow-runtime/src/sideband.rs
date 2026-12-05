@@ -143,6 +143,24 @@ pub(crate) fn title_source_text(user_message: &str) -> String {
     display
 }
 
+/// Derive a usable sanitized fallback session title seed from user or Goal text.
+///
+/// Returns `None` when the text is empty after stripping `<system-reminder>` blocks or
+/// collapses to an internal/default placeholder (`""`, `"Untitled session"`, `"New session"`),
+/// so callers never burn `title_generation_claimed` on non-meaningful inputs.
+pub(crate) fn fallback_title_seed(user_message: &str) -> Option<String> {
+    let without_reminders = strip_system_reminder_blocks(user_message);
+    if without_reminders.trim().is_empty() {
+        return None;
+    }
+    let fallback = title_fallback_from_user_text(&without_reminders);
+    let trimmed = fallback.trim();
+    if trimmed.is_empty() || trimmed == "Untitled session" || trimmed == "New session" {
+        return None;
+    }
+    Some(fallback)
+}
+
 /// Immediate sanitized fallback session title derived from the user's opening prompt.
 pub(crate) fn title_fallback_from_user_text(user_message: &str) -> String {
     let text = title_source_text(user_message);
@@ -255,6 +273,11 @@ fn normalize_title_candidate(raw: &str) -> Result<String, String> {
         .join(" ");
     if normalized.is_empty() {
         return Err("session_title is empty".to_owned());
+    }
+    if normalized.eq_ignore_ascii_case("Untitled session")
+        || normalized.eq_ignore_ascii_case("New session")
+    {
+        return Err("session_title is a reserved placeholder".to_owned());
     }
     if normalized.chars().count() > SESSION_TITLE_MAX_CHARS {
         return Err("session_title exceeds 160 characters".to_owned());
@@ -543,5 +566,28 @@ mod tests {
         let long_raw = "x".repeat(RECAP_AUTO_RAW_DISPLAY_MAX + 1);
         assert!(should_suppress_auto_recap_display(&long_raw, "short"));
         assert!(!should_suppress_auto_recap_display("short recap", "short recap"));
+    }
+
+    #[test]
+    fn fallback_title_seed_rejects_blank_reminders_and_placeholders() {
+        assert_eq!(fallback_title_seed(""), None);
+        assert_eq!(fallback_title_seed("   \n\t  "), None);
+        assert_eq!(
+            fallback_title_seed("<system-reminder>internal context only</system-reminder>"),
+            None
+        );
+        assert_eq!(fallback_title_seed("Untitled session"), None);
+        assert_eq!(fallback_title_seed("New session"), None);
+        assert_eq!(
+            fallback_title_seed(
+                "<system-reminder>ignore me</system-reminder>\nFix session naming\nacross resume"
+            ),
+            Some("Fix session naming across resume".to_owned())
+        );
+        // Sideband LLM candidate parser must also reject reserved placeholders so a model
+        // response cannot poison a valid fallback title.
+        assert!(parse_session_title_output(r#"{"session_title":"Untitled session"}"#).is_err());
+        assert!(parse_session_title_output(r#"{"session_title":"New session"}"#).is_err());
+        assert!(parse_session_title_output(r#"{"session_title":"  untitled session  "}"#).is_err());
     }
 }

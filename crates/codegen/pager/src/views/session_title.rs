@@ -3,8 +3,9 @@
 //! Title derivation order ([`entry_title`]):
 //! 1. `AgentView::display_name` if set (post-rename),
 //! 2. else `AgentView::generated_session_title` (LLM title or from disk on resume),
-//! 3. else the trimmed first ~60 chars of the first user-prompt block in scrollback,
-//! 4. else `"session abc12345"` (or `"loading..."` when no session id
+//! 3. else `AgentView::session.goal_state.objective` if present,
+//! 4. else the trimmed first ~60 chars of the first user-prompt block in scrollback,
+//! 5. else `"session abc12345"` (or `"loading..."` when no session id
 //!    is established yet).
 
 use std::borrow::Cow;
@@ -16,32 +17,72 @@ use crate::scrollback::block::RenderBlock;
 /// Maximum characters of a derived first-prompt title.
 const MAX_TITLE_CHARS: usize = 60;
 
-/// Derive the display title for an agent (rename > generated title > first-prompt > id).
+/// Return `snap.title` cleaned for single-line display when it is non-empty and not
+/// the internal `"Untitled session"` placeholder.
+pub(crate) fn usable_snapshot_title(
+    snap: &grow_runtime::SessionRuntimeSnapshot,
+) -> Option<String> {
+    clean_single_line_session_title(&snap.title)
+}
+
+/// Derive a single-line cleaned search snippet from `last_prompt`, falling back to
+/// `goal_state.objective` when `last_prompt` is absent, blank, or a placeholder.
+pub(crate) fn session_search_snippet(
+    meta: &grow_runtime::storage::GrowSessionMeta,
+) -> Option<String> {
+    meta.last_prompt
+        .as_deref()
+        .and_then(clean_single_line_session_title)
+        .or_else(|| {
+            meta.goal_state
+                .as_ref()
+                .and_then(|g| clean_single_line_session_title(&g.objective))
+        })
+}
+
+/// Clean a raw persisted or fallback session title for single-line UI/CLI display:
+/// extracts skill display text when present, collapses newlines/whitespace to single
+/// spaces, and returns `None` for empty strings or the internal `"Untitled session"`
+/// placeholder.
+pub(crate) fn clean_single_line_session_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "Untitled session" {
+        return None;
+    }
+    let extracted = tools::implementations::skills::skill::extract_skill_display_text(trimmed);
+    let source = extracted.as_deref().unwrap_or(trimmed);
+    let collapsed = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = collapsed.trim();
+    if clean.is_empty() || clean == "Untitled session" {
+        return None;
+    }
+    Some(clean.to_owned())
+}
+
+/// Derive the display title for an agent (rename > generated title > goal > first-prompt > id).
 ///
 /// Centralised so every surface that shows a session name agrees on the same
 /// precedence. Trimming and truncation happen in this single place to avoid drift.
 pub fn entry_title(agent: &AgentView) -> String {
-    if let Some(name) = agent.display_name.as_deref() {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return truncate_title(&sanitize_display_text(trimmed));
-        }
+    if let Some(name) = agent.display_name.as_deref()
+        && let Some(clean) = clean_single_line_session_title(name)
+    {
+        return truncate_title(&sanitize_display_text(&clean));
     }
-    if let Some(title) = agent.generated_session_title.as_deref() {
-        let trimmed = title.trim();
-        if !trimmed.is_empty() {
-            let clean = tools::implementations::skills::skill::extract_skill_display_text(trimmed);
-            let text = clean.as_deref().unwrap_or(trimmed);
-            return truncate_title(&sanitize_display_text(text));
-        }
+    if let Some(title) = agent.generated_session_title.as_deref()
+        && let Some(clean) = clean_single_line_session_title(title)
+    {
+        return truncate_title(&sanitize_display_text(&clean));
     }
-    if let Some(text) = first_user_prompt_text(agent) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let clean = tools::implementations::skills::skill::extract_skill_display_text(trimmed);
-            let display = clean.as_deref().unwrap_or(trimmed);
-            return truncate_title(&sanitize_display_text(display));
-        }
+    if let Some(goal) = agent.session.goal_state.as_ref()
+        && let Some(clean) = clean_single_line_session_title(&goal.objective)
+    {
+        return truncate_title(&sanitize_display_text(&clean));
+    }
+    if let Some(text) = first_user_prompt_text(agent)
+        && let Some(clean) = clean_single_line_session_title(&text)
+    {
+        return truncate_title(&sanitize_display_text(&clean));
     }
     match agent.session.session_id.as_ref() {
         Some(sid) => {
@@ -322,5 +363,36 @@ mod tests {
             format_relative_time(Duration::from_secs(3 * 24 * 60 * 60)),
             "3d ago"
         );
+    }
+
+    #[test]
+    fn clean_single_line_session_title_normalizes_multiline_and_rejects_placeholders() {
+        assert_eq!(clean_single_line_session_title(""), None);
+        assert_eq!(clean_single_line_session_title("   \n\t "), None);
+        assert_eq!(clean_single_line_session_title("Untitled session"), None);
+        assert_eq!(
+            clean_single_line_session_title("Line one\n\t  Line two"),
+            Some("Line one Line two".to_owned())
+        );
+        // Skill XML wrapper extracts clean display text and collapses whitespace.
+        let skill_xml = "<command-name>review</command-name><command-args>fix\n  naming</command-args>";
+        assert_eq!(
+            clean_single_line_session_title(skill_xml),
+            Some("/review fix naming".to_owned())
+        );
+    }
+
+    #[test]
+    fn entry_title_honors_goal_state_and_skips_untitled_placeholder() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = crate::app::session::AgentId(0);
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.display_name = None;
+        agent.generated_session_title = Some("Untitled session".to_owned());
+        agent.session.goal_state = Some(crate::app::session::GoalDisplayState::from_runtime_goal(
+            &grow_runtime::GoalState::new("Ship OpenSpec\n  verification", None),
+            0,
+        ));
+        assert_eq!(entry_title(agent), "Ship OpenSpec verification");
     }
 }

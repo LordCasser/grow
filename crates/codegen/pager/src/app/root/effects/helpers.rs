@@ -247,8 +247,6 @@ pub(super) fn session_list_entry_to_picker_entry(
     entry: &SessionListEntry,
 ) -> Option<crate::app::root::SessionPickerEntry> {
     use crate::app::root::SessionPickerEntry;
-    use tools::implementations::skills::skill::extract_skill_display_text;
-
     let now = chrono::Utc::now();
     let cutoff = now - chrono::Duration::days(30);
     let updated_at = chrono::DateTime::from_timestamp_millis(entry.meta.updated_at_ms)?;
@@ -257,11 +255,10 @@ pub(super) fn session_list_entry_to_picker_entry(
     }
     let created_at =
         chrono::DateTime::from_timestamp_millis(entry.meta.created_at_ms).unwrap_or(updated_at);
-    let raw_title = entry.meta.display_title().to_owned();
-    let summary = extract_skill_display_text(&raw_title).unwrap_or(raw_title);
-    if summary.trim().is_empty() {
-        return None;
-    }
+    let summary = entry
+        .meta
+        .resolved_title()
+        .and_then(crate::views::session_title::clean_single_line_session_title)?;
     let cwd_str = entry.meta.cwd.clone();
     let repo_name = crate::views::session_picker::repo_name_from_cwd(&cwd_str);
     Some(SessionPickerEntry {
@@ -318,7 +315,10 @@ pub(super) fn session_list_entry_to_roster(
     };
     RosterEntry {
         session_id: entry.meta.id.clone(),
-        title: Some(entry.meta.display_title().to_owned()).filter(|s| !s.trim().is_empty()),
+        title: entry
+            .meta
+            .resolved_title()
+            .and_then(crate::views::session_title::clean_single_line_session_title),
         cwd: entry.meta.cwd.clone(),
         is_worktree: entry.meta.worktree_path.is_some() || entry.meta.worktree_branch.is_some(),
         model_id: entry.meta.model.clone(),
@@ -331,6 +331,59 @@ pub(super) fn session_list_entry_to_roster(
             host: None,
         },
     }
+}
+
+/// Map CWD session entries to picker entries first, falling back to global entries only
+/// when zero titled picker entries remain in the current directory.
+pub(super) fn map_picker_entries_with_cwd_fallback(
+    cwd_entries: &[SessionListEntry],
+    load_all: impl FnOnce() -> Result<Vec<SessionListEntry>, String>,
+) -> Result<(Vec<crate::app::root::SessionPickerEntry>, super::actions::ListScope), String> {
+    let cwd_mapped: Vec<_> = cwd_entries
+        .iter()
+        .filter_map(session_list_entry_to_picker_entry)
+        .take(30)
+        .collect();
+    if !cwd_mapped.is_empty() {
+        return Ok((cwd_mapped, super::actions::ListScope::Cwd));
+    }
+    let all_entries = load_all()?;
+    let mapped = all_entries
+        .iter()
+        .filter_map(session_list_entry_to_picker_entry)
+        .take(30)
+        .collect();
+    Ok((mapped, super::actions::ListScope::All))
+}
+
+/// Project deep-search hits while omitting untitled/empty sessions, cleaning single-line
+/// summaries, and falling back blank `last_prompt` snippets to `goal_state.objective`.
+pub(super) fn map_deep_search_hits(
+    entries: Vec<SessionListEntry>,
+) -> Vec<grow_runtime::types::SearchSessionHit> {
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let summary = entry
+                .meta
+                .resolved_title()
+                .and_then(crate::views::session_title::clean_single_line_session_title)?;
+            let updated_at = chrono::DateTime::from_timestamp_millis(entry.meta.updated_at_ms)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_default();
+            let snippet = crate::views::session_title::session_search_snippet(&entry.meta);
+            Some(grow_runtime::types::SearchSessionHit {
+                session_id: entry.meta.id,
+                cwd: entry.meta.cwd,
+                summary,
+                updated_at,
+                score: 1.0,
+                matched_fields: vec!["content".into()],
+                snippet,
+            })
+        })
+        .take(20)
+        .collect()
 }
 
 /// Persist a TUI setting atomically to `$GROW_HOME/config.toml` via `grow_runtime::ui_settings`.
@@ -540,3 +593,84 @@ pub(super) fn persist_hint(
 }
 
 pub(super) const _UNUSED_DURATION: Duration = Duration::from_secs(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grow_runtime::{GoalState, storage::GrowSessionMeta};
+    use std::path::{Path, PathBuf};
+
+    fn entry_with_meta(meta: GrowSessionMeta) -> SessionListEntry {
+        let id = meta.id.clone();
+        SessionListEntry {
+            meta,
+            volume_dir: PathBuf::from(format!("/tmp/sessions/{id}")),
+        }
+    }
+
+    #[test]
+    fn picker_and_roster_filter_empty_sessions_and_clean_goal_and_multiline_titles() {
+        // 1. Truly empty untitled session is omitted from picker and has title = None on roster.
+        let empty = entry_with_meta(GrowSessionMeta::new("s-empty", Path::new("/ws")));
+        assert!(session_list_entry_to_picker_entry(&empty).is_none());
+        assert_eq!(session_list_entry_to_roster(&empty).title, None);
+
+        // 2. Poisoned "Untitled session" is treated identically to empty.
+        let mut poisoned_meta = GrowSessionMeta::new("s-poisoned", Path::new("/ws"));
+        poisoned_meta.title = Some("Untitled session".into());
+        let poisoned = entry_with_meta(poisoned_meta);
+        assert!(session_list_entry_to_picker_entry(&poisoned).is_none());
+        assert_eq!(session_list_entry_to_roster(&poisoned).title, None);
+
+        // 3. Goal-only multi-line session resolves to a clean single-line summary.
+        let mut goal_meta = GrowSessionMeta::new("s-goal", Path::new("/ws"));
+        goal_meta.goal_state = Some(GoalState::new("Ship OpenSpec\n  multi-line goal", None));
+        let goal = entry_with_meta(goal_meta);
+        let picker = session_list_entry_to_picker_entry(&goal).expect("goal session must appear");
+        assert_eq!(picker.summary, "Ship OpenSpec multi-line goal");
+        assert_eq!(
+            session_list_entry_to_roster(&goal).title.as_deref(),
+            Some("Ship OpenSpec multi-line goal")
+        );
+
+        // 4. Image-only session (`last_prompt = Some("[1 attached image(s)]")`) stays visible.
+        let mut img_meta = GrowSessionMeta::new("s-img", Path::new("/ws"));
+        img_meta.last_prompt = Some("[1 attached image(s)]".into());
+        let img = entry_with_meta(img_meta);
+        let img_picker =
+            session_list_entry_to_picker_entry(&img).expect("image-only session must appear");
+        assert_eq!(img_picker.summary, "[1 attached image(s)]");
+        assert_eq!(
+            session_list_entry_to_roster(&img).title.as_deref(),
+            Some("[1 attached image(s)]")
+        );
+
+        // 5. Deep-search projection omits empty/poisoned sessions, cleans multi-line summaries,
+        //    and falls back blank `last_prompt` snippets to `goal_state.objective`.
+        let mut blank_lp_goal_meta = GrowSessionMeta::new("s-blank-lp", Path::new("/ws"));
+        blank_lp_goal_meta.last_prompt = Some("   ".into());
+        blank_lp_goal_meta.goal_state =
+            Some(GoalState::new("Goal behind\n  blank last_prompt", None));
+        let hits = map_deep_search_hits(vec![
+            empty.clone(),
+            poisoned.clone(),
+            entry_with_meta(blank_lp_goal_meta),
+        ]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "s-blank-lp");
+        assert_eq!(hits[0].summary, "Goal behind blank last_prompt");
+        assert_eq!(
+            hits[0].snippet.as_deref(),
+            Some("Goal behind blank last_prompt")
+        );
+
+        // 6. CWD-to-All fallback triggers when CWD contains only empty/poisoned sessions.
+        let (picked, scope) = map_picker_entries_with_cwd_fallback(&[empty, poisoned], || {
+            Ok(vec![goal.clone()])
+        })
+        .unwrap();
+        assert_eq!(scope, crate::app::root::effects::ListScope::All);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "s-goal");
+    }
+}

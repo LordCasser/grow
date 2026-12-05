@@ -476,6 +476,7 @@ mod tests {
         let activity = TurnActivity::Retrying {
             attempt: 2,
             max_retries: 5,
+            delay_ms: 8_000,
             reason: "timeout".to_owned(),
         };
         let state = TitleState {

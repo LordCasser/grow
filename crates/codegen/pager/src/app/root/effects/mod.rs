@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use grow_runtime::NewSessionParams;
 use grow_runtime::types::{
-    SearchSessionHit, SessionInfoData, model_display_name, should_show_model_fingerprint,
+    SessionInfoData, model_display_name, should_show_model_fingerprint,
 };
 use tokio::task::JoinSet;
 
@@ -1000,21 +1000,9 @@ pub(crate) fn execute(
                     let cwd_entries = rt
                         .list_sessions(Some(&cwd))
                         .map_err(|e| e.to_string())?;
-                    if !cwd_entries.is_empty() {
-                        let mapped = cwd_entries
-                            .iter()
-                            .filter_map(session_list_entry_to_picker_entry)
-                            .take(30)
-                            .collect();
-                        return Ok((mapped, ListScope::Cwd));
-                    }
-                    let all_entries = rt.list_sessions(None).map_err(|e| e.to_string())?;
-                    let mapped = all_entries
-                        .iter()
-                        .filter_map(session_list_entry_to_picker_entry)
-                        .take(30)
-                        .collect();
-                    Ok((mapped, ListScope::All))
+                    map_picker_entries_with_cwd_fallback(&cwd_entries, || {
+                        rt.list_sessions(None).map_err(|e| e.to_string())
+                    })
                 })
                 .await;
                 match res {
@@ -1071,17 +1059,14 @@ pub(crate) fn execute(
             let cwd = cwd.to_path_buf();
             tasks.spawn(async move {
                 let sessions = tokio::task::spawn_blocking(move || {
-                    let entries = rt
-                        .list_sessions(Some(&cwd))
-                        .ok()
-                        .filter(|v| !v.is_empty())
-                        .or_else(|| rt.list_sessions(None).ok())
-                        .unwrap_or_default();
-                    entries
+                    let cwd_entries = rt.list_sessions(Some(&cwd)).ok().unwrap_or_default();
+                    let (picked, _) = map_picker_entries_with_cwd_fallback(&cwd_entries, || {
+                        Ok(rt.list_sessions(None).ok().unwrap_or_default())
+                    })
+                    .unwrap_or_else(|_| (Vec::new(), ListScope::All));
+                    picked
                         .iter()
-                        .filter_map(session_list_entry_to_picker_entry)
-                        .take(30)
-                        .map(|p| session_picker_entry_to_roster(&p))
+                        .map(session_picker_entry_to_roster)
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -2357,7 +2342,7 @@ pub(crate) fn execute(
                     Ok(snap) => {
                         let cfg = rt.config_snapshot();
                         let info = build_session_info_from_snapshot(&snap, &cfg);
-                        let title = (!snap.title.trim().is_empty()).then(|| snap.title.clone());
+                        let title = crate::views::session_title::usable_snapshot_title(&snap);
                         let text =
                             format_session_info(&info, title.as_deref(), show_resolved_model);
                         TaskResult::SessionInfoComplete {
@@ -2972,26 +2957,7 @@ pub(crate) fn execute(
                 let res = tokio::task::spawn_blocking(move || rt.search_sessions(&query)).await;
                 match res {
                     Ok(Ok(entries)) => {
-                        let results = entries
-                            .into_iter()
-                            .take(20)
-                            .map(|entry| {
-                                let updated_at = chrono::DateTime::from_timestamp_millis(
-                                    entry.meta.updated_at_ms,
-                                )
-                                .map(|dt| dt.to_rfc3339())
-                                .unwrap_or_default();
-                                SearchSessionHit {
-                                    session_id: entry.meta.id.clone(),
-                                    cwd: entry.meta.cwd.clone(),
-                                    summary: entry.meta.display_title().to_owned(),
-                                    updated_at,
-                                    score: 1.0,
-                                    matched_fields: vec!["content".into()],
-                                    snippet: entry.meta.last_prompt.clone(),
-                                }
-                            })
-                            .collect();
+                        let results = map_deep_search_hits(entries);
                         TaskResult::DeepSearchResults {
                             results,
                             seq,
@@ -3068,12 +3034,10 @@ pub(crate) fn execute(
                     .await
                     .ok()
                     .and_then(|meta| {
-                        let is_manual = meta.manual_title && meta.title.is_some();
+                        let is_manual = meta.has_manual_title();
                         let display = meta
-                            .title
-                            .clone()
-                            .or_else(|| meta.last_prompt.clone())
-                            .filter(|s| !s.trim().is_empty())?;
+                            .resolved_title()
+                            .and_then(crate::views::session_title::clean_single_line_session_title)?;
                         Some((display, is_manual))
                     });
                 TaskResult::SessionTitleFromDisk { agent_id, title }

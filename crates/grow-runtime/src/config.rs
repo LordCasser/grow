@@ -15,6 +15,73 @@ use tool_types::ReasoningEffort;
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
+pub const DEFAULT_MODEL_RETRY_MAX_ATTEMPTS: u32 = 10;
+pub const DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS: u64 = 1_000;
+pub const DEFAULT_MODEL_RETRY_MAX_DELAY_MS: u64 = 60_000;
+pub const DEFAULT_MODEL_RETRY_ON_MID_STREAM: bool = true;
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
+pub const MAX_STREAM_IDLE_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Exponential-backoff retry policy applied to Solaris turn, compaction, and sideband requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRetryConfig {
+    pub max_attempts: u32,
+    pub initial_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub retry_on_mid_stream: bool,
+}
+
+impl Default for ModelRetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+            initial_delay_ms: DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
+            max_delay_ms: DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
+            retry_on_mid_stream: DEFAULT_MODEL_RETRY_ON_MID_STREAM,
+        }
+    }
+}
+
+impl ModelRetryConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=solaris_agent::MAX_MODEL_RETRY_MAX_ATTEMPTS).contains(&self.max_attempts) {
+            return Err(format!(
+                "[retry].max_attempts must be in 1..={} (got {})",
+                solaris_agent::MAX_MODEL_RETRY_MAX_ATTEMPTS,
+                self.max_attempts
+            ));
+        }
+        if self.initial_delay_ms > solaris_agent::MAX_MODEL_RETRY_INITIAL_DELAY_MS {
+            return Err(format!(
+                "[retry].initial_delay_ms must be in 0..={} (got {})",
+                solaris_agent::MAX_MODEL_RETRY_INITIAL_DELAY_MS,
+                self.initial_delay_ms
+            ));
+        }
+        if self.max_delay_ms > solaris_agent::MAX_MODEL_RETRY_MAX_DELAY_MS {
+            return Err(format!(
+                "[retry].max_delay_ms must be in 0..={} (got {})",
+                solaris_agent::MAX_MODEL_RETRY_MAX_DELAY_MS,
+                self.max_delay_ms
+            ));
+        }
+        if self.max_delay_ms < self.initial_delay_ms {
+            return Err(format!(
+                "[retry].max_delay_ms ({}) must be >= [retry].initial_delay_ms ({})",
+                self.max_delay_ms, self.initial_delay_ms
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_solaris_options(self) -> solaris_agent::ModelRetryOptions {
+        solaris_agent::ModelRetryOptions::new()
+            .with_max_attempts(self.max_attempts)
+            .with_initial_delay_ms(self.initial_delay_ms)
+            .with_max_delay_ms(self.max_delay_ms)
+            .with_retry_on_mid_stream(self.retry_on_mid_stream)
+    }
+}
 
 /// Wire protocol spoken by a configured LLM provider, matching `solaris-agent` v0.5.0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -261,6 +328,8 @@ pub struct RuntimeConfig {
     pub subagent_toggle: HashMap<String, bool>,
     pub isolate_subagent_worktrees: bool,
     pub goal_verify_completion: bool,
+    pub model_retry: ModelRetryConfig,
+    pub stream_idle_timeout_ms: Option<u64>,
 }
 
 impl Default for RuntimeConfig {
@@ -293,6 +362,8 @@ impl Default for RuntimeConfig {
             subagent_toggle: HashMap::new(),
             isolate_subagent_worktrees: false,
             goal_verify_completion: false,
+            model_retry: ModelRetryConfig::default(),
+            stream_idle_timeout_ms: Some(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
         }
     }
 }
@@ -606,6 +677,8 @@ impl RuntimeConfig {
             },
         );
 
+        let (model_retry, stream_idle_timeout_ms) = parse_retry_config(&raw)?;
+
         Ok(Self {
             raw,
             default_model,
@@ -634,6 +707,8 @@ impl RuntimeConfig {
             subagent_toggle,
             isolate_subagent_worktrees,
             goal_verify_completion,
+            model_retry,
+            stream_idle_timeout_ms,
         })
     }
 
@@ -922,6 +997,106 @@ pub fn parse_reasoning_effort(token: &str) -> Option<ReasoningEffort> {
     }
 }
 
+/// Strictly parse and validate optional user `[retry]` configuration.
+fn parse_retry_config(raw: &toml::Value) -> Result<(ModelRetryConfig, Option<u64>), String> {
+    let mut cfg = ModelRetryConfig::default();
+    let mut stream_idle_timeout_ms = Some(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+
+    let Some(retry_val) = raw.get("retry") else {
+        return Ok((cfg, stream_idle_timeout_ms));
+    };
+    let Some(tbl) = retry_val.as_table() else {
+        return Err("[retry] must be a TOML table".to_owned());
+    };
+
+    const VALID_KEYS: &[&str] = &[
+        "max_attempts",
+        "initial_delay_ms",
+        "max_delay_ms",
+        "retry_on_mid_stream",
+        "stream_idle_timeout_ms",
+    ];
+
+    for (key, val) in tbl {
+        match key.as_str() {
+            "max_attempts" => {
+                let raw_int = val.as_integer().ok_or_else(|| {
+                    format!(
+                        "[retry].max_attempts must be an integer in 1..={} (got {val})",
+                        solaris_agent::MAX_MODEL_RETRY_MAX_ATTEMPTS
+                    )
+                })?;
+                cfg.max_attempts = u32::try_from(raw_int).map_err(|_| {
+                    format!(
+                        "[retry].max_attempts must be in 1..={} (got {raw_int})",
+                        solaris_agent::MAX_MODEL_RETRY_MAX_ATTEMPTS
+                    )
+                })?;
+            }
+            "initial_delay_ms" => {
+                let raw_int = val.as_integer().ok_or_else(|| {
+                    format!(
+                        "[retry].initial_delay_ms must be an integer in 0..={} (got {val})",
+                        solaris_agent::MAX_MODEL_RETRY_INITIAL_DELAY_MS
+                    )
+                })?;
+                cfg.initial_delay_ms = u64::try_from(raw_int).map_err(|_| {
+                    format!(
+                        "[retry].initial_delay_ms must be in 0..={} (got {raw_int})",
+                        solaris_agent::MAX_MODEL_RETRY_INITIAL_DELAY_MS
+                    )
+                })?;
+            }
+            "max_delay_ms" => {
+                let raw_int = val.as_integer().ok_or_else(|| {
+                    format!(
+                        "[retry].max_delay_ms must be an integer in 0..={} (got {val})",
+                        solaris_agent::MAX_MODEL_RETRY_MAX_DELAY_MS
+                    )
+                })?;
+                cfg.max_delay_ms = u64::try_from(raw_int).map_err(|_| {
+                    format!(
+                        "[retry].max_delay_ms must be in 0..={} (got {raw_int})",
+                        solaris_agent::MAX_MODEL_RETRY_MAX_DELAY_MS
+                    )
+                })?;
+            }
+            "retry_on_mid_stream" => {
+                cfg.retry_on_mid_stream = val.as_bool().ok_or_else(|| {
+                    format!("[retry].retry_on_mid_stream must be a boolean (got {val})")
+                })?;
+            }
+            "stream_idle_timeout_ms" => {
+                let raw_int = val.as_integer().ok_or_else(|| {
+                    format!(
+                        "[retry].stream_idle_timeout_ms must be an integer (0 to disable, or 1..={MAX_STREAM_IDLE_TIMEOUT_MS}; got {val})"
+                    )
+                })?;
+                let parsed = u64::try_from(raw_int).map_err(|_| {
+                    format!(
+                        "[retry].stream_idle_timeout_ms must be 0 or in 1..={MAX_STREAM_IDLE_TIMEOUT_MS} (got {raw_int})"
+                    )
+                })?;
+                if parsed > MAX_STREAM_IDLE_TIMEOUT_MS {
+                    return Err(format!(
+                        "[retry].stream_idle_timeout_ms must be 0 or in 1..={MAX_STREAM_IDLE_TIMEOUT_MS} (got {parsed})"
+                    ));
+                }
+                stream_idle_timeout_ms = (parsed > 0).then_some(parsed);
+            }
+            unknown => {
+                return Err(format!(
+                    "unknown key '[retry].{unknown}' (expected one of: {})",
+                    VALID_KEYS.join(", ")
+                ));
+            }
+        }
+    }
+
+    cfg.validate()?;
+    Ok((cfg, stream_idle_timeout_ms))
+}
+
 fn parse_permission_rules(raw: &toml::Value) -> PermissionRules {
     let Some(perms) = raw.get("permissions").and_then(toml::Value::as_table) else {
         return PermissionRules::default();
@@ -949,7 +1124,7 @@ fn parse_permission_rules(raw: &toml::Value) -> PermissionRules {
 /// enforcing an explicit per-key layering policy:
 ///
 /// - User-only (ignored from project): `ui`, `pager`, `dashboard`, `folder_trust`,
-///   `hints`, `sandbox.profile`, `sandbox.auto_allow_bash`, `hooks.disabled`,
+///   `hints`, `retry`, `sandbox.profile`, `sandbox.auto_allow_bash`, `hooks.disabled`,
 ///   `permissions.mode`.
 /// - Additive-only / security-preserving:
 ///   - `sandbox.profiles.<name>`: project may add new custom profile names only;
@@ -964,7 +1139,14 @@ pub fn merge_trusted_project_config(base: &mut toml::Value, project: &toml::Valu
         return;
     };
 
-    const USER_ONLY_TOP_LEVEL: &[&str] = &["ui", "pager", "dashboard", "folder_trust", "hints"];
+    const USER_ONLY_TOP_LEVEL: &[&str] = &[
+        "ui",
+        "pager",
+        "dashboard",
+        "folder_trust",
+        "hints",
+        "retry",
+    ];
     const BUILTIN_SANDBOX_PROFILES: &[&str] =
         &["workspace", "devbox", "read-only", "readonly", "strict", "off", "none"];
 
@@ -2380,5 +2562,74 @@ display_name = "GPT"
         .unwrap();
         let remote_cfg = RuntimeConfig::load_in(&home, None).unwrap();
         assert!(remote_cfg.validate_llm_configuration().is_err());
+    }
+
+    #[test]
+    fn retry_config_defaults_overrides_validation_and_user_only_merge() {
+        // Empty TOML matches RuntimeConfig::default() identically.
+        let empty = RuntimeConfig::from_toml(toml::Value::Table(toml::map::Map::new()), None)
+            .expect("empty config parses");
+        let def = RuntimeConfig::default();
+        assert_eq!(empty.model_retry, def.model_retry);
+        assert_eq!(empty.stream_idle_timeout_ms, def.stream_idle_timeout_ms);
+        assert_eq!(empty.model_retry.max_attempts, 10);
+        assert_eq!(empty.model_retry.initial_delay_ms, 1_000);
+        assert_eq!(empty.model_retry.max_delay_ms, 60_000);
+        assert!(empty.model_retry.retry_on_mid_stream);
+        assert_eq!(empty.stream_idle_timeout_ms, Some(300_000));
+
+        // Valid overrides including zero delays and stream_idle_timeout_ms = 0 (disabled).
+        let valid_raw: toml::Value = toml::from_str(
+            r#"
+[retry]
+max_attempts = 7
+initial_delay_ms = 0
+max_delay_ms = 0
+retry_on_mid_stream = false
+stream_idle_timeout_ms = 0
+"#,
+        )
+        .unwrap();
+        let parsed = RuntimeConfig::from_toml(valid_raw, None).unwrap();
+        assert_eq!(parsed.model_retry.max_attempts, 7);
+        assert_eq!(parsed.model_retry.initial_delay_ms, 0);
+        assert_eq!(parsed.model_retry.max_delay_ms, 0);
+        assert!(!parsed.model_retry.retry_on_mid_stream);
+        assert_eq!(parsed.stream_idle_timeout_ms, None);
+
+        // Fail-closed invalid cases: non-table, unknown key, float, negative, u32 overflow, bounds, max < initial.
+        for (label, snippet) in [
+            ("non-table", r#"retry = "fast""#),
+            ("unknown-key", "[retry]\nmax_attempt = 5\n"),
+            ("max_attempts-zero", "[retry]\nmax_attempts = 0\n"),
+            ("max_attempts-over-10", "[retry]\nmax_attempts = 11\n"),
+            ("max_attempts-negative", "[retry]\nmax_attempts = -1\n"),
+            ("max_attempts-u32-overflow", "[retry]\nmax_attempts = 4294967297\n"),
+            ("initial-float", "[retry]\ninitial_delay_ms = 1000.0\n"),
+            ("initial-negative", "[retry]\ninitial_delay_ms = -5\n"),
+            ("initial-over-cap", "[retry]\ninitial_delay_ms = 60001\n"),
+            ("max-over-cap", "[retry]\nmax_delay_ms = 300001\n"),
+            ("max-below-default-initial", "[retry]\nmax_delay_ms = 500\n"),
+            ("max-below-explicit-initial", "[retry]\ninitial_delay_ms = 5000\nmax_delay_ms = 4000\n"),
+            ("mid-stream-not-bool", "[retry]\nretry_on_mid_stream = 1\n"),
+            ("idle-negative", "[retry]\nstream_idle_timeout_ms = -1\n"),
+            ("idle-over-day", "[retry]\nstream_idle_timeout_ms = 86400001\n"),
+            ("idle-float", "[retry]\nstream_idle_timeout_ms = 30000.5\n"),
+        ] {
+            let v: toml::Value = toml::from_str(snippet).unwrap();
+            assert!(
+                RuntimeConfig::from_toml(v, None).is_err(),
+                "expected invalid [retry] case '{label}' to fail closed"
+            );
+        }
+
+        // Trusted project config MUST NOT override user `[retry]`.
+        let mut user: toml::Value = toml::from_str("[retry]\nmax_attempts = 9\n").unwrap();
+        let project: toml::Value =
+            toml::from_str("[retry]\nmax_attempts = 1\nstream_idle_timeout_ms = 0\n").unwrap();
+        merge_trusted_project_config(&mut user, &project);
+        let merged = RuntimeConfig::from_toml(user, None).unwrap();
+        assert_eq!(merged.model_retry.max_attempts, 9);
+        assert_eq!(merged.stream_idle_timeout_ms, Some(DEFAULT_STREAM_IDLE_TIMEOUT_MS));
     }
 }

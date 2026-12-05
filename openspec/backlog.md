@@ -19,6 +19,8 @@
 | `pty_e2e_config_ui` 剩余 v2→v3 用例对齐 | `/plugins` 已移除、`reasoning_efforts` 取消自定义标签、`prompt_suggestion` mock probe、`verb_group_streaming_fold_pty` 节奏断言 | `pty_e2e_smoke` 已 29/29 全绿，`pty_e2e_config_ui` 11/15 通过；其余 4 项属 v2 功能移除或测试节奏漂移，需按 v3 契约单独清理或改写。 |
 | `pager-pty-harness` 与剩余 v2→v3 PTY 用例迁移 | `plan_approval_resume.rs` / `prompt_history_durable_quit.rs`（仍读取已删除的 v2 `sessions/<cwd>/<sid>/timeline.jsonl`）、`resize_preserves_scroll_position`、`queued_bash_promotion_renders_output_pty`、`minimal_parked_plan_commits_to_scrollback`、`minimal_parked_plan_survives_quit`、`minimal_ctrl_d_confirms_and_quits`、`crates/codegen/cli/tests/update_notice_pty.rs`（仍等待 `"grow · Mock"`） | v3 会话已迁至 Solaris `$GROW_HOME/state/sessions/<sid>/journal.jsonl`，且 minimal 模式 parked-plan / Ctrl+C 清除确认与旧 mock 标头存在 v2→v3 漂移；上述 PTY 用例需按 v3 存储与 UI 契约单独迁写，未迁写前不纳入 `core-regression` 阻断门禁。 |
 | `local-coordination` 主规范 v2 残留条文对账 | `openspec/specs/local-coordination/spec.md` 与 `docs/architecture/local-coordination.md` | 仍保留 v2 `crates/codegen/shell` 跨进程 peer IPC / ACP 协调条文与已删除的 `scripts/test_local_coordination.py` 引用；待 v3 多会话/跨会话协调边界稳定后独立清理对账。 |
+| v3 宿主侧 `/skill` 斜杠展开缺失 | `crates/codegen/pager/src/app/root/effects/helpers.rs::blocks_to_content_parts` 与 `crates/grow-runtime/src/controller.rs::submit_prompt_for` | Pager 将用户 `/skill` 写入 `meta["grow/skillSelection"]` 但转换到 `ContentPart` 时丢弃，导致 `disable_model_invocation: true` 的仅用户斜杠技能在 v3 无法由宿主展开；待独立 change 补齐宿主侧显式技能展开与 `$ARGUMENTS` 传递。 |
+| `render_agent_system_prompt_with_rules` 预加载技能错误处理与模板边界 | `crates/grow-runtime/src/presets.rs::render_agent_system_prompt_with_rules` | 当前以 `if let Ok(...)` 吞掉 `resolve_preloaded_skills` 失败并将预加载技能正文拼入经 minijinja 渲染的 `prompt_body`；需独立梳理预加载失败传播与正文免模板解释边界。 |
 
 ## 明确暂缓的方向
 

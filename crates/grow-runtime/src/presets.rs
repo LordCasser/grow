@@ -370,43 +370,123 @@ pub fn canonical_skill_id(name: &str) -> String {
     }
 }
 
-/// Convert enabled Grow skills into pure-data Solaris v0.9.0 [`solaris_agent::SkillDefinition`]s
-/// and profile [`solaris_agent::KnowledgeOptions`] (zero `_skills/` disk materialization).
+/// Derive the Solaris `SKILL_ID` for a Grow [`SkillInfo`]:
+/// - Native skills use a single sanitized segment (`<name>`).
+/// - Plugin skills use a two-segment namespaced ID (`<plugin>/<name>`) so native
+///   and plugin skills with the same bare name never collide.
+pub fn solaris_skill_id(skill: &SkillInfo) -> String {
+    match skill.plugin_name.as_deref().filter(|p| !p.trim().is_empty()) {
+        Some(plugin) => {
+            let p = canonical_skill_id(plugin);
+            let mut n = canonical_skill_id(&skill.name);
+            let max_total = solaris_agent::MAX_SKILL_ID_BYTES;
+            if p.len() + 1 + n.len() > max_total {
+                let keep = max_total.saturating_sub(p.len() + 1).max(1);
+                n = n.chars().take(keep).collect();
+            }
+            let combined = format!("{p}/{n}");
+            if solaris_agent::is_valid_skill_id(&combined) {
+                combined
+            } else {
+                canonical_skill_id(&skill.name)
+            }
+        }
+        None => canonical_skill_id(&skill.name),
+    }
+}
+
+/// Convert enabled, model-invocable Grow skills into pure-data Solaris
+/// [`solaris_agent::SkillDefinition`]s and profile [`solaris_agent::KnowledgeOptions`].
+///
+/// Reuses `tools::implementations::skills::skill` for 1 MiB bounded loading, YAML
+/// frontmatter stripping, bounded single-pass static token expansion (`${SKILL_DIR}`,
+/// `${GROW_PLUGIN_ROOT}`, `${GROW_PLUGIN_DATA}`), and internal Markdown link resolution,
+/// and prepends `Base directory for this skill:` at byte 0 for filesystem-backed skills.
 pub fn build_skills_surface(
     skills: &[SkillInfo],
 ) -> (
     Vec<solaris_agent::SkillDefinition>,
     Option<solaris_agent::KnowledgeOptions>,
 ) {
-    let enabled: Vec<&SkillInfo> = skills.iter().filter(|s| s.enabled).collect();
-    if enabled.is_empty() {
+    use tools::implementations::skills::skill::{
+        load_skill_body_for_catalog_sync, skill_base_dir,
+    };
+
+    if skills.is_empty() {
         return (Vec::new(), None);
     }
 
-    let mut defs = Vec::with_capacity(enabled.len());
+    let mut defs = Vec::with_capacity(skills.len());
     let mut seen_ids = std::collections::HashSet::new();
-    for skill in enabled {
-        let id = canonical_skill_id(&skill.name);
+    for skill in skills {
+        let id = solaris_skill_id(skill);
+        // First-seen-wins before eligibility/read checks: a disabled, model-disabled,
+        // or unreadable higher-precedence skill must never fall back to a lower-precedence shadow.
         if !seen_ids.insert(id.clone()) {
             continue;
         }
+        if !skill.enabled || skill.disable_model_invocation {
+            continue;
+        }
+
         let desc = if skill.description.trim().is_empty() {
             format!("Use when the task relates to {}", skill.name)
         } else {
             skill.description.trim().to_owned()
         };
-        let raw_body = std::fs::read_to_string(&skill.path)
-            .unwrap_or_else(|_| format!("# {}\n\n{}\n", skill.name, desc));
-        let body = if raw_body.trim().is_empty() {
+
+        let loaded_body = match load_skill_body_for_catalog_sync(skill) {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::warn!(
+                    skill = %skill.name,
+                    path = %skill.path,
+                    error = %error,
+                    "skipping unreadable or oversized skill from Solaris skills surface"
+                );
+                continue;
+            }
+        };
+
+        // Solaris `normalize_skill_definition` rejects empty/whitespace bodies with 400.
+        let body = if loaded_body.trim().is_empty() {
             format!("# {}\n\n{}\n", skill.name, desc)
         } else {
-            raw_body
+            loaded_body
         };
-        defs.push(
-            solaris_agent::SkillDefinition::new(id, desc.clone(), body)
-                .with_name(skill.name.clone())
-                .with_when_to_use(desc),
-        );
+
+        let final_body = match skill_base_dir(skill) {
+            Some(base_dir) => format!(
+                "Base directory for this skill: {}\n\
+                 Resolve any relative paths mentioned in this skill against this base directory (not the project working directory), and strip any `#anchor` fragment before calling file-reading tools.\n\n\
+                 {body}",
+                base_dir.display()
+            ),
+            None => body,
+        };
+
+        if final_body.len() > solaris_agent::MAX_SKILL_BODY_BYTES {
+            tracing::warn!(
+                skill = %skill.name,
+                path = %skill.path,
+                bytes = final_body.len(),
+                max_bytes = solaris_agent::MAX_SKILL_BODY_BYTES,
+                "skipping skill whose assembled body exceeds Solaris MAX_SKILL_BODY_BYTES"
+            );
+            continue;
+        }
+
+        let mut def = solaris_agent::SkillDefinition::new(id, desc.clone(), final_body)
+            .with_name(skill.name.clone());
+        if let Some(when) = skill
+            .when_to_use
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty() && *w != desc)
+        {
+            def = def.with_when_to_use(when.to_owned());
+        }
+        defs.push(def);
     }
 
     if defs.is_empty() {
@@ -665,7 +745,7 @@ pub async fn build_session_prompt_catalog_in(
             instructions.push_str(
                 "\n\n## Isolated Worktree Constraint\n\
                  You are running inside an isolated Git worktree assigned to this conversation. \
-                 Always use relative file paths; writes targeting absolute paths outside your assigned worktree are rejected.",
+                 Always use relative file paths for workspace files; writes targeting absolute paths outside your assigned worktree are rejected (reading external skill companion files by absolute path is permitted).",
             );
         }
         subagent_entries.push(SubagentProfileSpec {
@@ -701,7 +781,7 @@ pub async fn build_session_prompt_catalog_in(
             instructions.push_str(
                 "\n\n## Isolated Worktree Constraint\n\
                  You are running inside an isolated Git worktree assigned to this conversation. \
-                 Always use relative file paths; writes targeting absolute paths outside your assigned worktree are rejected.",
+                 Always use relative file paths for workspace files; writes targeting absolute paths outside your assigned worktree are rejected (reading external skill companion files by absolute path is permitted).",
             );
         }
         subagent_entries.push(SubagentProfileSpec {
@@ -813,7 +893,8 @@ pub fn render_orchestrator_system_prompt(
          2. Batch independent research or isolated worktree coding tasks in parallel, then explicitly wait for convergence with `conversation_observe(conversationIds: [...], wait: true)` (never summarize child work before observing completion). Use `conversation_delegate(targetId, prompt, artifactRefs?)` to assign a formal tracked follow-up turn to an existing non-closed, non-paused child.\n\
          3. Use `conversation_configure(targetId, model?, effort?)` to update a strict descendant's model or effort safely (queued for the next safe boundary if `active`, applied immediately in-place if `idle`/`paused`; `effort: null` clears effort), `conversation_ask` for non-intrusive read-only questions (including on permanently `closed` children), `conversation_send` (`autoWake?: bool`, default `true`) only on non-closed (`acceptsSend: true`) children (never retry `conversation_send` on `target-closed`; use `conversation_ask` or `conversation_spawn`), `conversation_cancel` to stop obsolete turns, and `conversation_terminate` to permanently retire finished `persistent` children and reclaim `maxOpenChildren` slots.\n\
          4. After a worktree-isolated child completes, inspect its diff with `worktree_land(action=\"diff\", conversation_id=...)`, land clean changes serially with `worktree_land(action=\"apply\", conversation_id=...)` (or discard via `action=\"discard\"`), and then call `conversation_terminate(targetId=...)` to release its slot (`conversation_terminate` alone leaves the git worktree intact on disk).\n\
-         5. Keep your own `task_board` clean before finishing a turn so you do not trigger unnecessary settle bounces.\n",
+         5. Keep your own `task_board` clean before finishing a turn so you do not trigger unnecessary settle bounces.\n\
+         6. When loading on-demand skills with `load_skill`, resolve any skill-relative paths against the skill's `Base directory for this skill` (not the workspace) and read companion files with your file-reading tool using absolute paths (stripping `#anchor`).\n",
         cwd.display(),
         behavior_overlay_prompt(BehaviorId::Orchestrator),
         roster,
@@ -1293,6 +1374,7 @@ mod tests {
         assert!(prompt.contains("worktree_land"));
         assert!(prompt.contains("## Available Models & Reasoning Efforts"));
         assert!(prompt.contains("`openai/gpt-5` (efforts: low, high)"));
+        assert!(prompt.contains("Base directory for this skill"));
     }
 
     #[tokio::test]
@@ -1327,5 +1409,254 @@ mod tests {
         let trusted = discover_available_skills_in_home_with_trust(&home, &ws, &cfg, true).await;
         assert!(trusted.iter().any(|s| s.name == "user-skill"));
         assert!(trusted.iter().any(|s| s.name == "proj-skill"));
+    }
+
+    #[test]
+    fn build_skills_surface_prepares_links_base_dir_namespaces_and_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+
+        let se_dir = root.join("software-engineering");
+        std::fs::create_dir_all(se_dir.join("references")).unwrap();
+        std::fs::write(se_dir.join("references/handoffs.md"), "# Handoffs").unwrap();
+        std::fs::write(se_dir.join("references/rust.md"), "# Rust").unwrap();
+        std::fs::write(se_dir.join("references/my guide.md"), "# Space Guide").unwrap();
+        std::fs::write(
+            se_dir.join("SKILL.md"),
+            "---\nname: software-engineering\ndescription: Shared SE rules\n---\n\n\
+             Read [Handoffs](references/handoffs.md), [Rust](references/rust.md#errors), \
+             [Spaced](references/my%20guide.md), `${SKILL_DIR}/scripts/check.py`, and `references/raw.md`.\n",
+        )
+        .unwrap();
+
+        // Plugin skill sharing bare name `software-engineering` must get `<plugin>/<name>` ID.
+        let plug_dir = root.join("plug-se");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        std::fs::write(
+            plug_dir.join("SKILL.md"),
+            "---\nname: software-engineering\ndescription: Plugin SE\n---\nPlugin body.\n",
+        )
+        .unwrap();
+
+        // Higher-precedence disabled skill shadows a lower-precedence enabled duplicate.
+        let shadow_dir = root.join("shadow");
+        std::fs::create_dir_all(&shadow_dir).unwrap();
+        std::fs::write(shadow_dir.join("SKILL.md"), "Shadow body").unwrap();
+
+        // Higher-precedence disable_model_invocation skill must be omitted without falling back.
+        let user_only_dir = root.join("user-only");
+        std::fs::create_dir_all(&user_only_dir).unwrap();
+        std::fs::write(user_only_dir.join("SKILL.md"), "User only body").unwrap();
+
+        // Oversized (> 1 MiB) skill must be skipped without truncation/fallback.
+        let big_dir = root.join("big");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        std::fs::write(big_dir.join("SKILL.md"), "x".repeat(1024 * 1024 + 8)).unwrap();
+
+        // Empty valid skill body falls back to `# name\n\ndesc` while preserving base dir header.
+        let empty_dir = root.join("empty-skill");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(empty_dir.join("SKILL.md"), "---\nname: empty-skill\n---\n").unwrap();
+
+        let skills = vec![
+            SkillInfo {
+                name: "software-engineering".into(),
+                description: "Shared SE rules".into(),
+                when_to_use: Some("Shared SE rules".into()), // identical to desc -> must NOT duplicate
+                path: se_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "software-engineering".into(),
+                description: "Plugin SE".into(),
+                when_to_use: Some("When using acme plugin".into()), // distinct -> must forward
+                plugin_name: Some("acme".into()),
+                path: plug_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "shadowed".into(),
+                description: "Disabled winner".into(),
+                path: shadow_dir.join("SKILL.md").display().to_string(),
+                enabled: false,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "shadowed".into(),
+                description: "Enabled loser".into(),
+                path: shadow_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "user-only".into(),
+                description: "Slash only".into(),
+                path: user_only_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                disable_model_invocation: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "user-only".into(),
+                description: "Lower-precedence shadow".into(),
+                path: user_only_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                disable_model_invocation: false,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "too-big".into(),
+                description: "Oversized".into(),
+                path: big_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "too-big".into(),
+                description: "Lower-precedence valid shadow behind oversized".into(),
+                path: plug_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "missing-file".into(),
+                description: "Missing".into(),
+                path: root.join("does-not-exist/SKILL.md").display().to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "missing-file".into(),
+                description: "Lower-precedence valid shadow behind missing".into(),
+                path: plug_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "oversized-snapshot".into(),
+                description: "Preloaded snapshot over Solaris 2 MiB limit".into(),
+                path: "bundled://oversized-snapshot".into(),
+                body: Some("z".repeat(solaris_agent::MAX_SKILL_BODY_BYTES + 1)),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "oversized-snapshot".into(),
+                description: "Lower-precedence valid shadow behind oversized snapshot".into(),
+                path: "bundled://oversized-snapshot-shadow".into(),
+                body: Some("Should not leak".into()),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "empty-skill".into(),
+                description: "Empty body".into(),
+                path: empty_dir.join("SKILL.md").display().to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            SkillInfo {
+                name: "synthetic-snap".into(),
+                description: "In-memory skill".into(),
+                path: "bundled://synthetic-snap".into(),
+                body: Some("Synthetic instructions.".into()),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        let (defs, knowledge) = build_skills_surface(&skills);
+        assert!(knowledge.is_some());
+
+        let ids: Vec<&str> = defs.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "software-engineering",
+                "acme/software-engineering",
+                "empty-skill",
+                "synthetic-snap"
+            ]
+        );
+
+        let se = defs.iter().find(|d| d.id == "software-engineering").unwrap();
+        assert_eq!(se.when_to_use, None, "identical when_to_use must not duplicate desc");
+        assert!(
+            se.body.starts_with(&format!("Base directory for this skill: {}\n", se_dir.display())),
+            "base dir header must sit at byte 0: {}",
+            se.body
+        );
+        assert!(!se.body.contains("description: Shared SE rules"), "frontmatter must be stripped");
+        assert!(se.body.contains(&format!("[Handoffs]({})", se_dir.join("references/handoffs.md").display())));
+        assert!(se.body.contains(&format!("[Rust]({}#errors)", se_dir.join("references/rust.md").display())));
+        assert!(se.body.contains(&format!("[Spaced](<{}>)", se_dir.join("references/my guide.md").display())));
+        assert!(se.body.contains(&format!("`{}/scripts/check.py`", se_dir.display())));
+        assert!(se.body.contains("`references/raw.md`"));
+
+        let plug = defs.iter().find(|d| d.id == "acme/software-engineering").unwrap();
+        assert_eq!(plug.when_to_use.as_deref(), Some("When using acme plugin"));
+
+        let empty_def = defs.iter().find(|d| d.id == "empty-skill").unwrap();
+        assert!(empty_def.body.starts_with(&format!("Base directory for this skill: {}", empty_dir.display())));
+        assert!(empty_def.body.contains("# empty-skill"));
+
+        let synth = defs.iter().find(|d| d.id == "synthetic-snap").unwrap();
+        assert!(!synth.body.contains("Base directory for this skill:"));
+        assert_eq!(synth.body, "Synthetic instructions.");
+
+        // solaris_skill_id truncates 64B plugin + `/` + 64B name cleanly within MAX_SKILL_ID_BYTES (128).
+        let long_plugin_skill = SkillInfo {
+            name: "s".repeat(64),
+            plugin_name: Some("p".repeat(64)),
+            ..Default::default()
+        };
+        let long_id = solaris_skill_id(&long_plugin_skill);
+        assert!(long_id.len() <= solaris_agent::MAX_SKILL_ID_BYTES);
+        assert!(long_id.contains('/'));
+    }
+
+    #[tokio::test]
+    async fn isolated_worktree_subagents_permit_external_skill_companion_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = RuntimeConfig {
+            isolate_subagent_worktrees: true,
+            ..RuntimeConfig::default()
+        };
+        let catalog = build_session_prompt_catalog_in(
+            home.path(),
+            tmp.path(),
+            &cfg,
+            sample_renderer(),
+            false,
+            &[],
+            None,
+            None,
+        )
+        .await;
+        let coder = catalog
+            .subagent_entries
+            .iter()
+            .find(|p| p.profile_id == "coder")
+            .expect("coder profile");
+        let gp = catalog
+            .subagent_entries
+            .iter()
+            .find(|p| p.profile_id == "general-purpose")
+            .expect("general-purpose profile");
+        for spec in [coder, gp] {
+            assert!(spec.isolate_worktree);
+            assert!(
+                spec.instructions.contains("Isolated Worktree Constraint")
+                    && spec
+                        .instructions
+                        .contains("reading external skill companion files by absolute path is permitted")
+                    && spec.instructions.contains("<skills>"),
+                "subagent {} prompt must clarify worktree writes vs external skill reads and include <skills>",
+                spec.profile_id
+            );
+        }
     }
 }

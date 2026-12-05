@@ -551,7 +551,7 @@ fn resolve_resume_session_id(
         if let Some(by_title) = cwd_entries
             .iter()
             .chain(all.iter())
-            .find(|e| e.meta.title.as_deref() == Some(target))
+            .find(|e| e.meta.resolved_title() == Some(target))
         {
             return Ok(by_title.meta.id.clone());
         }

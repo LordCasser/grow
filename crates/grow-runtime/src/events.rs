@@ -185,6 +185,8 @@ pub struct TimelineCatalogEntry {
 pub struct SessionRuntimeSnapshot {
     pub session_id: String,
     pub title: String,
+    #[serde(default)]
+    pub manual_title: bool,
     pub cwd: PathBuf,
     pub worktree_path: Option<PathBuf>,
     pub model_state: SessionModelState,

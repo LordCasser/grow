@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-05
+skip_specs: true
+skip_specs_reason: Pure dependency pin upgrade from solaris-agent v0.20.0 (rev c8934120) to official GA tag v1.0.0 (commit b4137397). Diff inspection confirms zero Rust source (rust/src/) or Schema v7 changes (only rust/Cargo.toml version bump 0.20.0 -> 1.0.0, rust/Cargo.lock, and READMEs), preserving all external contracts unchanged.

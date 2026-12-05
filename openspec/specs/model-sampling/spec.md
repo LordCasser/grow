@@ -1852,3 +1852,18 @@ Grow v3 运行时 SHALL 链接 `solaris-agent` `v0.15.0` 并沿用其默认 `Con
 #### Scenario: Modest tool output stays inline on 200K-context models
 - **WHEN** 生效模型声明 `contextTokens = 200_000` 且工具返回大于 `8 KiB` 且小于 `80_000 B`（如 16 KiB）的文本结果
 - **THEN** 工具回执直接完整内联交付给下一轮模型采样，不触发 `artifactRef` 外置截断。
+
+### Requirement: Grow profiles configure resilient exponential-backoff LLM retry and stream idle timeouts
+`grow-runtime` SHALL configure `ProfileLimits.model_retry` (`solaris_agent::ModelRetryOptions`) and `ProfileLimits.stream_idle_timeout_ms` on both the root (`grow`) profile and every synthesized subagent profile during session creation and live surface reload, covering turn sampling, compaction, and sideband requests. Built-in defaults SHALL use `max_attempts = 10`, `initial_delay_ms = 1_000`, `max_delay_ms = 60_000`, `retry_on_mid_stream = true`, and `stream_idle_timeout_ms = Some(300_000)` (consistent between `RuntimeConfig::default()` and empty TOML). Users MAY override these values via the user-only `[retry]` table in `$GROW_HOME/config.toml` (`stream_idle_timeout_ms = 0` disables the idle timeout); non-table `retry`, unrecognized keys inside `[retry]`, non-integer/float/boolean types, negative integers, narrowing overflows, or out-of-range values (`max_attempts` outside `1..=10`, `initial_delay_ms > 60_000`, `max_delay_ms > 300_000`, `max_delay_ms < initial_delay_ms`, `stream_idle_timeout_ms > 86_400_000`) SHALL fail closed during config loading. Trusted project `.grow/config.toml` SHALL NOT override `[retry]`, and edits to `[retry]` in `$GROW_HOME/config.toml` SHALL propagate to open sessions through a dedicated `ConfigDomain::Retry` profile-only `AgentServer::update_surface` reload without rebuilding prompt catalogs, rebinding models, or emitting spurious `ModelsUpdated` broadcasts.
+
+#### Scenario: Built-in retry policy survives transient multi-attempt upstream transport outages
+- **WHEN** a Grow session starts with default configuration (or an explicit `[retry]` policy with `max_attempts = 8`) and the upstream model protocol returns 5 consecutive retryable `transport` failures before succeeding on attempt 6
+- **THEN** `build_runtime_profiles` configures both root and subagent profiles with `limits.model_retry` and `limits.stream_idle_timeout_ms`, Solaris executes exponential-backoff retries beyond its 4-attempt library default, emits `RuntimeEvent::AttemptRetry` for each retry with the configured `max_attempts`, and settles the turn cleanly on attempt 6 without aborting.
+
+#### Scenario: Invalid user `[retry]` configuration fails closed and project config cannot override it
+- **WHEN** `$GROW_HOME/config.toml` specifies a non-table `retry`, an unknown key inside `[retry]`, a float/negative/overflowing integer, or an out-of-bounds `[retry]` setting (such as `max_attempts = 0`, `max_attempts = 11`, `max_delay_ms < initial_delay_ms`, or `stream_idle_timeout_ms > 86_400_000`)
+- **THEN** `RuntimeConfig::from_toml_in` returns an explicit configuration error naming the offending field and valid range; when a trusted project `.grow/config.toml` contains `[retry]`, `merge_trusted_project_config` ignores it so the user's retry policy remains authoritative.
+
+#### Scenario: Editing `[retry]` in user config hot-reloads active sessions without model-domain churn
+- **WHEN** the user modifies `[retry]` values (including `stream_idle_timeout_ms = 0` to disable idle timeout) in `$GROW_HOME/config.toml`
+- **THEN** `ConfigDomainHashes::diff_domains` classifies the change exclusively under `ConfigDomain::Retry` (not `ConfigDomain::Models`), rebuilding profiles and applying a profile-only `AgentServer::update_surface` patch on open sessions without prompt-catalog rescans, model rebinding, or spurious `ModelsUpdated` events.

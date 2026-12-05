@@ -361,7 +361,9 @@ pub async fn run_with_preloaded_config(
         && let Some(id) = title_lookup_id
         && let Ok(meta) = grow_runtime::storage::read_session_meta_in(&config::grow_home(), id)
     {
-        session_title = meta.title.or(meta.last_prompt);
+        session_title = meta
+            .resolved_title()
+            .and_then(crate::views::session_title::clean_single_line_session_title);
     }
     let session_title_lookup = title_lookup_started.elapsed();
 

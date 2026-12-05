@@ -735,16 +735,19 @@ fn compute_activity(
             Some(TurnActivity::Retrying {
                 attempt,
                 max_retries,
+                delay_ms,
                 reason,
             }),
         ) => {
-            let reason = reason.trim();
-            let label = match (*max_retries > 0, reason.is_empty()) {
-                (true, false) => format!("Retrying ({attempt}/{max_retries} · {reason})…"),
-                (true, true) => format!("Retrying ({attempt}/{max_retries})…"),
-                (false, false) => format!("Retrying (attempt {attempt} · {reason})…"),
-                (false, true) => format!("Retrying (attempt {attempt})…"),
-            };
+            let label = format!(
+                "{}…",
+                crate::stream::tracker::format_retry_activity_core(
+                    *attempt,
+                    *max_retries,
+                    *delay_ms,
+                    reason,
+                )
+            );
             (Style::default().fg(theme.warning), label, false)
         }
         (AgentState::TurnRunning, Some(TurnActivity::Waiting(reason))) => (

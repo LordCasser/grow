@@ -501,11 +501,23 @@ fn sanitize(s: &str) -> String {
 /// here until the user actually sends something. Used by [`build_local_rows`]
 /// to keep such sessions off the dashboard.
 fn is_empty_top_level(agent: &AgentView) -> bool {
-    let has_text = |s: Option<&str>| s.map(str::trim).is_some_and(|t| !t.is_empty());
-    if has_text(agent.display_name.as_deref()) {
+    let has_usable_title = |s: Option<&str>| {
+        s.and_then(crate::views::session_title::clean_single_line_session_title)
+            .is_some()
+    };
+    if has_usable_title(agent.display_name.as_deref()) {
         return false;
     }
-    if has_text(agent.generated_session_title.as_deref()) {
+    if has_usable_title(agent.generated_session_title.as_deref()) {
+        return false;
+    }
+    if has_usable_title(
+        agent
+            .session
+            .goal_state
+            .as_ref()
+            .map(|g| g.objective.as_str()),
+    ) {
         return false;
     }
     if !agent.session.pending_prompts.is_empty() {
@@ -520,17 +532,22 @@ fn is_empty_top_level(agent: &AgentView) -> bool {
     true
 }
 fn top_level_label(agent: &AgentView) -> String {
-    if let Some(name) = agent.display_name.as_deref() {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return sanitize(trimmed);
-        }
+    if let Some(name) = agent.display_name.as_deref()
+        && let Some(clean) = crate::views::session_title::clean_single_line_session_title(name)
+    {
+        return sanitize(&clean);
     }
-    if let Some(title) = agent.generated_session_title.as_deref() {
-        let trimmed = title.trim();
-        if !trimmed.is_empty() {
-            return sanitize(trimmed);
-        }
+    if let Some(title) = agent.generated_session_title.as_deref()
+        && let Some(clean) = crate::views::session_title::clean_single_line_session_title(title)
+    {
+        return sanitize(&clean);
+    }
+    if let Some(goal) = agent.session.goal_state.as_ref()
+        && let Some(clean) =
+            crate::views::session_title::clean_single_line_session_title(&goal.objective)
+    {
+        let preview: String = clean.chars().take(60).collect();
+        return sanitize(&preview);
     }
     if let Some(first) = agent.session.pending_prompts.front() {
         let preview: String = first.text.trim().chars().take(30).collect();
@@ -2199,5 +2216,32 @@ mod tests {
         assert_eq!(rows[0].state, rows[1].state);
         assert!(rows[0].badges.contains(&RowBadge::OtherTerminal));
         assert!(!rows[1].badges.contains(&RowBadge::OtherTerminal));
+    }
+
+    #[test]
+    fn goal_state_untitled_placeholder_and_multiline_display_name_keep_empty_and_label_aligned() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let agent = app.agents.get_mut(&id).unwrap();
+
+        // 1. Placeholder `"Untitled session"` keeps `is_empty_top_level` true (matching fallback).
+        agent.display_name = None;
+        agent.generated_session_title = Some("Untitled session".to_owned());
+        agent.session.goal_state = None;
+        assert!(is_empty_top_level(agent));
+
+        // 2. Goal state makes the session non-empty and drives `top_level_label` as single-line text.
+        agent.session.goal_state = Some(crate::app::session::GoalDisplayState::from_runtime_goal(
+            &grow_runtime::GoalState::new("Ship dashboard\n  goal title", None),
+            0,
+        ));
+        assert!(!is_empty_top_level(agent));
+        assert_eq!(top_level_label(agent), "Ship dashboard goal title");
+
+        // 3. Multi-line manual `display_name` collapses newlines to spaces (never U+FFFD).
+        agent.display_name = Some("Manual\n  Renamed\tTitle".to_owned());
+        assert!(!is_empty_top_level(agent));
+        assert_eq!(top_level_label(agent), "Manual Renamed Title");
+        assert!(!top_level_label(agent).contains('\u{FFFD}'));
     }
 }
