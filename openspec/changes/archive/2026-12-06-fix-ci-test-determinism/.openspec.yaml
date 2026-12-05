@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-06
+skip_specs: true
+skip_specs_reason: Pure test-determinism fixes (computing link-bomb repeat count from actual temp path length in skill.rs unit test, and isolating modal_window::EMBEDDED per thread under #[cfg(test)]). Production code and archived behavior contracts are unchanged.

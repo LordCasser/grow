@@ -28,6 +28,7 @@ use crate::theme::Theme;
 
 pub use crate::modal_window_state::{ModalWindowState, ShortcutHitArea};
 
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// When set, [`render_modal_window`] renders **borderless** ("embedded"): no
@@ -35,17 +36,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// the given `area` directly. Minimal mode sets this once at startup so it never
 /// shows a floating modal frame (design: "never render modals in minimal mode");
 /// the full TUI leaves it off and keeps the bordered popup.
+///
+/// Under `#[cfg(test)]`, isolated per thread so unit tests toggling embedded mode
+/// can never race parallel non-serial rendering tests on other threads.
+#[cfg(not(test))]
 static EMBEDDED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static EMBEDDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Enable/disable borderless ("embedded") modal rendering. Set `true` for
 /// minimal mode (called once at terminal init).
 pub fn set_embedded(on: bool) {
+    #[cfg(not(test))]
     EMBEDDED.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    EMBEDDED.with(|cell| cell.set(on));
 }
 
 /// Whether modals should render borderless (minimal mode). See [`set_embedded`].
 pub fn embedded() -> bool {
-    EMBEDDED.load(Ordering::Relaxed)
+    #[cfg(not(test))]
+    {
+        EMBEDDED.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        EMBEDDED.with(std::cell::Cell::get)
+    }
 }
 
 /// Resolved list-row styling for the embedded ("resume-list") look shared by
@@ -1174,6 +1194,14 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let config = dummy_config();
 
+        struct EmbedReset;
+        impl Drop for EmbedReset {
+            fn drop(&mut self) {
+                set_embedded(false);
+            }
+        }
+        let _reset = EmbedReset;
+
         // Default (full TUI): a centered popup strictly smaller than the area.
         set_embedded(false);
         let mut buf = Buffer::empty(area);
@@ -2014,5 +2042,25 @@ mod tests {
         assert_eq!(backdrop.modifier, Modifier::empty());
         assert_ne!(backdrop.fg, Color::Rgb(240, 240, 240));
         assert_ne!(backdrop.bg, Color::Rgb(80, 120, 80));
+    }
+
+    #[test]
+    fn embedded_flag_is_thread_isolated_under_cfg_test() {
+        struct EmbedReset;
+        impl Drop for EmbedReset {
+            fn drop(&mut self) {
+                set_embedded(false);
+            }
+        }
+        let _reset = EmbedReset;
+        set_embedded(true);
+        assert!(embedded());
+        let observed_on_other_thread = std::thread::spawn(embedded)
+            .join()
+            .expect("worker thread completed");
+        assert!(
+            !observed_on_other_thread,
+            "test-mode set_embedded(true) must not leak across test threads"
+        );
     }
 }

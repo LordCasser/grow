@@ -2757,12 +2757,27 @@ Review code.
         assert!(err.contains("exceed the maximum body size"));
 
         // prepare_static_skill_body enforces the 1 MiB cap against link amplification too.
-        let link_bomb = "[](a)".repeat(30_000); // 150 KB on disk, > 1.5 MiB after expansion
+        // Derive repeats from the actual anchored target path length so short Linux `/tmp`
+        // paths and longer macOS `/var/folders/...` paths both stay well under 1 MiB raw on
+        // disk while deterministically exceeding `MAX_SKILL_BODY_FILE_BYTES` after expansion.
+        let anchored_tiny_len = skill_dir.join("a").display().to_string().len();
+        let expanded_entry_len = "[]()".len() + anchored_tiny_len;
+        let repeats = MAX_SKILL_BODY_FILE_BYTES / expanded_entry_len + 1_000;
+        let link_bomb = "[](a)".repeat(repeats);
+        assert!(
+            link_bomb.len() < MAX_SKILL_BODY_FILE_BYTES,
+            "raw link_bomb must remain below MAX_SKILL_BODY_FILE_BYTES so amplification triggers the cap"
+        );
         let skill_with_bomb = SkillInfo {
             name: "link-bomb".into(),
             path: skill_dir.join("SKILL.md").display().to_string(),
             ..Default::default()
         };
-        assert!(prepare_static_skill_body(&link_bomb, &skill_with_bomb).is_err());
+        let bomb_err = prepare_static_skill_body(&link_bomb, &skill_with_bomb)
+            .expect_err("expanded link bomb must fail closed against 1 MiB cap");
+        assert!(
+            bomb_err.contains("exceed the maximum body size"),
+            "unexpected error for link bomb: {bomb_err}"
+        );
     }
 }
