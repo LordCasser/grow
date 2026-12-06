@@ -574,10 +574,13 @@ fn interaction_resolution_for_headless(
     match prompt {
         InteractionPrompt::ToolApproval {
             interaction_id,
+            conversation_id,
             non_bypassable,
             ..
         } => {
-            let approved = permission_mode == PermissionMode::AlwaysApprove && !non_bypassable;
+            let approved = conversation_id == "main"
+                && permission_mode == PermissionMode::AlwaysApprove
+                && !non_bypassable;
             (
                 interaction_id.as_str(),
                 InteractionResolution::ToolApproval {
@@ -586,7 +589,9 @@ fn interaction_resolution_for_headless(
                     switch_mode: None,
                     feedback: (!approved).then(|| {
                         if *non_bypassable {
-                            "Protected path edit requires interactive Diff approval and cannot be auto-approved in headless mode".to_owned()
+                            "Tool call requires interactive approval and cannot be auto-approved in headless mode".to_owned()
+                        } else if conversation_id != "main" {
+                            "Subagent tool approval denied in non-interactive headless mode".to_owned()
                         } else {
                             "Tool approval denied in non-interactive headless mode".to_owned()
                         }

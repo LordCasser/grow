@@ -1986,6 +1986,61 @@ mod tests {
             ApprovalDecision::Allow
         ));
 
+        // Child in AlwaysApprove also auto-approves command-argument hazards like `find -exec`,
+        // while root in Ask still prompts (`nonBypassable` unset), and explicit `rules.ask` still
+        // forces non-bypassable approval for child!
+        let find_args = json!({ "command": "find . -type f -exec shasum -a 256 {} \\;" });
+        assert!(matches!(
+            evaluate_dynamic_approval(
+                "run_terminal_command",
+                &find_args,
+                &child_ctx,
+                &ws,
+                false,
+                &hooks,
+                &gate,
+            )
+            .await,
+            ApprovalDecision::Allow
+        ));
+        assert!(matches!(
+            evaluate_dynamic_approval(
+                "run_terminal_command",
+                &find_args,
+                &main_ctx,
+                &ws,
+                false,
+                &hooks,
+                &gate,
+            )
+            .await,
+            ApprovalDecision::RequireApproval {
+                metadata: Some(ref meta),
+                ..
+            } if meta.get("nonBypassable").is_none()
+        ));
+        gate.permission_rules
+            .write()
+            .ask
+            .push("Bash(find *)".to_owned());
+        assert!(matches!(
+            evaluate_dynamic_approval(
+                "run_terminal_command",
+                &find_args,
+                &child_ctx,
+                &ws,
+                false,
+                &hooks,
+                &gate,
+            )
+            .await,
+            ApprovalDecision::RequireApproval {
+                metadata: Some(ref meta),
+                ..
+            } if meta.get("nonBypassable") == Some(&json!(true))
+        ));
+        gate.permission_rules.write().ask.clear();
+
         // Root-only control tools are hard-denied for child conversations even when child = AlwaysApprove!
         for ctrl_tool in crate::presets::ROOT_ONLY_CONTROL_TOOLS {
             let mut ctx = child_ctx.clone();

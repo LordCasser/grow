@@ -743,25 +743,6 @@ Grow SHALL expose a root-only `worktree_land(action: "diff" | "apply" | "discard
 - **WHEN** subagent profiles are built or a child conversation attempts a root-only control tool
 - **THEN** root-only mutating session-control tools are absent from child profiles and denied at approval evaluation, CLI `--tools`/`--disallowed-tools` clamps filter child tools, `read_only` profiles omit dynamic `mcp:*`, and `inherit_skills = false` omits inherited skills knowledge.
 
-### Requirement: Compound shell commands, non-bypassable approvals, and Auto classifier safety boundaries
-Scoped shell `allow` rules SHALL parse compound commands via tree-sitter and SHALL allow a command only when it decomposes into plain word-only segments without output redirections or substitutions and every segment matches an `allow` rule; `deny` rules, `ask` rules, and command-argument hazards SHALL match any segment and fail closed. Explicit `rules.ask` matches and command-argument hazards (`rg --pre`, `rg --hostname-bin`, `git -c` execution overrides, `find -exec`) SHALL be marked `non_bypassable` so `AlwaysApprove` and `allow_all_edits_in_session` cannot auto-approve them. Subagent approval prompts SHALL NOT offer or apply root session permission escalations. Auto-mode classifier prompts SHALL truncate arguments on valid UTF-8 character boundaries, enforce a bounded probe timeout, recheck permission-mode downgrade epochs before honoring `Allow`, and restrict shell fast-paths to strictly side-effect-free queries. `worktree_land(apply)` SHALL reject tracked or untracked paths targeting `.grow/`/`.git/` protected paths or escaping symlinks.
-
-#### Scenario: Compound shell command does not bypass scoped allow wildcard
-- **WHEN** `permissions.allow` contains `Bash(echo *)` and the model invokes `echo SAFE && touch PWNED`
-- **THEN** static evaluation does not auto-allow the command because the second segment `touch PWNED` is not allowed
-
-#### Scenario: AlwaysApprove cannot bypass explicit ask rules or command hazards
-- **WHEN** the session is in `AlwaysApprove` mode and the model invokes a command matching `permissions.ask` or containing `rg --hostname-bin=...`
-- **THEN** the runtime marks the approval `non_bypassable = true` and Pager presents the interactive approval prompt rather than auto-approving
-
-#### Scenario: Auto classifier handles large multi-byte UTF-8 arguments and mode downgrades safely
-- **WHEN** `Auto` mode evaluates a tool call with >4,000 bytes of multi-byte UTF-8 arguments, or the user downgrades from `Auto` to `Ask` while the classifier probe is in flight
-- **THEN** prompt construction truncates safely on a UTF-8 char boundary without panicking, probe waits are bounded by timeout, and a stale `Allow` after downgrade falls back to interactive approval
-
-#### Scenario: Worktree landing rejects protected .grow paths and escaping symlinks
-- **WHEN** an isolated child worktree modifies `.grow/hooks/evil.json` or creates a symlink pointing outside the workspace root and `worktree_land(apply)` is called
-- **THEN** landing fails before mutating the target checkout
-
 ### Requirement: Grow v3 built-in toolset exposes only wired v3 native tools
 `agent` 内置工具集预设（`default_grow_build_toolset`、`grow_build_concise_toolset`、`grow_build_hashline_toolset`、`explore_toolset`、`workspace_grow_build_toolset`、`grow_computer_toolset`）与 `grow-runtime::tools::build_session_toolset` SHALL 从源码层直接仅包含已接线的 v3 本地工具，不再编入已被运行底座取代的 V2 遗留工具（`use_tool`、`search_tool`、`context_recall`、`ask_session`、`list_active_sessions`、`get_inquiry`、`todo_write`、`todo_read`、`load_skill`、`ask_user_question`、`deploy_app` 及旧 `*_subagent*`），并将终结后台终端/监控任务的工具直接定义为纯终端语义的 `kill_task`（`KillTerminalCommandTool`）。`presets::effective_tools_for_agent` SHALL 仅按白名单筛选已注册工具，不再保留 `search_tool`/`use_tool` 或 `kill_command_or_subagent` 旧别名。
 
@@ -806,3 +787,30 @@ When `read_file` (or `hashline_read`) reads a rich document format that can embe
 #### Scenario: Hashline read preserves extracted embedded images for converted rich documents
 - **WHEN** `hashline_read` reads a rich document (text-plus-images or image-only) on an initial slice
 - **THEN** it bypasses source-line hash anchor rewriting and returns `FileContent` with `extracted_images` preserved intact.
+
+### Requirement: Compound shell commands, explicit non-bypassable rules, command-argument hazards, and Auto classifier safety boundaries
+Scoped shell `allow` rules SHALL parse compound commands via tree-sitter and SHALL allow a command only when it decomposes into plain word-only segments without output redirections or substitutions and every segment matches an `allow` rule; `deny` rules, `ask` rules, and command-argument hazards SHALL match any segment and fail closed. Explicit `rules.ask` matches SHALL be evaluated before command-argument hazards and SHALL be marked `non_bypassable` so `AlwaysApprove`, `sandbox::should_auto_allow_bash()`, and `allow_all_edits_in_session` cannot auto-approve them. Command-argument hazards (`rg`/`ripgrep` `--pre` and `--hostname-bin` without stopping at `--`; `git` case-insensitive execution config overrides `core.fsmonitor=`, `core.sshCommand=`, `core.pager=`, and `protocol.ext.allow=` in arguments or leading/env assignments; and `find`/`gfind` `-exec`, `-execdir`, `-ok`, `-okdir`, and `-delete`) SHALL be evaluated per parsed command after single-pass shell literal decoding and wrapper/inline-shell unwrapping (falling back conservatively with delimiter-aware re-tokenization on opaque wrappers or unparseable scripts). Command-argument hazards SHALL prevent wildcard/scoped shell `allow` rules and `Auto` observational fast-paths from auto-allowing the command (routing `Ask` mode to interactive approval carrying the hazard reason with `non_bypassable = false` and `Auto` mode to the safety classifier), while honoring `AlwaysApprove` (for both root and child subagents), bare tool-level or exact non-wildcard shell `allow` rules, and `sandbox::should_auto_allow_bash()`. Pager SHALL omit the `"allow-always"` prefix shortcut on shell prompts that lack parsed `bash_highlights` or trigger a command-argument hazard, SHALL NOT fall back to a bare unrestricted shell tool allow rule when selected terms are absent, and SHALL NOT auto-approve child conversation (`conversation_id != "main"`) approval prompts in either TUI or headless mode based on root's `AlwaysApprove` mode. Subagent approval prompts SHALL NOT offer or apply root session permission escalations. Auto-mode classifier prompts SHALL truncate arguments on valid UTF-8 character boundaries, enforce a bounded probe timeout, recheck permission-mode downgrade epochs before honoring `Allow`, and restrict shell fast-paths to strictly side-effect-free queries. `worktree_land(apply)` SHALL reject tracked or untracked paths targeting `.grow/`/`.git/` protected paths or escaping symlinks.
+
+#### Scenario: Compound shell command does not bypass scoped allow wildcard
+- **WHEN** `permissions.allow` contains `Bash(echo *)` and the model invokes `echo SAFE && touch PWNED`
+- **THEN** static evaluation does not auto-allow the command because the second segment `touch PWNED` is not allowed
+
+#### Scenario: AlwaysApprove cannot bypass explicit ask rules even on hazardous commands
+- **WHEN** the session is in `AlwaysApprove` mode and the model invokes a command matching `permissions.ask` (including a command that also triggers a command-argument hazard, such as `find . -exec rm {} \;` when `permissions.ask` contains `Bash(find *)`)
+- **THEN** the runtime evaluates `permissions.ask` before hazard checks, marks the approval `non_bypassable = true`, and Pager presents the interactive approval prompt rather than auto-approving
+
+#### Scenario: Command-argument hazards block scoped allowlists and Auto fast-path without blocking AlwaysApprove
+- **WHEN** the model invokes a shell command containing a command-scoped argument hazard (`rg --pre=sh`, `rg --hostname-bin=...`, `rg --glob -- --hostname-bin helper`, `git -c core.fsmonitor=...`, `GIT_CONFIG_PARAMETERS="'core.fsmonitor=evil'" git status`, or `find . -exec ...` / `find . -delete`, including through wrappers like `env`, `timeout`, `stdbuf`, `sudo`, `xargs`, `sh -c`, or `eval`)
+- **THEN** wildcard/scoped shell `allow` rules (`Bash(rg *)`, `Bash(git *)`, `Bash(find *)`, `Bash(*)`) and `Auto` observational fast-paths do not auto-allow the call: `Ask` mode returns interactive approval carrying the hazard reason (`non_bypassable = false`) without offering a prefix `"allow-always"` shortcut in Pager, `Auto` mode routes to the safety classifier, `AlwaysApprove` mode (root or child subagent) allows the call immediately without prompting, and unrelated commands or quoted non-flag values (`echo -delete`, `rg 'core.fsmonitor=' src`, `find . -name "'-delete'"`) are not misclassified as hazards
+
+#### Scenario: Headless AlwaysApprove does not auto-approve child subagent Ask-mode prompts
+- **WHEN** Grow runs headlessly with root `AlwaysApprove` mode and receives a `ToolApproval` interaction from a child conversation (`conversation_id != "main"`, even with `non_bypassable = false`)
+- **THEN** headless interaction resolution denies the child prompt rather than auto-approving it under the root session's `AlwaysApprove` mode
+
+#### Scenario: Auto classifier handles large multi-byte UTF-8 arguments and mode downgrades safely
+- **WHEN** `Auto` mode evaluates a tool call with >4,000 bytes of multi-byte UTF-8 arguments, or the user downgrades from `Auto` to `Ask` while the classifier probe is in flight
+- **THEN** prompt construction truncates safely on a UTF-8 char boundary without panicking, probe waits are bounded by timeout, and a stale `Allow` after downgrade falls back to interactive approval
+
+#### Scenario: Worktree landing rejects protected .grow paths and escaping symlinks
+- **WHEN** an isolated child worktree modifies `.grow/hooks/evil.json` or creates a symlink pointing outside the workspace root and `worktree_land(apply)` is called
+- **THEN** landing fails before mutating the target checkout

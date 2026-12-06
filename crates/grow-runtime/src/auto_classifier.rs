@@ -188,6 +188,21 @@ mod tests {
             &json!({"command": "ls && rm -rf /tmp/x"}),
             false
         ));
+        assert!(!is_auto_fast_path_safe(
+            "bash",
+            &json!({"command": "git -c core.fsmonitor=evil status"}),
+            false
+        ));
+        assert!(!is_auto_fast_path_safe(
+            "bash",
+            &json!({"command": "rg --pre=sh pattern src"}),
+            false
+        ));
+        assert!(!is_auto_fast_path_safe(
+            "bash",
+            &json!({"command": "find . -exec shasum -a 256 {} \\;"}),
+            false
+        ));
 
         // Large multi-byte UTF-8 arguments (>4000 bytes) must truncate cleanly without panicking.
         let cjk = "中文测试数据".repeat(300);

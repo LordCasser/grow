@@ -65,6 +65,28 @@ fn interaction_resolution_auto_approves_only_in_always_approve_mode() {
             ..
         }
     ));
+
+    let child_prompt = InteractionPrompt::ToolApproval {
+        interaction_id: "int-child-3".into(),
+        conversation_id: "conv_child_1".into(),
+        call_id: "call-child-3".into(),
+        tool_name: "run_terminal_command".into(),
+        arguments: serde_json::json!({"command": "find . -exec rm {} \\;"}),
+        reason: "find action '-exec' mutates or executes commands".into(),
+        diff_preview: None,
+        expires_at: None,
+        non_bypassable: false,
+    };
+    let (_, res_child_yolo) =
+        interaction_resolution_for_headless(&child_prompt, PermissionMode::AlwaysApprove);
+    assert!(matches!(
+        res_child_yolo,
+        InteractionResolution::ToolApproval {
+            approved: false,
+            feedback: Some(ref msg),
+            ..
+        } if msg.contains("Subagent")
+    ));
 }
 
 #[test]

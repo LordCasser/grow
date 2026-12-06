@@ -195,9 +195,19 @@ pub(crate) fn decode_shell_literal_spelling(raw: &str) -> Option<String> {
         match (quote, ch) {
             (None, '\'' | '"') => quote = Some(ch),
             (Some(open), close) if open == close => quote = None,
-            (None, '\\') => out.push(chars.next()?),
+            (None, '\\') => match chars.next()? {
+                '\n' => {}
+                '\r' if chars.peek() == Some(&'\n') => {
+                    let _ = chars.next();
+                }
+                next => out.push(next),
+            },
             (Some('"'), '\\') => match chars.next()? {
-                n @ ('$' | '`' | '"' | '\\' | '\n') => out.push(n),
+                '\n' => {}
+                '\r' if chars.peek() == Some(&'\n') => {
+                    let _ = chars.next();
+                }
+                n @ ('$' | '`' | '"' | '\\') => out.push(n),
                 n => {
                     out.push('\\');
                     out.push(n);

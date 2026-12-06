@@ -21,6 +21,7 @@
 | `local-coordination` 主规范 v2 残留条文对账 | `openspec/specs/local-coordination/spec.md` 与 `docs/architecture/local-coordination.md` | 仍保留 v2 `crates/codegen/shell` 跨进程 peer IPC / ACP 协调条文与已删除的 `scripts/test_local_coordination.py` 引用；待 v3 多会话/跨会话协调边界稳定后独立清理对账。 |
 | v3 宿主侧 `/skill` 斜杠展开缺失 | `crates/codegen/pager/src/app/root/effects/helpers.rs::blocks_to_content_parts` 与 `crates/grow-runtime/src/controller.rs::submit_prompt_for` | Pager 将用户 `/skill` 写入 `meta["grow/skillSelection"]` 但转换到 `ContentPart` 时丢弃，导致 `disable_model_invocation: true` 的仅用户斜杠技能在 v3 无法由宿主展开；待独立 change 补齐宿主侧显式技能展开与 `$ARGUMENTS` 传递。 |
 | `render_agent_system_prompt_with_rules` 预加载技能错误处理与模板边界 | `crates/grow-runtime/src/presets.rs::render_agent_system_prompt_with_rules` | 当前以 `if let Ok(...)` 吞掉 `resolve_preloaded_skills` 失败并将预加载技能正文拼入经 minijinja 渲染的 `prompt_body`；需独立梳理预加载失败传播与正文免模板解释边界。 |
+| 静态 Shell 白名单前置环境变量与 `/dev/null` 重定向边界 | `crates/grow-runtime/src/permission.rs`（`extract_shell_segments_for_allow` 与 `script_has_unsafe_file_redirect`） | 审计发现 `extract_shell_segments_for_allow` 会剥离 `LD_PRELOAD`/`PATH`/`RIPGREP_CONFIG_PATH` 等前置 `variable_assignment`，且 `script_has_unsafe_file_redirect` 以 `ends_with("/dev/null")` 判断安全重定向目标（可能匹配非 `/dev/null` 路径后缀）；待独立安全加固 change 处理。 |
 
 ## 明确暂缓的方向
 

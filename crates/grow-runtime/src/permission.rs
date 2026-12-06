@@ -1,4 +1,4 @@
-//! Static permission rule evaluation (`deny > allow > ask`), conservative shell
+//! Static permission rule evaluation (`deny > ask > allow`), command-scoped shell
 //! argument safety checks, and Unified Diff preview generation for interactive approvals.
 
 use std::path::{Component, Path, PathBuf};
@@ -133,14 +133,22 @@ pub enum StaticRuleVerdict {
     Allow,
     Deny { reason: String },
     Ask { reason: String },
+    CommandHazard { reason: String },
     NoMatch,
 }
 
-/// Evaluate static `deny > allow > ask` rules and conservative command-argument hazards.
+/// Evaluate static `deny > ask > allow` rules and command-scoped shell argument hazards.
 ///
 /// Rule syntax supports:
-/// - Bare tool patterns: `"read_file"`, `"mcp__github__*"`
+/// - Bare tool patterns: `"read_file"`, `"mcp__github__*"`, `"Bash"`
 /// - Scoped argument patterns: `"bash(cargo test*)"`, `"write_file(src/*)"`
+///
+/// Precedence:
+/// 1. `rules.deny` (always denies, across raw command or any parsed shell segment)
+/// 2. Explicit `rules.ask` (always `non_bypassable`, evaluated before command hazards)
+/// 3. For shell tools: bare tool-level or exact non-wildcard `rules.allow` ->
+///    `CommandHazard` (blocks wildcard/scoped allowlists) -> scoped `rules.allow`
+/// 4. For non-shell tools: `rules.allow`
 pub fn evaluate_static_rules(
     rules: &PermissionRules,
     tool_name: &str,
@@ -167,24 +175,8 @@ pub fn evaluate_static_rules(
         }
     }
 
-    // 2. Conservative argument injection hazards on ostensibly read-only commands
-    //    escalate to explicit `Ask` before `allow` wildcards can wave them through.
-    if is_shell_tool(tool_name)
-        && let Some(cmd) = subject
-    {
-        if let Some(hazard) = detect_command_argument_hazard(cmd) {
-            return StaticRuleVerdict::Ask { reason: hazard };
-        }
-        if let Some(ref segs) = shell_segments {
-            for seg in segs {
-                if let Some(hazard) = detect_command_argument_hazard(seg) {
-                    return StaticRuleVerdict::Ask { reason: hazard };
-                }
-            }
-        }
-    }
-
-    // 3. Explicit ask rules override allow rules (fail-closed across compound shell segments).
+    // 2. Explicit ask rules override allow rules AND command hazards (always non_bypassable,
+    //    fail-closed across compound shell segments).
     for pattern in &rules.ask {
         if matches_rule(pattern, tool_name, subject)
             || shell_segments.as_ref().is_some_and(|segs| {
@@ -198,29 +190,34 @@ pub fn evaluate_static_rules(
         }
     }
 
-    // 4. Explicit allow rules.
-    //    For shell tools, scoped wildcards (`Bash(echo *)`) MUST NOT match raw compound scripts:
-    //    only a bare tool-level allow rule or a script that decomposes cleanly into plain
-    //    word-only segments (with no file-write redirections) where EVERY segment is allowed
-    //    may auto-allow.
+    // 3. Shell tool allow rules & command-argument hazards.
+    //    - Bare tool-level allow (`Bash`) or an exact non-wildcard full-command allow
+    //      (`Bash(rg --pre=pdf2txt foo docs)`) grants the command explicitly.
+    //    - Otherwise, command-argument hazards (`rg --pre`, `git -c core.fsmonitor=...`,
+    //      `find -exec`, etc.) block wildcard/scoped allowlists (`Bash(rg *)`, `Bash(find *)`,
+    //      `Bash(*)`) without overriding `AlwaysApprove` or `Auto` classifier evaluation.
+    //    - Scoped wildcards (`Bash(echo *)`) MUST NOT match raw compound scripts: only a
+    //      script that decomposes cleanly into plain word-only segments (with no file-write
+    //      redirections) where EVERY segment is allowed may auto-allow.
     if is_shell_tool(tool_name)
         && let Some(cmd) = subject
     {
-        if rules
-            .allow
-            .iter()
-            .any(|p| is_bare_tool_rule(p) && matches_rule(p, tool_name, Some(cmd)))
-        {
+        if rules.allow.iter().any(|p| {
+            (is_bare_tool_rule(p) && matches_rule(p, tool_name, Some(cmd)))
+                || is_exact_scoped_shell_allow(p, tool_name, cmd)
+        }) {
             return StaticRuleVerdict::Allow;
+        }
+        if let Some(hazard) = detect_command_argument_hazard(cmd) {
+            return StaticRuleVerdict::CommandHazard { reason: hazard };
         }
         if let Some(segments) = extract_shell_segments_for_allow(cmd)
             && !segments.is_empty()
             && segments.iter().all(|seg| {
-                detect_command_argument_hazard(seg).is_none()
-                    && rules
-                        .allow
-                        .iter()
-                        .any(|p| matches_rule(p, tool_name, Some(seg.as_str())))
+                rules
+                    .allow
+                    .iter()
+                    .any(|p| matches_rule(p, tool_name, Some(seg.as_str())))
             })
         {
             return StaticRuleVerdict::Allow;
@@ -240,6 +237,24 @@ pub fn evaluate_static_rules(
 fn is_bare_tool_rule(pattern: &str) -> bool {
     let trimmed = pattern.trim();
     !trimmed.contains('(') || !trimmed.ends_with(')')
+}
+
+fn is_exact_scoped_shell_allow(pattern: &str, tool_name: &str, cmd: &str) -> bool {
+    let trimmed = pattern.trim();
+    let Some((tool_pat, rest)) = trimmed.split_once('(') else {
+        return false;
+    };
+    let Some(arg_pat) = rest.strip_suffix(')') else {
+        return false;
+    };
+    let arg_trimmed = arg_pat.trim();
+    if arg_trimmed.is_empty() || arg_trimmed.contains(['*', '?']) {
+        return false;
+    }
+    let normalized_tool = tool_name.strip_prefix("Grow:").unwrap_or(tool_name);
+    let tool_matches = WildMatch::new(tool_pat.trim()).matches(normalized_tool)
+        || (tool_pat.trim().eq_ignore_ascii_case("bash") && is_shell_tool(normalized_tool));
+    tool_matches && arg_trimmed == cmd.trim()
 }
 
 fn script_has_unsafe_file_redirect(tree: &tree_sitter::Tree, src: &str) -> bool {
@@ -326,43 +341,1312 @@ fn matches_rule(pattern: &str, tool_name: &str, subject: Option<&str>) -> bool {
         || (trimmed.eq_ignore_ascii_case("bash") && is_shell_tool(normalized_tool))
 }
 
-/// Conservative inspection of command tokens that smuggle arbitrary code execution
-/// inside otherwise benign CLI tools (`rg --pre`, `git -c core.fsmonitor=...`, `find -exec`, etc.).
+const MAX_HAZARD_RECURSION_DEPTH: usize = 4;
+const MAX_WRAPPER_PEEL_DEPTH: usize = 16;
+
+#[derive(Debug)]
+struct DecodedShellCommand {
+    env_assignments: Vec<String>,
+    words: Vec<String>,
+}
+
+enum WrapperStep<'a> {
+    NotWrapper,
+    Peeled(&'a [String]),
+    Hazard(String),
+    Uncertain,
+    SafeStop,
+}
+
+/// Command-scoped inspection of shell tokens that smuggle arbitrary code execution
+/// inside otherwise benign CLI tools (`rg --pre`, `rg --hostname-bin`, `git -c core.fsmonitor=...`,
+/// `find -exec`, `find -delete`, etc.).
+///
+/// Parses compound scripts via tree-sitter, decodes shell quoting once per word, unwraps
+/// transparent/canonical execution wrappers and bounded inline shells, preserves env-var
+/// assignments for `git`, and falls back conservatively on opaque wrappers or unparseable scripts.
 pub fn detect_command_argument_hazard(command: &str) -> Option<String> {
-    let tokens = shlex::split(command).unwrap_or_else(|| {
-        command
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    });
-    if tokens.is_empty() {
+    detect_command_argument_hazard_with_depth(command, &[], 0)
+}
+
+fn detect_command_argument_hazard_with_depth(
+    command: &str,
+    inherited_env: &[String],
+    depth: usize,
+) -> Option<String> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    // POSIX shells elide `\<newline>` line continuations outside single quotes before tokenization.
+    let (normalized, quote_balanced, saw_heredoc, saw_backslash_newline) =
+        strip_shell_line_continuations(command);
+    if (!quote_balanced || saw_heredoc) && saw_backslash_newline {
+        // Unbalanced quote at EOF or a heredoc body (whose unescaped apostrophes can desync
+        // and even re-balance quote state) combined with `\<newline>` could mask a line
+        // continuation on a later command; fail closed.
+        for assign in inherited_env {
+            if let Some(h) = check_git_hazard(assign) {
+                return Some(h);
+            }
+        }
+        let elided = elide_all_line_continuations(command);
+        return detect_hazard_in_raw_fallback(&elided);
+    }
+    if let Some(commands) = extract_decoded_commands(&normalized) {
+        for cmd in &commands {
+            if let Some(hazard) = inspect_decoded_command(cmd, inherited_env, depth) {
+                return Some(hazard);
+            }
+        }
+        return None;
+    }
+    for assign in inherited_env {
+        if let Some(h) = check_git_hazard(assign) {
+            return Some(h);
+        }
+    }
+    detect_hazard_in_raw_fallback(&normalized)
+}
+
+fn extract_decoded_commands(script: &str) -> Option<Vec<DecodedShellCommand>> {
+    let tree = crate::bash_splitting::try_parse_shell(script)?;
+    let root = tree.root_node();
+    if root.has_error() {
         return None;
     }
 
-    for tok in &tokens {
-        if tok == "--pre"
-            || tok.starts_with("--pre=")
-            || tok == "--hostname-bin"
-            || tok.starts_with("--hostname-bin=")
-        {
-            return Some(format!(
-                "command uses '{tok}', which executes an external preprocessor binary"
-            ));
+    const ALLOWED_KINDS: &[&str] = &[
+        "program",
+        "list",
+        "pipeline",
+        "command",
+        "command_name",
+        "word",
+        "string",
+        "string_content",
+        "raw_string",
+        "number",
+        "concatenation",
+        "variable_assignment",
+        "variable_name",
+        "redirected_statement",
+        "file_redirect",
+        "file_descriptor",
+        "comment",
+        "heredoc_redirect",
+        "heredoc_start",
+        "heredoc_body",
+        "heredoc_content",
+        "heredoc_end",
+    ];
+    const ALLOWED_PUNCT_TOKENS: &[&str] = &[
+        "&&", "||", ";", "|", "\"", "'", "=", ">", ">>", "<", "<<", ">&", "&>", "&>>",
+    ];
+
+    let mut cursor = root.walk();
+    let mut stack = vec![root];
+    let mut command_nodes = Vec::new();
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if node.is_named() {
+            if !ALLOWED_KINDS.contains(&kind) {
+                return None;
+            }
+            if kind == "command" {
+                command_nodes.push(node);
+            }
+        } else {
+            if kind.chars().any(|c| "&;|".contains(c)) && !ALLOWED_PUNCT_TOKENS.contains(&kind) {
+                return None;
+            }
+            if !(ALLOWED_PUNCT_TOKENS.contains(&kind) || kind.trim().is_empty()) {
+                return None;
+            }
         }
-        if tok.contains("core.fsmonitor=")
-            || tok.contains("core.sshCommand=")
-            || tok.contains("core.pager=")
-            || tok.contains("protocol.ext.allow=")
-        {
-            return Some(format!(
-                "git config override '{tok}' can execute arbitrary commands"
-            ));
-        }
-        if matches!(tok.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete") {
-            return Some(format!("find action '{tok}' mutates or executes commands"));
+        for child in node.children(&mut cursor) {
+            stack.push(child);
         }
     }
 
+    command_nodes.sort_by_key(tree_sitter::Node::start_byte);
+
+    let mut commands = Vec::with_capacity(command_nodes.len());
+    for node in command_nodes {
+        let mut env_assignments = Vec::new();
+        let mut words = Vec::new();
+        let mut child_cursor = node.walk();
+        for child in node.named_children(&mut child_cursor) {
+            match child.kind() {
+                "variable_assignment" => {
+                    let raw = child.utf8_text(script.as_bytes()).ok()?;
+                    if let Some((name, val)) = raw.split_once('=')
+                        && let Some(decoded_val) =
+                            crate::bash_splitting::decode_shell_literal_spelling(val)
+                    {
+                        env_assignments.push(format!("{name}={decoded_val}"));
+                    } else {
+                        env_assignments.push(raw.to_owned());
+                    }
+                }
+                "command_name" | "word" | "number" | "string" | "raw_string" | "concatenation" => {
+                    let raw = child.utf8_text(script.as_bytes()).ok()?;
+                    let decoded = if is_unquoted_windows_drive_path(raw) {
+                        raw.to_owned()
+                    } else {
+                        crate::bash_splitting::decode_shell_literal_spelling(raw)?
+                    };
+                    words.push(decoded);
+                }
+                "file_redirect" | "heredoc_redirect" | "comment" => {}
+                _ => return None,
+            }
+        }
+        commands.push(DecodedShellCommand {
+            env_assignments,
+            words,
+        });
+    }
+
+    Some(commands)
+}
+
+fn inspect_decoded_command(
+    cmd: &DecodedShellCommand,
+    inherited_env: &[String],
+    depth: usize,
+) -> Option<String> {
+    if cmd.words.is_empty() {
+        return None;
+    }
+    let mut env_assignments = Vec::with_capacity(inherited_env.len() + cmd.env_assignments.len());
+    env_assignments.extend(inherited_env.iter().cloned());
+    env_assignments.extend(cmd.env_assignments.iter().cloned());
+    let mut current = cmd.words.as_slice();
+    let mut uncertain = false;
+
+    for _ in 0..MAX_WRAPPER_PEEL_DEPTH {
+        if current.is_empty() {
+            return None;
+        }
+        match peel_wrapper_once(current, &mut env_assignments, depth) {
+            WrapperStep::NotWrapper => break,
+            WrapperStep::Peeled(next) => {
+                current = next;
+                if current.is_empty() {
+                    return None;
+                }
+            }
+            WrapperStep::Hazard(reason) => return Some(reason),
+            WrapperStep::SafeStop => return None,
+            WrapperStep::Uncertain => {
+                uncertain = true;
+                break;
+            }
+        }
+    }
+
+    if !uncertain
+        && !current.is_empty()
+        && is_peelable_wrapper_head(&normalize_program_basename(&current[0]))
+    {
+        return Some(
+            "command exceeds wrapper inspection depth and may conceal execution arguments"
+                .to_owned(),
+        );
+    }
+
+    if uncertain {
+        for assign in &env_assignments {
+            if let Some(h) = check_git_hazard(assign) {
+                return Some(h);
+            }
+        }
+        return detect_hazard_in_words_fail_closed(&cmd.words);
+    }
+
+    let head = current.first()?;
+    let prog = normalize_program_basename(head);
+    match prog.as_str() {
+        "rg" | "ripgrep" => {
+            // Never stop at `--`: conservative classification required for `rg --glob -- --hostname-bin`.
+            for arg in &current[1..] {
+                if let Some(h) = check_ripgrep_hazard(arg) {
+                    return Some(h);
+                }
+            }
+            None
+        }
+        "git" => {
+            for assign in &env_assignments {
+                if let Some(h) = check_git_hazard(assign) {
+                    return Some(h);
+                }
+            }
+            for arg in &current[1..] {
+                if let Some(h) = check_git_hazard(arg) {
+                    return Some(h);
+                }
+            }
+            None
+        }
+        "find" | "gfind" => {
+            for arg in &current[1..] {
+                if let Some(h) = check_find_hazard(arg) {
+                    return Some(h);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_unquoted_windows_drive_path(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'\\'
+        && !raw.contains(['\'', '"', '\n', '\r'])
+}
+
+fn normalize_program_basename(word: &str) -> String {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn is_env_assignment_word(tok: &str) -> bool {
+    let Some(eq) = tok.find('=') else {
+        return false;
+    };
+    let name = &tok[..eq];
+    !name.is_empty()
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_peelable_wrapper_head(prog: &str) -> bool {
+    matches!(
+        prog,
+        "command"
+            | "exec"
+            | "builtin"
+            | "env"
+            | "timeout"
+            | "nice"
+            | "ionice"
+            | "chrt"
+            | "stdbuf"
+            | "nohup"
+            | "sudo"
+            | "doas"
+            | "xargs"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "ash"
+            | "eval"
+    )
+}
+
+fn peel_wrapper_once<'a>(
+    current: &'a [String],
+    env_assignments: &mut Vec<String>,
+    depth: usize,
+) -> WrapperStep<'a> {
+    let prog = normalize_program_basename(&current[0]);
+    match prog.as_str() {
+        "command" => {
+            let mut i = 1;
+            while let Some(tok) = current.get(i).map(String::as_str) {
+                match tok {
+                    "-p" => i += 1,
+                    "-v" | "-V" => return WrapperStep::SafeStop,
+                    "--" => {
+                        i += 1;
+                        break;
+                    }
+                    _ if tok.starts_with('-') => return WrapperStep::Uncertain,
+                    _ => break,
+                }
+            }
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "exec" => {
+            let mut i = 1;
+            while let Some(tok) = current.get(i).map(String::as_str) {
+                match tok {
+                    "-c" | "-l" => i += 1,
+                    "-a" => {
+                        if i + 1 >= current.len() {
+                            return WrapperStep::Uncertain;
+                        }
+                        i += 2;
+                    }
+                    "--" => {
+                        i += 1;
+                        break;
+                    }
+                    _ if tok.starts_with('-') => return WrapperStep::Uncertain,
+                    _ => break,
+                }
+            }
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "builtin" => {
+            let mut i = 1;
+            if let Some(tok) = current.get(1).map(String::as_str) {
+                if tok == "--" {
+                    i = 2;
+                } else if tok.starts_with('-') {
+                    return WrapperStep::Uncertain;
+                }
+            }
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "env" => peel_env_wrapper(current, env_assignments, depth),
+        "timeout" => {
+            let mut i = 1;
+            while let Some(tok) = current.get(i).map(String::as_str) {
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(tok, "-k" | "-s" | "--kill-after" | "--signal") {
+                    if i + 1 >= current.len() {
+                        return WrapperStep::Uncertain;
+                    }
+                    i += 2;
+                } else if matches!(tok, "--preserve-status" | "--foreground" | "-v" | "--verbose")
+                    || tok.starts_with("--kill-after=")
+                    || tok.starts_with("--signal=")
+                {
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    return WrapperStep::Uncertain;
+                } else {
+                    break;
+                }
+            }
+            // Mandatory DURATION operand
+            if i >= current.len() {
+                return WrapperStep::Uncertain;
+            }
+            i += 1;
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "nice" => {
+            let mut i = 1;
+            while let Some(tok) = current.get(i).map(String::as_str) {
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(tok, "-n" | "--adjustment") {
+                    if i + 1 >= current.len() {
+                        return WrapperStep::Uncertain;
+                    }
+                    i += 2;
+                } else if tok.starts_with("--adjustment=")
+                    || (tok.starts_with("-n") && tok.len() > 2)
+                {
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    return WrapperStep::Uncertain;
+                } else {
+                    break;
+                }
+            }
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "ionice" => {
+            let mut i = 1;
+            while let Some(tok) = current.get(i).map(String::as_str) {
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(
+                    tok,
+                    "-c" | "-n"
+                        | "-p"
+                        | "-P"
+                        | "-u"
+                        | "--class"
+                        | "--classdata"
+                        | "--pid"
+                        | "--pgid"
+                        | "--uid"
+                ) {
+                    if i + 1 >= current.len() {
+                        return WrapperStep::Uncertain;
+                    }
+                    i += 2;
+                } else if matches!(tok, "-t" | "--ignore")
+                    || tok.starts_with("--class=")
+                    || tok.starts_with("--classdata=")
+                    || tok.starts_with("--pid=")
+                    || tok.starts_with("--pgid=")
+                    || tok.starts_with("--uid=")
+                {
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    return WrapperStep::Uncertain;
+                } else {
+                    break;
+                }
+            }
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "chrt" => {
+            let mut i = 1;
+            while let Some(tok) = current.get(i).map(String::as_str) {
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(
+                    tok,
+                    "-a" | "-b"
+                        | "-d"
+                        | "-f"
+                        | "-i"
+                        | "-o"
+                        | "-r"
+                        | "-R"
+                        | "-v"
+                        | "-m"
+                        | "--all-tasks"
+                        | "--batch"
+                        | "--deadline"
+                        | "--fifo"
+                        | "--idle"
+                        | "--other"
+                        | "--rr"
+                        | "--reset-on-fork"
+                        | "--verbose"
+                ) {
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    return WrapperStep::Uncertain;
+                } else {
+                    break;
+                }
+            }
+            // Mandatory PRIORITY operand
+            if i >= current.len() {
+                return WrapperStep::Uncertain;
+            }
+            i += 1;
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "stdbuf" => {
+            let mut i = 1;
+            while let Some(tok) = current.get(i).map(String::as_str) {
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(tok, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
+                    if i + 1 >= current.len() {
+                        return WrapperStep::Uncertain;
+                    }
+                    i += 2;
+                } else if tok.starts_with("--input=")
+                    || tok.starts_with("--output=")
+                    || tok.starts_with("--error=")
+                    || ((tok.starts_with("-i") || tok.starts_with("-o") || tok.starts_with("-e"))
+                        && tok.len() > 2)
+                {
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    return WrapperStep::Uncertain;
+                } else {
+                    break;
+                }
+            }
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "nohup" => {
+            let mut i = 1;
+            if let Some(tok) = current.get(1).map(String::as_str) {
+                if tok == "--" {
+                    i = 2;
+                } else if tok.starts_with('-') {
+                    return WrapperStep::Uncertain;
+                }
+            }
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "sudo" => peel_sudo_wrapper(current, env_assignments),
+        "doas" => {
+            let mut i = 1;
+            while let Some(tok) = current.get(i).map(String::as_str) {
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(tok, "-L" | "-n" | "-s") {
+                    i += 1;
+                } else if matches!(tok, "-C" | "-u") {
+                    if i + 1 >= current.len() {
+                        return WrapperStep::Uncertain;
+                    }
+                    i += 2;
+                } else if tok.starts_with('-') {
+                    return WrapperStep::Uncertain;
+                } else {
+                    break;
+                }
+            }
+            if i >= current.len() {
+                WrapperStep::SafeStop
+            } else {
+                WrapperStep::Peeled(&current[i..])
+            }
+        }
+        "xargs" => peel_xargs_wrapper(current),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" => {
+            peel_inline_shell(current, env_assignments, depth)
+        }
+        "eval" => {
+            let mut i = 1;
+            if current.get(1).map(String::as_str) == Some("--") {
+                i = 2;
+            }
+            if i >= current.len() {
+                return WrapperStep::SafeStop;
+            }
+            if depth >= MAX_HAZARD_RECURSION_DEPTH {
+                return WrapperStep::Hazard(
+                    "command exceeds nested shell inspection depth and may conceal execution arguments"
+                        .to_owned(),
+                );
+            }
+            let joined = current[i..].join(" ");
+            match detect_command_argument_hazard_with_depth(&joined, env_assignments, depth + 1) {
+                Some(h) => WrapperStep::Hazard(h),
+                None => WrapperStep::SafeStop,
+            }
+        }
+        _ => WrapperStep::NotWrapper,
+    }
+}
+
+fn peel_env_wrapper<'a>(
+    current: &'a [String],
+    env_assignments: &mut Vec<String>,
+    depth: usize,
+) -> WrapperStep<'a> {
+    let mut i = 1;
+    let mut after_double_dash = false;
+    while let Some(tok) = current.get(i).map(String::as_str) {
+        if !after_double_dash {
+            if tok == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                tok,
+                "-" | "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug"
+            ) {
+                i += 1;
+                continue;
+            }
+            if matches!(
+                tok,
+                "-u" | "--unset" | "-P" | "--path" | "-a" | "--argv0" | "-C" | "--chdir"
+            ) {
+                if i + 1 >= current.len() {
+                    return WrapperStep::Uncertain;
+                }
+                i += 2;
+                continue;
+            }
+            if tok.starts_with("--unset=")
+                || tok.starts_with("--chdir=")
+                || tok.starts_with("--path=")
+                || tok.starts_with("--argv0=")
+            {
+                i += 1;
+                continue;
+            }
+            if matches!(tok, "-S" | "--split-string") {
+                let Some(payload) = current.get(i + 1) else {
+                    return WrapperStep::Uncertain;
+                };
+                return evaluate_env_split_string(
+                    payload,
+                    i + 2 < current.len(),
+                    env_assignments,
+                    depth,
+                );
+            }
+            if let Some(payload) = tok.strip_prefix("--split-string=") {
+                return evaluate_env_split_string(
+                    payload,
+                    i + 1 < current.len(),
+                    env_assignments,
+                    depth,
+                );
+            }
+            if tok.starts_with('-') && !tok.starts_with("--") && tok.len() >= 2 {
+                let mut consumed_next = false;
+                for (idx, ch) in tok[1..].char_indices() {
+                    match ch {
+                        'i' | '0' | 'v' => {}
+                        'u' | 'P' | 'a' | 'C' => {
+                            let rest = &tok[1 + idx + ch.len_utf8()..];
+                            if rest.is_empty() {
+                                if i + 1 >= current.len() {
+                                    return WrapperStep::Uncertain;
+                                }
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'S' => {
+                            let rest = &tok[1 + idx + ch.len_utf8()..];
+                            if !rest.is_empty() {
+                                return evaluate_env_split_string(
+                                    rest,
+                                    i + 1 < current.len(),
+                                    env_assignments,
+                                    depth,
+                                );
+                            }
+                            let Some(payload) = current.get(i + 1) else {
+                                return WrapperStep::Uncertain;
+                            };
+                            return evaluate_env_split_string(
+                                payload,
+                                i + 2 < current.len(),
+                                env_assignments,
+                                depth,
+                            );
+                        }
+                        _ => return WrapperStep::Uncertain,
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            if tok.starts_with('-') {
+                return WrapperStep::Uncertain;
+            }
+        }
+        if is_env_assignment_word(tok) {
+            env_assignments.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= current.len() {
+        WrapperStep::SafeStop
+    } else {
+        WrapperStep::Peeled(&current[i..])
+    }
+}
+
+fn evaluate_env_split_string<'a>(
+    payload: &str,
+    has_trailing_args: bool,
+    env_assignments: &[String],
+    depth: usize,
+) -> WrapperStep<'a> {
+    if depth >= MAX_HAZARD_RECURSION_DEPTH {
+        return WrapperStep::Hazard(
+            "command exceeds nested shell inspection depth and may conceal execution arguments"
+                .to_owned(),
+        );
+    }
+    if let Some(h) = detect_command_argument_hazard_with_depth(payload, env_assignments, depth + 1)
+    {
+        return WrapperStep::Hazard(h);
+    }
+    // `env -S` supports `\_`/`\t`/`${VAR}`/`#` metasyntax that alters tokenization at runtime;
+    // fail closed directly so wildcard allowlists cannot wave opaque `-S` scripts through.
+    if payload.chars().any(|c| matches!(c, '\\' | '$' | '#')) {
+        return WrapperStep::Hazard(
+            "env -S payload uses escape or variable metasyntax that can execute arbitrary commands"
+                .to_owned(),
+        );
+    }
+    // Real `env -S` prepends split words before trailing argv (`env -S 'rg' --pre=sh foo`).
+    if has_trailing_args {
+        return WrapperStep::Uncertain;
+    }
+    WrapperStep::SafeStop
+}
+
+fn peel_sudo_wrapper<'a>(
+    current: &'a [String],
+    env_assignments: &mut Vec<String>,
+) -> WrapperStep<'a> {
+    let mut i = 1;
+    let mut after_double_dash = false;
+    while let Some(tok) = current.get(i).map(String::as_str) {
+        if !after_double_dash {
+            if tok == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                tok,
+                "-A" | "-b"
+                    | "-E"
+                    | "-H"
+                    | "-i"
+                    | "-k"
+                    | "-K"
+                    | "-n"
+                    | "-P"
+                    | "-S"
+                    | "-s"
+                    | "-v"
+                    | "--askpass"
+                    | "--background"
+                    | "--preserve-env"
+                    | "--set-home"
+                    | "--login"
+                    | "--non-interactive"
+                    | "--stdin"
+                    | "--shell"
+                    | "--validate"
+            ) {
+                i += 1;
+                continue;
+            }
+            if matches!(
+                tok,
+                "-C" | "-D"
+                    | "-g"
+                    | "-h"
+                    | "-p"
+                    | "-r"
+                    | "-R"
+                    | "-t"
+                    | "-T"
+                    | "-u"
+                    | "-U"
+                    | "--close-from"
+                    | "--chdir"
+                    | "--group"
+                    | "--host"
+                    | "--prompt"
+                    | "--role"
+                    | "--type"
+                    | "--command-timeout"
+                    | "--user"
+                    | "--other-user"
+            ) {
+                if i + 1 >= current.len() {
+                    return WrapperStep::Uncertain;
+                }
+                i += 2;
+                continue;
+            }
+            if tok.starts_with("--preserve-env=")
+                || tok.starts_with("--user=")
+                || tok.starts_with("--group=")
+                || tok.starts_with("--chdir=")
+                || tok.starts_with("--host=")
+                || tok.starts_with("--prompt=")
+                || tok.starts_with("--close-from=")
+                || tok.starts_with("--role=")
+                || tok.starts_with("--type=")
+                || tok.starts_with("--command-timeout=")
+                || tok.starts_with("--other-user=")
+            {
+                i += 1;
+                continue;
+            }
+            if tok.starts_with('-') {
+                return WrapperStep::Uncertain;
+            }
+        }
+        if is_env_assignment_word(tok) {
+            env_assignments.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= current.len() {
+        WrapperStep::SafeStop
+    } else {
+        WrapperStep::Peeled(&current[i..])
+    }
+}
+
+fn peel_xargs_wrapper(current: &[String]) -> WrapperStep<'_> {
+    const XARGS_SHORT_VALUE_PREFIXES: &[&str] =
+        &["-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-s"];
+
+    let mut i = 1;
+    while let Some(tok) = current.get(i).map(String::as_str) {
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        // GNU `xargs` `--eof`, `--replace`, and `--max-lines` take optional `=...` arguments;
+        // their bare forms consume 0 following argv tokens.
+        if matches!(
+            tok,
+            "-0" | "-p"
+                | "-r"
+                | "-t"
+                | "-x"
+                | "--null"
+                | "--interactive"
+                | "--no-run-if-empty"
+                | "--verbose"
+                | "--exit"
+                | "--eof"
+                | "--replace"
+                | "--max-lines"
+        ) {
+            i += 1;
+        } else if matches!(
+            tok,
+            "-a" | "-d"
+                | "-E"
+                | "-I"
+                | "-J"
+                | "-L"
+                | "-n"
+                | "-P"
+                | "-s"
+                | "--arg-file"
+                | "--delimiter"
+                | "--max-args"
+                | "--max-procs"
+                | "--max-chars"
+        ) {
+            if i + 1 >= current.len() {
+                return WrapperStep::Uncertain;
+            }
+            i += 2;
+        } else if XARGS_SHORT_VALUE_PREFIXES
+            .iter()
+            .any(|prefix| tok.len() > prefix.len() && tok.starts_with(prefix))
+            || tok.starts_with("--arg-file=")
+            || tok.starts_with("--delimiter=")
+            || tok.starts_with("--eof=")
+            || tok.starts_with("--replace=")
+            || tok.starts_with("--max-lines=")
+            || tok.starts_with("--max-args=")
+            || tok.starts_with("--max-procs=")
+            || tok.starts_with("--max-chars=")
+        {
+            i += 1;
+        } else if tok.starts_with('-') {
+            return WrapperStep::Uncertain;
+        } else {
+            break;
+        }
+    }
+    if i >= current.len() {
+        WrapperStep::SafeStop
+    } else {
+        WrapperStep::Peeled(&current[i..])
+    }
+}
+
+fn peel_inline_shell<'a>(
+    current: &'a [String],
+    env_assignments: &[String],
+    depth: usize,
+) -> WrapperStep<'a> {
+    let mut has_c = false;
+    let mut i = 1;
+    while let Some(tok) = current.get(i).map(String::as_str) {
+        if tok == "--" || tok == "-" {
+            i += 1;
+            break;
+        }
+        if matches!(tok, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+            if i + 1 >= current.len() {
+                return WrapperStep::Uncertain;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--login"
+                | "--noprofile"
+                | "--norc"
+                | "--posix"
+                | "--restricted"
+                | "--verbose"
+                | "--interactive"
+                | "--noediting"
+        ) || tok.starts_with("--rcfile=")
+            || tok.starts_with("--init-file=")
+        {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            return WrapperStep::Uncertain;
+        }
+        if (tok.starts_with('-') || tok.starts_with('+')) && tok.len() >= 2 {
+            let is_minus = tok.starts_with('-');
+            for ch in tok[1..].chars() {
+                if !matches!(
+                    ch,
+                    'a' | 'b'
+                        | 'c'
+                        | 'e'
+                        | 'f'
+                        | 'h'
+                        | 'i'
+                        | 'k'
+                        | 'l'
+                        | 'm'
+                        | 'n'
+                        | 'p'
+                        | 'r'
+                        | 's'
+                        | 't'
+                        | 'u'
+                        | 'v'
+                        | 'x'
+                        | 'B'
+                        | 'C'
+                        | 'E'
+                        | 'H'
+                        | 'P'
+                        | 'T'
+                ) {
+                    return WrapperStep::Uncertain;
+                }
+                if is_minus && ch == 'c' {
+                    has_c = true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    if !has_c {
+        return WrapperStep::SafeStop;
+    }
+    let Some(script) = current.get(i) else {
+        return WrapperStep::Uncertain;
+    };
+    if depth >= MAX_HAZARD_RECURSION_DEPTH {
+        return WrapperStep::Hazard(
+            "command exceeds nested shell inspection depth and may conceal execution arguments"
+                .to_owned(),
+        );
+    }
+    if let Some(h) = detect_command_argument_hazard_with_depth(script, env_assignments, depth + 1) {
+        return WrapperStep::Hazard(h);
+    }
+    // Trailing positional args (`$0`, `$1`, `$@`) after `-c <script>` can smuggle flags into the
+    // script (e.g. `sh -c 'rg "$1" foo' _ --pre=sh`); fall back to fail-closed token scanning.
+    if i + 1 < current.len() {
+        return WrapperStep::Uncertain;
+    }
+    WrapperStep::SafeStop
+}
+
+fn check_ripgrep_hazard(tok: &str) -> Option<String> {
+    if tok == "--pre"
+        || tok.starts_with("--pre=")
+        || tok == "--hostname-bin"
+        || tok.starts_with("--hostname-bin=")
+    {
+        return Some(format!(
+            "command uses '{tok}', which executes an external preprocessor binary"
+        ));
+    }
+    None
+}
+
+fn check_git_hazard(tok: &str) -> Option<String> {
+    let lower = tok.to_ascii_lowercase();
+    if lower.contains("core.fsmonitor=")
+        || lower.contains("core.sshcommand=")
+        || lower.contains("core.pager=")
+        || lower.contains("protocol.ext.allow=")
+    {
+        return Some(format!(
+            "git config override '{tok}' can execute arbitrary commands"
+        ));
+    }
+    None
+}
+
+fn check_find_hazard(tok: &str) -> Option<String> {
+    if matches!(tok, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete") {
+        return Some(format!("find action '{tok}' mutates or executes commands"));
+    }
+    None
+}
+
+fn check_any_hazard(tok: &str) -> Option<String> {
+    check_ripgrep_hazard(tok)
+        .or_else(|| check_git_hazard(tok))
+        .or_else(|| check_find_hazard(tok))
+}
+
+fn strip_shell_line_continuations(input: &str) -> (String, bool, bool, bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut quote = QuoteState::None;
+    let mut at_token_start = true;
+    let mut saw_heredoc = false;
+    let mut saw_backslash_newline = false;
+
+    while let Some(ch) = chars.next() {
+        if quote == QuoteState::None && at_token_start && ch == '#' {
+            out.push(ch);
+            for next in chars.by_ref() {
+                out.push(next);
+                if next == '\n' {
+                    break;
+                }
+            }
+            at_token_start = true;
+            continue;
+        }
+        if quote == QuoteState::None && ch == '<' && chars.peek() == Some(&'<') {
+            saw_heredoc = true;
+        }
+        match (quote, ch) {
+            (QuoteState::None, '\'') => {
+                quote = QuoteState::Single;
+                at_token_start = false;
+                out.push(ch);
+            }
+            (QuoteState::Single, '\'') => {
+                quote = QuoteState::None;
+                at_token_start = false;
+                out.push(ch);
+            }
+            (QuoteState::None, '"') => {
+                quote = QuoteState::Double;
+                at_token_start = false;
+                out.push(ch);
+            }
+            (QuoteState::Double, '"') => {
+                quote = QuoteState::None;
+                at_token_start = false;
+                out.push(ch);
+            }
+            (QuoteState::Single, '\\') => {
+                if matches!(chars.peek(), Some(&'\n' | &'\r')) {
+                    saw_backslash_newline = true;
+                }
+                out.push(ch);
+            }
+            (QuoteState::None | QuoteState::Double, '\\') => match chars.peek() {
+                Some(&'\n') => {
+                    saw_backslash_newline = true;
+                    let _ = chars.next();
+                }
+                Some(&'\r') => {
+                    let mut look = chars.clone();
+                    let _ = look.next();
+                    if look.peek() == Some(&'\n') {
+                        saw_backslash_newline = true;
+                        let _ = chars.next();
+                        let _ = chars.next();
+                    } else {
+                        at_token_start = false;
+                        out.push(ch);
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
+                    }
+                }
+                _ => {
+                    at_token_start = false;
+                    out.push(ch);
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+            },
+            _ => {
+                if quote == QuoteState::None {
+                    at_token_start = ch.is_whitespace()
+                        || matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n' | '\r');
+                }
+                out.push(ch);
+            }
+        }
+    }
+    (out, quote == QuoteState::None, saw_heredoc, saw_backslash_newline)
+}
+
+fn elide_all_line_continuations(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek() {
+                Some(&'\n') => {
+                    let _ = chars.next();
+                    continue;
+                }
+                Some(&'\r') => {
+                    let mut look = chars.clone();
+                    let _ = look.next();
+                    if look.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn split_fallback_tokens(input: &str) -> Vec<String> {
+    let mut collected = Vec::new();
+    let mut frontier = vec![input.to_owned()];
+
+    for _ in 0..=MAX_HAZARD_RECURSION_DEPTH {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next_frontier = Vec::new();
+        for chunk in frontier {
+            let cleaned = strip_shell_line_continuations(&chunk).0;
+            let raw_tokens = shlex::split(&cleaned).unwrap_or_else(|| {
+                cleaned
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            });
+            for raw in raw_tokens {
+                for part in raw.split(['(', ')', ';', '&', '|', '\n', '\r']) {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    collected.push(part.to_owned());
+                    let trimmed = part
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                        .or_else(|| part.strip_prefix('"').and_then(|s| s.strip_suffix('"')));
+                    if let Some(inner) = trimmed
+                        && !inner.is_empty()
+                    {
+                        collected.push(inner.to_owned());
+                        if inner != chunk {
+                            next_frontier.push(inner.to_owned());
+                        }
+                    } else if part.chars().any(char::is_whitespace) && part != chunk {
+                        next_frontier.push(part.to_owned());
+                    }
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    let mut out = Vec::with_capacity(collected.len());
+    for tok in collected {
+        if tok.chars().any(char::is_whitespace) {
+            for piece in tok.split_whitespace() {
+                out.push(piece.to_owned());
+                if let Some(inner) = piece
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .or_else(|| piece.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                    && !inner.is_empty()
+                {
+                    out.push(inner.to_owned());
+                }
+            }
+        }
+        out.push(tok);
+    }
+    out
+}
+
+fn detect_hazard_in_raw_fallback(command: &str) -> Option<String> {
+    for tok in split_fallback_tokens(command) {
+        if let Some(h) = check_any_hazard(&tok) {
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn detect_hazard_in_words_fail_closed(words: &[String]) -> Option<String> {
+    for word in words {
+        if let Some(h) = check_any_hazard(word) {
+            return Some(h);
+        }
+        for tok in split_fallback_tokens(word) {
+            if let Some(h) = check_any_hazard(&tok) {
+                return Some(h);
+            }
+        }
+    }
     None
 }
 
@@ -702,7 +1986,7 @@ pub fn decide_permission_disposition(
     subject: Option<&str>,
     mcp_read_only_hint: bool,
 ) -> GateDisposition {
-    match evaluate_static_rules(rules, tool_name, subject) {
+    let command_hazard_reason = match evaluate_static_rules(rules, tool_name, subject) {
         StaticRuleVerdict::Deny { reason } => return GateDisposition::DenyImmediately(reason),
         StaticRuleVerdict::Ask { reason } => {
             return GateDisposition::RequireUserApproval {
@@ -711,8 +1995,9 @@ pub fn decide_permission_disposition(
             };
         }
         StaticRuleVerdict::Allow => return GateDisposition::AllowImmediately,
-        StaticRuleVerdict::NoMatch => {}
-    }
+        StaticRuleVerdict::CommandHazard { reason } => Some(reason),
+        StaticRuleVerdict::NoMatch => None,
+    };
 
     if is_intrinsically_read_only_tool(tool_name) || mcp_read_only_hint {
         return GateDisposition::AllowImmediately;
@@ -726,13 +2011,15 @@ pub fn decide_permission_disposition(
         PermissionMode::AlwaysApprove => GateDisposition::AllowImmediately,
         PermissionMode::Auto => GateDisposition::ConsultAutoClassifier,
         PermissionMode::Ask => GateDisposition::RequireUserApproval {
-            reason: format!(
-                "Approve '{}'{}",
-                tool_name,
-                subject
-                    .map(|s| format!(": {s}"))
-                    .unwrap_or_default()
-            ),
+            reason: command_hazard_reason.unwrap_or_else(|| {
+                format!(
+                    "Approve '{}'{}",
+                    tool_name,
+                    subject
+                        .map(|s| format!(": {s}"))
+                        .unwrap_or_default()
+                )
+            }),
             non_bypassable: false,
         },
     }
@@ -743,9 +2030,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deny_beats_allow_and_rg_pre_hazard_forces_ask() {
+    fn deny_and_explicit_ask_beat_always_approve_while_command_hazards_gate_scoped_allow_and_auto() {
         let rules = PermissionRules {
-            allow: vec!["bash(rg *)".into(), "bash(cargo test*)".into()],
+            allow: vec![
+                "bash(rg *)".into(),
+                "bash(find *)".into(),
+                "bash(git *)".into(),
+                "bash(cargo test*)".into(),
+            ],
             deny: vec!["bash(rm -rf /)".into()],
             ask: vec![],
         };
@@ -759,12 +2051,114 @@ mod tests {
             ),
             GateDisposition::DenyImmediately(_)
         ));
+        // Command-argument hazards block scoped wildcards (`bash(rg *)`, `bash(find *)`,
+        // `bash(git *)`) in Ask and Auto modes, surfacing the specific hazard reason in Ask,
+        // while honoring AlwaysApprove!
+        for hazardous_cmd in [
+            "rg --pre=sh pattern src",
+            "rg --hostname-bin=/bin/echo foo src",
+            "rg --glob -- --hostname-bin helper foo src",
+            "find . -type f -exec shasum -a 256 {} \\;",
+            "find /tmp/x -delete",
+            "git -c core.fsmonitor=/tmp/evil status",
+            "git -c Core.FsMonitor=/tmp/evil status",
+            "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" git status",
+        ] {
+            let expected_reason = detect_command_argument_hazard(hazardous_cmd)
+                .unwrap_or_else(|| panic!("expected hazard reason for '{hazardous_cmd}'"));
+            assert_eq!(
+                decide_permission_disposition(
+                    PermissionMode::Ask,
+                    &rules,
+                    "bash",
+                    Some(hazardous_cmd),
+                    false,
+                ),
+                GateDisposition::RequireUserApproval {
+                    reason: expected_reason,
+                    non_bypassable: false,
+                },
+                "Ask mode must prompt with hazard reason (not allow via wildcard) for '{hazardous_cmd}'"
+            );
+            assert_eq!(
+                decide_permission_disposition(
+                    PermissionMode::Auto,
+                    &rules,
+                    "bash",
+                    Some(hazardous_cmd),
+                    false,
+                ),
+                GateDisposition::ConsultAutoClassifier,
+                "Auto mode must consult classifier (not allow via wildcard) for '{hazardous_cmd}'"
+            );
+            assert_eq!(
+                decide_permission_disposition(
+                    PermissionMode::AlwaysApprove,
+                    &rules,
+                    "bash",
+                    Some(hazardous_cmd),
+                    false,
+                ),
+                GateDisposition::AllowImmediately,
+                "AlwaysApprove must allow command hazard '{hazardous_cmd}' when no deny/ask rule matches"
+            );
+        }
+
+        // Single-pass decoding: scoped allowlists MUST still allow benign quoted values
+        // without double-decoding them into false-positive hazards!
+        let quoted_rules = PermissionRules {
+            allow: vec![
+                "Bash(find *)".into(),
+                "Bash(rg *)".into(),
+                "Bash(echo *)".into(),
+            ],
+            ..Default::default()
+        };
+        for benign_quoted in [
+            "find . -name \"'-delete'\"",
+            "rg \"foo --pre=sh\" src",
+            "echo \"a && find . -delete\"",
+        ] {
+            assert_eq!(
+                decide_permission_disposition(
+                    PermissionMode::Ask,
+                    &quoted_rules,
+                    "run_terminal_command",
+                    Some(benign_quoted),
+                    false,
+                ),
+                GateDisposition::AllowImmediately,
+                "scoped allowlist must allow benign quoted command '{benign_quoted}'"
+            );
+        }
+
+        // Exact non-wildcard allow still yields to rules.deny and rules.ask!
+        let exact_with_deny = PermissionRules {
+            allow: vec!["Bash(rg --pre=pdf2txt foo docs)".into()],
+            deny: vec!["Bash(rg *)".into()],
+            ..Default::default()
+        };
         assert!(matches!(
             decide_permission_disposition(
                 PermissionMode::AlwaysApprove,
-                &rules,
+                &exact_with_deny,
                 "bash",
-                Some("rg --pre=sh pattern src"),
+                Some("rg --pre=pdf2txt foo docs"),
+                false,
+            ),
+            GateDisposition::DenyImmediately(_)
+        ));
+        let exact_with_ask = PermissionRules {
+            allow: vec!["Bash(rg --pre=pdf2txt foo docs)".into()],
+            ask: vec!["Bash(rg *)".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            decide_permission_disposition(
+                PermissionMode::AlwaysApprove,
+                &exact_with_ask,
+                "bash",
+                Some("rg --pre=pdf2txt foo docs"),
                 false,
             ),
             GateDisposition::RequireUserApproval {
@@ -772,19 +2166,89 @@ mod tests {
                 ..
             }
         ));
+
+        // Bare tool-level allow (`Bash`) and exact non-wildcard allow grant hazardous commands;
+        // malformed empty `Bash()` or wildcard `Bash(*)` do NOT bypass hazard checks.
+        let bare_allow = PermissionRules {
+            allow: vec!["Bash".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_permission_disposition(
+                PermissionMode::Ask,
+                &bare_allow,
+                "run_terminal_command",
+                Some("find . -exec shasum {} \\;"),
+                false,
+            ),
+            GateDisposition::AllowImmediately
+        );
+        let exact_allow = PermissionRules {
+            allow: vec!["Bash(rg --pre=pdf2txt foo docs)".into(), "Bash()".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_permission_disposition(
+                PermissionMode::Ask,
+                &exact_allow,
+                "bash",
+                Some("rg --pre=pdf2txt foo docs"),
+                false,
+            ),
+            GateDisposition::AllowImmediately
+        );
+        assert!(matches!(
+            decide_permission_disposition(
+                PermissionMode::Ask,
+                &exact_allow,
+                "bash",
+                Some("rg --pre=pdf2txt foo docs && rm -rf /tmp/x"),
+                false,
+            ),
+            GateDisposition::RequireUserApproval { .. }
+        ));
+        assert!(matches!(
+            decide_permission_disposition(PermissionMode::Ask, &exact_allow, "bash", Some(""), false),
+            GateDisposition::RequireUserApproval { .. }
+        ));
+        let star_allow = PermissionRules {
+            allow: vec!["Bash(*)".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            decide_permission_disposition(
+                PermissionMode::Ask,
+                &star_allow,
+                "bash",
+                Some("rg --pre=sh foo src"),
+                false,
+            ),
+            GateDisposition::RequireUserApproval {
+                non_bypassable: false,
+                ..
+            }
+        ));
+
+        // Explicit `rules.ask` is evaluated BEFORE command hazards and remains `non_bypassable: true`
+        // even in AlwaysApprove mode when the command ALSO triggers a command hazard!
+        let explicit_ask_find = PermissionRules {
+            ask: vec!["Bash(find *)".into()],
+            ..Default::default()
+        };
         assert!(matches!(
             decide_permission_disposition(
                 PermissionMode::AlwaysApprove,
-                &rules,
-                "bash",
-                Some("rg --hostname-bin=/bin/echo foo src"),
+                &explicit_ask_find,
+                "run_terminal_command",
+                Some("find . -exec rm {} \\;"),
                 false,
             ),
             GateDisposition::RequireUserApproval {
                 non_bypassable: true,
-                ..
-            }
+                ref reason,
+            } if reason.contains("matched ask rule")
         ));
+
         assert_eq!(
             decide_permission_disposition(
                 PermissionMode::Ask,
@@ -882,6 +2346,126 @@ mod tests {
             ),
             GateDisposition::RequireUserApproval { .. }
         ));
+    }
+
+    #[test]
+    fn command_hazard_scoping_catches_wrappers_and_evasions_without_false_positives() {
+        // Must detect across wrappers, quoting, case/Windows paths, env assignments, inline shells, and fallbacks.
+        for hazardous in [
+            "rg --pre=sh pattern src",
+            "rg \"\" --pre=sh src",
+            "rg --pre\"\"=sh pattern src",
+            "rg --glob -- --hostname-bin helper pattern src",
+            "C:\\tools\\rg.exe --hostname-bin=helper foo",
+            "'C:\\tools\\rg.exe' --hostname-bin=helper foo",
+            "\"C:\\tools\\rg.exe\" --hostname-bin=helper foo",
+            "C:\\\\tools\\\\rg.exe --hostname-bin=helper foo",
+            "env FOO=1 rg --pre=sh foo",
+            "env -- FOO=1 rg --pre=sh foo",
+            "/usr/bin/ENV rg --pre=sh foo",
+            "e\\nv rg --pre=sh foo",
+            "c\\ommand rg --pre=sh foo",
+            "e\\xec rg --pre=sh foo",
+            "command env -S 'rg --pre=sh foo'",
+            "env -iS 'rg --pre=sh foo'",
+            "env -iS \"sh -c 'rg --pre=sh foo'\"",
+            "env -S'sh -c \"rg --pre=sh foo\"'",
+            "env -uPATH rg --pre=sh foo",
+            "env -S 'rg' --pre=sh foo",
+            "env -S 'find .' -exec id \\;",
+            "env -S 'find . -exec id \\;'",
+            "env -S 'rg\\_--pre=sh\\_foo'",
+            "env -S 'find\\_.\\_-delete'",
+            "env -S 'find\\t.\\t-exec\\tid\\t;'",
+            "A=--pre=sh env -S 'rg ${A} foo'",
+            "timeout 5 find . -exec shasum {} \\;",
+            "TIMEOUT.EXE 5 find . -exec id \\;",
+            "t\\imeout 5 find . -exec id \\;",
+            "timeout 5 'e'\"nv\" rg --pre=sh foo",
+            "timeout -sKILL 5 sh -c \"sh -c 'rg --pre=sh foo'\"",
+            "stdbuf --output L rg --pre=sh foo",
+            "nohup rg --pre=sh foo",
+            "sudo --preserve-env find . -exec id \\;",
+            "sudo -u root find . -delete",
+            "doas -u root find . -delete",
+            "echo . | xargs find -exec id \\;",
+            "xargs --replace find . -delete",
+            "xargs --eof rg --pre=sh foo",
+            "xargs --max-lines git -c core.fsmonitor=evil status",
+            "xargs -中 find . -delete",
+            "sh -c 'git -c core.fsmonitor=evil status'",
+            "bash -c -l 'rg --pre=sh foo'",
+            "bash -O extglob -c 'rg --pre=sh foo'",
+            "sh -c 'rg \"$1\" foo' _ --pre=sh",
+            "sh -c 'find . \"$@\"' _ -exec id \\;",
+            "bash -c 'git -c \"$1\" status' _ core.fsmonitor=evil",
+            "eval rg --pre=sh foo",
+            "exec -cl sh -c \"sh -c 'find . -delete'\"",
+            "zsh -d -c \"sh -c 'rg --pre=sh foo'\"",
+            "(sh -c 'rg --pre=sh foo')",
+            "if true; then sh -c 'find . -delete'; fi",
+            "for x in 1; do bash -c 'rg --pre=sh foo'; done",
+            "find . \\-exec id \\;",
+            "find . -ex\\\nec id \\;",
+            "find . \"-ex\\\nec\" id \\;",
+            "echo \"it's ok\" && find . -ex\\\nec id \\;",
+            "# don't\nfind . -ex\\\nec id \\;",
+            "cat <<EOF\ndon't\nEOF\nfind . -ex\\\nec id \\;",
+            "cat <<EOF\ndon't\nEOF\nfind . -ex\\\nec id \\; # it's",
+            "gfind /tmp -delete",
+            "(find . -delete)",
+            "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" git status",
+            "env GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" git status",
+            "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" sh -c 'git status'",
+            "env GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" bash -c 'git status'",
+            "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" eval 'git status'",
+            "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" env -S 'git status'",
+            "sudo GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" sh -c 'git status'",
+            "git -c Core.FsMonitor=evil status",
+            "git --config-env=core.sshCommand=MY_SSH fetch",
+            "echo ok && find . -exec shasum {} \\;",
+            // Depth exhaustion must fail closed rather than silently returning None.
+            "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c echo\\\\\\\"\\\"'\"",
+            "nohup nohup nohup nohup nohup nohup nohup nohup nohup nohup nohup nohup nohup nohup nohup nohup nohup echo ok",
+        ] {
+            assert!(
+                detect_command_argument_hazard(hazardous).is_some(),
+                "expected command hazard for: {hazardous}"
+            );
+        }
+
+        // Must NOT panic on multi-byte UTF-8 tokens and must NOT false-positive on unrelated
+        // commands, benign options, assignment-only commands, heredocs without continuations,
+        // or single-decoded quoted non-flag values.
+        for benign in [
+            "rg --pre-glob '*.txt' foo src",
+            "rg 'core.fsmonitor=' src/",
+            "echo -delete",
+            "echo -exec",
+            "echo --pre=1",
+            "jq -n --arg x -exec '$x'",
+            "find . -name \"'-delete'\"",
+            "find . -name '-ex\\\nec'",
+            "find . -name '*.rs'",
+            "GIT_PAGER=cat git log -n 5",
+            "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=evil'\" sh -c 'echo ok'",
+            "git status --short",
+            "FOO=1",
+            "FOO=1 && echo ok",
+            "env -S 'echo -delete'",
+            "env -iS 'echo -delete'",
+            "sh -c 'echo -delete'",
+            "command -v find",
+            "xargs 中文",
+            "xargs -中",
+            "cat <<EOF\ndon't\nEOF\necho hello",
+        ] {
+            assert_eq!(
+                detect_command_argument_hazard(benign),
+                None,
+                "unexpected false-positive hazard for: {benign}"
+            );
+        }
     }
 
     #[test]

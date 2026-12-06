@@ -1,0 +1,34 @@
+## REMOVED Requirements
+
+### Requirement: Compound shell commands, non-bypassable approvals, and Auto classifier safety boundaries
+**Reason**: The previous requirement bundled built-in command-argument heuristics (`rg --pre`, `rg --hostname-bin`, `git -c`, `find -exec`) together with explicit `permissions.ask` rules as `non_bypassable = true`, causing `AlwaysApprove` (including `[subagents].permission_mode = "always-approve"`) to block and time out on benign commands like `find ... -exec shasum` while arbitrary shell execution was already auto-approved.
+**Migration**: Replaced by `Compound shell commands, explicit non-bypassable rules, command-argument hazards, and Auto classifier safety boundaries` below, which keeps `permissions.deny`, explicit `permissions.ask`, Host Protected-Path Gate, and child boundaries strictly non-bypassable while scoping command-argument hazards to their target commands and allowing them under `AlwaysApprove` / bare or exact shell allow / sandbox auto-allow.
+
+## ADDED Requirements
+
+### Requirement: Compound shell commands, explicit non-bypassable rules, command-argument hazards, and Auto classifier safety boundaries
+Scoped shell `allow` rules SHALL parse compound commands via tree-sitter and SHALL allow a command only when it decomposes into plain word-only segments without output redirections or substitutions and every segment matches an `allow` rule; `deny` rules, `ask` rules, and command-argument hazards SHALL match any segment and fail closed. Explicit `rules.ask` matches SHALL be evaluated before command-argument hazards and SHALL be marked `non_bypassable` so `AlwaysApprove`, `sandbox::should_auto_allow_bash()`, and `allow_all_edits_in_session` cannot auto-approve them. Command-argument hazards (`rg`/`ripgrep` `--pre` and `--hostname-bin` without stopping at `--`; `git` case-insensitive execution config overrides `core.fsmonitor=`, `core.sshCommand=`, `core.pager=`, and `protocol.ext.allow=` in arguments or leading/env assignments; and `find`/`gfind` `-exec`, `-execdir`, `-ok`, `-okdir`, and `-delete`) SHALL be evaluated per parsed command after single-pass shell literal decoding and wrapper/inline-shell unwrapping (falling back conservatively with delimiter-aware re-tokenization on opaque wrappers or unparseable scripts). Command-argument hazards SHALL prevent wildcard/scoped shell `allow` rules and `Auto` observational fast-paths from auto-allowing the command (routing `Ask` mode to interactive approval carrying the hazard reason with `non_bypassable = false` and `Auto` mode to the safety classifier), while honoring `AlwaysApprove` (for both root and child subagents), bare tool-level or exact non-wildcard shell `allow` rules, and `sandbox::should_auto_allow_bash()`. Pager SHALL omit the `"allow-always"` prefix shortcut on shell prompts that lack parsed `bash_highlights` or trigger a command-argument hazard, SHALL NOT fall back to a bare unrestricted shell tool allow rule when selected terms are absent, and SHALL NOT auto-approve child conversation (`conversation_id != "main"`) approval prompts in either TUI or headless mode based on root's `AlwaysApprove` mode. Subagent approval prompts SHALL NOT offer or apply root session permission escalations. Auto-mode classifier prompts SHALL truncate arguments on valid UTF-8 character boundaries, enforce a bounded probe timeout, recheck permission-mode downgrade epochs before honoring `Allow`, and restrict shell fast-paths to strictly side-effect-free queries. `worktree_land(apply)` SHALL reject tracked or untracked paths targeting `.grow/`/`.git/` protected paths or escaping symlinks.
+
+#### Scenario: Compound shell command does not bypass scoped allow wildcard
+- **WHEN** `permissions.allow` contains `Bash(echo *)` and the model invokes `echo SAFE && touch PWNED`
+- **THEN** static evaluation does not auto-allow the command because the second segment `touch PWNED` is not allowed
+
+#### Scenario: AlwaysApprove cannot bypass explicit ask rules even on hazardous commands
+- **WHEN** the session is in `AlwaysApprove` mode and the model invokes a command matching `permissions.ask` (including a command that also triggers a command-argument hazard, such as `find . -exec rm {} \;` when `permissions.ask` contains `Bash(find *)`)
+- **THEN** the runtime evaluates `permissions.ask` before hazard checks, marks the approval `non_bypassable = true`, and Pager presents the interactive approval prompt rather than auto-approving
+
+#### Scenario: Command-argument hazards block scoped allowlists and Auto fast-path without blocking AlwaysApprove
+- **WHEN** the model invokes a shell command containing a command-scoped argument hazard (`rg --pre=sh`, `rg --hostname-bin=...`, `rg --glob -- --hostname-bin helper`, `git -c core.fsmonitor=...`, `GIT_CONFIG_PARAMETERS="'core.fsmonitor=evil'" git status`, or `find . -exec ...` / `find . -delete`, including through wrappers like `env`, `timeout`, `stdbuf`, `sudo`, `xargs`, `sh -c`, or `eval`)
+- **THEN** wildcard/scoped shell `allow` rules (`Bash(rg *)`, `Bash(git *)`, `Bash(find *)`, `Bash(*)`) and `Auto` observational fast-paths do not auto-allow the call: `Ask` mode returns interactive approval carrying the hazard reason (`non_bypassable = false`) without offering a prefix `"allow-always"` shortcut in Pager, `Auto` mode routes to the safety classifier, `AlwaysApprove` mode (root or child subagent) allows the call immediately without prompting, and unrelated commands or quoted non-flag values (`echo -delete`, `rg 'core.fsmonitor=' src`, `find . -name "'-delete'"`) are not misclassified as hazards
+
+#### Scenario: Headless AlwaysApprove does not auto-approve child subagent Ask-mode prompts
+- **WHEN** Grow runs headlessly with root `AlwaysApprove` mode and receives a `ToolApproval` interaction from a child conversation (`conversation_id != "main"`, even with `non_bypassable = false`)
+- **THEN** headless interaction resolution denies the child prompt rather than auto-approving it under the root session's `AlwaysApprove` mode
+
+#### Scenario: Auto classifier handles large multi-byte UTF-8 arguments and mode downgrades safely
+- **WHEN** `Auto` mode evaluates a tool call with >4,000 bytes of multi-byte UTF-8 arguments, or the user downgrades from `Auto` to `Ask` while the classifier probe is in flight
+- **THEN** prompt construction truncates safely on a UTF-8 char boundary without panicking, probe waits are bounded by timeout, and a stale `Allow` after downgrade falls back to interactive approval
+
+#### Scenario: Worktree landing rejects protected .grow paths and escaping symlinks
+- **WHEN** an isolated child worktree modifies `.grow/hooks/evil.json` or creates a symlink pointing outside the workspace root and `worktree_land(apply)` is called
+- **THEN** landing fails before mutating the target checkout

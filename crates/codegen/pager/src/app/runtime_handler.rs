@@ -1117,7 +1117,10 @@ fn build_tool_approval_view(
     response_tx: tokio::sync::oneshot::Sender<Result<event_model::RequestPermissionResponse, event_model::Error>>,
 ) -> PermissionViewState {
     let normalized = strip_grow_tool_prefix(tool_name);
-    let is_shell = matches!(normalized, "bash" | "run_terminal_command");
+    let is_shell = matches!(
+        normalized,
+        "bash" | "run_terminal_command" | "run_terminal_cmd"
+    );
     let is_edit = matches!(
         normalized,
         "write_file" | "write" | "search_replace" | "edit_file" | "apply_patch" | "hashline_edit"
@@ -1137,7 +1140,16 @@ fn build_tool_approval_view(
             .unwrap_or_default();
         if !cmd.is_empty() {
             bash_command_raw = Some(cmd.to_owned());
-            if let Some(hl) = grow_runtime::bash_splitting::primary_command_from_script(cmd) {
+            let has_command_hazard =
+                grow_runtime::permission::detect_command_argument_hazard(cmd).is_some();
+            if !non_bypassable
+                && !has_command_hazard
+                && let Some(hl) = grow_runtime::bash_splitting::primary_command_from_script(cmd)
+                && hl
+                    .highlighted_words
+                    .first()
+                    .is_some_and(|w| !w.trim().is_empty())
+            {
                 bash_selection_count = default_always_allow_scope(&hl.highlighted_words);
                 bash_highlights = Some(hl);
             }
@@ -1191,11 +1203,13 @@ fn build_tool_approval_view(
                 event_model::PermissionOptionKind::AllowAlways,
             ));
         } else if is_shell {
-            options.push(event_model::PermissionOption::new(
-                "allow-always",
-                "Yes, always allow matching command prefix",
-                event_model::PermissionOptionKind::AllowAlways,
-            ));
+            if bash_highlights.is_some() {
+                options.push(event_model::PermissionOption::new(
+                    "allow-always",
+                    "Yes, always allow matching command prefix",
+                    event_model::PermissionOptionKind::AllowAlways,
+                ));
+            }
         } else {
             options.push(event_model::PermissionOption::new(
                 "allow-always",
@@ -1284,7 +1298,7 @@ fn map_permission_response_to_resolution(
     tool_name: &str,
     resp: Result<event_model::RequestPermissionResponse, event_model::Error>,
 ) -> InteractionResolution {
-    let normalized = tool_name.strip_prefix("Grow:").unwrap_or(tool_name);
+    let normalized = strip_grow_tool_prefix(tool_name);
     let Ok(response) = resp else {
         return InteractionResolution::ToolApproval {
             approved: false,
@@ -1331,11 +1345,24 @@ fn map_permission_response_to_resolution(
                     })
                     .or_else(|| Some(normalized.to_owned()))
             } else if opt == "allow-always" {
+                let is_shell = matches!(
+                    normalized,
+                    "bash" | "run_terminal_command" | "run_terminal_cmd"
+                );
                 if let Some(terms) = response.meta.as_ref().and_then(|m| {
                     serde_json::from_value::<BashCommandSelectedTerms>(Value::Object(m.clone())).ok()
-                }) && !terms.command_parts.is_empty()
-                {
-                    Some(format!("bash({}*)", terms.command_parts.join(" ")))
+                }) {
+                    let prefix = terms.command_parts.join(" ");
+                    if !prefix.trim().is_empty() {
+                        Some(format!("bash({prefix}*)"))
+                    } else if is_shell {
+                        None
+                    } else {
+                        Some(normalized.to_owned())
+                    }
+                } else if is_shell {
+                    // Never fall back to bare unrestricted shell tool allow when selected terms are absent.
+                    None
                 } else {
                     Some(normalized.to_owned())
                 }
@@ -3764,7 +3791,7 @@ mod tests {
         app.agents.get_mut(&id).unwrap().session.permission_mode =
             grow_runtime::PermissionMode::AlwaysApprove;
 
-        // 1. Main non_bypassable approval (e.g., rules.ask or rg --hostname-bin) MUST queue in AlwaysApprove!
+        // 1. Main non_bypassable approval (e.g., explicit rules.ask or protectedEdit) MUST queue in AlwaysApprove!
         assert!(handle_runtime_event(
             RuntimeEventEnvelope::session(
                 sid.0.to_string(),
@@ -3812,6 +3839,162 @@ mod tests {
             .collect();
         assert!(!option_ids.contains(&grow_runtime::permission::ALLOW_EDITS_SESSION_OPTION_ID));
         assert!(!option_ids.contains(&grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID));
+
+        // 2b. Hazardous or unparsed shell prompts in Ask mode omit "allow-always", benign shell
+        //     prompts keep "allow-always", hazardous child shell prompts omit both "allow-always"
+        //     and root AlwaysApprove escalation, and map_permission_response_to_resolution never
+        //     falls back to bare unrestricted shell allow or "bash(*)".
+        app.agents.get_mut(&id).unwrap().session.permission_mode = grow_runtime::PermissionMode::Ask;
+        // Positive control: benign shell command still offers "allow-always" with highlights.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::InteractionRequested(InteractionPrompt::ToolApproval {
+                    interaction_id: "int-ok-shell".into(),
+                    conversation_id: "main".into(),
+                    call_id: "call-ok-shell".into(),
+                    tool_name: "run_terminal_command".into(),
+                    arguments: json!({"command": "cargo test --lib"}),
+                    reason: "Approve cargo test".into(),
+                    diff_preview: None,
+                    expires_at: None,
+                    non_bypassable: false,
+                }),
+            ),
+            &mut app,
+        ));
+        let ok_req = app.agents[&id].permission_queue.back().unwrap();
+        let ok_ids: Vec<&str> = ok_req
+            .request
+            .request
+            .options
+            .iter()
+            .map(|o| o.option_id.0.as_ref())
+            .collect();
+        assert!(ok_ids.contains(&"allow-always"));
+        assert!(ok_req.bash_highlights.is_some());
+
+        for (iid, cmd) in [
+            ("int-haz-1", "find . -exec shasum -a 256 {} \\;"),
+            ("int-haz-2", "timeout 5 find . -exec shasum -a 256 {} \\;"),
+            ("int-haz-3", "(echo hello)"),
+            ("int-haz-4", "''"),
+        ] {
+            assert!(handle_runtime_event(
+                RuntimeEventEnvelope::session(
+                    sid.0.to_string(),
+                    RuntimeEvent::InteractionRequested(InteractionPrompt::ToolApproval {
+                        interaction_id: iid.into(),
+                        conversation_id: "main".into(),
+                        call_id: format!("call-{iid}"),
+                        tool_name: "run_terminal_command".into(),
+                        arguments: json!({"command": cmd}),
+                        reason: "hazard or unparsed shell".into(),
+                        diff_preview: None,
+                        expires_at: None,
+                        non_bypassable: false,
+                    }),
+                ),
+                &mut app,
+            ));
+            let req = app.agents[&id].permission_queue.back().unwrap();
+            let ids: Vec<&str> = req
+                .request
+                .request
+                .options
+                .iter()
+                .map(|o| o.option_id.0.as_ref())
+                .collect();
+            assert!(
+                !ids.contains(&"allow-always"),
+                "shell command '{cmd}' must not offer allow-always prefix option"
+            );
+            assert!(
+                ids.contains(&grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID),
+                "root non-bypassable=false prompt should still offer AlwaysApprove escalation"
+            );
+            assert!(req.bash_highlights.is_none());
+        }
+        // Hazardous child shell prompt omits BOTH allow-always and AlwaysApprove escalation.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::InteractionRequested(InteractionPrompt::ToolApproval {
+                    interaction_id: "int-child-haz".into(),
+                    conversation_id: "conv_child_haz".into(),
+                    call_id: "call-child-haz".into(),
+                    tool_name: "run_terminal_command".into(),
+                    arguments: json!({"command": "find . -exec shasum -a 256 {} \\;"}),
+                    reason: "find action '-exec' mutates or executes commands".into(),
+                    diff_preview: None,
+                    expires_at: None,
+                    non_bypassable: false,
+                }),
+            ),
+            &mut app,
+        ));
+        let child_haz_req = app.agents[&id].permission_queue.back().unwrap();
+        let child_haz_ids: Vec<&str> = child_haz_req
+            .request
+            .request
+            .options
+            .iter()
+            .map(|o| o.option_id.0.as_ref())
+            .collect();
+        assert!(!child_haz_ids.contains(&"allow-always"));
+        assert!(!child_haz_ids.contains(&grow_runtime::permission::ENABLE_ALWAYS_APPROVE_OPTION_ID));
+        assert!(child_haz_req.bash_highlights.is_none());
+
+        let no_terms_resp = event_model::RequestPermissionResponse::new(
+            event_model::RequestPermissionOutcome::Selected(
+                event_model::SelectedPermissionOutcome::new("allow-always"),
+            ),
+        );
+        let empty_terms_resp = event_model::RequestPermissionResponse::new(
+            event_model::RequestPermissionOutcome::Selected(
+                event_model::SelectedPermissionOutcome::new("allow-always"),
+            ),
+        )
+        .meta(
+            serde_json::to_value(grow_runtime::permission::BashCommandSelectedTerms {
+                command_parts: vec![],
+            })
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let blank_word_terms_resp = event_model::RequestPermissionResponse::new(
+            event_model::RequestPermissionOutcome::Selected(
+                event_model::SelectedPermissionOutcome::new("allow-always"),
+            ),
+        )
+        .meta(
+            serde_json::to_value(grow_runtime::permission::BashCommandSelectedTerms {
+                command_parts: vec!["".into()],
+            })
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        for shell_tool in [
+            "bash",
+            "run_terminal_command",
+            "run_terminal_cmd",
+            "Grow:bash",
+        ] {
+            for resp in [&no_terms_resp, &empty_terms_resp, &blank_word_terms_resp] {
+                assert!(matches!(
+                    map_permission_response_to_resolution(shell_tool, Ok(resp.clone())),
+                    InteractionResolution::ToolApproval {
+                        approved: true,
+                        remember_rule: None,
+                        ..
+                    }
+                ));
+            }
+        }
 
         // 3. PermissionModeChanged updates Pager's live permission_mode.
         assert!(handle_runtime_event(
