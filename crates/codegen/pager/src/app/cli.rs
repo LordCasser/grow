@@ -415,10 +415,15 @@ impl PagerArgs {
         if let Some(file) = self.debug_file.take() {
             self.debug_file = Some(anchor_to_launch_dir(file, launch_dir));
         }
-        if let Some(ref cwd) = self.cwd {
-            std::env::set_current_dir(cwd).map_err(|e| {
+        if let Some(cwd) = self.cwd.take() {
+            std::env::set_current_dir(&cwd).map_err(|e| {
                 anyhow::anyhow!("Failed to set working directory to {:?}: {}", cwd, e)
             })?;
+            let resolved = std::env::current_dir()
+                .ok()
+                .map(|p| dunce::canonicalize(&p).unwrap_or(p))
+                .unwrap_or_else(|| anchor_to_launch_dir(cwd, launch_dir));
+            self.cwd = Some(resolved);
         }
         Ok(self)
     }
@@ -472,11 +477,21 @@ impl PagerArgs {
 
     /// Same as [`Self::pin_local_resume_target`] with an explicit cwd.
     pub fn pin_local_resume_target_for_cwd(&mut self, cwd: Option<&str>) -> anyhow::Result<()> {
+        let grow_home = config::grow_home();
+        self.pin_local_resume_target_for_cwd_in(&grow_home, cwd)
+    }
+
+    /// Same as [`Self::pin_local_resume_target_for_cwd`] against an explicit `grow_home` root.
+    pub fn pin_local_resume_target_for_cwd_in(
+        &mut self,
+        grow_home: &std::path::Path,
+        cwd: Option<&str>,
+    ) -> anyhow::Result<()> {
         let Some(target) = self.session_to_resume().map(str::to_owned) else {
             return Ok(());
         };
-        use crate::app::session_title_resolve::{PinnedResumeTarget, presandbox_resume_target};
-        let pinned = presandbox_resume_target(&target, cwd)?;
+        use crate::app::session_title_resolve::{PinnedResumeTarget, presandbox_resume_target_in};
+        let pinned = presandbox_resume_target_in(grow_home, &target, cwd)?;
         self.resume_target_pinned = true;
         if let PinnedResumeTarget::Title {
             ref id,

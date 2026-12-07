@@ -20,7 +20,6 @@ use super::super::actions::{
     Effect, ListScope, ProbedAttachment, QueueControlOperation, QueueControlWire,
     SessionInfoResponse, SubagentKillOutcome, TaskResult,
 };
-use super::super::session_title_resolve::worktree_resume_failure_message;
 use crate::event_model;
 use crate::unified_log as ulog;
 
@@ -608,7 +607,6 @@ pub(crate) fn execute(
             let rt = Arc::clone(runtime);
             let base_cwd = cwd.to_path_buf();
             let perm_mode = session_flags.permission_mode;
-            let resume_local_miss = session_flags.resume_local_miss.clone();
             let agent_override = session_flags
                 .agent_override
                 .as_ref()
@@ -616,7 +614,6 @@ pub(crate) fn execute(
                 .map(str::to_owned);
             tasks.spawn(async move {
                 if let Some(sid) = load_session_id {
-                    let local_miss = resume_local_miss.as_deref().filter(|t| *t == sid);
                     match rt
                         .fork_session(
                             Some(&sid),
@@ -644,9 +641,9 @@ pub(crate) fn execute(
                         Err(e) => {
                             return TaskResult::WorktreeSessionFailed {
                                 agent_id,
-                                error: worktree_resume_failure_message(
-                                    local_miss,
-                                    &sanitize_user_error(&e.to_string()),
+                                error: format!(
+                                    "couldn't resume worktree session: {}",
+                                    sanitize_user_error(&e.to_string())
                                 ),
                             };
                         }

@@ -124,7 +124,6 @@ fn test_app() -> AppView {
         new_session_worktree_mode: crate::app::root::WorktreeMode::Never,
         fork_worktree_mode: crate::app::root::WorktreeMode::Ask,
         restore_code: None,
-        resume_local_miss: None,
         agent_override: None,
         bootstrap_host_commands: Vec::new(),
         trust_state: TrustState::Done,

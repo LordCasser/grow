@@ -344,7 +344,7 @@ grow -p "hello" --session-id "$(uuidgen | tr '[:upper:]' '[:lower:]')" --output-
 
 ### Resume (`-r`)
 
-The `-r/--resume` flag resumes a specific session by ID, or by title for the current directory when the value is not an ID, ignoring letter case (a sole manually renamed match wins among duplicates; remaining duplicates error with their IDs; UUID-shaped values always take the ID path, so scripts should prefer IDs). It errors if the session does not exist:
+The `-r/--resume` flag resumes a specific session by ID, or by title for the current directory when the value is not an ID, ignoring letter case (a sole manually renamed match wins among duplicates; remaining duplicates error with their IDs; UUID-shaped values always take the ID path, so scripts should prefer IDs). Resuming by explicit session ID works from any directory and always runs in the session's original working directory (`--cwd` sets the launch and title/`-c` lookup directory; it does not relocate an existing session). Omitting the value (`-r` / `--resume` with no argument) resumes the most recent session for the current directory (same as `-c`), and both title lookups and bare `-r`/`-c` error if no matching session exists in that directory:
 
 ```bash
 # Get the session ID from a previous JSON response

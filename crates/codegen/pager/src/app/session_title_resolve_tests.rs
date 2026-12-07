@@ -106,16 +106,104 @@ fn title_miss_hint_escapes_arg_and_suggests_search() {
     );
 }
 
-#[test]
-fn worktree_failure_message_hint_follows_threaded_provenance() {
-    let msg = worktree_resume_failure_message(Some("typo title"), "restore failed");
-    assert!(msg.contains("couldn't resume worktree session: restore failed"));
-    assert!(msg.contains("no session id or title matched"), "{msg}");
-    assert!(msg.contains("grow sessions search"), "{msg}");
-    let resolved_msg = worktree_resume_failure_message(None, "restore failed");
+async fn create_persisted_session(
+    grow_home: &Path,
+    id: &str,
+    cwd: &Path,
+    title: Option<&str>,
+    manual_title: bool,
+    sandbox_profile: Option<&str>,
+) {
+    let srv = grow_runtime::storage::open_maintenance_server(grow_home).unwrap();
+    let mut meta = GrowSessionMeta::new(id, cwd);
+    meta.title = title.map(str::to_owned);
+    meta.manual_title = manual_title;
+    meta.sandbox_profile = sandbox_profile.map(str::to_owned);
+    let mut opts = solaris_agent::CreateSessionOptions::new("maintenance");
+    opts.session_id = Some(id.to_owned());
+    opts.metadata = Some(meta.to_metadata_value());
+    let sess = srv.create_session(opts).await.unwrap();
+    sess.close().await;
+    srv.close().await;
+}
+
+#[tokio::test]
+async fn presandbox_title_lookup_stays_strictly_within_current_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let wt_a = tmp.path().join("wt-a");
+    let wt_b = tmp.path().join("wt-b");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&wt_a).unwrap();
+    std::fs::create_dir_all(&wt_b).unwrap();
+
+    create_persisted_session(
+        &home,
+        "11111111-1111-4111-8111-111111111111",
+        &wt_a,
+        Some("Worker A Task"),
+        true,
+        Some("workspace"),
+    )
+    .await;
+
+    // In worktree B, a title that exists only in worktree A MUST NOT resolve.
+    let miss = presandbox_resume_target_in(&home, "Worker A Task", wt_b.to_str()).unwrap();
+    assert_eq!(miss, PinnedResumeTarget::Unresolved);
+
+    // In worktree A, the same title resolves (case-insensitively) and captures sandbox profile.
+    let hit = presandbox_resume_target_in(&home, "  worker a task ", wt_a.to_str()).unwrap();
     assert_eq!(
-        resolved_msg,
-        "couldn't resume worktree session: restore failed"
+        hit,
+        PinnedResumeTarget::Title {
+            id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            sandbox_profile: Some("workspace".to_owned()),
+        }
+    );
+
+    // When both worktree A and worktree B have the same title, querying from B pins B's session.
+    create_persisted_session(
+        &home,
+        "22222222-2222-4222-8222-222222222222",
+        &wt_b,
+        Some("Worker A Task"),
+        false,
+        None,
+    )
+    .await;
+    let hit_b = presandbox_resume_target_in(&home, "Worker A Task", wt_b.to_str()).unwrap();
+    assert_eq!(
+        hit_b,
+        PinnedResumeTarget::Title {
+            id: "22222222-2222-4222-8222-222222222222".to_owned(),
+            sandbox_profile: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn single_read_id_lookup_distinguishes_in_cwd_and_other_cwd() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let wt_a = tmp.path().join("wt-a");
+    let wt_b = tmp.path().join("wt-b");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&wt_a).unwrap();
+    std::fs::create_dir_all(&wt_b).unwrap();
+
+    create_persisted_session(&home, "legacy-id-a", &wt_a, Some("Task A"), true, None).await;
+
+    assert!(matches!(
+        resolve_local_session_by_id_in(&home, "legacy-id-a", wt_a.to_str().unwrap()),
+        Some(LocalSessionIdMatch::InCwd(meta)) if meta.id == "legacy-id-a"
+    ));
+    assert!(matches!(
+        resolve_local_session_by_id_in(&home, "legacy-id-a", wt_b.to_str().unwrap()),
+        Some(LocalSessionIdMatch::OtherCwd(meta)) if meta.id == "legacy-id-a"
+    ));
+    assert_eq!(
+        presandbox_resume_target_in(&home, "legacy-id-a", wt_b.to_str()).unwrap(),
+        PinnedResumeTarget::Id("legacy-id-a".to_owned())
     );
 }
 

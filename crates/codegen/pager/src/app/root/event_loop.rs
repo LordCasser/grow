@@ -1098,19 +1098,12 @@ pub(crate) async fn run(
     // chokepoints self-gate when auth + folder trust is closed.
     use crate::app::session_startup::MaterializedStartup;
     let startup_action = match &materialized {
-        MaterializedStartup::Resume {
-            session_id,
-            deferred_local_miss,
-            ..
-        } if args.worktree.is_some() => {
+        MaterializedStartup::Resume { session_id, .. } if args.worktree.is_some() => {
             tracing::info!(
                 session_id,
                 restore_code = ?app.restore_code,
                 "RESTORE_CODE_DEBUG: worktree+resume path taken"
             );
-            // Materialization-time provenance for the worktree failure hint;
-            // the effect matches it against the exact deferred target.
-            app.resume_local_miss = deferred_local_miss.then(|| session_id.clone());
             Some(Action::NewWorktreeSession {
                 load_session_id: Some(session_id.clone()),
                 label: args.worktree.as_ref().filter(|s| !s.is_empty()).cloned(),
@@ -2645,7 +2638,6 @@ fn process_effects(
     let flags = effects::SessionFlags {
         agent_override: app.agent_override.clone(),
         permission_mode: super::dispatch::inherit_permission_mode(app),
-        resume_local_miss: app.resume_local_miss.clone(),
     };
     for eff in effs {
         let (eff, ready_input_intent) = match eff {

@@ -6,7 +6,7 @@
 //! shuts down cleanly on completion or cancellation.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -525,46 +525,34 @@ fn infer_tool_kind(tool_name: &str) -> event_model::ToolKind {
     }
 }
 
-fn resolve_resume_session_id(
-    controller: &RuntimeController,
-    cwd: &Path,
-    resume: Option<&str>,
-    continue_last_session: bool,
-) -> Result<String> {
-    if let Some(target) = resume {
-        if target.is_empty() {
-            let entries = controller.list_sessions(Some(cwd))?;
-            if let Some(first) = entries.first() {
-                return Ok(first.meta.id.clone());
-            }
-            let all = controller.list_sessions(None)?;
-            return all
-                .first()
-                .map(|e| e.meta.id.clone())
-                .ok_or_else(|| anyhow::anyhow!("No sessions available to resume"));
-        }
-        let all = controller.list_sessions(None)?;
-        if let Some(exact) = all.iter().find(|e| e.meta.id == target) {
-            return Ok(exact.meta.id.clone());
-        }
-        let cwd_entries = controller.list_sessions(Some(cwd))?;
-        if let Some(by_title) = cwd_entries
-            .iter()
-            .chain(all.iter())
-            .find(|e| e.meta.resolved_title() == Some(target))
-        {
-            return Ok(by_title.meta.id.clone());
-        }
-        return Ok(target.to_owned());
+fn headless_startup_intent(
+    opts: &HeadlessOptions,
+) -> std::result::Result<
+    crate::app::session_startup::SessionStartupIntent,
+    crate::app::session_startup::StartupFlagError,
+> {
+    use crate::app::session_startup::{SessionStartupFlags, session_startup_intent_from_flags};
+    let has_resume_id = opts.resume.as_deref().filter(|s| !s.is_empty());
+    let resume_most_recent = opts.resume.as_deref() == Some("");
+    session_startup_intent_from_flags(SessionStartupFlags {
+        session_id: opts.session_id.as_deref(),
+        resume_session_id: has_resume_id,
+        resume_most_recent,
+        continue_last_session: opts.continue_last_session,
+        fork_session: opts.fork_session,
+        has_worktree: opts.worktree.is_some(),
+    })
+}
+
+fn headless_materialize_ctx(opts: &HeadlessOptions) -> crate::app::session_startup::MaterializeCtx {
+    use crate::app::session_startup::{MaterializeCtx, TitleResolution};
+    MaterializeCtx {
+        title_resolution: if opts.resume_title_pinned {
+            TitleResolution::PinnedPreSandbox
+        } else {
+            TitleResolution::Allowed
+        },
     }
-    if continue_last_session {
-        let entries = controller.list_sessions(Some(cwd))?;
-        return entries
-            .first()
-            .map(|e| e.meta.id.clone())
-            .ok_or_else(|| anyhow::anyhow!("No previous session found in {}", cwd.display()));
-    }
-    anyhow::bail!("missing resume or continue flag")
 }
 
 fn interaction_resolution_for_headless(
@@ -715,6 +703,30 @@ pub async fn run(
         );
     }
 
+    let intent = match headless_startup_intent(&opts) {
+        Ok(intent) => intent,
+        Err(e) => {
+            let msg = e.to_string();
+            emitter.on_error(&msg, None);
+            anyhow::bail!("{msg}");
+        }
+    };
+    let cwd_str = effective_cwd.to_string_lossy().into_owned();
+    let materialized = match crate::app::session_startup::materialize_startup_for_cwd(
+        headless_materialize_ctx(&opts),
+        intent,
+        &cwd_str,
+    )
+    .await
+    {
+        Ok(materialized) => materialized,
+        Err(e) => {
+            let msg = e.to_string();
+            emitter.on_error(&msg, None);
+            anyhow::bail!("{msg}");
+        }
+    };
+
     if opts.trust {
         grow_runtime::config::grant_folder_trust(&effective_cwd);
     }
@@ -774,110 +786,127 @@ pub async fn run(
         .as_deref()
         .map(grow_runtime::presets::parse_cli_tool_list);
 
-    let opened_snap = if opts.resume.is_some() || opts.continue_last_session {
-        match resolve_resume_session_id(
-            &controller,
-            &effective_cwd,
-            opts.resume.as_deref(),
-            opts.continue_last_session,
-        ) {
-            Ok(target_id) => {
-                let res = if opts.fork_session {
+    let worktree_label = opts
+        .worktree
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    use crate::app::session_startup::MaterializedStartup;
+    let opened_snap = match materialized {
+        MaterializedStartup::NewAuto | MaterializedStartup::NewWithId { .. } => {
+            let new_session_id = match materialized {
+                MaterializedStartup::NewWithId { session_id } => Some(session_id),
+                _ => None,
+            };
+            controller
+                .new_session(NewSessionParams {
+                    session_id: new_session_id,
+                    cwd: Some(effective_cwd.clone()),
+                    model_override: opts.model.clone(),
+                    effort_override,
+                    permission_mode: Some(opts.permission_mode),
+                    output_schema: opts.json_schema.clone(),
+                    create_worktree: opts.worktree.is_some(),
+                    worktree_label,
+                    agent_override: opts.agent.clone(),
+                    cli_agents_json: opts.agents_json.clone(),
+                    cli_tools: cli_tools_parsed,
+                    cli_disallowed_tools: cli_disallowed_parsed,
+                    extra_rules: opts.rules.clone(),
+                    max_turns: opts.max_turns,
+                    is_non_interactive: true,
+                    ..Default::default()
+                })
+                .await
+        }
+        MaterializedStartup::Resume { .. } | MaterializedStartup::Fork { .. } => {
+            let res = match materialized {
+                MaterializedStartup::Fork {
+                    parent_session_id,
+                    new_session_id,
+                    ..
+                } => {
                     controller
                         .fork_session(
-                            Some(&target_id),
-                            opts.session_id.as_deref(),
-                            opts.worktree.is_some(),
-                            opts.worktree.clone(),
+                            Some(&parent_session_id),
+                            new_session_id.as_deref(),
+                            false,
+                            None,
                         )
                         .await
-                } else {
-                    controller.load_session(&target_id).await
-                };
-                match res {
-                    Ok(mut snap) => {
-                        if opts.restore_code {
-                            if let Err(e) = controller.restore_session_code().await {
-                                let msg = format!("--restore-code failed: {e}");
-                                emitter.on_error(&msg, None);
-                                controller.shutdown().await;
-                                anyhow::bail!("{msg}");
-                            }
-                        }
-                        if let Some(explicit_mode) = opts.permission_mode_override {
-                            let _ = controller.set_permission_mode(explicit_mode).await;
-                        }
-                        if let Some(ref agent_sel) = opts.agent {
-                            if let Err(e) = controller.switch_agent(agent_sel).await {
-                                let msg = format!("Couldn't select agent '{agent_sel}': {e}");
-                                emitter.on_error(&msg, None);
-                                controller.shutdown().await;
-                                anyhow::bail!("{msg}");
-                            }
-                            snap.agent_name = agent_sel.clone();
-                        }
-                        if opts.model.is_some() || effort_override.is_some() {
-                            let target_model = opts
-                                .model
-                                .as_deref()
-                                .unwrap_or_else(|| snap.model_state.current_model_id.as_str())
-                                .to_owned();
-                            if let Err(e) =
-                                controller.switch_model(&target_model, effort_override).await
-                            {
-                                let msg = format!("Couldn't set model '{target_model}': {e}");
-                                emitter.on_error(&msg, None);
-                                controller.shutdown().await;
-                                anyhow::bail!("{msg}");
-                            }
-                            snap.model_state.current_model_id = target_model.into();
-                        }
-                        if cli_tools_parsed.is_some()
-                            || cli_disallowed_parsed.is_some()
-                            || opts.rules.is_some()
-                        {
-                            if let Err(e) = controller
-                                .apply_cli_session_overrides(
-                                    cli_tools_parsed.clone(),
-                                    cli_disallowed_parsed.clone(),
-                                    opts.rules.clone(),
-                                )
-                                .await
-                            {
-                                let msg = format!("Failed to apply CLI overrides: {e}");
-                                emitter.on_error(&msg, None);
-                                controller.shutdown().await;
-                                anyhow::bail!("{msg}");
-                            }
-                        }
-                        Ok(snap)
-                    }
-                    Err(e) => Err(e),
                 }
+                MaterializedStartup::Resume { session_id, .. } if opts.worktree.is_some() => {
+                    controller
+                        .fork_session(Some(&session_id), None, true, worktree_label)
+                        .await
+                }
+                MaterializedStartup::Resume { session_id, .. } => {
+                    controller.load_session(&session_id).await
+                }
+                MaterializedStartup::NewAuto | MaterializedStartup::NewWithId { .. } => {
+                    unreachable!()
+                }
+            };
+            match res {
+                Ok(mut snap) => {
+                    if opts.restore_code
+                        && let Err(e) = controller.restore_session_code().await
+                    {
+                        let msg = format!("--restore-code failed: {e}");
+                        emitter.on_error(&msg, None);
+                        controller.shutdown().await;
+                        anyhow::bail!("{msg}");
+                    }
+                    if let Some(explicit_mode) = opts.permission_mode_override {
+                        let _ = controller.set_permission_mode(explicit_mode).await;
+                    }
+                    if let Some(ref agent_sel) = opts.agent {
+                        if let Err(e) = controller.switch_agent(agent_sel).await {
+                            let msg = format!("Couldn't select agent '{agent_sel}': {e}");
+                            emitter.on_error(&msg, None);
+                            controller.shutdown().await;
+                            anyhow::bail!("{msg}");
+                        }
+                        snap.agent_name = agent_sel.clone();
+                    }
+                    if opts.model.is_some() || effort_override.is_some() {
+                        let target_model = opts
+                            .model
+                            .as_deref()
+                            .unwrap_or_else(|| snap.model_state.current_model_id.as_str())
+                            .to_owned();
+                        if let Err(e) =
+                            controller.switch_model(&target_model, effort_override).await
+                        {
+                            let msg = format!("Couldn't set model '{target_model}': {e}");
+                            emitter.on_error(&msg, None);
+                            controller.shutdown().await;
+                            anyhow::bail!("{msg}");
+                        }
+                        snap.model_state.current_model_id = target_model.into();
+                    }
+                    if (cli_tools_parsed.is_some()
+                        || cli_disallowed_parsed.is_some()
+                        || opts.rules.is_some())
+                        && let Err(e) = controller
+                            .apply_cli_session_overrides(
+                                cli_tools_parsed.clone(),
+                                cli_disallowed_parsed.clone(),
+                                opts.rules.clone(),
+                            )
+                            .await
+                    {
+                        let msg = format!("Failed to apply CLI overrides: {e}");
+                        emitter.on_error(&msg, None);
+                        controller.shutdown().await;
+                        anyhow::bail!("{msg}");
+                    }
+                    Ok(snap)
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
         }
-    } else {
-        controller
-            .new_session(NewSessionParams {
-                session_id: opts.session_id.clone(),
-                cwd: Some(effective_cwd.clone()),
-                model_override: opts.model.clone(),
-                effort_override,
-                permission_mode: Some(opts.permission_mode),
-                output_schema: opts.json_schema.clone(),
-                create_worktree: opts.worktree.is_some(),
-                worktree_label: opts.worktree.clone(),
-                agent_override: opts.agent.clone(),
-                cli_agents_json: opts.agents_json.clone(),
-                cli_tools: cli_tools_parsed,
-                cli_disallowed_tools: cli_disallowed_parsed,
-                extra_rules: opts.rules.clone(),
-                max_turns: opts.max_turns,
-                is_non_interactive: true,
-                ..Default::default()
-            })
-            .await
     };
 
     let snap = match opened_snap {

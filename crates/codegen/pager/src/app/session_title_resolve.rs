@@ -8,7 +8,9 @@
 
 use std::path::Path;
 
-use grow_runtime::storage::{SessionListEntry, list_sessions_in, read_session_meta_in};
+use grow_runtime::storage::{
+    GrowSessionMeta, SessionListEntry, list_sessions_in, read_session_meta_in,
+};
 
 /// UUID-shaped resume args always take the id path, even when no such id
 /// exists and a session is titled with that exact UUID.
@@ -101,18 +103,29 @@ impl PinnedResumeTarget {
     }
 }
 
-/// Resolve a local session id under `cwd`, if a Solaris session exists and matches `cwd`.
-pub(crate) fn resolve_local_session_in_cwd(session_id: &str, cwd: &str) -> Option<String> {
-    let grow_home = config::grow_home();
-    let meta = read_session_meta_in(&grow_home, session_id).ok()?;
+/// Outcome of an exact local session-id lookup relative to a target directory.
+#[derive(Debug, Clone)]
+pub(crate) enum LocalSessionIdMatch {
+    InCwd(GrowSessionMeta),
+    OtherCwd(GrowSessionMeta),
+}
+
+/// Resolve an exact local session id in `grow_home` with a single metadata read,
+/// classifying whether the persisted session belongs to `cwd` or another directory.
+pub(crate) fn resolve_local_session_by_id_in(
+    grow_home: &Path,
+    session_id: &str,
+    cwd: &str,
+) -> Option<LocalSessionIdMatch> {
+    let meta = read_session_meta_in(grow_home, session_id).ok()?;
     let target_cwd =
         dunce::canonicalize(Path::new(cwd)).unwrap_or_else(|_| Path::new(cwd).to_path_buf());
-    let meta_cwd =
-        dunce::canonicalize(Path::new(&meta.cwd)).unwrap_or_else(|_| Path::new(&meta.cwd).to_path_buf());
+    let meta_cwd = dunce::canonicalize(Path::new(&meta.cwd))
+        .unwrap_or_else(|_| Path::new(&meta.cwd).to_path_buf());
     if meta_cwd == target_cwd {
-        Some(meta.id)
+        Some(LocalSessionIdMatch::InCwd(meta))
     } else {
-        None
+        Some(LocalSessionIdMatch::OtherCwd(meta))
     }
 }
 
@@ -124,8 +137,9 @@ pub(crate) fn resolve_local_session_any_cwd(session_id: &str) -> Option<String> 
 }
 
 /// Resolve an explicit resume arg to a pinned local session id before the
-/// (irreversible) OS sandbox.
-pub(crate) fn presandbox_resume_target(
+/// (irreversible) OS sandbox, against an explicit `grow_home` root.
+pub(crate) fn presandbox_resume_target_in(
+    grow_home: &Path,
     arg: &str,
     cwd: Option<&str>,
 ) -> anyhow::Result<PinnedResumeTarget> {
@@ -135,14 +149,12 @@ pub(crate) fn presandbox_resume_target(
     let Some(cwd) = cwd else {
         return Ok(PinnedResumeTarget::Unresolved);
     };
-    if let Some(local_id) = resolve_local_session_in_cwd(arg, cwd) {
-        return Ok(PinnedResumeTarget::Id(local_id));
+    if let Some(LocalSessionIdMatch::InCwd(meta) | LocalSessionIdMatch::OtherCwd(meta)) =
+        resolve_local_session_by_id_in(grow_home, arg, cwd)
+    {
+        return Ok(PinnedResumeTarget::Id(meta.id));
     }
-    if resolve_local_session_any_cwd(arg).is_some() {
-        return Ok(PinnedResumeTarget::Id(arg.to_string()));
-    }
-    let grow_home = config::grow_home();
-    let entries = list_sessions_in(&grow_home, Some(Path::new(cwd))).map_err(|e| {
+    let entries = list_sessions_in(grow_home, Some(Path::new(cwd))).map_err(|e| {
         anyhow::anyhow!("failed to list local sessions while resolving --resume {arg:?}: {e}")
     })?;
     Ok(select_by_title(arg, &entries)?
@@ -151,18 +163,6 @@ pub(crate) fn presandbox_resume_target(
             sandbox_profile: e.meta.sandbox_profile.clone(),
         })
         .unwrap_or(PinnedResumeTarget::Unresolved))
-}
-
-/// Failure message for a worktree resume.
-pub(crate) fn worktree_resume_failure_message(
-    local_miss_target: Option<&str>,
-    detail: &str,
-) -> String {
-    let msg = format!("couldn't resume worktree session: {detail}");
-    match local_miss_target {
-        Some(target) => format!("{msg}; {}", title_miss_hint(target)),
-        None => msg,
-    }
 }
 
 #[cfg(test)]

@@ -250,7 +250,6 @@ pub enum MaterializedStartup {
         session_id: String,
         original_cwd: Option<PathBuf>,
         title: Option<String>,
-        deferred_local_miss: bool,
     },
     Fork {
         parent_session_id: String,
@@ -270,14 +269,12 @@ pub enum TitleResolution {
 /// Context for [`materialize_startup`] (interactive vs headless share this).
 #[derive(Debug, Clone, Copy)]
 pub struct MaterializeCtx {
-    pub has_worktree: bool,
     pub title_resolution: TitleResolution,
 }
 
 impl MaterializeCtx {
     pub fn from_pager_args(args: &PagerArgs) -> Self {
         Self {
-            has_worktree: args.worktree.is_some(),
             title_resolution: if args.resume_target_pinned {
                 TitleResolution::PinnedPreSandbox
             } else {
@@ -294,11 +291,15 @@ pub fn effective_fork_new_cwd(process_cwd: &str, parent_cwd: Option<&Path>) -> S
         .unwrap_or_else(|| process_cwd.to_string())
 }
 
-/// Resolve most-recent session id for cwd, or error.
-async fn most_recent_session_id(cwd: &str) -> anyhow::Result<(String, Option<String>)> {
+/// Resolve most-recent session id strictly for `cwd`, or error.
+async fn most_recent_session_id_in(
+    grow_home: &Path,
+    cwd: &str,
+) -> anyhow::Result<(String, Option<String>)> {
+    let home = grow_home.to_path_buf();
     let cwd_buf = PathBuf::from(cwd);
     let entries = tokio::task::spawn_blocking(move || {
-        list_sessions_in(&config::grow_home(), Some(cwd_buf.as_path()))
+        list_sessions_in(&home, Some(cwd_buf.as_path()))
     })
     .await
     .map_err(|e| anyhow::anyhow!("Session list task failed: {e}"))??;
@@ -317,10 +318,15 @@ async fn most_recent_session_id(cwd: &str) -> anyhow::Result<(String, Option<Str
 
 /// Preflight: preferred id must be a UUID and not a persisted session.
 pub fn ensure_session_id_available(session_id: &str, _cwd: &str) -> anyhow::Result<()> {
+    ensure_session_id_available_in(&config::grow_home(), session_id)
+}
+
+/// Same as [`ensure_session_id_available`] against an explicit `grow_home` root.
+pub fn ensure_session_id_available_in(grow_home: &Path, session_id: &str) -> anyhow::Result<()> {
     if uuid::Uuid::try_parse(session_id).is_err() {
         anyhow::bail!("Error: --session-id must be a valid UUID (got '{session_id}').");
     }
-    let vol_dir = session_volume_dir_in(&config::grow_home(), session_id)?;
+    let vol_dir = session_volume_dir_in(grow_home, session_id)?;
     if vol_dir.join(SESSION_JOURNAL_FILENAME).exists() {
         anyhow::bail!("Error: Session ID {session_id} is already in use.");
     }
@@ -345,14 +351,21 @@ pub async fn materialize_startup_for_cwd(
     intent: SessionStartupIntent,
     cwd: &str,
 ) -> anyhow::Result<MaterializedStartup> {
+    let grow_home = config::grow_home();
+    materialize_startup_for_cwd_in(&grow_home, ctx, intent, cwd).await
+}
+
+/// Same as [`materialize_startup_for_cwd`] against an explicit `grow_home` root.
+pub async fn materialize_startup_for_cwd_in(
+    grow_home: &Path,
+    ctx: MaterializeCtx,
+    intent: SessionStartupIntent,
+    cwd: &str,
+) -> anyhow::Result<MaterializedStartup> {
     match intent {
         SessionStartupIntent::NewAuto => Ok(MaterializedStartup::NewAuto),
         SessionStartupIntent::NewWithId { session_id } => {
-            if !ctx.has_worktree {
-                ensure_session_id_available(&session_id, cwd)?;
-            } else if uuid::Uuid::try_parse(&session_id).is_err() {
-                anyhow::bail!("Error: --session-id must be a valid UUID (got '{session_id}').");
-            }
+            ensure_session_id_available_in(grow_home, &session_id)?;
             Ok(MaterializedStartup::NewWithId { session_id })
         }
         SessionStartupIntent::Resume {
@@ -360,7 +373,7 @@ pub async fn materialize_startup_for_cwd(
             most_recent_for_cwd: true,
         } => {
             let started = std::time::Instant::now();
-            let (id, title) = most_recent_session_id(cwd).await?;
+            let (id, title) = most_recent_session_id_in(grow_home, cwd).await?;
             tracing::info!(
                 source = "local",
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -370,7 +383,6 @@ pub async fn materialize_startup_for_cwd(
                 session_id: id,
                 original_cwd: None,
                 title,
-                deferred_local_miss: false,
             })
         }
         SessionStartupIntent::ForkFrom {
@@ -379,9 +391,9 @@ pub async fn materialize_startup_for_cwd(
             new_session_id,
         } => {
             if let Some(ref nid) = new_session_id {
-                ensure_session_id_available(nid, cwd)?;
+                ensure_session_id_available_in(grow_home, nid)?;
             }
-            let (id, title) = most_recent_session_id(cwd).await?;
+            let (id, title) = most_recent_session_id_in(grow_home, cwd).await?;
             Ok(MaterializedStartup::Fork {
                 parent_session_id: id,
                 parent_cwd: None,
@@ -393,12 +405,11 @@ pub async fn materialize_startup_for_cwd(
             session_id: Some(session_id),
             ..
         } => {
-            let r = resolve_existing_session(ctx, &session_id, cwd).await?;
+            let r = resolve_existing_session_in(grow_home, ctx, &session_id, cwd).await?;
             Ok(MaterializedStartup::Resume {
                 session_id: r.id,
                 original_cwd: r.original_cwd,
                 title: r.title,
-                deferred_local_miss: r.deferred_local_miss,
             })
         }
         SessionStartupIntent::ForkFrom {
@@ -406,10 +417,9 @@ pub async fn materialize_startup_for_cwd(
             new_session_id,
             ..
         } => {
-            let r = resolve_existing_session(ctx, &session_id, cwd).await?;
+            let r = resolve_existing_session_in(grow_home, ctx, &session_id, cwd).await?;
             if let Some(ref nid) = new_session_id {
-                let new_cwd = effective_fork_new_cwd(cwd, r.original_cwd.as_deref());
-                ensure_session_id_available(nid, &new_cwd)?;
+                ensure_session_id_available_in(grow_home, nid)?;
             }
             Ok(MaterializedStartup::Fork {
                 parent_session_id: r.id,
@@ -436,62 +446,67 @@ struct ResolvedExisting {
     id: String,
     original_cwd: Option<PathBuf>,
     title: Option<String>,
-    deferred_local_miss: bool,
 }
 
-async fn resolve_existing_session(
+async fn resolve_existing_session_in(
+    grow_home: &Path,
     ctx: MaterializeCtx,
     session_id: &str,
     cwd: &str,
 ) -> anyhow::Result<ResolvedExisting> {
-    if let Some(local_id) = super::session_title_resolve::resolve_local_session_in_cwd(session_id, cwd) {
-        tracing::info!(session_id = %session_id, local_id = %local_id, "Session found locally");
-        return Ok(ResolvedExisting {
-            id: local_id,
-            original_cwd: None,
-            title: None,
-            deferred_local_miss: false,
-        });
+    let home_for_id = grow_home.to_path_buf();
+    let sid_owned = session_id.to_owned();
+    let cwd_owned = cwd.to_owned();
+    let id_match = tokio::task::spawn_blocking(move || {
+        super::session_title_resolve::resolve_local_session_by_id_in(
+            &home_for_id,
+            &sid_owned,
+            &cwd_owned,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Session lookup task failed: {e}"))?;
+
+    match id_match {
+        Some(super::session_title_resolve::LocalSessionIdMatch::InCwd(meta)) => {
+            tracing::info!(session_id = %session_id, local_id = %meta.id, "Session found locally");
+            let title = meta
+                .resolved_title()
+                .and_then(crate::views::session_title::clean_single_line_session_title);
+            return Ok(ResolvedExisting {
+                id: meta.id,
+                original_cwd: None,
+                title,
+            });
+        }
+        Some(super::session_title_resolve::LocalSessionIdMatch::OtherCwd(meta)) => {
+            tracing::info!(
+                session_id = %meta.id,
+                original_cwd = %meta.cwd,
+                "Session found locally under different CWD"
+            );
+            eprintln!(
+                "Session {} found locally (originally in {})",
+                meta.id, meta.cwd
+            );
+            let title = meta
+                .resolved_title()
+                .and_then(crate::views::session_title::clean_single_line_session_title);
+            return Ok(ResolvedExisting {
+                id: meta.id,
+                original_cwd: Some(PathBuf::from(meta.cwd)),
+                title,
+            });
+        }
+        None => {}
     }
-    if let Some(original_cwd) = super::session_title_resolve::resolve_local_session_any_cwd(session_id) {
-        tracing::info!(
-            session_id = %session_id,
-            original_cwd = %original_cwd,
-            "Session found locally under different CWD"
-        );
-        eprintln!(
-            "Session {} found locally (originally in {})",
-            session_id, original_cwd
-        );
-        return Ok(ResolvedExisting {
-            id: session_id.to_string(),
-            original_cwd: Some(PathBuf::from(original_cwd)),
-            title: None,
-            deferred_local_miss: false,
-        });
-    }
+
     let arg_is_uuid = super::session_title_resolve::is_uuid_shaped(session_id);
     if !arg_is_uuid
         && ctx.title_resolution == TitleResolution::Allowed
-        && let Some(resolved) = resolve_session_by_title(session_id, cwd).await?
+        && let Some(resolved) = resolve_session_by_title_in(grow_home, session_id, cwd).await?
     {
         return Ok(resolved);
-    }
-    if ctx.has_worktree {
-        tracing::info!(
-            session_id = %session_id,
-            "Session not found locally; deferring restore to worktree resume handler"
-        );
-        eprintln!(
-            "Session {:?} not found locally; it will be restored into the new worktree.",
-            session_id
-        );
-        return Ok(ResolvedExisting {
-            id: session_id.to_string(),
-            original_cwd: None,
-            title: None,
-            deferred_local_miss: !arg_is_uuid,
-        });
     }
     if !arg_is_uuid {
         anyhow::bail!(
@@ -503,13 +518,15 @@ async fn resolve_existing_session(
     }
 }
 
-async fn resolve_session_by_title(
+async fn resolve_session_by_title_in(
+    grow_home: &Path,
     arg: &str,
     cwd: &str,
 ) -> anyhow::Result<Option<ResolvedExisting>> {
+    let home = grow_home.to_path_buf();
     let cwd_buf = PathBuf::from(cwd);
     let entries = tokio::task::spawn_blocking(move || {
-        list_sessions_in(&config::grow_home(), Some(cwd_buf.as_path()))
+        list_sessions_in(&home, Some(cwd_buf.as_path()))
     })
     .await
     .map_err(|e| anyhow::anyhow!("Session list task failed: {e}"))??;
@@ -527,7 +544,6 @@ async fn resolve_session_by_title(
         id,
         original_cwd: None,
         title,
-        deferred_local_miss: false,
     }))
 }
 
@@ -746,5 +762,221 @@ mod tests {
             session_id: "s".into(),
         };
         assert_ne!(load, nid);
+    }
+
+    async fn persist_session(
+        grow_home: &Path,
+        id: &str,
+        cwd: &Path,
+        title: Option<&str>,
+        manual_title: bool,
+    ) {
+        let srv = grow_runtime::storage::open_maintenance_server(grow_home).unwrap();
+        let mut meta = grow_runtime::storage::GrowSessionMeta::new(id, cwd);
+        meta.title = title.map(str::to_owned);
+        meta.manual_title = manual_title;
+        let mut opts = solaris_agent::CreateSessionOptions::new("maintenance");
+        opts.session_id = Some(id.to_owned());
+        opts.metadata = Some(meta.to_metadata_value());
+        let sess = srv.create_session(opts).await.unwrap();
+        sess.close().await;
+        srv.close().await;
+    }
+
+    #[tokio::test]
+    async fn materialize_resume_isolates_worktree_titles_and_bare_resume_while_keeping_explicit_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wt_a = tmp.path().join("wt-a");
+        let wt_b = tmp.path().join("wt-b");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&wt_a).unwrap();
+        std::fs::create_dir_all(&wt_b).unwrap();
+
+        let sid_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        persist_session(&home, sid_a, &wt_a, Some("Only In A"), true).await;
+
+        let wt_a_str = wt_a.to_str().unwrap();
+        let wt_b_str = wt_b.to_str().unwrap();
+
+        // 1. Title only in worktree A fails closed from worktree B (both Allowed and PinnedPreSandbox).
+        for title_resolution in [TitleResolution::Allowed, TitleResolution::PinnedPreSandbox] {
+            let err = materialize_startup_for_cwd_in(
+                &home,
+                MaterializeCtx { title_resolution },
+                SessionStartupIntent::Resume {
+                    session_id: Some("Only In A".into()),
+                    most_recent_for_cwd: false,
+                },
+                wt_b_str,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("no session id or title matched") && err.contains("Only In A"),
+                "expected title miss hint for {title_resolution:?}, got: {err}"
+            );
+        }
+
+        // 2. End-to-end two-phase pin + materialize from worktree B also fails closed on A's title.
+        let mut args = parse(&["grow", "-r", "Only In A"]);
+        args.pin_local_resume_target_for_cwd_in(&home, Some(wt_b_str))
+            .unwrap();
+        assert!(args.resume_target_pinned);
+        assert_eq!(args.resume_session.as_deref(), Some("Only In A"));
+        let intent = args.session_startup_intent().unwrap();
+        let err = materialize_startup_for_cwd_in(
+            &home,
+            MaterializeCtx::from_pager_args(&args),
+            intent,
+            wt_b_str,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no session id or title matched"), "got: {err}");
+
+        // 3. Bare `--resume` / `-c` in empty worktree B fails closed (never falls back to A).
+        let bare_err = materialize_startup_for_cwd_in(
+            &home,
+            MaterializeCtx {
+                title_resolution: TitleResolution::Allowed,
+            },
+            SessionStartupIntent::Resume {
+                session_id: None,
+                most_recent_for_cwd: true,
+            },
+            wt_b_str,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bare_err.contains("No session found for current directory"),
+            "unexpected bare resume error: {bare_err}"
+        );
+
+        // 4. `--fork-session` with title only in A fails closed from B.
+        let fork_err = materialize_startup_for_cwd_in(
+            &home,
+            MaterializeCtx {
+                title_resolution: TitleResolution::Allowed,
+            },
+            SessionStartupIntent::ForkFrom {
+                source_session_id: Some("Only In A".into()),
+                most_recent_for_cwd: false,
+                new_session_id: None,
+            },
+            wt_b_str,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fork_err.contains("no session id or title matched"),
+            "unexpected fork title miss error: {fork_err}"
+        );
+
+        // 5. Explicit session ID of A resolves cross-directory from B and preserves A's original_cwd.
+        let resolved_id = materialize_startup_for_cwd_in(
+            &home,
+            MaterializeCtx {
+                title_resolution: TitleResolution::PinnedPreSandbox,
+            },
+            SessionStartupIntent::Resume {
+                session_id: Some(sid_a.into()),
+                most_recent_for_cwd: false,
+            },
+            wt_b_str,
+        )
+        .await
+        .unwrap();
+        match resolved_id {
+            MaterializedStartup::Resume {
+                session_id,
+                original_cwd,
+                title,
+            } => {
+                assert_eq!(session_id, sid_a);
+                assert_eq!(original_cwd.as_deref(), Some(wt_a.as_path()));
+                assert_eq!(title.as_deref(), Some("Only In A"));
+            }
+            other => panic!("expected Resume for explicit id, got {other:?}"),
+        }
+
+        // 6. Title in worktree A resolves when invoked in worktree A (case-insensitive).
+        let resolved_title = materialize_startup_for_cwd_in(
+            &home,
+            MaterializeCtx {
+                title_resolution: TitleResolution::Allowed,
+            },
+            SessionStartupIntent::Resume {
+                session_id: Some("  only in a ".into()),
+                most_recent_for_cwd: false,
+            },
+            wt_a_str,
+        )
+        .await
+        .unwrap();
+        match resolved_title {
+            MaterializedStartup::Resume {
+                session_id,
+                original_cwd,
+                ..
+            } => {
+                assert_eq!(session_id, sid_a);
+                assert!(original_cwd.is_none());
+            }
+            other => panic!("expected Resume in wt_a, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn materialize_enforces_uuid_title_guard_and_global_session_id_uniqueness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wt_a = tmp.path().join("wt-a");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&wt_a).unwrap();
+
+        let existing_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let uuid_as_title = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        persist_session(&home, existing_id, &wt_a, Some(uuid_as_title), true).await;
+
+        let wt_a_str = wt_a.to_str().unwrap();
+
+        // Non-existent UUID matching a session's title MUST NOT match by title.
+        let uuid_err = materialize_startup_for_cwd_in(
+            &home,
+            MaterializeCtx {
+                title_resolution: TitleResolution::Allowed,
+            },
+            SessionStartupIntent::Resume {
+                session_id: Some(uuid_as_title.into()),
+                most_recent_for_cwd: false,
+            },
+            wt_a_str,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(uuid_err, "Session does not exist");
+
+        // Reusing an existing session UUID via NewWithId fails closed globally.
+        let dup_err = materialize_startup_for_cwd_in(
+            &home,
+            MaterializeCtx {
+                title_resolution: TitleResolution::Allowed,
+            },
+            SessionStartupIntent::NewWithId {
+                session_id: existing_id.into(),
+            },
+            wt_a_str,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(dup_err.contains("already in use"), "got: {dup_err}");
     }
 }

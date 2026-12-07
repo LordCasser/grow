@@ -415,3 +415,71 @@ fn headless_turn_failed_stop_reason_maps_solaris_context_overflow() {
         None
     );
 }
+
+#[test]
+fn headless_startup_intent_and_materialize_ctx_enforce_canonical_rules() {
+    use crate::app::session_startup::{
+        SessionStartupIntent, StartupFlagError, TitleResolution,
+    };
+
+    // Bare `--resume` (empty string) maps to MostRecentForCwd.
+    let bare = HeadlessOptions {
+        resume: Some(String::new()),
+        ..Default::default()
+    };
+    assert_eq!(
+        super::headless_startup_intent(&bare).unwrap(),
+        SessionStartupIntent::Resume {
+            session_id: None,
+            most_recent_for_cwd: true,
+        }
+    );
+
+    // `-s` with `-r` without `--fork-session` fails closed.
+    let bad_sid = HeadlessOptions {
+        resume: Some("sess-1".into()),
+        session_id: Some("11111111-1111-4111-8111-111111111111".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        super::headless_startup_intent(&bad_sid).unwrap_err(),
+        StartupFlagError::SessionIdRequiresFork
+    );
+
+    // `--fork-session` without `-r`/`-c` fails closed.
+    let bad_fork = HeadlessOptions {
+        fork_session: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        super::headless_startup_intent(&bad_fork).unwrap_err(),
+        StartupFlagError::ForkRequiresResumeOrContinue
+    );
+
+    // `--fork-session` with `--worktree` fails closed.
+    let bad_fork_wt = HeadlessOptions {
+        resume: Some("sess-1".into()),
+        fork_session: true,
+        worktree: Some(String::new()),
+        ..Default::default()
+    };
+    assert_eq!(
+        super::headless_startup_intent(&bad_fork_wt).unwrap_err(),
+        StartupFlagError::ForkWithWorktree
+    );
+
+    // `resume_title_pinned` controls post-sandbox title re-resolution.
+    let pinned = HeadlessOptions {
+        resume_title_pinned: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        super::headless_materialize_ctx(&pinned).title_resolution,
+        TitleResolution::PinnedPreSandbox
+    );
+    let unpinned = HeadlessOptions::default();
+    assert_eq!(
+        super::headless_materialize_ctx(&unpinned).title_resolution,
+        TitleResolution::Allowed
+    );
+}

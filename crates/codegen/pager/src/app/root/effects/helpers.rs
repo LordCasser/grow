@@ -236,7 +236,6 @@ pub(crate) fn sanitize_user_error(raw: &str) -> String {
 pub(crate) struct SessionFlags {
     pub agent_override: Option<serde_json::Value>,
     pub permission_mode: grow_runtime::PermissionMode,
-    pub resume_local_miss: Option<String>,
 }
 
 #[derive(Default)]

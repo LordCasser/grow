@@ -249,6 +249,28 @@ class MockModelHandler(http.server.BaseHTTPRequestHandler):
             pass
 
 
+def extract_session_title_from_journal(journal_path: Path) -> str:
+    latest_meta: dict[str, Any] = {}
+    for line in journal_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parsed = json.loads(line)
+        ws_meta = (parsed.get("workingSet") or {}).get("session:meta")
+        if isinstance(ws_meta, dict) and isinstance(ws_meta.get("metadata"), dict):
+            latest_meta = ws_meta["metadata"]
+        for change in parsed.get("changes") or []:
+            if isinstance(change, dict) and change.get("id") == "session:meta":
+                val = change.get("value")
+                if isinstance(val, dict) and isinstance(val.get("metadata"), dict):
+                    latest_meta = val["metadata"]
+    for key in ("title", "lastPrompt"):
+        val = latest_meta.get(key)
+        if isinstance(val, str) and val.strip() and val.strip() != "Untitled session":
+            return val
+    raise AssertionError(f"could not resolve persisted session title from {journal_path}: {latest_meta!r}")
+
+
 def check(condition: Any, message: Any) -> None:
     if not condition:
         raise AssertionError(message)
@@ -448,6 +470,157 @@ context_window = 128000
             "existing transcript.md was modified on export collision",
         )
         print("PASS grow export multi-agent tree and no-replace collision rejection", flush=True)
+
+        # 7. Worktree resume isolation: title and bare `--resume` never cross directories,
+        #    relative `--cwd` normalizes cleanly, and explicit ID stays in its original cwd.
+        subprocess.run(["git", "-C", str(workspace), "add", "smoke_marker.txt"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(workspace),
+                "-c",
+                "user.name=Smoke",
+                "-c",
+                "user.email=smoke@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+            check=True,
+        )
+        worktree_b = root / "worktree-b"
+        subprocess.run(
+            ["git", "-C", str(workspace), "worktree", "add", "-q", "-b", "wt-b", str(worktree_b)],
+            check=True,
+        )
+
+        title_a = extract_session_title_from_journal(
+            home / "state" / "sessions" / session_id / "journal.jsonl"
+        )
+        with server.lock:
+            requests_before = len(server.requests)
+
+        # 7a. Title present only in workspace A MUST fail closed in worktree B.
+        cross_title = run_cli(
+            binary,
+            [
+                "-p",
+                "SHOULD_NOT_SEND_TITLE",
+                "--resume",
+                title_a,
+                "--output-format",
+                "json",
+                "--cwd",
+                str(worktree_b),
+            ],
+            cwd=worktree_b,
+            env=env,
+        )
+        check(
+            cross_title.returncode != 0,
+            f"headless --resume by foreign title unexpectedly succeeded:\n"
+            f"stdout={cross_title.stdout}\nstderr={cross_title.stderr}",
+        )
+        cross_title_json = json.loads(cross_title.stdout)
+        check(cross_title_json.get("type") == "error", cross_title_json)
+        check(
+            "no session id or title matched" in cross_title_json.get("message", ""),
+            cross_title_json,
+        )
+
+        # 7b. Bare `--resume` in empty worktree B MUST fail closed (not hijack A).
+        bare_resume = run_cli(
+            binary,
+            [
+                "-p",
+                "SHOULD_NOT_SEND_BARE",
+                "--resume",
+                "--output-format",
+                "json",
+            ],
+            cwd=worktree_b,
+            env=env,
+        )
+        check(
+            bare_resume.returncode != 0,
+            f"headless bare --resume in empty worktree unexpectedly succeeded:\n"
+            f"stdout={bare_resume.stdout}\nstderr={bare_resume.stderr}",
+        )
+        bare_resume_json = json.loads(bare_resume.stdout)
+        check(bare_resume_json.get("type") == "error", bare_resume_json)
+        check(
+            "No session found for current directory" in bare_resume_json.get("message", ""),
+            bare_resume_json,
+        )
+
+        # 7c. Relative `--cwd` normalizes after chdir (fails with title miss, not ENOENT).
+        rel_cwd_miss = run_cli(
+            binary,
+            [
+                "-p",
+                "SHOULD_NOT_SEND_REL",
+                "--cwd",
+                "./worktree-b",
+                "--resume",
+                title_a,
+                "--output-format",
+                "json",
+            ],
+            cwd=root,
+            env=env,
+        )
+        check(rel_cwd_miss.returncode != 0, (rel_cwd_miss.stdout, rel_cwd_miss.stderr))
+        rel_cwd_json = json.loads(rel_cwd_miss.stdout)
+        check(
+            "no session id or title matched" in rel_cwd_json.get("message", ""),
+            rel_cwd_json,
+        )
+
+        with server.lock:
+            check(
+                len(server.requests) == requests_before,
+                f"failed cross-worktree resume leaked model request(s): "
+                f"{len(server.requests) - requests_before}",
+            )
+
+        # 7d. Explicit session ID resolves cross-directory and keeps session A's original cwd.
+        cross_id = run_cli(
+            binary,
+            [
+                "-p",
+                PARENT_TURN2_PROMPT,
+                "--resume",
+                session_id,
+                "--cwd",
+                str(worktree_b),
+                "--output-format",
+                "streaming-messages-json",
+                "--permission-mode",
+                "always-approve",
+                "--trust",
+            ],
+            cwd=worktree_b,
+            env=env,
+        )
+        assert_ok(cross_id, "grow -p --resume <explicit-id> from worktree B")
+        stream_lines = [
+            json.loads(line) for line in cross_id.stdout.splitlines() if line.strip()
+        ]
+        init_line = next(
+            (l for l in stream_lines if l.get("type") == "system" and l.get("subtype") == "init"),
+            None,
+        )
+        check(init_line is not None, stream_lines)
+        check(init_line.get("session_id") == session_id, init_line)
+        check(
+            Path(init_line.get("cwd", "")).resolve() == workspace.resolve(),
+            (init_line.get("cwd"), str(workspace.resolve())),
+        )
+        result_line = next((l for l in stream_lines if l.get("type") == "result"), None)
+        check(result_line is not None and not result_line.get("is_error"), stream_lines)
+        print("PASS worktree --resume scoping, relative --cwd, and explicit-ID original cwd", flush=True)
 
         check(not server.errors, f"mock server recorded protocol errors: {server.errors!r}")
     finally:
