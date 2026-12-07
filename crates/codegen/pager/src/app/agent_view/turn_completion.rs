@@ -336,6 +336,23 @@ fn terminal_marker_event(
     })
 }
 
+const MAX_NOTIFICATION_ERROR_BODY_CHARS: usize = 200;
+
+fn clamp_notification_error_body(error: &str) -> String {
+    let normalized = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let full = format!("Error: {normalized}");
+    let mut chars = full.chars();
+    let prefix: String = chars.by_ref().take(MAX_NOTIFICATION_ERROR_BODY_CHARS).collect();
+    if chars.next().is_none() {
+        return full;
+    }
+    let truncated: String = prefix
+        .chars()
+        .take(MAX_NOTIFICATION_ERROR_BODY_CHARS - 1)
+        .collect();
+    format!("{}…", truncated.trim_end())
+}
+
 /// Turn-end notification decision, computed from the signal before
 /// `finish_turn` clears the flags it depends on. Both rails converge: a
 /// viewer's turn end resets the terminal title and notifies exactly like the
@@ -354,7 +371,10 @@ fn terminal_notification(
         if meta.skip_error_marker {
             None
         } else {
-            Some((NotificationEventKind::AgentError, format!("Error: {error}")))
+            Some((
+                NotificationEventKind::AgentError,
+                clamp_notification_error_body(error),
+            ))
         }
     } else {
         None

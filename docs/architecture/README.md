@@ -7,7 +7,7 @@ cli (`grow` 组合根)
  └── pager / pager-minimal / pager-render / headless (`grow -p`)
       └── grow-runtime (薄本地 Coding 宿主编排层)
            ├── agent / tools / mcp / hooks / sandbox / fast-worktree / hunk-tracker
-           └── solaris-agent v1.0.0 (Schema v7 原生 `role: "event"`、PerSessionDir 存储、会话级锁、惰性前缀冷开、索引分页/摘要、无锁只读检视、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Per-Model 覆写、有界自动重试与结构化传输诊断、异步 ReAct、动态工具组/纯数据 Skills、TaskBoard、CompletionGate 与多对话树内核)
+           └── solaris-agent v1.1.0 (Schema v7 原生 `role: "event"`、PerSessionDir 存储、会话级锁、惰性前缀冷开、索引分页/摘要、无锁只读检视、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Per-Model 覆写、有界自动重试与结构化上游错误诊断透传、异步 ReAct、动态工具组/纯数据 Skills、TaskBoard、CompletionGate 与多对话树内核)
 ```
 
 ## 核心设计不变量

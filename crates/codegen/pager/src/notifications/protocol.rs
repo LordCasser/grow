@@ -61,6 +61,48 @@ pub fn select_protocol(ctx: &TerminalContext) -> NotificationProtocol {
 
 const BEL_BYTE: &[u8] = b"\x07";
 
+/// Strip C0/DEL/C1 control characters (including BEL `\x07`, ESC `\x1b`, and ST `\u{009C}`)
+/// and collapse line breaks/tabs so untrusted titles or error previews cannot terminate or
+/// inject terminal OSC/DCS escape sequences.
+fn sanitize_notification_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|ch| match ch {
+            '\r' | '\n' | '\t' | '\x0B' | '\x0C' | '\u{0085}' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_notification_sequence(
+    protocol: NotificationProtocol,
+    title: &str,
+    body: &str,
+) -> Option<Cow<'static, str>> {
+    match protocol {
+        NotificationProtocol::Bel => Some(Cow::Borrowed("\x07")),
+        NotificationProtocol::None => None,
+        NotificationProtocol::Osc9 | NotificationProtocol::Osc99 | NotificationProtocol::Osc777 => {
+            let title = sanitize_notification_text(title);
+            let body = sanitize_notification_text(body);
+            // For body-only protocols (OSC 9, OSC 99), fold the title (session
+            // name) into the body so it's visible.  For OSC 777 (Ghostty), the
+            // tab title already appears as the notification subtitle, so we use
+            // the app name to avoid showing the session name twice.
+            Some(match protocol {
+                NotificationProtocol::Osc9 => format!("\x1b]9;{body} \u{b7} {title}\x07").into(),
+                NotificationProtocol::Osc99 => {
+                    format!("\x1b]99;i=grow;{body} \u{b7} {title}\x1b\\").into()
+                }
+                NotificationProtocol::Osc777 => format!("\x1b]777;notify;Grow;{body}\x1b\\").into(),
+                NotificationProtocol::Bel | NotificationProtocol::None => unreachable!(),
+            })
+        }
+    }
+}
+
 /// Build the escape sequence for a notification, then write it to stderr.
 ///
 /// When running under tmux the sequence is wrapped in DCS passthrough so the
@@ -71,16 +113,8 @@ pub fn emit_notification(
     body: &str,
     ctx: &TerminalContext,
 ) {
-    // For body-only protocols (OSC 9, OSC 99), fold the title (session
-    // name) into the body so it's visible.  For OSC 777 (Ghostty), the
-    // tab title already appears as the notification subtitle, so we use
-    // the app name to avoid showing the session name twice.
-    let sequence: Cow<'_, str> = match protocol {
-        NotificationProtocol::Osc9 => format!("\x1b]9;{body} \u{b7} {title}\x07").into(),
-        NotificationProtocol::Osc99 => format!("\x1b]99;i=grow;{body} \u{b7} {title}\x1b\\").into(),
-        NotificationProtocol::Osc777 => format!("\x1b]777;notify;Grow;{body}\x1b\\").into(),
-        NotificationProtocol::Bel => Cow::Borrowed("\x07"),
-        NotificationProtocol::None => return,
+    let Some(sequence) = format_notification_sequence(protocol, title, body) else {
+        return;
     };
 
     if ctx.is_tmux_backed() {
@@ -369,5 +403,37 @@ mod tests {
                 "zellij should force BEL for {brand:?}"
             );
         }
+    }
+
+    #[test]
+    fn format_notification_sequence_strips_osc_dcs_control_bytes() {
+        let title = "sess\x07title\x1b\\ok\u{009c}";
+        let body = "Error:\tline1\r\n\x07injected\x1b]52;c;xx\x07end";
+
+        let osc9 = format_notification_sequence(NotificationProtocol::Osc9, title, body).unwrap();
+        assert_eq!(
+            osc9,
+            "\x1b]9;Error: line1 injected]52;c;xxend \u{b7} sesstitle\\ok\x07"
+        );
+        // Only the outer OSC 9 introducer ESC and terminator BEL remain.
+        assert_eq!(osc9.matches('\x1b').count(), 1);
+        assert_eq!(osc9.matches('\x07').count(), 1);
+
+        let osc99 = format_notification_sequence(NotificationProtocol::Osc99, title, body).unwrap();
+        assert_eq!(
+            osc99,
+            "\x1b]99;i=grow;Error: line1 injected]52;c;xxend \u{b7} sesstitle\\ok\x1b\\"
+        );
+        assert_eq!(osc99.matches('\x1b').count(), 2);
+        assert_eq!(osc99.matches('\x07').count(), 0);
+
+        let osc777 =
+            format_notification_sequence(NotificationProtocol::Osc777, title, body).unwrap();
+        assert_eq!(
+            osc777,
+            "\x1b]777;notify;Grow;Error: line1 injected]52;c;xxend\x1b\\"
+        );
+        assert_eq!(osc777.matches('\x1b').count(), 2);
+        assert_eq!(osc777.matches('\x07').count(), 0);
     }
 }

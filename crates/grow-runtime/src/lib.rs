@@ -1,6 +1,6 @@
 //! `grow-runtime` — Thin local coding host orchestration layer for Grow v3.
 //!
-//! Owns host-level local coding capabilities around `solaris-agent` `v0.8.0`:
+//! Owns host-level local coding capabilities around `solaris-agent` `v1.1.0`:
 //! - Declarative `PerSessionDir` storage with session-scoped locks (`StorageLockScope::Session`)
 //!   at `$GROW_HOME/sessions/<id>/{journal.jsonl, artifacts/, index/, .lock, grow-session.json, file-baselines/}`,
 //!   native cross-process safe-point `/fork`, atomic `delete_session`, and file-snapshot `/rewind`;
@@ -37,7 +37,7 @@ pub use config::{
 };
 pub use controller::{
     ControlApplyOutcome, ControlWatermark, DEFAULT_ROOT_PROFILE_ID, NewSessionParams,
-    PromptStatusSnapshot, RewindScope, RuntimeController,
+    PromptStatusSnapshot, RewindScope, RuntimeController, format_turn_failed_detail,
 };
 pub use events::{
     DEFAULT_HISTORY_PAGE_LIMIT, DEFAULT_HISTORY_PAGE_MAX_BYTES, HistoryMeta, HistoryPage,

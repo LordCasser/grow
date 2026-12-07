@@ -982,7 +982,10 @@ fn resolve_tool_target_label(root: &AgentView, raw_input: Option<&Value>) -> Opt
 fn format_attempt_retry_reason(code: &str, detail: Option<&str>) -> String {
     let code = code.trim();
     if code == "transport"
-        && let Some(det) = detail.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(det) = detail
+            .map(str::trim)
+            .map(|s| s.split(" — ").next().unwrap_or(s).trim())
+            .filter(|s| !s.is_empty())
     {
         let mut segs = det.split(',').map(str::trim).filter(|s| !s.is_empty());
         if let Some(first) = segs.next() {
@@ -998,35 +1001,7 @@ fn format_attempt_retry_reason(code: &str, detail: Option<&str>) -> String {
 }
 
 fn format_turn_failed_detail(code: &str, message: &str) -> String {
-    let code = code.trim();
-    let msg = message.trim();
-    if code.is_empty() {
-        return msg.to_owned();
-    }
-    if msg.is_empty() || msg.eq_ignore_ascii_case(code) {
-        let explanation = match code {
-            "transport" => Some("Upstream connection interrupted"),
-            "stream-idle-timeout" => Some("Model stream timed out waiting for output"),
-            "incomplete-stream" => Some("Model stream ended before completion"),
-            "invalid-stream" => Some("Upstream returned an invalid model stream"),
-            "model-error" => Some("Model provider returned an error"),
-            "context-overflow" => Some("Request exceeded model context window"),
-            "rate-limit" => Some("Provider rate limit exceeded"),
-            "overloaded" => Some("Model provider overloaded"),
-            "invalid-request" => Some("Provider rejected the request"),
-            "turn-step-limit" => Some("Turn exceeded maximum step limit"),
-            "turn-model-limit" => Some("Turn exceeded maximum model call limit"),
-            "turn-tool-limit" => Some("Turn exceeded maximum tool call limit"),
-            "turn-duration-exceeded" => Some("Turn exceeded maximum duration"),
-            _ => None,
-        };
-        match explanation {
-            Some(desc) => format!("[{code}] {desc}"),
-            None => format!("[{code}]"),
-        }
-    } else {
-        format!("[{code}] {msg}")
-    }
+    grow_runtime::format_turn_failed_detail(code, message)
 }
 
 /// Format child conversation activity text so Solaris SDK control primitives
@@ -4467,8 +4442,49 @@ mod tests {
             "[model-error] refusal"
         );
         assert_eq!(
+            format_turn_failed_detail(
+                "model-error",
+                "invalid_request — This content was flagged for possible cybersecurity risk."
+            ),
+            "[model-error] invalid_request — This content was flagged for possible cybersecurity risk."
+        );
+        assert_eq!(
+            format_turn_failed_detail(
+                "invalid-request",
+                "HTTP 400, invalid_request_error, invalid_schema — Invalid schema for tool foo"
+            ),
+            "[invalid-request] HTTP 400, invalid_request_error, invalid_schema — Invalid schema for tool foo"
+        );
+        assert_eq!(
+            format_turn_failed_detail("model-auth", "model-auth"),
+            "[model-auth] Model provider authentication failed"
+        );
+        assert_eq!(
             format_turn_failed_detail("custom-error", "custom-error"),
             "[custom-error]"
+        );
+    }
+
+    #[test]
+    fn attempt_retry_reason_strips_verbose_upstream_message_tail() {
+        let verbose_detail = format!(
+            "http-response-5xx, HTTP 502, 420ms — {}",
+            "upstream gateway returned an HTML error page ".repeat(10)
+        );
+        assert_eq!(
+            format_attempt_retry_reason("transport", Some(&verbose_detail)),
+            "http-response-5xx, HTTP 502"
+        );
+        assert_eq!(
+            format_attempt_retry_reason(
+                "transport",
+                Some("stream-read-exception — connection reset by peer")
+            ),
+            "stream-read-exception"
+        );
+        assert_eq!(
+            format_attempt_retry_reason("rate-limit", Some("HTTP 429 — RPM quota exhausted")),
+            "rate-limit"
         );
     }
 

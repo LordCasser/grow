@@ -394,3 +394,24 @@ fn json_emitter_truncates_failed_attempt_buffers_without_losing_prior_step() {
     assert_eq!(emitter.thought_buffer, "step1-thought clean-thought");
     assert_eq!(emitter.text_buffer, "step1-text clean-text");
 }
+
+#[test]
+fn headless_turn_failed_stop_reason_maps_solaris_context_overflow() {
+    assert_eq!(
+        super::headless_turn_failed_stop_reason("context-overflow"),
+        Some("context_window_exceeded")
+    );
+    assert_eq!(
+        super::headless_turn_failed_stop_reason("context-length-exceeded"),
+        Some("context_window_exceeded")
+    );
+    assert_eq!(
+        super::headless_turn_failed_stop_reason("context_window_exceeded"),
+        Some("context_window_exceeded")
+    );
+    assert_eq!(super::headless_turn_failed_stop_reason("model-error"), None);
+    assert_eq!(
+        super::headless_turn_failed_stop_reason("invalid-request"),
+        None
+    );
+}

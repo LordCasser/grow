@@ -43,6 +43,7 @@ sha2 = { workspace = true }
 shlex = { workspace = true }
 similar = { workspace = true }
 solaris-agent = { workspace = true }
+strip-ansi-escapes = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

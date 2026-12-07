@@ -959,9 +959,7 @@ pub async fn run(
                             message,
                             ..
                         }) if conversation_id == "main" => {
-                            let override_reason = (code == "context-length-exceeded"
-                                || code == "context_window_exceeded")
-                                .then_some("context_window_exceeded");
+                            let override_reason = headless_turn_failed_stop_reason(&code);
                             emitter.on_error(&message, override_reason);
                             controller.shutdown().await;
                             return Err(anyhow::anyhow!("{message}"));
@@ -1089,9 +1087,7 @@ pub async fn run(
                         message,
                         ..
                     } if conversation_id == "main" => {
-                        let stop_reason_override = (code == "context-length-exceeded"
-                            || code == "context_window_exceeded")
-                            .then_some("context_window_exceeded");
+                        let stop_reason_override = headless_turn_failed_stop_reason(&code);
                         emitter.on_error(&message, stop_reason_override);
                         break Err(anyhow::anyhow!("{message}"));
                     }
@@ -1121,6 +1117,14 @@ pub async fn run(
         return Err(anyhow::Error::new(err).context("headless: stdout write failed"));
     }
     outcome
+}
+
+fn headless_turn_failed_stop_reason(code: &str) -> Option<&'static str> {
+    matches!(
+        code,
+        "context-overflow" | "context-length-exceeded" | "context_window_exceeded"
+    )
+    .then_some("context_window_exceeded")
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.0.0.
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.1.0.
 //!
 //! Manages:
 //! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes
@@ -3401,14 +3401,38 @@ impl RuntimeController {
                     stop_reason: "cancelled".to_owned(),
                     agent_result: None,
                 }),
-                Some("failed" | "error") => Some(PromptStatusSnapshot::Terminal {
-                    stop_reason: "error".to_owned(),
-                    agent_result: turn
-                        .pointer("/error/message")
-                        .or_else(|| turn.get("error"))
+                Some("failed" | "error") => {
+                    let code = turn
+                        .get("code")
                         .and_then(Value::as_str)
-                        .map(str::to_owned),
-                }),
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            turn.pointer("/error/code")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    let agent_result = match code {
+                        Some(code) => {
+                            let formatted = format_turn_failed_watch_message(turn, code);
+                            Some(format_turn_failed_detail(code, &formatted))
+                        }
+                        None => turn
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .and_then(sanitize_upstream_error_message)
+                            .or_else(|| {
+                                turn.get("error")
+                                    .and_then(Value::as_str)
+                                    .and_then(sanitize_upstream_error_message)
+                            }),
+                    };
+                    Some(PromptStatusSnapshot::Terminal {
+                        stop_reason: "error".to_owned(),
+                        agent_result,
+                    })
+                }
                 _ => None,
             }
         };
@@ -6519,11 +6543,44 @@ fn format_duration_ms_compact(ms: u64) -> String {
     }
 }
 
-/// Format Solaris `v0.13.0`–`v0.16.0` sanitized structured diagnostics (`public_diagnostics`)
-/// into a concise, human-readable comma-separated summary (including `v0.16.0` closed-enum
-/// `invalid-stream` `reason` and unified `model-error` `upstream.type`).
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Sanitize unredacted upstream error prose from Solaris `v1.1.0` (`<= 4096` UTF-8 bytes)
+/// into terminal-safe single-line text by stripping ANSI/VT escapes, control characters,
+/// and Unicode bidi overrides, and collapsing whitespace.
+fn sanitize_upstream_error_message(raw: &str) -> Option<String> {
+    // `strip-ansi-escapes` (`vte::Performer::execute`) only keeps `\n` and silently drops
+    // `\r`, `\t`, `\x0B`, and `\x0C`, which would glue adjacent words together.
+    let pre_normalized: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '\r' | '\t' | '\x0B' | '\x0C' | '\u{0085}' => '\n',
+            other => other,
+        })
+        .collect();
+    let stripped = strip_ansi_escapes::strip_str(&pre_normalized);
+    let cleaned: String = stripped
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' | '\u{0085}' => Some(' '),
+            c if c.is_control() || is_bidi_control(c) => None,
+            c => Some(c),
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+/// Format Solaris `v0.13.0`–`v1.1.0` structured diagnostics (`public_diagnostics`) into a
+/// human-readable summary, preserving bounded sanitized `upstream.message` after `" — "`.
 fn format_runtime_error_details(d: &serde_json::Map<String, Value>) -> Option<String> {
     let transport = d.get("transport").and_then(Value::as_object);
+    let upstream = d.get("upstream").and_then(Value::as_object);
     let mut parts: Vec<String> = Vec::new();
     if let Some(src) = transport
         .and_then(|t| t.get("source"))
@@ -6541,22 +6598,34 @@ fn format_runtime_error_details(d: &serde_json::Map<String, Value>) -> Option<St
     {
         parts.push(format!("HTTP {status}"));
     }
-    if let Some(upstream_type) = d
-        .get("upstream")
+    let upstream_type = upstream
         .and_then(|u| u.get("type"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(upstream_type.to_owned());
+        .filter(|s| !s.is_empty());
+    if let Some(ut) = upstream_type {
+        parts.push(ut.to_owned());
     }
-    if let Some(invalid_code) = d
+    let upstream_code = upstream
+        .and_then(|u| u.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|uc| upstream_type.is_none_or(|ut| !uc.eq_ignore_ascii_case(ut)));
+    if let Some(uc) = upstream_code {
+        parts.push(uc.to_owned());
+    }
+    let invalid_code = d
         .get("code")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        parts.push(invalid_code.to_owned());
+        .filter(|ic| {
+            upstream_type.is_none_or(|ut| !ic.eq_ignore_ascii_case(ut))
+                && upstream_code.is_none_or(|uc| !ic.eq_ignore_ascii_case(uc))
+        });
+    if let Some(ic) = invalid_code {
+        parts.push(ic.to_owned());
     }
     if let Some(reason) = d
         .get("reason")
@@ -6595,25 +6664,79 @@ fn format_runtime_error_details(d: &serde_json::Map<String, Value>) -> Option<St
     {
         parts.push(format_duration_ms_compact(ms));
     }
-    (!parts.is_empty()).then(|| parts.join(", "))
+    let meta = (!parts.is_empty()).then(|| parts.join(", "));
+    let upstream_msg = upstream
+        .and_then(|u| u.get("message"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_upstream_error_message)
+        .filter(|msg| {
+            meta.is_none()
+                || (upstream_type.is_none_or(|ut| !msg.eq_ignore_ascii_case(ut))
+                    && upstream_code.is_none_or(|uc| !msg.eq_ignore_ascii_case(uc))
+                    && invalid_code.is_none_or(|ic| !msg.eq_ignore_ascii_case(ic)))
+        });
+    match (meta, upstream_msg) {
+        (Some(m), Some(u)) => Some(format!("{m} — {u}")),
+        (Some(m), None) => Some(m),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    }
 }
 
 fn format_turn_failed_watch_message(ev: &Value, code: &str) -> String {
     let raw_msg = ev
         .pointer("/error/message")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .and_then(sanitize_upstream_error_message);
     let detail_str = ev
         .get("details")
-        .or_else(|| ev.pointer("/error/details"))
         .and_then(Value::as_object)
+        .or_else(|| ev.pointer("/error/details").and_then(Value::as_object))
         .and_then(format_runtime_error_details);
     match (raw_msg, detail_str) {
-        (Some(msg), Some(det)) if !msg.eq_ignore_ascii_case(code) => format!("{msg} ({det})"),
+        (Some(msg), Some(det))
+            if !msg.eq_ignore_ascii_case(code) && !msg.eq_ignore_ascii_case(&det) =>
+        {
+            format!("{msg} ({det})")
+        }
         (_, Some(det)) => det,
-        (Some(msg), None) => msg.to_owned(),
+        (Some(msg), None) => msg,
         (None, None) => code.to_owned(),
+    }
+}
+
+/// Canonical user-facing `[code] <detail>` formatter shared by live `RuntimeEvent::TurnFailed`
+/// handling and persisted-turn watchdog recovery (`query_prompt_status_for`).
+pub fn format_turn_failed_detail(code: &str, message: &str) -> String {
+    let code = code.trim();
+    let msg = message.trim();
+    if code.is_empty() {
+        return msg.to_owned();
+    }
+    if msg.is_empty() || msg.eq_ignore_ascii_case(code) {
+        let explanation = match code {
+            "transport" => Some("Upstream connection interrupted"),
+            "stream-idle-timeout" => Some("Model stream timed out waiting for output"),
+            "incomplete-stream" => Some("Model stream ended before completion"),
+            "invalid-stream" => Some("Upstream returned an invalid model stream"),
+            "model-auth" => Some("Model provider authentication failed"),
+            "model-error" => Some("Model provider returned an error"),
+            "context-overflow" => Some("Request exceeded model context window"),
+            "rate-limit" => Some("Provider rate limit exceeded"),
+            "overloaded" => Some("Model provider overloaded"),
+            "invalid-request" => Some("Provider rejected the request"),
+            "turn-step-limit" => Some("Turn exceeded maximum step limit"),
+            "turn-model-limit" => Some("Turn exceeded maximum model call limit"),
+            "turn-tool-limit" => Some("Turn exceeded maximum tool call limit"),
+            "turn-duration-exceeded" => Some("Turn exceeded maximum duration"),
+            _ => None,
+        };
+        match explanation {
+            Some(desc) => format!("[{code}] {desc}"),
+            None => format!("[{code}]"),
+        }
+    } else {
+        format!("[{code}] {msg}")
     }
 }
 
@@ -15535,5 +15658,659 @@ context_window = 64000
         assert!(manual_st.title_generation_claimed.load(Ordering::Acquire));
 
         ctrl_cold.shutdown().await;
+    }
+
+    #[test]
+    fn sanitize_upstream_error_message_preserves_word_breaks_and_strips_terminal_controls() {
+        assert_eq!(
+            sanitize_upstream_error_message("col1\tcol2\rline2"),
+            Some("col1 col2 line2".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_error_message("a\x0bb\x0cc\r\nd\u{0085}e"),
+            Some("a b c d e".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_error_message(
+                "\x1b[31mInvalid schema\tfor\rtool foo\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{202E}ok\x00"
+            ),
+            Some("Invalid schema for tool foo ok".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_error_message("\x1b[31m  \t\r\n \x1b[0m\u{200F}"),
+            None
+        );
+    }
+
+    #[test]
+    fn format_turn_failed_watch_message_and_detail_cover_solaris_v1_1_upstream_diagnostics() {
+        // 1. SSE `model-error` with `upstream.type = invalid_request` + safety prose.
+        let sse_cyber = json!({
+            "type": "turn_failed",
+            "code": "model-error",
+            "details": {
+                "upstream": {
+                    "type": "invalid_request",
+                    "message": "This content was flagged for possible cybersecurity risk."
+                }
+            }
+        });
+        let sse_msg = format_turn_failed_watch_message(&sse_cyber, "model-error");
+        assert_eq!(
+            sse_msg,
+            "invalid_request — This content was flagged for possible cybersecurity risk."
+        );
+        assert_eq!(
+            format_turn_failed_detail("model-error", &sse_msg),
+            "[model-error] invalid_request — This content was flagged for possible cybersecurity risk."
+        );
+
+        // 2. HTTP 400 `invalid-request` with `status`, `upstream.type`, `upstream.code`, and ANSI/CR/tab `message`.
+        let http_400 = json!({
+            "type": "turn_failed",
+            "code": "invalid-request",
+            "details": {
+                "status": 400,
+                "upstream": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_schema",
+                    "message": "\x1b[31mInvalid schema\tfor\rtool foo\x1b[0m"
+                }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&http_400, "invalid-request"),
+            "HTTP 400, invalid_request_error, invalid_schema — Invalid schema for tool foo"
+        );
+
+        // 3. Deduplicates `upstream.code == upstream.type` and suppresses `upstream.message == upstream.type`.
+        let dedup_ev = json!({
+            "type": "turn_failed",
+            "code": "invalid-request",
+            "details": {
+                "status": 400,
+                "upstream": {
+                    "type": "invalid_request",
+                    "code": "INVALID_REQUEST",
+                    "message": "invalid_request"
+                }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&dedup_ev, "invalid-request"),
+            "HTTP 400, invalid_request"
+        );
+
+        // 4. `raw_msg == det` does not produce `"foo (foo)"`.
+        let raw_eq_det = json!({
+            "type": "turn_failed",
+            "code": "model-error",
+            "error": {
+                "message": "invalid_request",
+                "details": {
+                    "upstream": { "type": "invalid_request" }
+                }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&raw_eq_det, "model-error"),
+            "invalid_request"
+        );
+
+        // 5. Message-only `upstream` (no metadata) omits `" — "` prefix.
+        let msg_only = json!({
+            "type": "turn_failed",
+            "code": "model-error",
+            "details": {
+                "upstream": { "message": "upstream overloaded briefly" }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&msg_only, "model-error"),
+            "upstream overloaded briefly"
+        );
+
+        // 6. `transport` (`http-response-5xx`), `rate-limit`, `model-auth`, and 2xx non-SSE `invalid-stream`.
+        let transport_v11 = json!({
+            "type": "turn_failed",
+            "code": "transport",
+            "details": {
+                "transport": { "source": "http-response-5xx", "status": 502, "elapsedMs": 420 },
+                "upstream": { "type": "bad_gateway", "message": "upstream nginx 502" }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&transport_v11, "transport"),
+            "http-response-5xx, HTTP 502, bad_gateway, 420ms — upstream nginx 502"
+        );
+
+        let rate_limit_v11 = json!({
+            "type": "turn_failed",
+            "code": "rate-limit",
+            "details": {
+                "status": 429,
+                "retryAfterMs": 2000,
+                "upstream": { "code": "rate_limit_exceeded", "message": "RPM quota exhausted" }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&rate_limit_v11, "rate-limit"),
+            "HTTP 429, rate_limit_exceeded, retry after 2s — RPM quota exhausted"
+        );
+
+        let invalid_stream_2xx = json!({
+            "type": "turn_failed",
+            "code": "invalid-stream",
+            "details": {
+                "status": 200,
+                "code": "unexpected-content-type",
+                "upstream": { "type": "proxy_error", "code": "unexpected-content-type", "message": "gateway returned JSON" }
+            }
+        });
+        assert_eq!(
+            format_turn_failed_watch_message(&invalid_stream_2xx, "invalid-stream"),
+            "HTTP 200, proxy_error, unexpected-content-type — gateway returned JSON"
+        );
+
+        // 7. Canonical `format_turn_failed_detail` fallback for `model-auth`.
+        assert_eq!(
+            format_turn_failed_detail("model-auth", "model-auth"),
+            "[model-auth] Model provider authentication failed"
+        );
+        assert_eq!(
+            format_turn_failed_detail("model-auth", "HTTP 401 — Incorrect API key provided"),
+            "[model-auth] HTTP 401 — Incorrect API key provided"
+        );
+    }
+
+    #[tokio::test]
+    async fn solaris_v1_1_real_http_upstream_errors_propagate_to_turn_failed_and_watchdog() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_c = Arc::clone(&req_count);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body_bytes);
+                let body_str = String::from_utf8_lossy(&body_bytes);
+
+                let resp = if body_str.contains("generating the session title") {
+                    let sse = format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": r#"{"session_title":"Error Test"}"#}),
+                        json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 10, "output_tokens": 5}}}),
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else {
+                    match req_c.fetch_add(1, Ordering::SeqCst) {
+                        // Turn 1: SSE error frame (`type: "invalid_request"` + cyber_policy message).
+                        0 => {
+                            let sse = format!(
+                                "event: error\ndata: {}\n\n",
+                                json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "invalid_request",
+                                        "code": "cyber_policy",
+                                        "message": "This content was flagged for possible cybersecurity risk."
+                                    }
+                                })
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        }
+                        // Turn 2: HTTP 400 JSON error containing ANSI + tab + CR in `message`.
+                        _ => {
+                            let payload = json!({
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "invalid_schema",
+                                    "message": "\x1b[31mInvalid schema\tfor\rtool foo\x1b[0m"
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            )
+                        }
+                    }
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("grow-home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                r#"
+[models]
+default = "openai/gpt-5"
+
+[provider.openai]
+api_backend = "responses"
+
+[provider.openai.options]
+base_url = "http://{addr}/v1"
+api_key = "sk-test"
+
+[provider.openai.models."gpt-5"]
+model = "gpt-5"
+context_window = 200000
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let ctrl = RuntimeController::new(ws.clone(), Some(home.clone()), cfg, None);
+        let mut rx = ctrl.subscribe();
+        ctrl.new_session(NewSessionParams {
+            session_id: Some("sess-v11-upstream-errors".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Turn 1: SSE error frame -> live TurnFailed AND watchdog query_prompt_status_for match.
+        ctrl.submit_prompt(vec![ContentPart::text("trigger sse cyber error")], false)
+            .await
+            .unwrap();
+        let mut failed1: Option<(String, String, String)> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+                && let RuntimeEvent::TurnFailed {
+                    turn_id,
+                    code,
+                    message,
+                    ..
+                } = env.event
+            {
+                failed1 = Some((turn_id, code, message));
+                break;
+            }
+        }
+        let (tid1, code1, msg1) = failed1.expect("expected TurnFailed for SSE error frame");
+        assert_eq!(code1, "model-error");
+        assert_eq!(
+            msg1,
+            "invalid_request, cyber_policy — This content was flagged for possible cybersecurity risk."
+        );
+        let expected_detail1 = format_turn_failed_detail(&code1, &msg1);
+        let watchdog1 = ctrl
+            .query_prompt_status_for(Some("sess-v11-upstream-errors"), Some(&tid1))
+            .await;
+        assert_eq!(
+            watchdog1,
+            Some(PromptStatusSnapshot::Terminal {
+                stop_reason: "error".to_owned(),
+                agent_result: Some(expected_detail1),
+            })
+        );
+
+        // Turn 2: HTTP 400 JSON error -> ANSI/tab/CR stripped identically in live & watchdog paths.
+        ctrl.submit_prompt(vec![ContentPart::text("trigger http 400 error")], false)
+            .await
+            .unwrap();
+        let mut failed2: Option<(String, String, String)> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+                && let RuntimeEvent::TurnFailed {
+                    turn_id,
+                    code,
+                    message,
+                    ..
+                } = env.event
+            {
+                failed2 = Some((turn_id, code, message));
+                break;
+            }
+        }
+        let (tid2, code2, msg2) = failed2.expect("expected TurnFailed for HTTP 400 JSON error");
+        assert_eq!(code2, "invalid-request");
+        assert_eq!(
+            msg2,
+            "HTTP 400, invalid_request_error, invalid_schema — Invalid schema for tool foo"
+        );
+        assert!(!msg2.contains('\x1b'));
+        assert!(!msg2.contains('\t'));
+        assert!(!msg2.contains('\r'));
+        let expected_detail2 = format_turn_failed_detail(&code2, &msg2);
+        let watchdog2 = ctrl
+            .query_prompt_status_for(Some("sess-v11-upstream-errors"), Some(&tid2))
+            .await;
+        assert_eq!(
+            watchdog2,
+            Some(PromptStatusSnapshot::Terminal {
+                stop_reason: "error".to_owned(),
+                agent_result: Some(expected_detail2),
+            })
+        );
+
+        ctrl.shutdown().await;
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+    }
+
+    #[tokio::test]
+    async fn solaris_v1_1_real_http_invalid_request_overflow_triggers_blocking_compaction_and_completes()
+     {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        fn collect_strings(v: &Value, out: &mut String) {
+            match v {
+                Value::String(s) => {
+                    out.push_str(s);
+                    out.push('\n');
+                }
+                Value::Array(arr) => {
+                    for item in arr {
+                        collect_strings(item, out);
+                    }
+                }
+                Value::Object(map) => {
+                    for val in map.values() {
+                        collect_strings(val, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn responses_sse_text(text: &str) -> String {
+            format!(
+                "data: {}\n\ndata: {}\n\n",
+                json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": text}),
+                json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 50, "output_tokens": 10}}}),
+            )
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let main_step = Arc::new(AtomicUsize::new(0));
+        let step_c = Arc::clone(&main_step);
+        let compaction_hits = Arc::new(AtomicUsize::new(0));
+        let comp_c = Arc::clone(&compaction_hits);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body_bytes);
+                let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                let mut plain_text = String::new();
+                collect_strings(&body, &mut plain_text);
+
+                let resp = if plain_text.contains("generating the session title") {
+                    let sse = responses_sse_text(r#"{"session_title":"Overflow Parity"}"#);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else if plain_text.contains("<context_units>") {
+                    comp_c.fetch_add(1, Ordering::SeqCst);
+                    let mut unit_ids: Vec<String> = Vec::new();
+                    for tok in plain_text.split_whitespace() {
+                        let clean =
+                            tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                        if clean.starts_with("u_")
+                            && !clean[2..].is_empty()
+                            && clean[2..].chars().all(|c| c.is_ascii_digit())
+                            && !unit_ids.iter().any(|u| u == clean)
+                        {
+                            unit_ids.push(clean.to_owned());
+                        }
+                    }
+                    let start_u = unit_ids
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "u_1".to_owned());
+                    let end_u = unit_ids.last().cloned().unwrap_or_else(|| start_u.clone());
+                    let plan = json!({
+                        "spans": [{
+                            "action": "compact",
+                            "startUnitId": start_u,
+                            "endUnitId": end_u,
+                            "summary": "Seed turns compacted after invalid_request overflow.",
+                            "preservedRefs": []
+                        }]
+                    })
+                    .to_string();
+                    let sse = responses_sse_text(&plan);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else {
+                    match step_c.fetch_add(1, Ordering::SeqCst) {
+                        // Seed turns 1..3 so history has compactable units.
+                        0 => {
+                            let sse = responses_sse_text("Seed reply 1 with enough context.");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        }
+                        1 => {
+                            let sse = responses_sse_text("Seed reply 2 with more context.");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        }
+                        // Turn 3 attempt 1: HTTP 400 with `type: "invalid_request"` + overflow prose.
+                        2 => {
+                            let payload = json!({
+                                "error": {
+                                    "type": "invalid_request",
+                                    "message": "prompt is too long: 150000 tokens > 128000 maximum"
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            )
+                        }
+                        // Turn 3 retry after blocking compaction succeeds cleanly.
+                        _ => {
+                            let sse = responses_sse_text("Recovered after blocking compaction.");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        }
+                    }
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("grow-home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                r#"
+[models]
+default = "openai/gpt-5"
+
+[provider.openai]
+api_backend = "responses"
+
+[provider.openai.options]
+base_url = "http://{addr}/v1"
+api_key = "sk-test"
+
+[provider.openai.models."gpt-5"]
+model = "gpt-5"
+context_window = 200000
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::load_in(&home, Some(&ws)).unwrap();
+        let ctrl = RuntimeController::new(ws.clone(), Some(home.clone()), cfg, None);
+        let mut rx = ctrl.subscribe();
+        ctrl.new_session(NewSessionParams {
+            session_id: Some("sess-v11-overflow-parity".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for seed_prompt in ["Seed turn 1", "Seed turn 2"] {
+            ctrl.submit_prompt(vec![ContentPart::text(seed_prompt)], false)
+                .await
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut done = false;
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(env)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+                    && matches!(env.event, RuntimeEvent::TurnCompleted { .. })
+                {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done, "seed turn '{seed_prompt}' must complete");
+        }
+
+        // Turn 3 triggers HTTP 400 `type: "invalid_request"` overflow -> blocking compaction -> completes!
+        ctrl.submit_prompt(
+            vec![ContentPart::text("Turn 3 triggers invalid_request overflow")],
+            false,
+        )
+        .await
+        .unwrap();
+        let mut saw_compaction_settled = false;
+        let mut saw_turn_completed = false;
+        let mut saw_turn_failed: Option<(String, String)> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                match env.event {
+                    RuntimeEvent::CompactionSettled {
+                        compacted: true, ..
+                    } => saw_compaction_settled = true,
+                    RuntimeEvent::TurnCompleted { .. } => {
+                        saw_turn_completed = true;
+                        break;
+                    }
+                    RuntimeEvent::TurnFailed { code, message, .. } => {
+                        saw_turn_failed = Some((code, message));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_turn_failed.is_none(),
+            "invalid_request overflow must recover via compaction, not fail: {saw_turn_failed:?}"
+        );
+        assert!(
+            saw_compaction_settled && compaction_hits.load(Ordering::SeqCst) >= 1,
+            "expected Solaris v1.1.0 blocking compaction on invalid_request overflow"
+        );
+        assert!(
+            saw_turn_completed,
+            "turn 3 must complete cleanly after blocking compaction"
+        );
+
+        ctrl.shutdown().await;
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
     }
 }

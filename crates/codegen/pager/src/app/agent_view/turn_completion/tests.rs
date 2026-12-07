@@ -762,3 +762,32 @@ fn late_prompt_response_merges_usage_and_structured_output_only() {
         "structuredOutputError maps to the Err form"
     );
 }
+
+#[test]
+fn agent_error_notification_clamps_verbose_error_while_scrollback_keeps_full_text() {
+    let mut agent = running_viewer("p1");
+    let long_error = format!(
+        "[model-error] invalid_request — {}",
+        "upstream policy explanation sentence ".repeat(12)
+    );
+    assert!(long_error.chars().count() > 250);
+
+    let outcome = agent.finalize_turn_from_durable_terminal("p1", Some("error"), Some(&long_error));
+
+    assert!(matches!(
+        last_session_event(&agent.scrollback),
+        Some(SessionEvent::TurnFailed { error, .. }) if error == long_error
+    ));
+
+    let (kind, body) = outcome
+        .notification
+        .expect("AgentError notification emitted");
+    assert_eq!(kind, NotificationEventKind::AgentError);
+    assert!(body.starts_with("Error: [model-error] invalid_request — "));
+    assert!(body.ends_with('…'));
+    assert!(
+        body.chars().count() <= 200,
+        "notification body should stay <= 200 chars, got {}",
+        body.chars().count()
+    );
+}

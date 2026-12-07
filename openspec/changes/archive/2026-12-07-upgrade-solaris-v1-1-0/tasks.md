@@ -1,0 +1,10 @@
+# Tasks: upgrade-solaris-v1-1-0
+
+- [x] Upgrade `[workspace.dependencies].solaris-agent` in `Cargo.toml` to `tag = "v1.1.0"`, add `strip-ansi-escapes = { workspace = true }` to `crates/grow-runtime/Cargo.toml`, and refresh `Cargo.lock` via `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo update -p solaris-agent`.
+- [x] Implement `sanitize_upstream_error_message` (pre-normalizing `\r`/`\t`/`\x0B`/`\x0C`/`\u{0085}` before `strip-ansi-escapes`), canonical `pub fn format_turn_failed_detail` (with `"model-auth"` fallback, re-exported from `crates/grow-runtime/src/lib.rs`), deduplicated `format_runtime_error_details` / `format_turn_failed_watch_message`, and parity `query_prompt_status_for` in `crates/grow-runtime/src/controller.rs`.
+- [x] Update `crates/codegen/pager/src/app/runtime_handler.rs` to trim `" — "` in `format_attempt_retry_reason` and delegate `format_turn_failed_detail` to `grow_runtime::format_turn_failed_detail`.
+- [x] Clamp `AgentError` terminal notification body (`<= 200` chars + `"…"`) in `crates/codegen/pager/src/app/agent_view/turn_completion.rs` and strip C0/DEL/C1 control characters from `title` and `body` in `crates/codegen/pager/src/notifications/protocol.rs`.
+- [x] Extract `headless_turn_failed_stop_reason` in `crates/codegen/pager/src/headless.rs` to map `"context-overflow"` to `"context_window_exceeded"` across both cancel-drain and main-loop `TurnFailed` arms.
+- [x] Update SDK version references in `docs/architecture/README.md`, `docs/development.md`, `crates/grow-runtime/README.md`, `crates/grow-runtime/src/lib.rs`, and `crates/grow-runtime/src/controller.rs`.
+- [x] Add unit and real-HTTP `solaris-agent v1.1.0` integration tests in `crates/grow-runtime/src/controller.rs`, `crates/codegen/pager/src/app/runtime_handler.rs`, `crates/codegen/pager/src/app/agent_view/turn_completion/tests.rs`, `crates/codegen/pager/src/notifications/protocol.rs`, and `crates/codegen/pager/src/headless_tests.rs`.
+- [x] Verify under Rust `1.93.1` (`cargo test -p grow-runtime --lib`, `cargo test -p pager --lib`, `cargo clippy --no-deps`) and run `openspec validate --all --strict --no-interactive`.
