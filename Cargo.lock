@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "agent"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "chrono",
  "config",
@@ -1168,7 +1168,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cli"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "client-support"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "blake3",
  "dunce",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "config-types"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "config",
  "indexmap",
@@ -1899,7 +1899,7 @@ dependencies = [
 
 [[package]]
 name = "diagnostics"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "grow-runtime"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "agent",
  "anyhow",
@@ -3730,7 +3730,7 @@ dependencies = [
 
 [[package]]
 name = "hooks"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "config",
  "ctor",
@@ -4639,7 +4639,7 @@ dependencies = [
 
 [[package]]
 name = "markdown"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anstyle",
  "anstyle-lossy",
@@ -4706,7 +4706,7 @@ checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
 name = "mcp"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "config",
  "config-types",
@@ -4782,7 +4782,7 @@ dependencies = [
 
 [[package]]
 name = "mermaid"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "fontdb",
  "image",
@@ -5287,7 +5287,7 @@ dependencies = [
 
 [[package]]
 name = "pager"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "agent",
  "ansi-to-tui",
@@ -5377,7 +5377,7 @@ dependencies = [
 
 [[package]]
 name = "pager-minimal"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "chrono",
  "client-support",
@@ -5396,7 +5396,7 @@ dependencies = [
 
 [[package]]
 name = "pager-pty-harness"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5424,7 +5424,7 @@ dependencies = [
 
 [[package]]
 name = "pager-render"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -5540,7 +5540,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "paths"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "camino",
  "serde",
@@ -6687,7 +6687,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7608,7 +7608,7 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8014,7 +8014,7 @@ dependencies = [
 
 [[package]]
 name = "tools"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anydoc",
  "anyhow",
@@ -8529,7 +8529,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "update"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "anyhow",
  "config",
@@ -8649,7 +8649,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "semver",
 ]

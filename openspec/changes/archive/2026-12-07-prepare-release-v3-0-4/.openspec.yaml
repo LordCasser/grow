@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-07
+skip_specs: true
+skip_specs_reason: Release preparation only (workspace version bump 3.0.3 -> 3.0.4, Cargo.lock sync, and changelogs/3.0.4.md). All behavioral contracts belong to their respective archived changes.
