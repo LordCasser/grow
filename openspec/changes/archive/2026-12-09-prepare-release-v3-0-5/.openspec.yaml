@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-09
+skip_specs: true
+skip_specs_reason: 仅更新 Grow 的发行版本、锁文件和发布说明。审批、工作区快照和 Solaris 运行时的行为由各自的规范维护。
