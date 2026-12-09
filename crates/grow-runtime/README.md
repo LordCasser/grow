@@ -12,6 +12,8 @@
    - 独占写锁完全交由 Solaris 内核维护（宿主代码从不直接打开 `.lock`），多终端并发打开不同会话零争用，重复打开同一活跃会话触发 `409 session-already-open -> StorageError::VolumeLocked`；
    - 对已打开的静止父会话执行 `/fork` 时原位调用 `parent_state.server.fork_session` 而不关闭父会话、不丢失父会话易失 `SessionOverlay`，删除直调 `AgentServer::delete_session`；
    - `/rewind` 在调用 `Session::rewind(point_id)` 回退对话时间线的同时，同步依据每工作区裸 shadow git 仓库（`$GROW_HOME/state/checkpoints/<ws-hash>.git`，每会话独立 `GIT_INDEX_FILE` + `refs/grow/<sid>/<point_id>`）还原文件编辑与 `bash` 工具引起的工作区变更（单会话单写者）。
+     当工作区等于或包含 `$GROW_HOME` 时，快照、预览和文件回退都会跳过该主目录下的 `state/`、`cache/`、`logs/` 和 `bin/`。用户的 `config.toml` 仍可随工作区回退。[工作区快照规范](../../openspec/specs/session-timeline/spec.md#requirement-workspace-checkpoints-exclude-grow-machine-data)
+   - 受保护编辑在批准并开始派发后显示为运行中。Solaris 在调用记录上保留审批 ID，客户端按实际派发进度显示状态。[工具状态规范](../../openspec/specs/client-surfaces/spec.md#requirement-dispatched-edits-leave-the-approval-waiting-state)
 2. **控制面优先快照、Solaris `v0.10.1` 索引分页/无锁检视与启动缓存（[`events`](src/events.rs)、[`controller`](src/controller.rs)、[`storage`](src/storage.rs)）**：
    - `SessionRuntimeSnapshot` 仅返回控制面状态与轻量 `history: HistoryMeta`（经 `Session::message_summaries` 零正文 `pread` 计算），彻底与全量 transcript 解耦；
    - 统一收敛历史读取至 `read_messages_page(Latest|Before|After|Around, max_bytes)`、`read_timeline_catalog`、`read_prompt_history`、`read_all_messages`、`inspect_session` 与 `list_session_summaries`：在线会话直调 Solaris `v0.10.1` `Session::{messages_page, message_summaries}`，离线或他进程持锁会话经 100% 无写锁 `AgentServer::inspect_session` 读取，消除全量 `messages()` 与手写 `journal.jsonl` 解析；

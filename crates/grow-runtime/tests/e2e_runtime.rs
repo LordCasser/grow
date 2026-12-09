@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use grow_runtime::{
     BehaviorId, ContentPart, FileToolsetMode, GoalStatus, InteractionPrompt, InteractionResolution,
     NewSessionParams, PermissionMode, ProviderProtocol, ReasoningEffort, ResolvedModelEntry,
-    RuntimeConfig, RuntimeController, RuntimeEvent, StorageError,
+    RuntimeConfig, RuntimeController, RuntimeEvent, StorageError, ToolCallLifecycle,
 };
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -220,7 +220,7 @@ fn test_runtime_config() -> RuntimeConfig {
 #[tokio::test]
 async fn e2e_tool_approval_diff_preview_btw_behavior_fork_rewind_and_lock() {
     let workspace = tempfile::tempdir().unwrap();
-    let grow_home = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir_in(workspace.path()).unwrap();
     let target_file = workspace.path().join("hello.txt");
     std::fs::write(&target_file, "line1\nline2\n").unwrap();
 
@@ -332,12 +332,18 @@ async fn e2e_tool_approval_diff_preview_btw_behavior_fork_rewind_and_lock() {
     .await
     .expect("resolve_interaction succeeds");
 
+    let mut saw_edit_running = false;
     let mut saw_reasoning = false;
     let mut saw_text = false;
     let mut saw_completed = false;
     while tokio::time::Instant::now() < deadline {
         if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
             match env.event {
+                RuntimeEvent::ToolCallState {
+                    call_id,
+                    status: ToolCallLifecycle::Running,
+                    ..
+                } if call_id == "call_edit_1" => saw_edit_running = true,
                 RuntimeEvent::ReasoningDelta { delta, .. } if delta.contains("Edit succeeded") => {
                     saw_reasoning = true;
                 }
@@ -353,6 +359,7 @@ async fn e2e_tool_approval_diff_preview_btw_behavior_fork_rewind_and_lock() {
         }
     }
     ctrl.wait_until_idle(Some(Duration::from_secs(5))).await.unwrap();
+    assert!(saw_edit_running, "approved edit must enter the running state");
     assert!(
         saw_reasoning && saw_text && saw_completed,
         "saw_reasoning={saw_reasoning} saw_text={saw_text} saw_completed={saw_completed}"

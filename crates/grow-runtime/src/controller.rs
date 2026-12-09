@@ -6487,18 +6487,23 @@ fn classify_tool_call_lifecycle(
                 .get("interactionId")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty());
+            let dispatch_started = ev.get("dispatchStarted").and_then(Value::as_bool);
+            // A domain tool retains its approval ID after dispatch. The built-in
+            // ask_user opens its interaction inside the dispatched call.
             if has_interaction {
-                ToolCallLifecycle::AwaitingApproval
-            } else {
-                let ack = schedule.and_then(|s| s.ack.as_deref());
-                let dispatch_started = ev.get("dispatchStarted").and_then(Value::as_bool);
-                if ack == Some("queued")
-                    || (dispatch_started == Some(false) && ack != Some("running"))
+                return if dispatch_started == Some(true)
+                    && ev.get("name").and_then(Value::as_str) != Some("ask_user")
                 {
-                    ToolCallLifecycle::Queued
-                } else {
                     ToolCallLifecycle::Running
-                }
+                } else {
+                    ToolCallLifecycle::AwaitingApproval
+                };
+            }
+            let ack = schedule.and_then(|s| s.ack.as_deref());
+            if ack == Some("queued") || (dispatch_started == Some(false) && ack != Some("running")) {
+                ToolCallLifecycle::Queued
+            } else {
+                ToolCallLifecycle::Running
             }
         }
         _ => ToolCallLifecycle::Queued,
@@ -11827,6 +11832,7 @@ context_window = 64000
 
         let awaiting = json!({
             "type": "tool",
+            "name": "ask_user",
             "status": "running",
             "dispatchStarted": true,
             "interactionId": "int_42"
@@ -11930,6 +11936,35 @@ context_window = 64000
         assert_eq!(
             classify_tool_call_lifecycle(&delivered, Some(&d_sched)),
             ToolCallLifecycle::Completed
+        );
+    }
+
+    #[test]
+    fn approved_edit_with_retained_interaction_id_runs_after_dispatch() {
+        let mut edit = json!({
+            "type": "tool",
+            "name": "search_replace",
+            "status": "running",
+            "dispatchStarted": false,
+            "interactionId": "approval-1",
+            "schedule": { "batchRef": "batch-1", "ack": "queued" }
+        });
+        let schedule = parse_tool_call_schedule(&edit);
+        assert_eq!(
+            classify_tool_call_lifecycle(&edit, schedule.as_ref()),
+            ToolCallLifecycle::AwaitingApproval
+        );
+
+        edit["dispatchStarted"] = json!(true);
+        assert_eq!(
+            classify_tool_call_lifecycle(&edit, schedule.as_ref()),
+            ToolCallLifecycle::Running
+        );
+
+        edit["status"] = json!("failed");
+        assert_eq!(
+            classify_tool_call_lifecycle(&edit, schedule.as_ref()),
+            ToolCallLifecycle::Failed
         );
     }
 

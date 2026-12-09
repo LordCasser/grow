@@ -16,6 +16,7 @@
 //! `$GROW_HOME/state/checkpoints/<ws-hash>.git` with refs `refs/grow/<sid>/<point_id>`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1242,6 +1243,7 @@ fn ensure_shadow_repo_initialized(repo_dir: &Path, workspace: &Path) -> std::io:
 pub struct ShadowGitCheckpoints {
     repo_dir: PathBuf,
     workspace: PathBuf,
+    grow_paths: GrowPaths,
     session_id: String,
     index_file: PathBuf,
     ready: bool,
@@ -1262,6 +1264,7 @@ impl ShadowGitCheckpoints {
         Self {
             repo_dir: paths.checkpoint_repo_dir(&ws_hash),
             workspace: dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()),
+            grow_paths: paths,
             session_id: session_id.to_owned(),
             index_file: session_files_dir.join("checkpoint.index"),
             ready: false,
@@ -1290,6 +1293,40 @@ impl ShadowGitCheckpoints {
         &self.repo_dir
     }
 
+    fn scope_workspace_tree(&self, cmd: &mut Command) {
+        cmd.arg("--").arg(":(top)");
+        let paths = &self.grow_paths;
+        if !paths.root().starts_with(&self.workspace) {
+            return;
+        }
+        for dir in [
+            paths.state_dir(),
+            paths.cache_dir(),
+            paths.logs_dir(),
+            paths.bin_dir(),
+        ] {
+            let relative = dir
+                .strip_prefix(&self.workspace)
+                .expect("Grow home is in workspace");
+            let mut exclude = OsString::from(":(top,exclude,literal)");
+            // Git pathspecs use '/' on every platform.
+            exclude.push(relative.iter().collect::<Vec<_>>().join(OsStr::new("/")));
+            cmd.arg(exclude);
+        }
+    }
+
+    fn can_rewind_path(&self, rel_path: &str) -> bool {
+        !rel_path.is_empty()
+            && rel_path != ".git"
+            && !rel_path.starts_with(".git/")
+            && !rel_path.starts_with('/')
+            && !Path::new(rel_path)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            // A file or symlink in an old tree may now be a directory containing Grow state.
+            && !self.grow_paths.root().starts_with(self.workspace.join(rel_path))
+    }
+
     fn ref_exists(&self, full_ref: &str) -> bool {
         if !self.repo_dir.join("HEAD").is_file() {
             return false;
@@ -1312,7 +1349,8 @@ impl ShadowGitCheckpoints {
         run_git_checked(reset, "read-tree --empty")?;
 
         let mut add = build_shadow_git_cmd(&self.repo_dir, &self.workspace, Some(&self.index_file));
-        add.arg("add").arg("-A").arg("--").arg(".");
+        add.arg("add").arg("-A");
+        self.scope_workspace_tree(&mut add);
         run_git_checked(add, "add -A")?;
 
         let mut write_tree =
@@ -1390,6 +1428,7 @@ impl ShadowGitCheckpoints {
             .arg("-z")
             .arg(&target_tree)
             .arg(&current_tree);
+        self.scope_workspace_tree(&mut diff);
         let diff_bytes = run_git_checked(diff, "diff-tree")?;
 
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1399,14 +1438,7 @@ impl ShadowGitCheckpoints {
                 break;
             };
             let rel_path = String::from_utf8_lossy(path_bytes).into_owned();
-            if rel_path.is_empty()
-                || rel_path == ".git"
-                || rel_path.starts_with(".git/")
-                || rel_path.starts_with('/')
-                || Path::new(&rel_path)
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
+            if !self.can_rewind_path(&rel_path) {
                 continue;
             }
             affected.insert(self.workspace.join(rel_path));
@@ -1452,6 +1484,7 @@ impl ShadowGitCheckpoints {
             .arg("-z")
             .arg(&target_tree)
             .arg(&current_tree);
+        self.scope_workspace_tree(&mut diff);
         let diff_bytes = run_git_checked(diff, "diff-tree")?;
 
         let mut added_paths: Vec<String> = Vec::new();
@@ -1463,14 +1496,7 @@ impl ShadowGitCheckpoints {
             };
             let status = std::str::from_utf8(status_bytes).unwrap_or("");
             let rel_path = String::from_utf8_lossy(path_bytes).into_owned();
-            if rel_path.is_empty()
-                || rel_path == ".git"
-                || rel_path.starts_with(".git/")
-                || rel_path.starts_with('/')
-                || Path::new(&rel_path)
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
+            if !self.can_rewind_path(&rel_path) {
                 continue;
             }
             if status.starts_with('A') {
@@ -1517,6 +1543,7 @@ impl ShadowGitCheckpoints {
             let mut checkout =
                 build_shadow_git_cmd(&self.repo_dir, &self.workspace, Some(&self.index_file));
             checkout
+                .current_dir(&self.workspace)
                 .arg("checkout-index")
                 .arg("-f")
                 .arg("-z")
@@ -1929,6 +1956,130 @@ mod tests {
         assert_eq!(restored_sp1.len(), 1);
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "v0");
         assert!(snaps.repo_dir().join("HEAD").is_file());
+    }
+
+    #[test]
+    fn shadow_git_checkpoints_omit_machine_data_and_restore_grow_config() {
+        for nested_home in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let workspace = tmp.path().join("work");
+            let home = if nested_home {
+                workspace.join("grow [a]")
+            } else {
+                workspace.clone()
+            };
+            let paths = GrowPaths::from_root(&home);
+            paths.ensure_layout().unwrap();
+            let config = paths.config_file();
+            std::fs::write(&config, "setting = 1").unwrap();
+            let machine_files = [
+                paths.state_dir(),
+                paths.cache_dir(),
+                paths.logs_dir(),
+                paths.bin_dir(),
+            ]
+            .map(|dir| dir.join("data"));
+            for file in &machine_files {
+                std::fs::write(file, "old").unwrap();
+            }
+            let repo = tmp.path().join("old-home");
+            let mut old = ShadowGitCheckpoints::open(&repo, &workspace, "old", &repo).unwrap();
+            old.capture_point_if_missing("old").unwrap();
+
+            let mut snaps = ShadowGitCheckpoints::open(
+                &home,
+                &workspace,
+                "session",
+                &paths.session_files_dir("session"),
+            )
+            .unwrap();
+            snaps.capture_point_if_missing("new").unwrap();
+            let mut ls = build_shadow_git_cmd(snaps.repo_dir(), &workspace, None);
+            ls.args(["ls-tree", "-r", "--name-only", "refs/grow/session/new"]);
+            let files = run_git_checked(ls, "list checkpoint").unwrap();
+            let expected = config.strip_prefix(&snaps.workspace).unwrap();
+            assert_eq!(
+                Path::new(std::str::from_utf8(&files).unwrap().trim()),
+                expected
+            );
+
+            // An earlier release captured these machine files as ordinary workspace content.
+            let mut fetch = build_shadow_git_cmd(snaps.repo_dir(), &workspace, None);
+            fetch
+                .arg("fetch")
+                .arg(old.repo_dir())
+                .arg("refs/grow/old/old:refs/grow/session/old");
+            run_git_checked(fetch, "import old checkpoint").unwrap();
+            for file in &machine_files {
+                std::fs::write(file, "live").unwrap();
+            }
+            std::fs::write(&config, "setting = 2").unwrap();
+            assert_eq!(
+                snaps.preview_rewind_to_point("old").unwrap(),
+                vec![config.clone()]
+            );
+            assert_eq!(snaps.rewind_to_point("old").unwrap(), vec![config.clone()]);
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), "setting = 1");
+            for file in machine_files {
+                assert_eq!(std::fs::read_to_string(file).unwrap(), "live");
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_git_checkpoints_leave_grow_home_directory_when_old_tree_contains_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("project");
+        let home = workspace.join("local-grow");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&home, "old file").unwrap();
+        let previous_home = tmp.path().join("previous");
+        let mut old =
+            ShadowGitCheckpoints::open(&previous_home, &workspace, "old", &previous_home).unwrap();
+        old.capture_point_if_missing("point").unwrap();
+        std::fs::remove_file(&home).unwrap();
+        let paths = GrowPaths::from_root(&home);
+        paths.ensure_layout().unwrap();
+        let live = paths.state_dir().join("data");
+        std::fs::write(&live, "live").unwrap();
+        let mut snaps =
+            ShadowGitCheckpoints::open(&home, &workspace, "now", &paths.session_files_dir("now"))
+                .unwrap();
+        snaps.capture_point_if_missing("now").unwrap();
+        let mut fetch = build_shadow_git_cmd(snaps.repo_dir(), &workspace, None);
+        fetch
+            .arg("fetch")
+            .arg(old.repo_dir())
+            .arg("refs/grow/old/point:refs/grow/now/point");
+        run_git_checked(fetch, "import old checkpoint").unwrap();
+
+        assert!(snaps.preview_rewind_to_point("point").unwrap().is_empty());
+        assert!(snaps.rewind_to_point("point").unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(live).unwrap(), "live");
+    }
+
+    #[test]
+    fn shadow_git_checkpoints_capture_project_inside_managed_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = GrowPaths::from_root(tmp.path());
+        let project = paths
+            .worktrees_sessions_dir()
+            .join("session")
+            .join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = project.join("source");
+        std::fs::write(&file, "original").unwrap();
+        let mut snaps = ShadowGitCheckpoints::open(
+            paths.root(),
+            &project,
+            "session",
+            &paths.session_files_dir("session"),
+        )
+        .unwrap();
+        snaps.capture_point_if_missing("point").unwrap();
+        std::fs::write(&file, "changed").unwrap();
+        assert_eq!(snaps.rewind_to_point("point").unwrap(), vec![file.clone()]);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "original");
     }
 
     #[cfg(unix)]
