@@ -10,7 +10,7 @@
   - `crates/codegen/pager-minimal`：`grow --minimal` 原生终端回滚行内模式。
   - `crates/codegen/pager-render`：终端绘制原语、剪贴板、图片协议与语法/Mermaid 渲染。
 - **宿主编排层**：
-  - `crates/grow-runtime`：对接 crates.io 公开包 `solaris-agent`（`v1.1.1`）的薄宿主层，包含 Schema v7 原生 `role: "event"`、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Provider 覆写、有界自动重试与结构化上游错误诊断透传、工具参数完整保真与按模型窗口自适应输出配额、异步后台 MCP 编排、三层配置覆盖与热更新监听（详见 [crates/grow-runtime/README.md](../crates/grow-runtime/README.md)）。
+  - `crates/grow-runtime`：对接 crates.io 公开包 `solaris-agent`（`v1.2.0`）的薄宿主层，使用有界、按流合并的实时事件订阅，支持 Schema v7 原生 `role: "event"`、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Provider 覆写、有界自动重试与结构化上游错误诊断透传、工具参数完整保真与按模型窗口自适应输出配额、异步后台 MCP 编排、三层配置覆盖与热更新监听（详见 [crates/grow-runtime/README.md](../crates/grow-runtime/README.md)）。
 - **本地能力模块**：
   - `crates/codegen/tools` / `crates/codegen/agent`：本地文件读写编辑（含 `concise` / `hashline`）、`bash`、`LSP`、`skills`、`web_fetch` 与角色提示组装。
   - `crates/codegen/mcp`：基于 `rmcp` 的非阻塞异步后台 `stdio` + `Streamable HTTP` MCP 客户端池（支持 `tools/list_changed` 动态刷新）。

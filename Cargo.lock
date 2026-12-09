@@ -7205,9 +7205,9 @@ dependencies = [
 
 [[package]]
 name = "solaris-agent"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cbb6f2caa989e11c0fe6c866efda6e2d423bfcd41c0d70bdb62cd6439f5c4b0"
+checksum = "4b0763b5dc37bbca40a83760ea8d6e0d1f91a24e82f8f19f770fa84ab0adf7ae"
 dependencies = [
  "async-stream",
  "async-trait",

@@ -133,6 +133,9 @@ impl Protocol for ScriptedProtocol {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| json!({"text": "done", "stop": "stop"}));
+        if let Value::Array(frames) = ev {
+            return Ok(Box::pin(futures::stream::iter(frames.into_iter().map(Ok))));
+        }
         if ev.get("type").is_none() {
             ev["type"] = json!("result");
         }
@@ -215,6 +218,91 @@ fn test_runtime_config() -> RuntimeConfig {
         permission_mode: PermissionMode::Ask,
         ..RuntimeConfig::default()
     }
+}
+
+#[tokio::test]
+async fn e2e_watch_reconnect_preserves_streamed_text_and_terminal_order() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let overflow = "x".repeat(solaris_agent::DEFAULT_WATCH_QUEUE_BYTES);
+    let pieces = (0..200).map(|i| format!("第{i}帧")).collect::<Vec<_>>();
+    let expected = pieces.concat();
+    let mut frames = Vec::new();
+    for kind in ["reasoning", "text"] {
+        frames.extend(
+            pieces
+                .iter()
+                .map(|p| json!({"type": "delta", "kind": kind, "text": p})),
+        );
+    }
+    frames.push(json!({"type": "result", "text": expected, "stop": "stop"}));
+    let proto = ScriptedProtocol::new(vec![
+        json!([
+            {"type": "delta", "kind": "text", "text": overflow},
+            {"type": "result", "text": "first turn complete", "stop": "stop"}
+        ]),
+        Value::Array(frames),
+    ]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto),
+    );
+    let session = ctrl.new_session(NewSessionParams::default()).await.unwrap();
+    let mut rx = ctrl.subscribe();
+    ctrl.submit_prompt(vec![ContentPart::text("First turn")], false)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let RuntimeEvent::Snapshot(snapshot) = rx.recv().await.unwrap().event {
+                assert_eq!(snapshot.session_id, session.session_id);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("over-budget watch frame must trigger a fresh Grow snapshot");
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Second turn")], false)
+        .await
+        .unwrap();
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut chunks = 0;
+    let mut second_turn = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.unwrap().event {
+                RuntimeEvent::TurnStarted { turn_id, .. } => second_turn = Some(turn_id),
+                RuntimeEvent::ReasoningDelta { delta, .. } => {
+                    assert!(text.is_empty(), "reasoning must precede the answer");
+                    reasoning.push_str(&delta);
+                    chunks += 1;
+                }
+                RuntimeEvent::TextDelta { delta, .. } => {
+                    text.push_str(&delta);
+                    chunks += 1;
+                }
+                RuntimeEvent::TurnCompleted { turn_id, .. }
+                    if second_turn.as_ref() == Some(&turn_id) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("second turn must complete on the reconnected watch");
+    assert_eq!(reasoning, expected);
+    assert_eq!(text, expected);
+    assert!(chunks < pieces.len() * 2, "queued chunks should coalesce");
+    ctrl.shutdown().await;
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 //! `grow-runtime` — Thin local coding host orchestration layer for Grow v3.
 //!
-//! Owns host-level local coding capabilities around `solaris-agent` `v1.1.1`:
+//! Owns host-level local coding capabilities around `solaris-agent` `v1.2.0`:
+//! - A session-wide filtered watch with lossless delta coalescing and snapshot recovery;
 //! - Declarative `PerSessionDir` storage with session-scoped locks (`StorageLockScope::Session`)
 //!   at `$GROW_HOME/sessions/<id>/{journal.jsonl, artifacts/, index/, .lock, grow-session.json, file-baselines/}`,
 //!   native cross-process safe-point `/fork`, atomic `delete_session`, and file-snapshot `/rewind`;

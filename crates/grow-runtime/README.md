@@ -1,6 +1,6 @@
 # `grow-runtime`
 
-`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v1.1.1`，crates.io）之间。
+`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v1.2.0`，crates.io）之间。
 
 ## 职责边界
 
@@ -9,6 +9,7 @@
 1. **多活跃会话池、精确路由与分层 `PerSessionDir` 存储（[`controller`](src/controller.rs)、[`storage`](src/storage.rs)）**：
    - 通过纯值 `config::GrowPaths` 将 `AgentServer` 根路径指向 `$GROW_HOME/state/sessions/`，声明 `StorageLayout::PerSessionDir` + `StorageLockScope::Session` + `sessions_dir = ""`（`$GROW_HOME/state/sessions/<grow_session_id>/{journal.jsonl, artifacts/, index/, .lock}`），直接使用 `<grow_session_id>` 作为引擎 `session_id`，保持引擎卷 100% 纯净；会话元数据统一存于 Solaris `session:meta.metadata`（通过 `Session::update_metadata` 写入、无锁 `list_session_summaries()` / `inspect_session()` 读取，零独立 `meta.json`）；宿主侧 `checkpoint.index` 与工具每会话文件隔离在 `$GROW_HOME/state/session-files/<grow_session_id>/`；
    - `RuntimeController` 维护进程内多活跃会话池（`sessions: IndexMap<String, Arc<ActiveSessionState>>` + `focused_id`），提供 `focus_session` / `close_session` 与全套 `*_for(Option<&str>, ...)` 显式寻址接口，并将广播封装为 `RuntimeEventEnvelope { session_id, event }` 严格路由至目标会话视图；
+   - 每个会话通过 `Session::watch_with` 观察主对话和子代理。SDK 在默认有界队列中合并同一流未读的文本片段，保留每个对话内文本、推理、用量、重试及终态的相对顺序。Grow 过滤 SDK 的 `snapshot`、`activity` 和 `skills_changed`；若订阅溢出，重连后发送 Grow 的 `SessionRuntimeSnapshot`。待答审批由独立的 `interactions().subscribe(true)` 投递。见[实时事件订阅契约](../../openspec/specs/client-surfaces/spec.md#requirement-grow-filters-and-coalesces-the-live-solaris-session-watch)。
    - 独占写锁完全交由 Solaris 内核维护（宿主代码从不直接打开 `.lock`），多终端并发打开不同会话零争用，重复打开同一活跃会话触发 `409 session-already-open -> StorageError::VolumeLocked`；
    - 对已打开的静止父会话执行 `/fork` 时原位调用 `parent_state.server.fork_session` 而不关闭父会话、不丢失父会话易失 `SessionOverlay`，删除直调 `AgentServer::delete_session`；
    - `/rewind` 在调用 `Session::rewind(point_id)` 回退对话时间线的同时，同步依据每工作区裸 shadow git 仓库（`$GROW_HOME/state/checkpoints/<ws-hash>.git`，每会话独立 `GIT_INDEX_FILE` + `refs/grow/<sid>/<point_id>`）还原文件编辑与 `bash` 工具引起的工作区变更（单会话单写者）。

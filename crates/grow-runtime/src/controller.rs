@@ -1,4 +1,4 @@
-//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.1.1.
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.2.0.
 //!
 //! Manages:
 //! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes
@@ -46,7 +46,7 @@ use solaris_agent::{
     SettleDecision, SettlePolicyFn, SpawnResolution, SpawnResolveContext, TaskBoardConfig,
     ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolOverrideState, ToolPoolConfig,
     ToolSchedulingOptions, ToolStatus, TurnSettleContext, UpdateMetadataOptions,
-    UpdateSurfacePatch, create_agent_server, define_profile,
+    UpdateSurfacePatch, WatchOptions, create_agent_server, define_profile,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -7386,8 +7386,12 @@ fn spawn_watch_driver(
     tokio::spawn(async move {
         let mut reconnected = false;
         let mut seen_subagents: HashSet<String> = HashSet::new();
+        // Grow publishes its own snapshots and projects live events across all conversations.
+        let options = WatchOptions::new()
+            .with_exclude_types(["snapshot", "activity", "skills_changed"])
+            .with_coalesce_deltas(true);
         loop {
-            let Ok(mut stream) = session.watch(None) else {
+            let Ok(mut stream) = session.watch_with(options.clone()) else {
                 break;
             };
             if reconnected {
