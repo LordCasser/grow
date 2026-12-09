@@ -1,4 +1,4 @@
-//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.1.0.
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.1.1.
 //!
 //! Manages:
 //! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes

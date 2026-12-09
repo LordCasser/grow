@@ -10,7 +10,7 @@
   - `crates/codegen/pager-minimal`：`grow --minimal` 原生终端回滚行内模式。
   - `crates/codegen/pager-render`：终端绘制原语、剪贴板、图片协议与语法/Mermaid 渲染。
 - **宿主编排层**：
-  - `crates/grow-runtime`：对接 `solaris-agent`（`v1.1.0`）的薄宿主层，包含 Schema v7 原生 `role: "event"`、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Provider 覆写、有界自动重试与结构化上游错误诊断透传、工具参数完整保真与按模型窗口自适应输出配额、异步后台 MCP 编排、三层配置覆盖与热更新监听（详见 [crates/grow-runtime/README.md](../crates/grow-runtime/README.md)）。
+  - `crates/grow-runtime`：对接 crates.io 公开包 `solaris-agent`（`v1.1.1`）的薄宿主层，包含 Schema v7 原生 `role: "event"`、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Provider 覆写、有界自动重试与结构化上游错误诊断透传、工具参数完整保真与按模型窗口自适应输出配额、异步后台 MCP 编排、三层配置覆盖与热更新监听（详见 [crates/grow-runtime/README.md](../crates/grow-runtime/README.md)）。
 - **本地能力模块**：
   - `crates/codegen/tools` / `crates/codegen/agent`：本地文件读写编辑（含 `concise` / `hashline`）、`bash`、`LSP`、`skills`、`web_fetch` 与角色提示组装。
   - `crates/codegen/mcp`：基于 `rmcp` 的非阻塞异步后台 `stdio` + `Streamable HTTP` MCP 客户端池（支持 `tools/list_changed` 动态刷新）。
@@ -47,7 +47,7 @@ python3 -m unittest discover -s scripts/tests
 
 - **会话轨迹检视**：在 TUI 中执行 `/trajectory` 或在命令行执行 `grow trajectory <session_id>`，在本地浏览器查看 Solaris `$GROW_HOME/state/sessions/<sid>/journal.jsonl` 的完整因果记录。
 - **调试日志**：通过 `--debug` 或 `--debug-file <path>`（或环境变量 `GROW_DEBUG_LOG=1`）开启本地诊断日志；所有会话与诊断数据仅保存在 `$GROW_HOME`（默认 `~/.grow`）本地目录。
-- **本地联动调试私有依赖 `solaris-agent`**：主仓 `Cargo.toml` 锁定了私有仓库 `LordCasser/solaris-agent` 的 commit（CI 通过只读 Deploy Key `SOLARIS_AGENT_DEPLOY_KEY` 配合 [scripts/fetch-cargo-deps.sh](../scripts/fetch-cargo-deps.sh) 拉取，并在缓存保存前清理私有依赖）。本地需联动修改同级目录 `../solaris-agent/rust` 时，可在命令中临时叠加 Cargo patch 覆写（无需修改已跟踪的 `Cargo.toml`；注意该命令会改写工作区 `Cargo.lock`，提交前请还原 `Cargo.lock`）：
+- **本地联动调试 `solaris-agent`**：主仓 `Cargo.toml` 直接依赖 crates.io 公开包 `solaris-agent`（Apache-2.0，无需私有密钥或预拉取脚本）。本地需联动修改同级目录 `../solaris-agent/rust` 时，可在命令中临时叠加 Cargo patch 覆写（无需修改已跟踪的 `Cargo.toml`；注意该命令会改写工作区 `Cargo.lock`，提交前请还原 `Cargo.lock`）：
   ```sh
-  cargo check --config 'patch."https://github.com/LordCasser/solaris-agent.git".solaris-agent.path="../solaris-agent/rust"'
+  cargo check --config 'patch.crates-io.solaris-agent.path="../solaris-agent/rust"'
   ```

@@ -190,7 +190,7 @@ wildmatch = "2"
 windows = { version = "0.62", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp"] }
 wiremock = "0.6"
 wl-clipboard-rs = "0.9"
-solaris-agent = { git = "https://github.com/LordCasser/solaris-agent.git", tag = "v1.1.0", default-features = false, features = ["rustls-no-provider"] }
+solaris-agent = { version = "1.1.1", default-features = false, features = ["rustls-no-provider"] }
 grow-runtime = { path = "crates/grow-runtime" }
 grow-gix-status = { path = "crates/codegen/grow-gix-status" }
 agent = { path = "crates/codegen/agent" }

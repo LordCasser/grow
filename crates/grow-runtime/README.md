@@ -1,6 +1,6 @@
 # `grow-runtime`
 
-`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v1.1.0`）之间。
+`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v1.1.1`，crates.io）之间。
 
 ## 职责边界
 

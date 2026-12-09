@@ -7,13 +7,6 @@ on:
         description: Immutable commit to test
         required: true
         type: string
-    secrets:
-      SOLARIS_AGENT_DEPLOY_KEY:
-        description: Read-only Ed25519 deploy key for LordCasser/solaris-agent
-        required: false
-      SOLARIS_AGENT_TOKEN:
-        description: Optional HTTPS token fallback for LordCasser/solaris-agent
-        required: false
   workflow_dispatch:
   pull_request:
   push:
@@ -66,12 +59,6 @@ jobs:
         with:
           shared-key: core-regression
           cache-on-failure: true
-      - name: Fetch cargo dependencies
-        shell: bash
-        env:
-          SOLARIS_AGENT_DEPLOY_KEY: ${{ secrets.SOLARIS_AGENT_DEPLOY_KEY }}
-          SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
-        run: bash scripts/fetch-cargo-deps.sh
       - name: Check foundational dependency boundaries
         run: |
           python3 - <<'PY'
@@ -147,7 +134,3 @@ jobs:
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_persistence --ignored continue_resumes_session_with_history::continue_resumes_session_with_history
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_persistence --ignored background_task_reaped_on_quit::background_task_reaped_on_quit
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_persistence --ignored local_draft_recovers_after_quit::local_draft_recovers_after_quit
-      - name: Scrub private solaris-agent cache before cache save
-        if: always()
-        shell: bash
-        run: bash scripts/fetch-cargo-deps.sh --scrub-cache

@@ -348,9 +348,6 @@ jobs:
     uses: ./.github/workflows/core-regression.yml
     with:
       commit: ${{ needs.validate.outputs.commit }}
-    secrets:
-      SOLARIS_AGENT_DEPLOY_KEY: ${{ secrets.SOLARIS_AGENT_DEPLOY_KEY }}
-      SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
 
   native-coordination-regressions:
     name: Native coordination and export regressions on release commit
@@ -358,9 +355,6 @@ jobs:
     uses: ./.github/workflows/local-coordination.yml
     with:
       commit: ${{ needs.validate.outputs.commit }}
-    secrets:
-      SOLARIS_AGENT_DEPLOY_KEY: ${{ secrets.SOLARIS_AGENT_DEPLOY_KEY }}
-      SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
 
   windows-storage-regressions:
     name: Windows storage regressions on release commit
@@ -368,9 +362,6 @@ jobs:
     uses: ./.github/workflows/windows-session-storage.yml
     with:
       commit: ${{ needs.validate.outputs.commit }}
-    secrets:
-      SOLARIS_AGENT_DEPLOY_KEY: ${{ secrets.SOLARIS_AGENT_DEPLOY_KEY }}
-      SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
 
   openspec-validation:
     name: OpenSpec validation on release commit
@@ -406,9 +397,6 @@ jobs:
       rg_runnable: ${{ matrix.rg_runnable }}
       release_commit: ${{ needs.validate.outputs.commit }}
       grow_version: ${{ needs.validate.outputs.version }}
-    secrets:
-      SOLARIS_AGENT_DEPLOY_KEY: ${{ secrets.SOLARIS_AGENT_DEPLOY_KEY }}
-      SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
 
   publish:
     name: Publish release assets

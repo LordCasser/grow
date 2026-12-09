@@ -146,7 +146,7 @@ if re.search(r"\bACT\b|act-release", release + build):
     raise SystemExit("official workflows must not carry a local ACT execution branch")
 PY
 
-bash -n scripts/build-ohos.sh scripts/validate-release.sh scripts/fetch-cargo-deps.sh
+bash -n scripts/build-ohos.sh scripts/validate-release.sh
 if command -v ruby >/dev/null 2>&1; then
   ruby -e 'require "yaml"; ARGV.each { |path| YAML.parse_file(path) }' \
     .github/workflows/*.yml

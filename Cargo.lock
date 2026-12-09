@@ -3043,7 +3043,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a791e6620676a875f362f3156ed213e73ca099a09bf992c18812abe65cc37b1"
 dependencies = [
  "bstr",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -7205,8 +7205,9 @@ dependencies = [
 
 [[package]]
 name = "solaris-agent"
-version = "1.1.0"
-source = "git+https://github.com/LordCasser/solaris-agent.git?tag=v1.1.0#9669778b4e1d17c87929a1e08cc138387ec7d458"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cbb6f2caa989e11c0fe6c866efda6e2d423bfcd41c0d70bdb62cd6439f5c4b0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -7496,7 +7497,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

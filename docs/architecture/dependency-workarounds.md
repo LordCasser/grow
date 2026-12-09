@@ -8,7 +8,7 @@ releases, toolchain bumps, fork rebases).
 
 **Where**: `crates/codegen/mcp/Cargo.toml` and root `Cargo.toml` — `reqwest = { version = "0.13",
 default-features = false, features = ["rustls-no-provider", ...] }`, and
-`solaris-agent = { git = "https://github.com/LordCasser/solaris-agent.git", rev = "...", default-features = false }`
+`solaris-agent = { version = "1.1.1", default-features = false, features = ["rustls-no-provider"] }`
 (so `solaris-agent`'s opt-in `default-tls` feature stays off in Grow).
 `crates/codegen/update/Cargo.toml` explicitly enables `reqwest` feature `system-proxy`
 so OS-level proxy discovery stays intact without pulling `default-tls`.

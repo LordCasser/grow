@@ -393,15 +393,33 @@ class ReleaseRegressionContractTests(unittest.TestCase):
         self.assertIn("python scripts/test_cli_smoke.py --binary $bin", BUILD_ONE)
         self.assertIn('python scripts/test_cli_smoke.py --binary "$binary"', LOCAL_COORD)
 
-    def test_rust_cache_workflows_scrub_private_solaris_cache_on_always(self) -> None:
-        for workflow in WORKFLOW_FILES:
-            text = workflow.read_text(encoding="utf-8")
-            if "Swatinem/rust-cache" in text and "scripts/fetch-cargo-deps.sh" in text:
-                with self.subTest(workflow=workflow.name):
-                    self.assertRegex(
-                        text,
-                        r"(?ms)if:\s*always\(\)\s*\n\s*shell:\s*bash\s*\n\s*run:\s*bash scripts/fetch-cargo-deps\.sh --scrub-cache",
-                    )
+    def test_solaris_agent_uses_public_crates_io_without_private_ci_plumbing(self) -> None:
+        cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        cargo_lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        self.assertNotIn("LordCasser/solaris-agent", cargo_toml)
+        self.assertRegex(
+            cargo_toml,
+            r'(?m)^solaris-agent\s*=\s*\{[^\n]*version\s*=\s*"[^"]+"[^\n]*default-features\s*=\s*false[^\n]*rustls-no-provider',
+        )
+        self.assertRegex(
+            cargo_lock,
+            r'(?ms)\[\[package\]\]\nname = "solaris-agent"\nversion = "[^"]+"\nsource = "registry\+https://github\.com/rust-lang/crates\.io-index"',
+        )
+        self.assertNotIn('name = "aws-lc-sys"', cargo_lock)
+        self.assertNotIn('name = "aws-lc-rs"', cargo_lock)
+        self.assertFalse((ROOT / "scripts/fetch-cargo-deps.sh").exists())
+
+        stale_patterns = (
+            "SOLARIS_AGENT_DEPLOY_KEY",
+            "SOLARIS_AGENT_TOKEN",
+            "fetch-cargo-deps.sh",
+            "/opt/host-cargo-git",
+        )
+        for path in (*WORKFLOW_FILES, ROOT / "scripts/validate-release.sh"):
+            text = path.read_text(encoding="utf-8")
+            for needle in stale_patterns:
+                with self.subTest(path=path.name, needle=needle):
+                    self.assertNotIn(needle, text)
 
     def test_all_workflow_yamls_parse_cleanly(self) -> None:
         try:

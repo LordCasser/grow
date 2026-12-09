@@ -64,13 +64,6 @@ on:
         description: Version validated against the release tag
         required: true
         type: string
-    secrets:
-      SOLARIS_AGENT_DEPLOY_KEY:
-        description: Read-only Ed25519 deploy key for LordCasser/solaris-agent
-        required: false
-      SOLARIS_AGENT_TOKEN:
-        description: Optional HTTPS token fallback for LordCasser/solaris-agent
-        required: false
 
 permissions:
   contents: read
@@ -108,13 +101,6 @@ jobs:
           # reusable across versions. Ad-hoc tag runs restore but never write
           # the roughly 1 GB/platform single-use tag cache.
           save-if: ${{ github.ref_type != 'tag' }}
-
-      - name: Fetch cargo dependencies
-        shell: bash
-        env:
-          SOLARIS_AGENT_DEPLOY_KEY: ${{ secrets.SOLARIS_AGENT_DEPLOY_KEY }}
-          SOLARIS_AGENT_TOKEN: ${{ secrets.SOLARIS_AGENT_TOKEN }}
-        run: bash scripts/fetch-cargo-deps.sh --target "${TARGET_TRIPLE}"
 
       - name: Install cross
         if: ${{ inputs.builder == 'cross' }}
@@ -275,11 +261,8 @@ jobs:
           CI_RUNNER: swr.cn-north-4.myhuaweicloud.com/harmonybrew/ci-runner:latest
         run: |
           set -euo pipefail
-          HOST_CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
-          mkdir -p "${HOST_CARGO_HOME}/git"
           docker run --pull always --rm \
             -v "${GITHUB_WORKSPACE}:/workspace/grow" -w /workspace/grow \
-            -v "${HOST_CARGO_HOME}/git:/opt/host-cargo-git:ro" \
             -e "GROW_VERSION=${GROW_VERSION}" \
             -e "RELEASE_COMMIT=${RELEASE_COMMIT}" \
             -e "CARGO_PROFILE=release-dist" \
@@ -287,13 +270,6 @@ jobs:
             -e "CARGO_INCREMENTAL=0" \
             -e "CARGO_PROFILE_RELEASE_DIST_INCREMENTAL=false" \
             "${CI_RUNNER}" sh -euo pipefail -c '
-              CONTAINER_CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
-              if ! ls -d /opt/host-cargo-git/db/solaris-agent-* >/dev/null 2>&1; then
-                echo "pre-fetched solaris-agent git db missing under /opt/host-cargo-git/db" >&2
-                exit 1
-              fi
-              mkdir -p "${CONTAINER_CARGO_HOME}/git/db"
-              cp -R /opt/host-cargo-git/db/. "${CONTAINER_CARGO_HOME}/git/db/"
               scripts/build-ohos.sh
               BIN="${CARGO_TARGET_DIR}/${CARGO_PROFILE}/grow"
               test -x "$BIN"
@@ -524,8 +500,3 @@ jobs:
           path: dist/grow-*
           if-no-files-found: error
           retention-days: 3
-
-      - name: Scrub private solaris-agent cache before cache save
-        if: always()
-        shell: bash
-        run: bash scripts/fetch-cargo-deps.sh --scrub-cache
