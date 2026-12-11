@@ -19,12 +19,17 @@ use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 impl AgentView {
+    /// Host feature flag for `BehaviorId::Goal` / `/goal` before an authoritative
+    /// runtime `BehaviorAvailability` projection arrives (defaults to `true`).
+    pub(crate) fn grow_goal_enabled() -> bool {
+        config::env_bool("GROW_GOAL").unwrap_or(true)
+    }
+
     /// Whether the Shell supports `behavior` for this session.
     ///
     /// `BehaviorAvailability` is the authoritative control-plane projection.
-    /// Command/tool inspection exists only for the bootstrap window before the
-    /// first structured projection arrives; callers must not derive their own
-    /// capability rules from the slash-command registry.
+    /// Before the first structured projection arrives (welcome screen, `/new`,
+    /// orunbound tab), `Goal` honors `GROW_GOAL` (defaulting to `true`).
     pub(crate) fn behavior_supported(&self, behavior: tools::types::BehaviorId) -> bool {
         if let Some(availability) = self.session.tracker.behavior_availability() {
             return availability
@@ -33,11 +38,7 @@ impl AgentView {
         }
 
         match behavior {
-            tools::types::BehaviorId::Goal => self
-                .session
-                .available_commands
-                .iter()
-                .any(|command| command.name == "goal"),
+            tools::types::BehaviorId::Goal => Self::grow_goal_enabled(),
             tools::types::BehaviorId::Normal
             | tools::types::BehaviorId::Orchestrator
             | tools::types::BehaviorId::Plan => true,
@@ -87,6 +88,10 @@ impl AgentView {
             }
             if self.session.session_id.is_some() {
                 self.session.reset_behavior_binding();
+                self.show_goal_detail = false;
+                self.goal_interrupt_view = None;
+                self.goal_interrupt_buttons.clear();
+                self.todo = TodoPane::new();
             }
             self.close_rewind_for_binding_change();
             if let Some(effect) = self.release_server_queue_edit_on_close() {
@@ -118,6 +123,10 @@ impl AgentView {
         self.clear_behavior_switch_confirmation();
         if self.session.session_id.take().is_some() {
             self.session.reset_behavior_binding();
+            self.show_goal_detail = false;
+            self.goal_interrupt_view = None;
+            self.goal_interrupt_buttons.clear();
+            self.todo = TodoPane::new();
             self.retire_history_window();
             self.child_seed_history = None;
             self.session_binding_epoch = self.session_binding_epoch.wrapping_add(1);
@@ -2287,5 +2296,98 @@ mod reconnect_usage_tests {
         agent.begin_session_reload(1);
 
         assert!(agent.session.session_usage.is_none());
+    }
+
+    #[serial_test::serial(GROW_GOAL)]
+    #[test]
+    fn presession_goal_support_honors_grow_goal_until_authoritative_projection() {
+        let mut agent = test_agent_view(None, std::path::PathBuf::from("/tmp"));
+        let prev = std::env::var_os("GROW_GOAL");
+        unsafe {
+            std::env::remove_var("GROW_GOAL");
+        }
+        assert!(agent.behavior_supported(tools::types::BehaviorId::Goal));
+
+        unsafe {
+            std::env::set_var("GROW_GOAL", "0");
+        }
+        assert!(!agent.behavior_supported(tools::types::BehaviorId::Goal));
+
+        // Authoritative runtime projection overrides the pre-session bootstrap flag.
+        agent.session.tracker.set_behavior_availability(
+            serde_json::from_value(serde_json::json!({
+                "current": "normal",
+                "choices": [{
+                    "behavior": "goal",
+                    "supported": true,
+                    "disposition": "available"
+                }]
+            }))
+            .unwrap(),
+        );
+        assert!(agent.behavior_supported(tools::types::BehaviorId::Goal));
+
+        unsafe {
+            match prev {
+                Some(val) => std::env::set_var("GROW_GOAL", val),
+                None => std::env::remove_var("GROW_GOAL"),
+            }
+        }
+    }
+
+    #[test]
+    fn rebinding_or_unbinding_clears_goal_availability_and_todo_state() {
+        use tools::implementations::grow_build::todo::{TodoItem, TodoPriority, TodoStatus};
+
+        // Initial bind (`None -> Some`) preserves pre-session Behavior staging.
+        let mut unbound = test_agent_view(None, std::path::PathBuf::from("/tmp"));
+        unbound.session.behavior_mode = tools::types::BehaviorId::Goal;
+        unbound.bind_session_id("s1".into());
+        assert_eq!(unbound.session.behavior_mode, tools::types::BehaviorId::Goal);
+
+        // Rebinding (`Some("s1") -> Some("s2")`) clears prior session Goal, availability, overlays, and TodoPane.
+        unbound.session.goal_state = Some(
+            crate::app::session::GoalDisplayState::from_runtime_goal(
+                &grow_runtime::GoalState::new("Ship v3", None),
+                0,
+            ),
+        );
+        unbound.show_goal_detail = true;
+        unbound.session.tracker.set_behavior_availability(
+            serde_json::from_value(serde_json::json!({
+                "current": "goal",
+                "choices": []
+            }))
+            .unwrap(),
+        );
+        unbound.todo.hydrate_todos(
+            vec![TodoItem {
+                content: "stale task".into(),
+                priority: TodoPriority::Medium,
+                status: TodoStatus::InProgress,
+                meta: None,
+            }],
+            Some(4),
+        );
+
+        unbound.bind_session_id("s2".into());
+        assert_eq!(unbound.session.behavior_mode, tools::types::BehaviorId::Normal);
+        assert!(unbound.session.goal_state.is_none());
+        assert!(unbound.session.tracker.behavior_availability().is_none());
+        assert!(!unbound.show_goal_detail);
+        assert!(unbound.todo.todos().is_empty());
+        assert!(unbound.todo.rev().is_none());
+
+        // Unbinding (`Some("s2") -> None`) also clears any populated state.
+        unbound.session.goal_state = Some(
+            crate::app::session::GoalDisplayState::from_runtime_goal(
+                &grow_runtime::GoalState::new("Temp goal", None),
+                0,
+            ),
+        );
+        unbound.show_goal_detail = true;
+        unbound.unbind_session_id();
+        assert!(unbound.session.goal_state.is_none());
+        assert!(!unbound.show_goal_detail);
     }
 }

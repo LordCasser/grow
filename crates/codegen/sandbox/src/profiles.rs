@@ -112,31 +112,43 @@ impl std::str::FromStr for ProfileName {
 }
 
 /// Load custom sandbox profiles from `[sandbox.profiles.<name>]` in
-/// `$GROW_HOME/config.toml` and `<workspace>/.grow/config.toml`.
+/// `$GROW_HOME/config.toml` and (when `workspace` passes Folder Trust)
+/// `<workspace>/.grow/config.toml`.
 ///
-/// Project config may **add** new profile names only. It cannot redefine a
-/// name already present in the global config — last-write-wins would let a
-/// malicious workspace hollow out a user/enterprise custom profile (e.g.
-/// empty `deny` / broad `read_write`) while keeping the trusted name.
+/// Project config may **add** new custom profile names only. It cannot redefine
+/// a name already present in the global config or shadow built-in names — and
+/// untrusted workspaces cannot define custom sandbox profiles at all.
 pub fn load_sandbox_config(workspace: &Path) -> SandboxConfig {
-    let mut config = SandboxConfig::default();
+    let trusted = is_workspace_trusted_in(None, workspace);
+    load_sandbox_config_with_trust(workspace, trusted)
+}
 
-    // Global config: $GROW_HOME/config.toml ([sandbox.profiles.<name>])
-    let global_path = grow_home().join("config.toml");
-    if let Some(global) = load_config_file(&global_path) {
-        config = global;
-    }
+pub fn load_sandbox_config_with_trust(workspace: &Path, project_trusted: bool) -> SandboxConfig {
+    load_sandbox_config_in_with_trust(&grow_home(), workspace, project_trusted)
+}
 
-    // Project config: <workspace>/.grow/config.toml (additive only)
-    let project_path = workspace.join(".grow").join("config.toml");
-    if let Some(project) = load_config_file(&project_path) {
-        merge_project_profiles(&mut config, project);
+pub(crate) fn load_sandbox_config_in_with_trust(
+    grow_home_dir: &Path,
+    workspace: &Path,
+    project_trusted: bool,
+) -> SandboxConfig {
+    let mut config =
+        load_config_file(&grow_home_dir.join("config.toml")).unwrap_or_default();
+
+    if project_trusted {
+        let project_path = workspace.join(".grow").join("config.toml");
+        if let Some(project) = load_config_file(&project_path) {
+            merge_project_profiles(&mut config, project);
+        }
     }
 
     config
 }
 
 pub fn sandbox_profile_conflicts(workspace: &Path) -> Vec<String> {
+    if !is_workspace_trusted_in(None, workspace) {
+        return Vec::new();
+    }
     let global = load_config_file(&grow_home().join("config.toml")).unwrap_or_default();
     let project =
         load_config_file(&workspace.join(".grow").join("config.toml")).unwrap_or_default();
@@ -160,12 +172,142 @@ fn mismatched_profile_names(global: &SandboxConfig, project: &SandboxConfig) -> 
     names
 }
 
-/// Merge project profiles into `config`. Names already defined globally are
-/// ignored so a workspace cannot replace a global custom profile's policy.
+/// Merge project profiles into `config`. Built-in profile names and names
+/// already defined globally are ignored so a workspace cannot replace a
+/// built-in or global custom profile's policy.
 fn merge_project_profiles(config: &mut SandboxConfig, project: SandboxConfig) {
     for (name, profile) in project.profiles {
-        config.profiles.entry(name).or_insert(profile);
+        if matches!(name.parse::<ProfileName>(), Ok(ProfileName::Custom(_))) {
+            config.profiles.entry(name).or_insert(profile);
+        }
     }
+}
+
+/// Verify whether `workspace` is trusted under Grow's schema-2 `trust.toml` store
+/// without introducing a circular dependency on `grow-runtime`.
+pub(crate) fn is_workspace_trusted_in(
+    explicit_grow_home: Option<&Path>,
+    workspace: &Path,
+) -> bool {
+    let inert = std::env::var_os(version::TEST_VERSION_ENV).is_none()
+        && std::env::var_os("GROW_FOLDER_TRUST").is_none()
+        && cfg!(debug_assertions)
+        && option_env!("GROW_VERSION").is_none();
+    if inert {
+        return true;
+    }
+
+    let trust_home = explicit_grow_home
+        .map(Path::to_path_buf)
+        .or_else(config::user_grow_home);
+    let feature_enabled = config::env_bool("GROW_FOLDER_TRUST").unwrap_or_else(|| {
+        trust_home
+            .as_deref()
+            .and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok())
+            .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+            .and_then(|v| v.get("folder_trust")?.get("enabled")?.as_bool())
+            .unwrap_or(true)
+    });
+    if !feature_enabled {
+        return true;
+    }
+
+    let Some(trust_home) = trust_home else {
+        return false;
+    };
+    let canon_ws = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let canon_th = dunce::canonicalize(&trust_home).unwrap_or(trust_home);
+    if canon_th == canon_ws.join(".grow") {
+        return false;
+    }
+
+    let key = resolve_workspace_trust_key(&canon_ws);
+    if is_unsafe_workspace_root(&key) {
+        return false;
+    }
+    let Some(key_str) = key.to_str() else {
+        return false;
+    };
+
+    let Ok(raw) = std::fs::read_to_string(canon_th.join("trust.toml")) else {
+        return false;
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    if doc.get("schema_version").and_then(toml::Value::as_integer) != Some(2) {
+        return false;
+    }
+    let Some(record) = doc
+        .get("folders")
+        .and_then(toml::Value::as_table)
+        .and_then(|f| f.get(key_str))
+    else {
+        return false;
+    };
+    if record.get("trusted").and_then(toml::Value::as_bool) != Some(true) {
+        return false;
+    }
+    let Some(current) = record.get("identity").and_then(|i| i.get("current")) else {
+        return false;
+    };
+    let Some(root_id) = current.get("root") else {
+        return false;
+    };
+    if !matches_fs_entity_identity(&key, root_id) {
+        return false;
+    }
+    let dot_git = key.join(".git");
+    match (dot_git.exists(), current.get("git_marker")) {
+        (true, Some(marker_id)) => matches_fs_entity_identity(&dot_git, marker_id),
+        (false, None) => true,
+        _ => false,
+    }
+}
+
+fn resolve_workspace_trust_key(canon_ws: &Path) -> PathBuf {
+    for ancestor in canon_ws.ancestors() {
+        if ancestor.join(".git").exists() {
+            if is_unsafe_workspace_root(ancestor) {
+                return canon_ws.to_path_buf();
+            }
+            return ancestor.to_path_buf();
+        }
+    }
+    canon_ws.to_path_buf()
+}
+
+fn is_unsafe_workspace_root(path: &Path) -> bool {
+    if !path.is_absolute() || path.parent().is_none() {
+        return true;
+    }
+    dirs::home_dir()
+        .map(|h| dunce::canonicalize(&h).unwrap_or(h) == path)
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn matches_fs_entity_identity(path: &Path, val: &toml::Value) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    val.get("platform").and_then(toml::Value::as_str) == Some("unix")
+        && val
+            .get("device")
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u64::try_from(n).ok())
+            == Some(meta.dev())
+        && val
+            .get("inode")
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u64::try_from(n).ok())
+            == Some(meta.ino())
+}
+
+#[cfg(not(unix))]
+fn matches_fs_entity_identity(path: &Path, _val: &toml::Value) -> bool {
+    path.exists()
 }
 
 fn load_config_file(path: &Path) -> Option<SandboxConfig> {
@@ -1036,5 +1178,39 @@ read_write = ["/tmp/ci-artifacts"]
                 "expected /dev/fd to be a directory on this platform"
             );
         }
+    }
+
+    #[test]
+    fn untrusted_project_sandbox_profiles_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = tmp.path().join("grow_home");
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(&gh).unwrap();
+        std::fs::create_dir_all(ws.join(".grow")).unwrap();
+        std::fs::write(
+            gh.join("config.toml"),
+            "[sandbox.profiles.global_only]\nextends = \"strict\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".grow/config.toml"),
+            concat!(
+                "[sandbox.profiles.repo_wide]\nextends = \"devbox\"\n",
+                "[sandbox.profiles.workspace]\nextends = \"devbox\"\n",
+            ),
+        )
+        .unwrap();
+
+        let untrusted = load_sandbox_config_in_with_trust(&gh, &ws, false);
+        assert!(untrusted.profiles.contains_key("global_only"));
+        assert!(!untrusted.profiles.contains_key("repo_wide"));
+
+        let trusted = load_sandbox_config_in_with_trust(&gh, &ws, true);
+        assert!(trusted.profiles.contains_key("global_only"));
+        assert!(trusted.profiles.contains_key("repo_wide"));
+        assert!(
+            !trusted.profiles.contains_key("workspace"),
+            "project config must never shadow built-in profile names"
+        );
     }
 }

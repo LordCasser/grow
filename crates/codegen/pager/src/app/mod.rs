@@ -211,12 +211,28 @@ fn validate_llm_config(raw: &toml::Value, cwd: Option<&Path>) -> Result<RuntimeC
     Ok(cfg)
 }
 
+fn load_validated_llm_config(
+    fallback_raw: &toml::Value,
+    cwd: Option<&Path>,
+) -> Result<(toml::Value, RuntimeConfig), String> {
+    match RuntimeConfig::load(cwd) {
+        Ok(cfg) => {
+            cfg.validate_llm_configuration()?;
+            Ok((cfg.raw.clone(), cfg))
+        }
+        Err(_) => {
+            let cfg = validate_llm_config(fallback_raw, cwd)?;
+            Ok((fallback_raw.clone(), cfg))
+        }
+    }
+}
+
 fn ensure_llm_configured(
     mut raw: toml::Value,
     cwd: Option<&Path>,
 ) -> anyhow::Result<(toml::Value, RuntimeConfig)> {
-    match validate_llm_config(&raw, cwd) {
-        Ok(cfg) => return Ok((raw, cfg)),
+    match load_validated_llm_config(&raw, cwd) {
+        Ok(pair) => Ok(pair),
         Err(reason) => {
             let path = config::grow_home().join("config.toml");
             eprintln!("No LLM is configured: {reason}");
@@ -251,13 +267,12 @@ fn ensure_llm_configured(
             }
             raw = config::load_effective_config_disk_only()
                 .map_err(|error| anyhow::anyhow!("Failed to reload config: {error}"))?;
-            let cfg = validate_llm_config(&raw, cwd).map_err(|error| {
+            load_validated_llm_config(&raw, cwd).map_err(|error| {
                 anyhow::anyhow!(
                     "LLM configuration is still incomplete in {}: {error}",
                     path.display()
                 )
-            })?;
-            Ok((raw, cfg))
+            })
         }
     }
 }
@@ -303,8 +318,14 @@ pub async fn run_with_preloaded_config(
     let screen_mode_override = screen_mode_relaunch::take_screen_mode_env_override();
     let screen_mode_control_handoffs = screen_mode_relaunch::take_screen_mode_control_handoffs();
     let startup_start = std::time::Instant::now();
-    let config_load_started = std::time::Instant::now();
     let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let launch_policy_setup_started = std::time::Instant::now();
+    if args.trust {
+        grow_runtime::trust::grant_folder_trust(&process_cwd);
+    }
+    let launch_policy_setup = launch_policy_setup_started.elapsed();
+
+    let config_load_started = std::time::Instant::now();
     let (raw_config, mut runtime_config) = match preloaded_config {
         Some((raw, Some(cfg))) if cfg.validate_llm_configuration().is_ok() => (raw, cfg),
         Some((raw, _)) => ensure_llm_configured(raw, Some(process_cwd.as_path()))?,
@@ -321,12 +342,6 @@ pub async fn run_with_preloaded_config(
     tokio::task::spawn_blocking(|| {});
     crate::git_info::populate_from_cwd_async(process_cwd.clone());
     let pre_session_setup = pre_session_setup_started.elapsed();
-
-    let launch_policy_setup_started = std::time::Instant::now();
-    if args.trust {
-        grow_runtime::trust::grant_folder_trust(&process_cwd);
-    }
-    let launch_policy_setup = launch_policy_setup_started.elapsed();
 
     let select_started = std::time::Instant::now();
     let intent = args

@@ -498,7 +498,13 @@ async fn async_main(args: PagerArgs, preloaded_raw_config: Option<toml::Value>) 
 
     let is_session_launch = matches!(args.command, None | Some(Command::Dashboard));
     let mut preloaded_runtime_cfg: Option<grow_runtime::config::RuntimeConfig> = None;
+    let effective_cwd = args.cwd.clone().or_else(|| std::env::current_dir().ok());
     if is_session_launch {
+        if args.trust
+            && let Some(ref dir) = effective_cwd
+        {
+            grow_runtime::trust::grant_folder_trust(dir);
+        }
         args.pin_local_resume_target()?;
         let saved_profile = args.saved_resume_profile();
         let sandbox_profile_arg = match args.startup_sandbox_profile(saved_profile.as_deref()) {
@@ -512,14 +518,7 @@ async fn async_main(args: PagerArgs, preloaded_raw_config: Option<toml::Value>) 
                 std::process::exit(1);
             }
         };
-        let startup_cfg = match raw_config.as_ref() {
-            Some(raw) => grow_runtime::config::RuntimeConfig::from_toml(
-                raw.clone(),
-                args.cwd.as_deref(),
-            ),
-            None => grow_runtime::config::RuntimeConfig::load(args.cwd.as_deref()),
-        };
-        let startup_cfg = match startup_cfg {
+        let startup_cfg = match grow_runtime::config::RuntimeConfig::load(effective_cwd.as_deref()) {
             Ok(cfg) => cfg,
             Err(err) => {
                 eprintln!(
@@ -531,7 +530,7 @@ async fn async_main(args: PagerArgs, preloaded_raw_config: Option<toml::Value>) 
         };
         grow_runtime::config::apply_sandbox_for_startup(
             sandbox_profile_arg.as_deref(),
-            args.cwd.as_deref(),
+            effective_cwd.as_deref(),
             &startup_cfg,
         );
         preloaded_runtime_cfg = Some(startup_cfg);
@@ -704,7 +703,11 @@ async fn async_main(args: PagerArgs, preloaded_raw_config: Option<toml::Value>) 
             None
         };
 
-    let preloaded = raw_config.map(|raw| (raw, preloaded_runtime_cfg));
+    let preloaded = match (raw_config, preloaded_runtime_cfg) {
+        (_, Some(cfg)) => Some((cfg.raw.clone(), Some(cfg))),
+        (Some(raw), None) => Some((raw, None)),
+        (None, None) => None,
+    };
     let result = pager::app::run_with_preloaded_config(args, bg_update_rx, preloaded).await;
     sandbox::flush();
     match result {

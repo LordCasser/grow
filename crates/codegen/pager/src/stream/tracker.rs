@@ -932,6 +932,9 @@ impl StreamUpdateTracker {
     pub fn set_behavior_availability(&mut self, availability: tools::types::BehaviorAvailability) {
         self.behavior_availability = Some(availability);
     }
+    pub fn clear_behavior_availability(&mut self) {
+        self.behavior_availability = None;
+    }
     /// Accept a versioned Behavior availability projection only when its revision is strictly
     /// newer than the latest accepted projection (or when none has been accepted yet).
     pub fn apply_behavior_availability(

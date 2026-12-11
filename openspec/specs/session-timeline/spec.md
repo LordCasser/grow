@@ -2577,21 +2577,6 @@ An ordinary Timeline append without a caller deadline SHALL remain owned by the 
 - **WHEN** 用户在已打开会话中切入某个子代理对话查看其历史，或对未打开/已被另一进程持锁的会话执行只读历史与摘要查询
 - **THEN** 活跃会话直接调用 Solaris `Session::{messages_page, message_summaries}` 读取目标 `conversation_id`；离线或他进程持锁会话通过无锁 `AgentServer::inspect_session` / `list_session_summaries` 完成查询，不抢占会话写锁且不递归扫描 `<session_id>/` 目录。
 
-### Requirement: Shadow-git `/rewind` checkpoints capture file-edit and shell mutations
-Grow SHALL record `/rewind` workspace checkpoints in a per-workspace bare shadow git repository at `$GROW_HOME/state/checkpoints/<ws-hash>.git` using a per-session `GIT_INDEX_FILE` (`$GROW_HOME/state/session-files/<sid>/checkpoint.index`) and refs `refs/grow/<sid>/<point_id>`, operating under single-writer-per-session semantics without modifying the user's `.git` repository.
-
-#### Scenario: Shell and file-edit mutations revert accurately while preserving gitignored caches
-- **WHEN** a session captures a checkpoint for safe point `sp1`, modifies existing files, creates new files via `bash` or file-edit tools, deletes an executable (`0o755`) script, and writes a gitignored build artifact, then rewinds to `sp1`
-- **THEN** `/rewind` restores modified and deleted files with their exact original contents and executable permissions, removes newly created non-ignored files, leaves gitignored files and the user's `.git/` directory untouched, and reports the restored and removed paths.
-
-#### Scenario: Adversarial symlink replacement fails safe without touching external target
-- **WHEN** a regular file tracked at checkpoint `sp1` is replaced by a symlink pointing outside the workspace and the session rewinds to `sp1`
-- **THEN** `/rewind` unlinks the symlink and restores the original regular file without modifying the external symlink target, and genuine symlinks captured in `sp1` are preserved as symlinks rather than dereferenced.
-
-#### Scenario: Fork shares checkpoint history and session deletion prunes refs
-- **WHEN** a session with checkpoints is forked into a child session (same workspace or worktree) and the parent session is later deleted
-- **THEN** the child session retains rewind capability for inherited safe points under `refs/grow/<child_sid>/*`, and deleting a session prunes its `refs/grow/<sid>/*` namespace.
-
 ### Requirement: Engine metadata is the sole source of truth for Grow session metadata
 Grow SHALL store session metadata (`cwd`, `title`, `manualTitle`, `worktreeBranch`, `worktreePath`, `forkedFrom`, `model`, `reasoningEffort`, `agentName`, `sandboxProfile`, `gitHead`, `behavior`, `permissionMode`, `lastPrompt`, bounded `goalState`) exclusively in Solaris `session:meta.metadata` via `CreateSessionOptions`, `ForkSessionOptions`, and `Session::update_metadata` (clamped within the 16 KiB UTF-8 limit), and SHALL NOT create or read a separate host `meta.json` file.
 
@@ -2602,17 +2587,6 @@ Grow SHALL store session metadata (`cwd`, `title`, `manualTitle`, `worktreeBranc
 #### Scenario: Forked worktree session preserves live root working directory
 - **WHEN** a session is forked into a new worktree (`fork_session`)
 - **THEN** the child session receives complete updated `session:meta.metadata` (including new `cwd` and worktree fields), and root `"main"` spawn resolution and root `Stop`/`Goal` hooks use the session's live `cwd` rather than stale inherited `conversation:main.metadata.cwd`.
-
-### Requirement: Rewind honors requested scope and previews affected workspace files
-`/rewind` preview SHALL compute and report the actual workspace files that would be modified or deleted for `All` and `FilesOnly` scopes (and an empty file list for `ConversationOnly`) without mutating disk. `/rewind` execution SHALL strictly honor `RewindScope`: `ConversationOnly` SHALL rewind only the Solaris conversation timeline while preserving workspace files on disk; `FilesOnly` SHALL rewind only workspace files via shadow-git checkpoints while preserving conversation history; `All` SHALL rewind both and invalidate stale recap epochs.
-
-#### Scenario: Conversation-only rewind preserves workspace edits on disk
-- **WHEN** a file was edited during a turn and the user confirms `/rewind` with `ConversationOnly`
-- **THEN** preview reports zero affected files and execution rewinds conversation history while leaving the edited file on disk untouched
-
-#### Scenario: Files-only rewind restores workspace files without truncating conversation
-- **WHEN** a file was edited during a turn and the user confirms `/rewind` with `FilesOnly`
-- **THEN** preview lists the modified file and execution restores the file from the shadow-git checkpoint while keeping all conversation turns intact
 
 ### Requirement: Resumed sessions preserve persisted permission mode and snapshot reasoning effort
 Loading or resuming an existing session without an explicit permission-mode override MUST preserve the session's persisted `permission_mode` rather than overwriting it with the global config default, and snapshot hydration MUST apply the snapshot's `current_effort` to the active model state.
@@ -2669,19 +2643,13 @@ When `grow-runtime` opens or reloads a session whose persisted non-closed conver
 - **WHEN** a `GrowSessionMeta` record has `title = Some("Untitled session")` or `title = Some("   ")` and a non-empty `goal_state` objective or `last_prompt`
 - **THEN** `GrowSessionMeta::resolved_title()` skips the placeholder/blank value and returns the next usable source in precedence order (or `None` when none exists), and `search_sessions_in` does not false-match `"untitled"` against the placeholder.
 
-### Requirement: Workspace checkpoints exclude Grow machine data
-当工作区等于或包含 Grow 主目录时，快照捕获、预览及文件回退 SHALL 排除该主目录下的 state、cache、logs 和 bin 目录，并保留用户配置等工作区文件的回退能力。
+### Requirement: Rewind restores the Solaris conversation timeline
+`/rewind` execution SHALL rewind only the Solaris conversation timeline (`Session::rewind`), invalidate stale recap epochs, clamp `GoalState` usage baselines to the rewound session totals, and rehydrate branch-scoped session overrides while leaving all workspace files on disk untouched. Grow SHALL NOT capture shadow-git workspace snapshots before tool execution or mutate workspace files during `/rewind`.
 
-实现入口见 `crates/grow-runtime/src/storage.rs` 的 `ShadowGitCheckpoints`。
+#### Scenario: Conversation rewind preserves workspace edits on disk
+- **WHEN** files were created, modified, or deleted during a turn and the user confirms `/rewind` to an earlier turn
+- **THEN** Grow rewinds the conversation timeline to the target safe point while leaving all workspace files on disk untouched
 
-#### Scenario: 从 Grow 主目录编辑配置
-- **WHEN** 已获批准的编辑在 Grow 主目录捕获撤回快照
-- **THEN** 快照可还原 config.toml，并跳过运行数据，包括快照仓库和会话索引。
-
-#### Scenario: 旧快照包含运行数据
-- **WHEN** 预览或还原的快照曾收录 Grow 的机器目录
-- **THEN** 预览和还原均跳过这些目录，保留磁盘上的当前内容。
-
-#### Scenario: 从托管工作树编辑项目
-- **WHEN** 工作区是 Grow 的 state/worktrees 下的项目
-- **THEN** 该项目的文件仍可捕获及回退。
+#### Scenario: Tool dispatch in non-Git directories incurs zero workspace snapshot scan
+- **WHEN** Grow runs in a non-Git directory such as `~/` and dispatches parallel shell or file tools
+- **THEN** tools execute immediately without creating a shadow Git repository or scanning the workspace directory tree

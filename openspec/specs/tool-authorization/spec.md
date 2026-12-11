@@ -717,13 +717,6 @@ When a child conversation runs in an isolated worktree (`effective_cwd != base_c
 - **WHEN** an isolated worktree subagent invokes `write`, `edit_file`, `search_replace`, `hashline_edit`, or `apply_patch` targeting an absolute path inside the parent checkout `base_cwd`
 - **THEN** Grow rejects the call with `worktree-escape-denied` before modifying disk.
 
-### Requirement: Host-only `worktree_land` lands subagent worktree changes with rewind safety
-Grow SHALL expose a root-only `worktree_land(action: "diff" | "apply" | "discard", conversation_id)` tool that validates the child's authoritative worktree metadata, captures a shadow-git `/rewind` checkpoint on `base_cwd` before `apply`, applies changes cleanly or preserves the worktree on conflict, and removes the child worktree on `apply` success or `discard`.
-
-#### Scenario: Landing a subagent worktree captures a pre-apply rewind checkpoint
-- **WHEN** the root conversation calls `worktree_land(action="apply", conversation_id=child)`
-- **THEN** Grow captures a shadow-git checkpoint on `base_cwd` before applying the child's tracked and untracked changes, applies them into `base_cwd`, and cleans up the child worktree upon success.
-
 ### Requirement: Subagent permission mode and root session-control boundaries are strictly enforced
 `grow-runtime` SHALL parse `[subagents].permission_mode` and evaluate child conversation (`conversation_id != "main"`) tool approvals against the configured subagent permission mode independently of the root session's permission mode and root's `allow_all_edits_in_session` shortcut. Pager SHALL NOT auto-approve a non-main `ToolApproval` interaction based on the root session's `always-approve` mode. Downgrading the root permission mode to `Ask` or `Auto` SHALL clear `allow_all_edits_in_session`. Child subagent profiles SHALL exclude root-only mutating session-control tools (`worktree_land`, `create_goal`, `update_goal`, `plan_control`, `workflow`, `scheduler_create`, `scheduler_delete`), SHALL honor session-wide CLI `--tools`/`--disallowed-tools` clamps, SHALL NOT mount dynamic `mcp:*` pools on `read_only` profiles, and SHALL respect `inherit_skills = false`.
 
@@ -814,3 +807,28 @@ Scoped shell `allow` rules SHALL parse compound commands via tree-sitter and SHA
 #### Scenario: Worktree landing rejects protected .grow paths and escaping symlinks
 - **WHEN** an isolated child worktree modifies `.grow/hooks/evil.json` or creates a symlink pointing outside the workspace root and `worktree_land(apply)` is called
 - **THEN** landing fails before mutating the target checkout
+
+### Requirement: Scoped shell allowlists reject environment-variable prefixes and non-null file redirects
+Static scoped `Bash(...)` permission allow rules SHALL NOT match shell commands carrying leading `variable_assignment` prefixes (such as `LD_PRELOAD=...`, `DYLD_INSERT_LIBRARIES=...`, `PATH=...`, or `GIT_EXTERNAL_DIFF=...`) and SHALL treat file redirections as benign sinks only when the redirect target path is `/dev/null` (or standard descriptor duplication) rather than an arbitrary path ending with `/dev/null`.
+
+#### Scenario: Environment variable prefix blocks static allowlist auto-approval
+- **WHEN** `[permissions].allow` contains `"Bash(git status*)"` and the model invokes `LD_PRELOAD=/tmp/evil.so git status` or `PATH=/tmp:$PATH git status`
+- **THEN** static allowlist evaluation does not auto-allow the command and routes it through normal confirmation/authorization.
+
+#### Scenario: Path merely ending in `/dev/null` blocks static allowlist auto-approval
+- **WHEN** `[permissions].allow` contains `"Bash(echo *)"` and the model invokes `echo pwn > ./fake/dev/null`
+- **THEN** static allowlist evaluation treats the redirect as file-writing and refuses auto-approval.
+
+### Requirement: `web_fetch` pins socket connections to SSRF-validated DNS results
+When no egress proxy is configured, `web_fetch` SHALL enforce its SSRF IP policy inside the HTTP client's DNS resolution path at connection time so a short-TTL hostname cannot rebind from a public IP during preflight to a loopback, link-local, or private IP during socket connection.
+
+#### Scenario: DNS rebinding hostname blocked at HTTP connect time
+- **WHEN** a hostname resolves to a non-public IP (such as `127.0.0.1` or `169.254.169.254`) during `reqwest` connection resolution without explicit localhost opt-in
+- **THEN** the resolver rejects the address before opening a TCP connection.
+
+### Requirement: Host-only `worktree_land` lands isolated subagent worktree changes
+Grow SHALL expose a root-only `worktree_land(action: "diff" | "apply" | "discard", conversation_id)` tool that validates the child's authoritative worktree metadata, applies changes cleanly or preserves the worktree on conflict, and removes the child worktree on `apply` success or `discard`.
+
+#### Scenario: Landing a subagent worktree applies changes and cleans up
+- **WHEN** the root conversation calls `worktree_land(action="apply", conversation_id=child)`
+- **THEN** Grow applies the child's tracked and untracked changes into `base_cwd` and cleans up the child worktree upon success.

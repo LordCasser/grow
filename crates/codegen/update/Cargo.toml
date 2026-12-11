@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+dirs = { workspace = true }
 dunce = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
@@ -33,16 +34,11 @@ tempfile = { workspace = true }
 time = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "test-util"] }
 wiremock = { workspace = true }
-# `ctor` installs the rustls ring provider once before tests run (via
-# `diagnostics::tls::install_ring_provider_once`): reqwest is built with
-# `rustls-no-provider` (see docs/architecture/dependency-workarounds.md), and
-# the provider is only installed by CLI startup in production — tests bypass
-# that startup path.
 ctor = { workspace = true }
 diagnostics = { workspace = true }
 
 [features]
-# Package-manager-managed downstream build: disables
-# self-update entirely — get_installer() returns None and the startup
-# version-range block is skipped. Upgrades are the package manager's job.
 distro-pm = []
+
+[lints]
+workspace = true

@@ -11,7 +11,6 @@ use super::prompt::{
 use super::queue::maybe_drain_queue;
 use super::rewind::{
     dispatch_rewind_success, handle_rewind_execute_failed, handle_rewind_points_loaded,
-    handle_rewind_preview_complete, handle_rewind_preview_failed,
     rewind_execution_binding_is_current, show_rewind_execution_notice,
 };
 use super::router::{dispatch, dispatch_action_result};
@@ -2372,16 +2371,6 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             app.show_toast(&format!("Rewind failed: {error}"));
             vec![]
         }
-        TaskResult::RewindPreviewComplete {
-            agent_id,
-            response,
-            target_prompt_index,
-            mode,
-            ..
-        } => handle_rewind_preview_complete(app, agent_id, response, target_prompt_index, mode),
-        TaskResult::RewindPreviewFailed {
-            agent_id, error, ..
-        } => handle_rewind_preview_failed(app, agent_id, error),
         TaskResult::RewindExecuteComplete {
             agent_id,
             session_id,

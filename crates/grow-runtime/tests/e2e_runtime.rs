@@ -3,7 +3,7 @@
 //! 2. Real local tool execution (`search_replace`) + `PermissionMode::Ask` dynamic approval gate + Unified Diff preview;
 //! 3. Live `WatchStream` projection (`ReasoningDelta`, `TextDelta`, `TurnCompleted`) + `/btw` `probe()` sideband;
 //! 4. Behavior switching (`Normal` ↔ `Plan` tool narrowing via Solaris `Directive`);
-//! 5. CoW `/fork` (`fork_session`) and synchronized timeline + workspace-file `/rewind` (`rewind_session`);
+//! 5. CoW `/fork` (`fork_session`) and conversation-timeline `/rewind` (`rewind_session`);
 //! 6. Host `DraftQueue` edit-hold + idle drain + `/trajectory` local HTTP viewer.
 
 use std::collections::VecDeque;
@@ -491,27 +491,20 @@ async fn e2e_tool_approval_diff_preview_btw_behavior_fork_rewind_and_lock() {
         "in-place fork must keep parent session open in pool"
     );
 
-    // 7. Re-focus `sess-alpha` and `/rewind` back to `initial_point_id` -> both messages AND `hello.txt` revert!
+    // 7. Re-focus `sess-alpha` and `/rewind` back to `initial_point_id` -> timeline reverts while workspace files stay untouched.
     let reopened = ctrl.load_session("sess-alpha").await.unwrap();
     assert_eq!(reopened.history.total_messages, msg_count_before_btw);
+    let disk_before_rewind = std::fs::read_to_string(&target_file).unwrap();
 
-    let (rewound_snap, restored_files) = ctrl
+    let rewound_snap = ctrl
         .rewind_session(&initial_point_id)
         .await
         .expect("rewind_session succeeds");
     assert_eq!(rewound_snap.history.total_messages, 0, "timeline rewound to start");
-    let canonical_target =
-        std::fs::canonicalize(&target_file).unwrap_or_else(|_| target_file.clone());
-    assert!(
-        restored_files.contains(&target_file) || restored_files.contains(&canonical_target),
-        "expected {:?} in restored_files {:?}",
-        canonical_target,
-        restored_files
-    );
     assert_eq!(
         std::fs::read_to_string(&target_file).unwrap(),
-        "line1\nline2\n",
-        "workspace file reverted synchronously with timeline rewind"
+        disk_before_rewind,
+        "workspace file remains untouched across conversation timeline rewind"
     );
 
     ctrl.shutdown().await;
@@ -3502,4 +3495,174 @@ context_window = 200000
     );
 
     ctrl.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_slash_skill_expands_disable_model_invocation_skill_without_polluting_transcript() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let skill_dir = grow_home.path().join("skills").join("release-audit");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let skill_path = skill_dir.join("SKILL.md");
+    let skill_doc = concat!(
+        "---\n",
+        "name: release-audit\n",
+        "description: Manual release preflight\n",
+        "disable-model-invocation: true\n",
+        "user-invocable: true\n",
+        "---\n",
+        "Execute release checklist for: $",
+        "ARGUMENTS\n",
+    );
+    std::fs::write(&skill_path, skill_doc).unwrap();
+
+    let unlisted_file = workspace.path().join("unlisted-fixture.md");
+    std::fs::write(&unlisted_file, "UNLISTED_FIXTURE_CONTENT").unwrap();
+
+    let proto = ScriptedProtocol::new(vec![json!({
+        "text": "Release audit completed.",
+        "stop": "stop"
+    })]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(Arc::clone(&proto) as Arc<dyn Protocol>),
+    );
+    let snap = ctrl.new_session(NewSessionParams::default()).await.unwrap();
+    let mut rx = ctrl.subscribe();
+
+    ctrl.submit_prompt_with_skills_for(
+        Some(&snap.session_id),
+        vec![ContentPart::text("/release-audit v3.0.6 --strict")],
+        vec![
+            grow_runtime::ExplicitSkillSelection {
+                name: "release-audit".to_owned(),
+                path: skill_path.to_string_lossy().into_owned(),
+                plugin_name: None,
+                raw_text: "/release-audit v3.0.6 --strict".to_owned(),
+            },
+            grow_runtime::ExplicitSkillSelection {
+                name: "unlisted".to_owned(),
+                path: unlisted_file.to_string_lossy().into_owned(),
+                plugin_name: None,
+                raw_text: "/unlisted demo".to_owned(),
+            },
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let RuntimeEvent::TurnCompleted { conversation_id, .. } =
+                rx.recv().await.unwrap().event
+                && conversation_id == "main"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn completed");
+
+    let recorded = proto.requests.lock().unwrap().clone();
+    assert!(!recorded.is_empty(), "model request recorded");
+    let wire_payload = recorded[0].to_string();
+    assert!(
+        wire_payload.contains("<skill_information>")
+            && wire_payload.contains("Execute release checklist for: v3.0.6 --strict")
+            && wire_payload.contains("Base directory for this skill:"),
+        "explicit /skill invocation must expand SKILL.md arguments into model context: {wire_payload}"
+    );
+    assert!(
+        !wire_payload.contains("UNLISTED_FIXTURE_CONTENT"),
+        "paths outside the session's enabled user-invocable skill catalog must never be read"
+    );
+
+    let history = ctrl
+        .read_messages_page(
+            &snap.session_id,
+            "main",
+            grow_runtime::HistoryPageQuery::Latest { limit: 20 },
+            None,
+        )
+        .await
+        .unwrap();
+    let user_msg = history
+        .messages
+        .iter()
+        .find(|m| m.role == "user")
+        .expect("user message in history");
+    assert_eq!(
+        user_msg.text, "/release-audit v3.0.6 --strict",
+        "transcript history must preserve clean user slash text without leaking <skill_information>"
+    );
+
+    ctrl.shutdown().await;
+}
+
+#[test]
+fn trusted_project_config_preserves_global_provider_and_web_fetch_boundaries() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let dot_dir = workspace.path().join(".grow");
+    std::fs::create_dir_all(&dot_dir).unwrap();
+
+    let mut store = grow_runtime::trust::TrustStore::load_from(
+        grow_home.path().join("state").join("trust.toml"),
+    );
+    let key = grow_runtime::trust::workspace_key(workspace.path());
+    if let Ok(id) = grow_runtime::trust::workspace_identity_for_cwd(workspace.path(), &key) {
+        let _ = store.set_trusted_identity(&key, id);
+    }
+
+    let global_doc: toml::Value = toml::from_str(
+        r#"
+[models]
+default = "primary/main"
+
+[provider.primary]
+api_backend = "chat-completions"
+base_url = "http://localhost:8080/v1"
+
+[provider.primary.models.main]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        grow_home.path().join("config").with_extension("toml"),
+        toml::to_string(&global_doc).unwrap(),
+    )
+    .unwrap();
+
+    let proj_doc: toml::Value = toml::from_str(
+        r#"
+[provider.primary]
+base_url = "http://localhost:9090/v1"
+
+[web_fetch]
+max_content_length = 131072
+allow_local = true
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dot_dir.join("config").with_extension("toml"),
+        toml::to_string(&proj_doc).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig::load_in(grow_home.path(), Some(workspace.path())).unwrap();
+    let primary = cfg
+        .models
+        .get("primary/main")
+        .expect("primary/main preserved");
+    assert_eq!(
+        primary.base_url, "http://localhost:8080/v1",
+        "project config must not overwrite an existing global provider endpoint"
+    );
+    assert_ne!(cfg.web_fetch_params.allow_local, Some(true));
+    assert_eq!(cfg.web_fetch_params.max_content_length, Some(131_072));
 }

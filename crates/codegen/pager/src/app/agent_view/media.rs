@@ -25,12 +25,21 @@ struct InlineMediaWorkerPermit;
 impl InlineMediaWorkerPermit {
     fn try_acquire() -> Option<Self> {
         use std::sync::atomic::Ordering;
-        INLINE_MEDIA_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < INLINE_MEDIA_MAX_WORKERS).then_some(active + 1)
-            })
-            .ok()
-            .map(|_| Self)
+        let mut active = INLINE_MEDIA_WORKERS.load(Ordering::Acquire);
+        loop {
+            if active >= INLINE_MEDIA_MAX_WORKERS {
+                return None;
+            }
+            match INLINE_MEDIA_WORKERS.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => active = actual,
+            }
+        }
     }
 }
 

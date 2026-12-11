@@ -1,19 +1,19 @@
 //! `/trajectory` local HTTP causal viewer over Solaris `journal.jsonl`.
 //!
-//! Spawns a lightweight `127.0.0.1:0` `hyper` HTTP/1 server that reads the active session's
-//! Solaris orthogonal JSONL records (`conversation`, `turn`, `message`, `tool_call`,
-//! `interaction`, `compaction`, `directive`, `safe_point`, `task_board`) read-only and renders an
-//! interactive self-contained HTML causal inspector.
+//! Spawns a lightweight `127.0.0.1:0` `hyper` HTTP/1 server gated behind a per-launch
+//! 128-bit random capability URL prefix (`/<token>`), strict loopback `Host` header
+//! validation (blocking DNS-rebinding cross-origin reads), `Content-Security-Policy`,
+//! DOM-XSS-safe record rendering, metadata-only `HEAD` responses, and bounded JSONL reads.
 
 use std::convert::Infallible;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{ALLOW, CONTENT_TYPE};
+use http::header::{ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -27,11 +27,16 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const CONNECTION_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const MAX_TRAJECTORY_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+const TRAJECTORY_CSP: &str =
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'";
 
 #[derive(Clone)]
 struct ViewerState {
     session_id: String,
     journal_path: PathBuf,
+    token: String,
+    port: u16,
 }
 
 pub struct TrajectoryServerHandle {
@@ -52,13 +57,14 @@ impl Drop for TrajectoryServerHandle {
     }
 }
 
-/// Read all valid JSONL records from `<session_dir>/journal.jsonl`.
+/// Read valid JSONL records from `<session_dir>/journal.jsonl`, bounded to 64 MiB so
+/// corrupt or oversized files cannot exhaust host memory.
 pub fn read_session_journal_records(journal_path: &Path) -> std::io::Result<Vec<serde_json::Value>> {
     if !journal_path.is_file() {
         return Ok(Vec::new());
     }
     let file = std::fs::File::open(journal_path)?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::new(file.take(MAX_TRAJECTORY_JOURNAL_BYTES));
     let mut out = Vec::new();
     for line in reader.lines() {
         let line = line?;
@@ -92,13 +98,17 @@ pub async fn start_trajectory_server_at(
     session_dir: &Path,
     bind_addr: SocketAddr,
 ) -> std::io::Result<TrajectoryServerHandle> {
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let addr = listener.local_addr()?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+
     let state = Arc::new(ViewerState {
         session_id: session_id.into(),
         journal_path: session_dir.join(crate::storage::SESSION_JOURNAL_FILENAME),
+        token: token.clone(),
+        port: addr.port(),
     });
 
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    let addr = listener.local_addr()?;
     let shutdown = CancellationToken::new();
     let server_shutdown = shutdown.clone();
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
@@ -159,7 +169,7 @@ pub async fn start_trajectory_server_at(
     });
 
     Ok(TrajectoryServerHandle {
-        url: format!("http://{addr}"),
+        url: format!("http://{addr}/{token}"),
         addr,
         shutdown,
     })
@@ -175,22 +185,82 @@ fn is_transient_connection_error(err: &std::io::Error) -> bool {
     )
 }
 
+fn is_allowed_loopback_host(host_header: Option<&str>, expected_port: u16) -> bool {
+    let Some(raw) = host_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let (host, port_opt) = if let Some(rest) = lower.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match after.strip_prefix(':') {
+            Some(p) => match p.parse::<u16>() {
+                Ok(num) => Some(num),
+                Err(_) => return false,
+            },
+            None if after.is_empty() => None,
+            None => return false,
+        };
+        (v6, port)
+    } else if let Some((h, p)) = lower.rsplit_once(':') {
+        let Ok(num) = p.parse::<u16>() else {
+            return false;
+        };
+        (h, Some(num))
+    } else {
+        (lower.as_str(), None)
+    };
+
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    match port_opt {
+        Some(p) => p == expected_port,
+        None => expected_port == 80,
+    }
+}
+
 async fn handle_request(req: Request<Incoming>, state: Arc<ViewerState>) -> Response<Full<Bytes>> {
-    match req.uri().path() {
-        "/" => match *req.method() {
+    let host_hdr = req.headers().get(HOST).and_then(|v| v.to_str().ok());
+    if !is_allowed_loopback_host(host_hdr, state.port) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header("x-content-type-options", "nosniff")
+            .body(Full::new(Bytes::from_static(
+                b"Forbidden: invalid Host header",
+            )))
+            .expect("valid 403 response");
+    }
+
+    let path = req.uri().path();
+    let prefix = format!("/{}", state.token);
+    let Some(subpath) = path.strip_prefix(&prefix) else {
+        return not_found();
+    };
+
+    match subpath {
+        "" | "/" => match *req.method() {
             Method::GET | Method::HEAD => serve_index(&state),
             _ => method_not_allowed(),
         },
         "/api/records" | "/api/trajectory" => match *req.method() {
-            Method::GET | Method::HEAD => serve_records(state).await,
+            Method::HEAD => serve_records_head(&state),
+            Method::GET => serve_records(state).await,
             _ => method_not_allowed(),
         },
-        _ => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Full::new(Bytes::from_static(b"Not Found")))
-            .expect("valid 404 response"),
+        _ => not_found(),
     }
+}
+
+fn not_found() -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
+        .body(Full::new(Bytes::from_static(b"Not Found")))
+        .expect("valid 404 response")
 }
 
 fn method_not_allowed() -> Response<Full<Bytes>> {
@@ -198,8 +268,20 @@ fn method_not_allowed() -> Response<Full<Bytes>> {
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(ALLOW, "GET, HEAD")
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
         .body(Full::new(Bytes::from_static(b"Method Not Allowed")))
         .expect("valid 405 response")
+}
+
+fn serve_records_head(state: &ViewerState) -> Response<Full<Bytes>> {
+    let _ = std::fs::metadata(&state.journal_path);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(Full::new(Bytes::new()))
+        .expect("valid HEAD JSON response")
 }
 
 async fn serve_records(state: Arc<ViewerState>) -> Response<Full<Bytes>> {
@@ -218,16 +300,24 @@ async fn serve_records(state: Arc<ViewerState>) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
         .body(Full::new(Bytes::from(body)))
         .expect("valid JSON response")
 }
 
 fn serve_index(state: &ViewerState) -> Response<Full<Bytes>> {
     let escaped_id = escape_html(&state.session_id);
-    let html = TRAJECTORY_HTML_TEMPLATE.replace("__SESSION_ID__", &escaped_id);
+    let records_path = format!("/{}/api/records", state.token);
+    let html = TRAJECTORY_HTML_TEMPLATE
+        .replace("__SESSION_ID__", &escaped_id)
+        .replace("__RECORDS_PATH__", &records_path);
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CONTENT_SECURITY_POLICY, TRAJECTORY_CSP)
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
         .body(Full::new(Bytes::from(html)))
         .expect("valid HTML response")
 }
@@ -289,24 +379,32 @@ const TRAJECTORY_HTML_TEMPLATE: &str = r#"<!doctype html>
 </main>
 <script>
 let allRecords = [];
+function esc(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 async function load() {
-  const res = await fetch('/api/records');
+  const res = await fetch('__RECORDS_PATH__');
   const data = await res.json();
   allRecords = data.records || [];
-  const kinds = [...new Set(allRecords.map(r => r.kind || r.recordType || r.type || 'record'))].sort();
+  const kinds = [...new Set(allRecords.map(r => String(r.kind || r.recordType || r.type || 'record')))].sort();
   const sel = document.getElementById('kind');
   const prev = sel.value;
   sel.innerHTML = '<option value="">All kinds (' + allRecords.length + ')</option>' +
-    kinds.map(k => `<option value="${k}">${k}</option>`).join('');
+    kinds.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
   sel.value = prev;
   render();
 }
-function kindOf(r) { return r.kind || r.recordType || r.type || 'record'; }
+function kindOf(r) { return String(r.kind || r.recordType || r.type || 'record'); }
 function render() {
   const q = document.getElementById('q').value.toLowerCase();
   const k = document.getElementById('kind').value;
   const list = document.getElementById('list');
-  list.innerHTML = '';
+  list.replaceChildren();
   allRecords.forEach((r, idx) => {
     const rk = kindOf(r);
     const raw = JSON.stringify(r);
@@ -316,11 +414,14 @@ function render() {
     div.className = 'row';
     const seq = r.commitSeq ?? r.seq ?? idx;
     const conv = r.conversationId || (r.data && r.data.conversationId) || '';
-    div.innerHTML = `<span class="tag ${rk}">${rk}</span><strong>#${seq}</strong> <span style="color:var(--muted)">${conv}</span>`;
+    const safeTagClass = rk.replace(/[^a-zA-Z0-9_-]/g, '');
+    div.innerHTML = `<span class="tag ${safeTagClass}">${esc(rk)}</span><strong>#${esc(seq)}</strong> <span style="color:var(--muted)">${esc(conv)}</span>`;
     div.onclick = () => {
       document.querySelectorAll('.row').forEach(el => el.classList.remove('active'));
       div.classList.add('active');
-      document.getElementById('detail').innerHTML = `<pre>${raw ? JSON.stringify(r, null, 2).replace(/</g, '&lt;') : ''}</pre>`;
+      const pre = document.createElement('pre');
+      pre.textContent = raw ? JSON.stringify(r, null, 2) : '';
+      document.getElementById('detail').replaceChildren(pre);
     };
     list.appendChild(div);
   });
@@ -339,24 +440,66 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn trajectory_server_serves_solaris_jsonl_records() {
+    async fn trajectory_server_enforces_token_host_csp_and_serves_solaris_jsonl_records() {
         diagnostics::tls::install_ring_provider_once();
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
             tmp.path().join(crate::storage::SESSION_JOURNAL_FILENAME),
-            "{\"seq\":1,\"kind\":\"conversation\",\"conversationId\":\"root\"}\n{\"seq\":2,\"kind\":\"turn\",\"status\":\"completed\"}\n",
+            "{\"seq\":1,\"kind\":\"conversation\",\"conversationId\":\"root-<img onerror=alert(1)>\"}\n{\"seq\":2,\"kind\":\"turn\",\"status\":\"completed\"}\n",
         )
         .unwrap();
 
         let mut handle = start_trajectory_server("sess-<demo>&\"'", tmp.path())
             .await
             .unwrap();
+        assert_ne!(
+            handle.url,
+            format!("http://{}", handle.addr),
+            "trajectory handle URL must include a random capability token path"
+        );
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Bare root without capability token returns 404.
+        let unauth_root = client
+            .get(format!("http://{}/", handle.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_root.status(), reqwest::StatusCode::NOT_FOUND);
+        let unauth_api = client
+            .get(format!("http://{}/api/records", handle.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_api.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // DNS-rebinding Host header is rejected with 403 Forbidden even with valid token.
+        let rebind_resp = client
+            .get(format!("{}/api/records", handle.url))
+            .header("Host", "evil.attacker.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Valid capability URL (with or without trailing slash) serves CSP-protected HTML.
+        let index_no_slash = client.get(&handle.url).send().await.unwrap();
+        assert_eq!(index_no_slash.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            index_no_slash
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(TRAJECTORY_CSP)
+        );
+
         let index_resp = client.get(format!("{}/", handle.url)).send().await.unwrap();
         assert_eq!(index_resp.status(), reqwest::StatusCode::OK);
         let html = index_resp.text().await.unwrap();
         assert!(html.contains("sess-&lt;demo&gt;&amp;&quot;&#x27;"));
         assert!(!html.contains("sess-<demo>"));
+        assert!(html.contains("function esc(s)"));
+        assert!(html.contains("pre.textContent ="));
 
         let head_index = client.head(format!("{}/", handle.url)).send().await.unwrap();
         assert_eq!(head_index.status(), reqwest::StatusCode::OK);
@@ -426,8 +569,6 @@ mod tests {
 
         let addr = handle.addr;
         handle.stop();
-        // Verify the listener stops accepting new connections even while `client`
-        // holds an idle keep-alive socket.
         let mut stopped = false;
         for _ in 0..40 {
             if tokio::net::TcpStream::connect(addr).await.is_err() {

@@ -49,3 +49,6 @@ version = { workspace = true }
 pager = { path = "../pager", features = ["test-support"] }
 
 [features]
+
+[lints]
+workspace = true

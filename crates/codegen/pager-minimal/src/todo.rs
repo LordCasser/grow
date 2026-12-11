@@ -26,9 +26,11 @@ pub(super) const MAX_TODO_ROWS: u16 = 8;
 /// A new turn that creates fresh pending todos re-shows it immediately. `force`
 /// (Ctrl+T) pins it visible regardless, e.g. to review a finished list.
 pub(super) fn todo_panel_visible(agent: &pager::app::agent_view::AgentView, force: bool) -> bool {
-    let todos = pager::minimal_api::agent_todo(agent).todos();
+    let todo_pane = pager::minimal_api::agent_todo(agent);
+    let todos = todo_pane.todos();
     if todos.is_empty() {
-        return false;
+        return todo_pane.active_headline().is_some()
+            && (force || pager::minimal_api::agent_state(agent).is_turn_running());
     }
     if force {
         return true;
@@ -42,14 +44,16 @@ pub(super) fn todo_panel_visible(agent: &pager::app::agent_view::AgentView, forc
 }
 
 /// Rows the todo panel will occupy (0 when hidden — see [`todo_panel_visible`] —
-/// or there are no todos), capped at [`MAX_TODO_ROWS`]. The overlay host uses
+/// or there are no todos/headline), capped at [`MAX_TODO_ROWS`]. The overlay host uses
 /// this to size the idle viewport to exactly its content so the prompt sits
 /// right after the committed conversation (no bottom-pin, no gap).
 pub(super) fn todo_panel_height(agent: &pager::app::agent_view::AgentView, force: bool) -> u16 {
     if !todo_panel_visible(agent, force) {
         return 0;
     }
-    let len = pager::minimal_api::agent_todo(agent).todos().len() as u16;
+    let todo_pane = pager::minimal_api::agent_todo(agent);
+    let header = u16::from(todo_pane.active_headline().is_some());
+    let len = header.saturating_add(todo_pane.todos().len() as u16);
     // Ctrl+T (force) expands the full list (clamped to the screen by the caller);
     // otherwise cap at `MAX_TODO_ROWS` with a `+N more` overflow row.
     if force { len } else { len.min(MAX_TODO_ROWS) }
@@ -83,12 +87,30 @@ pub(super) fn todo_panel_lines(
     max_rows: u16,
     force: bool,
 ) -> Vec<Line<'static>> {
-    let todos = pager::minimal_api::agent_todo(agent).todos();
-    if todos.is_empty() || max_rows == 0 {
+    let todo_pane = pager::minimal_api::agent_todo(agent);
+    let todos = todo_pane.todos();
+    let headline = todo_pane.active_headline();
+    if (todos.is_empty() && headline.is_none()) || max_rows == 0 {
         return Vec::new();
     }
     let theme = Theme::current();
-    let cap = max_rows as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut cap = max_rows as usize;
+    if let Some(h) = headline {
+        lines.push(Line::from(vec![
+            Span::styled("◆ ", Style::default().fg(theme.accent_system)),
+            Span::styled(
+                truncate_chars(h, 64),
+                Style::default()
+                    .fg(theme.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        cap = cap.saturating_sub(1);
+    }
+    if todos.is_empty() || cap == 0 {
+        return lines;
+    }
     let overflow = todos.len() > cap;
     // Leave the last row for the overflow marker when truncating.
     let shown = if overflow {
@@ -130,38 +152,35 @@ pub(super) fn todo_panel_lines(
         todos.iter().take(shown).collect()
     };
 
-    let mut lines: Vec<Line<'static>> = selected
-        .into_iter()
-        .map(|t| {
-            let (glyph, style) = match t.status {
-                TodoStatus::Pending => ("\u{25a1}", Style::default().fg(theme.text_primary)),
-                TodoStatus::InProgress => (
-                    "\u{25b6}",
-                    Style::default()
-                        .fg(theme.warning)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                TodoStatus::Blocked => (
-                    pager::glyphs::blocked_mark(),
-                    Style::default().fg(theme.accent_error),
-                ),
-                TodoStatus::Completed => (pager::glyphs::check_mark(), theme.muted()),
-                TodoStatus::Cancelled => (
-                    pager::glyphs::ballot_x(),
-                    theme.muted().add_modifier(Modifier::CROSSED_OUT),
-                ),
-            };
-            let content = truncate_chars(t.content.lines().next().unwrap_or("").trim(), 64);
-            // No leading pad: the caller places the panel at the shared
-            // live-region left edge (`live::live_left_inset` = 0, flush-left),
-            // so the glyph
-            // column lines up with committed `◆` bullets and the prompt `❯`.
-            Line::from(vec![
-                Span::styled(format!("{glyph} "), style),
-                Span::styled(content, style),
-            ])
-        })
-        .collect();
+    lines.extend(selected.into_iter().map(|t| {
+        let (glyph, style) = match t.status {
+            TodoStatus::Pending => ("\u{25a1}", Style::default().fg(theme.text_primary)),
+            TodoStatus::InProgress => (
+                "\u{25b6}",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            TodoStatus::Blocked => (
+                pager::glyphs::blocked_mark(),
+                Style::default().fg(theme.accent_error),
+            ),
+            TodoStatus::Completed => (pager::glyphs::check_mark(), theme.muted()),
+            TodoStatus::Cancelled => (
+                pager::glyphs::ballot_x(),
+                theme.muted().add_modifier(Modifier::CROSSED_OUT),
+            ),
+        };
+        let content = truncate_chars(t.content.lines().next().unwrap_or("").trim(), 64);
+        // No leading pad: the caller places the panel at the shared
+        // live-region left edge (`live::live_left_inset` = 0, flush-left),
+        // so the glyph
+        // column lines up with committed `◆` bullets and the prompt `❯`.
+        Line::from(vec![
+            Span::styled(format!("{glyph} "), style),
+            Span::styled(content, style),
+        ])
+    }));
 
     if overflow {
         let remaining = todos.len() - shown;
@@ -346,5 +365,40 @@ mod tests {
             texts2[0].contains("late blocked"),
             "blocked item must outrank earlier pending items on overflow, got {texts2:?}"
         );
+    }
+
+    #[test]
+    fn todo_panel_renders_active_headline_with_matching_height() {
+        use pager::app::session::AgentState;
+        use pager::minimal_api;
+
+        let mut a = agent();
+        minimal_api::agent_todo_mut(&mut a)
+            .set_active_headline(Some("Investigating Goal regression".into()));
+
+        // Headline-only board stays hidden when idle unless pinned, and shows while running.
+        assert!(!todo_panel_visible(&a, false));
+        assert!(todo_panel_visible(&a, true));
+        minimal_api::set_agent_state_for_test(&mut a, AgentState::TurnRunning);
+        assert!(todo_panel_visible(&a, false));
+        assert_eq!(todo_panel_height(&a, false), 1);
+        let headline_only = todo_panel_lines(&a, MAX_TODO_ROWS, false);
+        assert_eq!(headline_only.len() as u16, todo_panel_height(&a, false));
+        assert!(line_text(&headline_only[0]).contains("Investigating Goal regression"));
+
+        // Headline + overflowing items keeps `todo_panel_height == todo_panel_lines.len()`.
+        minimal_api::agent_todo_mut(&mut a).hydrate_task_board(
+            (0..10)
+                .map(|i| todo(&format!("step {i}"), TodoStatus::Pending))
+                .collect(),
+            Some(2),
+            Some("Executing steps".into()),
+        );
+        let h = todo_panel_height(&a, false);
+        assert_eq!(h, MAX_TODO_ROWS);
+        let with_items = todo_panel_lines(&a, h, false);
+        assert_eq!(with_items.len() as u16, h);
+        assert!(line_text(&with_items[0]).contains("Executing steps"));
+        assert!(line_text(with_items.last().unwrap()).contains("+4 more"));
     }
 }

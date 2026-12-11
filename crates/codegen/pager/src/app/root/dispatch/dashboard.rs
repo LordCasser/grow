@@ -83,7 +83,7 @@ fn configure_dashboard_state(app: &mut AppView) {
         d.dispatch.slash_controller.set_selection_context(
             None,
             d.pending_behavior,
-            false,
+            crate::app::agent_view::AgentView::grow_goal_enabled(),
             None,
             app.auto_mode_gate,
             d.pending_permission.as_canonical(),
@@ -1243,7 +1243,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                     .map(|(id, _info)| (id.0.to_string(), id.clone()))
                     .collect(),
                 behavior_mode: pending_behavior,
-                goal_available: false,
+                goal_available: crate::app::agent_view::AgentView::grow_goal_enabled(),
                 show_tips: show_tips_from_app,
                 auto_update: auto_update_from_app,
                 vim_mode: crate::appearance::cache::load_vim_mode(),
@@ -1331,7 +1331,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                 d.dispatch.slash_controller.set_selection_context(
                     None,
                     mode,
-                    false,
+                    crate::app::agent_view::AgentView::grow_goal_enabled(),
                     None,
                     app.auto_mode_gate,
                     d.pending_permission.as_canonical(),
@@ -1377,7 +1377,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                 d.dispatch.slash_controller.set_selection_context(
                     None,
                     d.pending_behavior,
-                    false,
+                    crate::app::agent_view::AgentView::grow_goal_enabled(),
                     None,
                     app.auto_mode_gate,
                     permission.as_canonical(),

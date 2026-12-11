@@ -167,11 +167,15 @@ impl ModeTracker {
                     // entry for `<0u`, and over-counting depth here risks the
                     // destructive extra pop at exit.
                     let n = parse_decimal(&body[1..]).filter(|&n| n > 0).unwrap_or(1);
-                    let _ = self.kitty_depth.fetch_update(
+                    let mut depth = self.kitty_depth.load(Ordering::SeqCst);
+                    while let Err(actual) = self.kitty_depth.compare_exchange_weak(
+                        depth,
+                        depth.saturating_sub(n),
                         Ordering::SeqCst,
                         Ordering::SeqCst,
-                        |depth| Some(depth.saturating_sub(n)),
-                    );
+                    ) {
+                        depth = actual;
+                    }
                 }
                 // `CSI u` restores the cursor, `CSI ? u` queries, and
                 // `CSI = .. u` sets flags without pushing — none are stack

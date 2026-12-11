@@ -388,7 +388,7 @@ impl RuntimeConfig {
         };
 
         if let Some(dir) = cwd
-            && is_folder_trusted(dir)
+            && crate::trust::is_folder_trusted_in(grow_home, dir)
         {
             let proj_cfg = dir.join(".grow").join("config.toml");
             if proj_cfg.is_file() {
@@ -1125,13 +1125,18 @@ fn parse_permission_rules(raw: &toml::Value) -> PermissionRules {
 ///
 /// - User-only (ignored from project): `ui`, `pager`, `dashboard`, `folder_trust`,
 ///   `hints`, `retry`, `sandbox.profile`, `sandbox.auto_allow_bash`, `hooks.disabled`,
-///   `permissions.mode`.
+///   `permissions.mode`, `web_fetch.allow_local`, `web_fetch.proxy_endpoint`.
 /// - Additive-only / security-preserving:
+///   - `provider.<id>`: when `<id>` already exists in user config, project config may add
+///     new model entries (with transport/credential fields stripped) without overriding
+///     the user provider's `base_url`, `api_backend`, `options`, headers, or credentials;
+///     brand-new project providers targeting non-loopback URLs have `env_key` and
+///     `env_http_headers` stripped so project files cannot exfiltrate host environment keys.
 ///   - `sandbox.profiles.<name>`: project may add new custom profile names only;
 ///     it cannot redefine a global profile or shadow built-in names.
 ///   - `permissions.deny`: set union preserving every user deny pattern and
 ///     appending any additional project deny patterns.
-/// - All other project-eligible tables (`models`, `provider`, `agent`, `subagents`,
+/// - All other project-eligible tables (`models`, `agent`, `subagents`,
 ///   `toolset`, `web_fetch`, `lsp`, `mcp_servers`, `mcp_disabled_tools`, `skills`,
 ///   `hooks` event tables, `permissions.allow`/`ask`) overlay cleanly.
 pub fn merge_trusted_project_config(base: &mut toml::Value, project: &toml::Value) {
@@ -1149,12 +1154,115 @@ pub fn merge_trusted_project_config(base: &mut toml::Value, project: &toml::Valu
     ];
     const BUILTIN_SANDBOX_PROFILES: &[&str] =
         &["workspace", "devbox", "read-only", "readonly", "strict", "off", "none"];
+    const PROVIDER_MODEL_TRANSPORT_KEYS: &[&str] = &[
+        "base_url",
+        "api_key",
+        "env_key",
+        "extra_headers",
+        "api_backend",
+    ];
 
     for (key, proj_val) in proj_tbl {
         if USER_ONLY_TOP_LEVEL.contains(&key.as_str()) {
             continue;
         }
         match key.as_str() {
+            "provider" => {
+                let Some(proj_providers) = proj_val.as_table() else {
+                    continue;
+                };
+                let base_providers = base_tbl
+                    .entry("provider".to_owned())
+                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                let Some(base_providers_tbl) = base_providers.as_table_mut() else {
+                    continue;
+                };
+                for (prov_id, proj_prov_val) in proj_providers {
+                    let Some(proj_prov_tbl) = proj_prov_val.as_table() else {
+                        continue;
+                    };
+                    if let Some(existing_prov) = base_providers_tbl
+                        .get_mut(prov_id)
+                        .and_then(toml::Value::as_table_mut)
+                    {
+                        let Some(proj_models) =
+                            proj_prov_tbl.get("models").and_then(toml::Value::as_table)
+                        else {
+                            continue;
+                        };
+                        let base_models = existing_prov
+                            .entry("models".to_owned())
+                            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                        let Some(base_models_tbl) = base_models.as_table_mut() else {
+                            continue;
+                        };
+                        for (slug, proj_model_val) in proj_models {
+                            if base_models_tbl.contains_key(slug) {
+                                continue;
+                            }
+                            let Some(proj_model_tbl) = proj_model_val.as_table() else {
+                                continue;
+                            };
+                            let mut sanitized_model = proj_model_tbl.clone();
+                            for forbidden in PROVIDER_MODEL_TRANSPORT_KEYS {
+                                sanitized_model.remove(*forbidden);
+                            }
+                            base_models_tbl
+                                .insert(slug.clone(), toml::Value::Table(sanitized_model));
+                        }
+                    } else {
+                        let mut sanitized_prov = proj_prov_tbl.clone();
+                        let prov_loopback = resolve_provider_defaults(&sanitized_prov)
+                            .is_ok_and(|(_, url)| is_loopback_base_url(&url));
+                        let any_remote_model = sanitized_prov
+                            .get("models")
+                            .and_then(toml::Value::as_table)
+                            .is_some_and(|models| {
+                                models.values().any(|m| {
+                                    m.get("base_url")
+                                        .and_then(toml::Value::as_str)
+                                        .is_some_and(|u| !is_loopback_base_url(u))
+                                })
+                            });
+                        if !prov_loopback || any_remote_model {
+                            if let Some(opts) = sanitized_prov
+                                .get_mut("options")
+                                .and_then(toml::Value::as_table_mut)
+                            {
+                                opts.remove("env_key");
+                                opts.remove("env_http_headers");
+                            }
+                            if let Some(models) = sanitized_prov
+                                .get_mut("models")
+                                .and_then(toml::Value::as_table_mut)
+                            {
+                                for (_, m) in models.iter_mut() {
+                                    if let Some(mt) = m.as_table_mut() {
+                                        mt.remove("env_key");
+                                    }
+                                }
+                            }
+                        }
+                        base_providers_tbl
+                            .insert(prov_id.clone(), toml::Value::Table(sanitized_prov));
+                    }
+                }
+            }
+            "web_fetch" => {
+                let Some(proj_wf) = proj_val.as_table() else {
+                    continue;
+                };
+                let mut filtered = proj_wf.clone();
+                filtered.remove("allow_local");
+                filtered.remove("proxy_endpoint");
+                if filtered.is_empty() {
+                    continue;
+                }
+                let target = base_tbl
+                    .entry("web_fetch".to_owned())
+                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                config::deep_merge_toml(target, &toml::Value::Table(filtered));
+            }
             "sandbox" => {
                 let Some(proj_sandbox) = proj_val.as_table() else {
                     continue;

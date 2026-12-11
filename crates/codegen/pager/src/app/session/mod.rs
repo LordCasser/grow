@@ -1362,6 +1362,8 @@ impl AgentSession {
         self.plan_mode_active = false;
         self.plan_phase = None;
         self.plan_completed = false;
+        self.goal_state = None;
+        self.tracker.clear_behavior_availability();
     }
 
     pub(crate) fn apply_behavior_direct(&mut self, behavior: tools::types::BehaviorId) {

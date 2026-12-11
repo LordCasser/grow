@@ -46,7 +46,7 @@ pub fn canonicalize_grow_path(path: &Path) -> PathBuf {
 /// - Root user files & project-symmetrical extensions: `config.toml`, `trust.toml`,
 ///   `AGENTS.md`, `agents/`, `skills/`, `hooks/`, `rules/`, `logo/`
 /// - High-trust executables: `bin/grow`, `bin/vendor/`
-/// - Durable machine state: `state/{sessions,session-files,checkpoints,worktrees/{sessions,pool},worktrees.db,drafts,last-copy.txt,ui.json}`
+/// - Durable machine state: `state/{sessions,session-files,worktrees/{sessions,pool},worktrees.db,drafts,last-copy.txt,ui.json}`
 /// - Rebuildable caches: `cache/{downloads,completions,version.json,docs,bwrap-deny-file,bwrap-deny-dir}`
 /// - Unified logs & diagnostics: `logs/{unified.jsonl,hooks.log,debug,traces,memtrace,crash,sandbox-events.jsonl}`
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -95,7 +95,6 @@ impl GrowPaths {
             &self.state_dir(),
             &self.sessions_dir(),
             &self.session_files_root(),
-            &self.checkpoints_dir(),
             &self.worktrees_sessions_dir(),
             &self.worktrees_pool_dir(),
             &self.drafts_dir(),
@@ -187,15 +186,6 @@ impl GrowPaths {
         self.session_files_root().join(session_id)
     }
 
-    /// Root for per-workspace bare shadow git `/rewind` checkpoint repos (`$GROW_HOME/state/checkpoints/`).
-    pub fn checkpoints_dir(&self) -> PathBuf {
-        self.state_dir().join("checkpoints")
-    }
-
-    /// Per-workspace bare shadow git repository (`$GROW_HOME/state/checkpoints/<ws-hash>.git`).
-    pub fn checkpoint_repo_dir(&self, workspace_hash: &str) -> PathBuf {
-        self.checkpoints_dir().join(format!("{workspace_hash}.git"))
-    }
 
     pub fn worktrees_root(&self) -> PathBuf {
         self.state_dir().join("worktrees")
@@ -366,10 +356,6 @@ mod tests {
             paths.root().join("state/session-files/s1")
         );
         assert_eq!(
-            paths.checkpoint_repo_dir("abcd1234"),
-            paths.root().join("state/checkpoints/abcd1234.git")
-        );
-        assert_eq!(
             paths.worktrees_sessions_dir(),
             paths.root().join("state/worktrees/sessions")
         );
@@ -400,7 +386,6 @@ mod tests {
             paths.bin_dir(),
             paths.sessions_dir(),
             paths.session_files_root(),
-            paths.checkpoints_dir(),
             paths.worktrees_sessions_dir(),
             paths.worktrees_pool_dir(),
             paths.drafts_dir(),

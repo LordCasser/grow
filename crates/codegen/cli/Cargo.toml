@@ -93,3 +93,6 @@ release-dist = ["pager/release-dist"]
 # Package-manager-managed downstream build: self-update
 # disabled; upgrades via the package manager.
 distro-pm = ["update/distro-pm"]
+
+[lints]
+workspace = true

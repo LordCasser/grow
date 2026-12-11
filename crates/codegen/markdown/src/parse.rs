@@ -497,6 +497,33 @@ struct PendingCodeBlock {
     /// normalized to `\n` — i.e. the clean diagram/code source.
     body_text: String,
     body_seen: bool,
+    /// Indices in `buffers.highlights` holding the opening `code_language`
+    /// label and line-break highlights, reverted to `code_outer` when the
+    /// closed fence renders as an inline diagram.
+    opening_label_highlights: Range<usize>,
+}
+
+/// Byte range of the raw info string within an opening fence line slice,
+/// skipping the leading `` ` `` or `~` fence run and trimming ASCII horizontal
+/// whitespace plus trailing `\r`/`\n`.
+fn raw_fence_info_range(opening: &str) -> Option<Range<usize>> {
+    let bytes = opening.as_bytes();
+    let delim_start = bytes.iter().position(|&b| b == b'`' || b == b'~')?;
+    let fence_byte = bytes[delim_start];
+    let delim_len = bytes[delim_start..]
+        .iter()
+        .take_while(|&&b| b == fence_byte)
+        .count();
+    let after_fence = delim_start + delim_len;
+    let mut end = opening.len();
+    while end > after_fence && matches!(bytes[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+        end -= 1;
+    }
+    let mut start = after_fence;
+    while start < end && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    (start < end).then_some(start..end)
 }
 
 /// Markdown parser that processes events and populates buffers.
@@ -958,6 +985,13 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                         && range.end < self.text.len()
                         && self.try_push_mermaid(&text, &range)
                     {
+                        if let Some(ref pending) = self.pending_code_block {
+                            for hl in
+                                &mut self.buffers.highlights[pending.opening_label_highlights.clone()]
+                            {
+                                hl.style = Some(self.ms.code_outer);
+                            }
+                        }
                         return;
                     }
                     let highlighted = match parent_code_block {
@@ -1287,25 +1321,6 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                 None
             }
             Tag::CodeBlock(code) => {
-                // Track the fenced block so its body span can be reported once
-                // the fence closes. The body starts just past the opening fence
-                // line; an empty-body fence keeps this empty range. Indented
-                // code blocks are not fences and report no span.
-                self.pending_code_block = match code {
-                    CodeBlockKind::Fenced(lang) => {
-                        let body_start = self.text[range.start..]
-                            .find('\n')
-                            .map_or(range.end, |nl| range.start + nl + 1);
-                        Some(PendingCodeBlock {
-                            info: lang.to_string(),
-                            body_range: body_start..body_start,
-                            body_text: String::new(),
-                            body_seen: false,
-                        })
-                    }
-                    CodeBlockKind::Indented => None,
-                };
-
                 // pulldown-cmark reports the code-block range starting at the
                 // fence marker (```), excluding any leading indentation on the
                 // opening-fence line. That indentation is present whenever the
@@ -1331,20 +1346,36 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                     style: Some(self.ms.code_outer),
                     range: fence_start..range.end,
                 });
-                match code {
-                    CodeBlockKind::Fenced(lang) if !lang.is_empty() => {
-                        if let Some(r) =
-                            find_substring(&self.text[range.clone()], lang, true, false)
-                        {
-                            let range = (r.start + range.start)..(r.end + range.start);
+                self.pending_code_block = match code {
+                    CodeBlockKind::Fenced(lang) => {
+                        let block = &self.text[range.clone()];
+                        let opening = block.split_inclusive('\n').next().unwrap_or_default();
+                        let body_start = range.start + opening.len();
+                        let hl_start = self.buffers.highlights.len() + more.len();
+                        if let Some(r) = raw_fence_info_range(opening) {
                             more.push(Highlight {
                                 style: Some(self.ms.code_language),
-                                range,
+                                range: range.start + r.start..range.start + r.end,
                             });
+                            // Show the opening line break exactly when its label is visible.
+                            if opening.ends_with('\n') {
+                                more.push(Highlight {
+                                    style: Some(self.ms.code_language),
+                                    range: body_start - 1..body_start,
+                                });
+                            }
                         }
+                        let hl_end = self.buffers.highlights.len() + more.len();
+                        Some(PendingCodeBlock {
+                            info: lang.to_string(),
+                            body_range: body_start..body_start,
+                            body_text: String::new(),
+                            body_seen: false,
+                            opening_label_highlights: hl_start..hl_end,
+                        })
                     }
-                    _ => (),
-                }
+                    CodeBlockKind::Indented => None,
+                };
                 None
             }
             Tag::HtmlBlock => {

@@ -36,10 +36,7 @@ impl AgentView {
         let rw = self.rewind_state.as_ref()?;
         match &rw.phase {
             crate::views::rewind::RewindPhase::Picker { .. }
-            | crate::views::rewind::RewindPhase::ModeSelect { .. }
-            | crate::views::rewind::RewindPhase::Previewing { .. }
             | crate::views::rewind::RewindPhase::Confirm { .. }
-            | crate::views::rewind::RewindPhase::ConversationOnlyConfirm { .. }
             | crate::views::rewind::RewindPhase::Executing { .. } => Some(rw.anchor_entry_idx),
             crate::views::rewind::RewindPhase::Loading
             | crate::views::rewind::RewindPhase::CancelOffer { .. }
@@ -116,17 +113,9 @@ impl AgentView {
         match input {
             RewindInput::Dismissed => InputOutcome::Action(Action::RewindDismiss),
             RewindInput::CancelTurnThenProceed => InputOutcome::Action(Action::RewindCancelOffer),
-            RewindInput::SelectMode(mode, target) => {
-                InputOutcome::Action(Action::RewindSelectMode(mode, target))
-            }
-            RewindInput::Confirm(target, mode) => {
-                InputOutcome::Action(Action::RewindConfirm(target, mode))
-            }
-            RewindInput::BackToModeSelect => InputOutcome::Action(Action::RewindBackToModeSelect),
+            RewindInput::Confirm(target) => InputOutcome::Action(Action::RewindConfirm(target)),
+            RewindInput::BackToPicker => InputOutcome::Action(Action::RewindBackToPicker),
             RewindInput::DismissError => InputOutcome::Action(Action::RewindDismissError),
-            RewindInput::ConversationOnlyConfirm(target) => {
-                InputOutcome::Action(Action::RewindConversationOnlyConfirm(target))
-            }
             RewindInput::PickerSelect(prompt_index) => {
                 InputOutcome::Action(Action::RewindPickerSelect(prompt_index))
             }
@@ -234,8 +223,6 @@ mod sync_rewind_anchor_to_picker_tests {
         let pt = |pi: usize, preview: &str| RewindPointInfo {
             prompt_index: pi,
             created_at: String::new(),
-            num_file_snapshots: 0,
-            has_file_changes: false,
             prompt_preview: Some(preview.into()),
         };
         let points = vec![pt(2, "charlie"), pt(1, "bravo"), pt(0, "alpha")];

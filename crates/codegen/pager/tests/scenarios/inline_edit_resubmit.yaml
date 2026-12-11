@@ -54,22 +54,15 @@ steps:
     timeout_ms: 10000
   - action: keys
     keys: "<Enter>"
-  # Inline variant of the rewind mode-select: retitled, files-only hidden.
+  # Inline variant of the conversation rewind confirmation.
   - action: wait_for_text
     text: "Resubmit from here"
     timeout_ms: 15000
-  - action: assert_not_contains
-    text: "File changes only"
-  - action: screenshot
-    name: inline-mode-select
-    note: Inline resubmit popup with a/b rows and no files-only option.
-  # b = Conversation only; target is the first prompt, so the classic
-  # last-prompt confirm popup follows.
-  - action: keys
-    keys: "b"
-  - action: wait_for_text
+  - action: assert_contains
     text: "Confirm rewind"
-    timeout_ms: 15000
+  - action: screenshot
+    name: inline-confirm
+    note: Inline resubmit conversation-rewind confirm popup.
   - action: keys
     keys: "y"
   # The rewind lands and the EDITED prompt is resubmitted: the second

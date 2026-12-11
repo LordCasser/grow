@@ -1352,40 +1352,6 @@ Pinned rewind JSONL readers SHALL reject a nonblank record that fails deserializ
 - **WHEN** the pinned metadata reader encounters a record it cannot deserialize, including a malformed nested snapshot
 - **THEN** the picker request reports failure without consuming the historical source or presenting in-memory points as a complete checkpoint list.
 
-### Requirement: Rewind file modes consider the affected checkpoint range
-Rewind mode selection SHALL consider file changes at the target prompt and all later checkpoints when determining file-mode availability. It SHALL recompute the same range when returning from preview. Inline edit SHALL retain its existing FilesOnly exclusion.
-
-#### Scenario: Later checkpoint has changes
-- **WHEN** the selected checkpoint has no own file changes but a later checkpoint does
-- **THEN** ordinary rewind offers FilesOnly for the selected target, including after back navigation.
-
-#### Scenario: Changes precede the target
-- **WHEN** file changes exist only before the target
-- **THEN** those earlier changes do not enable FilesOnly for that target.
-
-#### Scenario: Inline resubmission
-- **WHEN** inline edit selects a target with later file changes
-- **THEN** file changes are recognized while FilesOnly stays excluded.
-
-#### Scenario: Preselected target bypasses the picker
-- **WHEN** points finish loading for a preselected rewind target, including an inline edit target
-- **THEN** file-mode eligibility includes all checkpoints at or after the resolved target and retains the inline FilesOnly exclusion.
-
-### Requirement: Rewind back navigation preserves the active target
-Returning to rewind mode selection SHALL preserve the current phase's explicit target, including when the cached checkpoint list is missing. Fallback selection SHALL be used only when the current phase does not carry a target.
-
-#### Scenario: Older target preview
-- **WHEN** an older checkpoint is selected and its preview confirmation returns to mode selection
-- **THEN** the original target remains selected rather than changing to the newest checkpoint.
-
-#### Scenario: Cached list unavailable
-- **WHEN** confirmation retains a target but cached checkpoint metadata is unavailable on return
-- **THEN** mode selection retains that target.
-
-#### Scenario: Conversation-only confirmation
-- **WHEN** the target-zero conversation-only confirmation returns to mode selection
-- **THEN** the target remains zero even if newer checkpoints exist.
-
 ### Requirement: Rewind reads belong to the requesting interaction
 The client SHALL apply points and preview results only to their current requesting interaction, session and phase. Dismissal SHALL invalidate the pending read. Starting a new read SHALL supersede the previous read. Execution results SHALL follow the separate session-binding reconciliation requirement.
 
@@ -5093,64 +5059,6 @@ LSP document state SHALL publish the revision and UTF-16 end position of a didOp
 - **WHEN** 越权路径、symlink 逃逸、超出 read 预算的请求或非 UTF-8 内容到达 client_fs 操作
 - **THEN** root-confinement 拒绝、symlink 逃逸拒绝、read cap 截断与 binary-safe 编码降级行为与既有契约一致。
 
-### Requirement: After-snapshot capture completes within a fixed budget and never fabricates states
-
-End-of-prompt after-snapshot capture SHALL bound the entire asynchronous read-observation round with one fixed total budget covering queueing and read waiting for every touched path, keeping the existing fan-out. The budget SHALL NOT be described as forcibly interrupting tracker lock acquisition or underlying synchronous I/O. Reads that finish within the budget SHALL be recorded; a read error, a non-UTF-8 body, or an expired budget SHALL leave that path's final state unknown (no after-snapshot entry) instead of recording a fabricated confirmed-absent snapshot. A read that confirms the file is absent SHALL record content `None`. A retried capture for the same prompt SHALL discard that prompt's previous after-snapshot entries before inserting new ones. After the budget expires, nothing SHALL write the prompt's rewind point later, and the implementation SHALL NOT claim the underlying read was terminated. The budget SHALL NOT be user-configurable.
-
-#### Scenario: A never-returning read cannot hold the prompt end
-
-- **WHEN** an after-read for a touched path never resolves while its underlying request sender stays alive
-- **THEN** end-of-prompt capture still returns within the fixed budget, earlier successful captures stay recorded, the unresponsive path has no after entry (unknown final state, not confirmed absent), and nothing writes the rewind point afterwards.
-
-#### Scenario: Read error or invalid UTF-8 stays unknown
-
-- **WHEN** an after-read fails, or returns bytes that are not valid UTF-8
-- **THEN** no after-snapshot entry is inserted for that path.
-
-#### Scenario: Confirmed absence is recorded as None
-
-- **WHEN** the after-read reports that the file does not exist
-- **THEN** the after entry records content `None`, and rewind clean detection may treat current absence as clean.
-
-#### Scenario: Retry discards stale after entries of the same prompt
-
-- **WHEN** capture runs again for a prompt whose earlier capture recorded after entries
-- **THEN** those stale entries are discarded first, so neither stale known states nor residue of an interrupted round survive next to the new capture.
-
-### Requirement: Rewind conflict detection preserves unknown after-snapshots
-
-Rewind preview conflict detection SHALL judge each path by the latest rewind point that touches it (before-snapshot membership) and only that point's own after-snapshot entry. A touched path whose latest touching point lacks an after entry SHALL report conflict type `snapshot_unavailable`, SHALL NOT be reported clean, and the preview SHALL name the unknown final state instead of claiming external modification, regardless of whether the file currently exists. An earlier point's after entry SHALL NOT be substituted for the unknown one. A confirmed-deleted after entry (content `None`) with the file currently absent SHALL remain clean. Folding later points into an earlier one SHALL remove the earlier same-path after entry whenever a later touching point lacks its own after entry. Forcing the rewind SHALL keep the existing explicit user-confirmed conflict semantics with no new approval step.
-
-#### Scenario: Latest touching point is unknown
-
-- **WHEN** the latest point touching a path has no after entry while an earlier point records one
-- **THEN** the preview reports `snapshot_unavailable` and does not report the path clean, regardless of current file state, and never uses the earlier entry.
-
-#### Scenario: Confirmed deletion stays clean
-
-- **WHEN** the latest touching point recorded content `None` and the file is currently absent
-- **THEN** the path is reported clean.
-
-#### Scenario: Preview with unknown conflicts refuses clearly
-
-- **WHEN** a preview encounters `snapshot_unavailable` conflicts
-- **THEN** it refuses, names the unknown final states without asserting external modification for them, and mutates nothing.
-
-#### Scenario: Force keeps existing semantics
-
-- **WHEN** the user confirms execution on a rewind with conflicts, including `snapshot_unavailable`
-- **THEN** the rewind proceeds under the existing conflict-confirmation flow with no new approval step.
-
-#### Scenario: Merge must not resurface a stale known-after
-
-- **WHEN** later points that touch a path without an own after entry fold into an earlier point
-- **THEN** the earlier point's same-path after entry is removed, so the merged point presents the path as unknown.
-
-#### Scenario: Unknown survives persistence
-
-- **WHEN** a rewind point with an unknown after state round-trips through the rewind ledger or the lazy historical load
-- **THEN** the state remains unknown with no schema change, and metadata-only scans continue to work unchanged.
-
 ### Requirement: Stdio bridge observes closed sessions before reconnect replay
 
 The CLI stdio bridge SHALL deliver each nonempty outgoing message to its existing replay-cache parser before forwarding. The parser SHALL apply its supported session close operations to the same replay owner as initialize/new/load and SHALL leave unrelated methods unchanged. Closed sessions SHALL be excluded from later reconnect loads and primary restored-session selection; other cached sessions SHALL retain their deterministic replay order.
@@ -5845,17 +5753,6 @@ Grow v3 SHALL NOT expose cross-session memory storage, tools, CLI subcommands/fl
 - **WHEN** Grow starts via CLI or TUI
 - **THEN** `grow memory`, `--experimental-memory`, `--no-memory`, `/remember`, `/memory`, `/flush`, `/dream`, `# ` remember prompt mode, and `memory_search` / `memory_get` / `memory_write` tools are absent.
 
-### Requirement: Rewind file baselines reject symlink traversal and restore atomically with permissions
-`/rewind` workspace file baseline capture and restoration SHALL inspect paths without following symlinks, refuse to capture or overwrite symlinks, preserve Unix file permission bits across restore, replace restored files atomically, and delete consumed baseline records only after their file restorations succeed.
-
-#### Scenario: Symlink placed at a tracked path is refused during rewind
-- **WHEN** a tracked workspace path is replaced with a symlink pointing outside the workspace and `/rewind` attempts to restore that safe point
-- **THEN** restoration returns an error and the external symlink target remains byte-for-byte untouched.
-
-#### Scenario: Executable file mode survives rewind restoration
-- **WHEN** a `0755` script is recorded at a safe point, subsequently modified or deleted, and then restored by `/rewind`
-- **THEN** the restored file matches the original bytes and retains `0755` permissions.
-
 ### Requirement: User-facing storage locations reflect the tiered Grow home layout
 CLI and TUI diagnostics, draft recovery, clipboard fallback, disk usage reporting (`grow du`), and update downloads SHALL target the tiered `$GROW_HOME/{bin,state,cache,logs}` paths without creating stray files in `$GROW_HOME` root.
 
@@ -6388,3 +6285,44 @@ Grow SHALL subscribe to live events across the root and child conversations with
 #### Scenario: Recover a bounded subscription
 - **WHEN** the SDK terminates a subscriber with slow-observer
 - **THEN** Grow opens a new subscription with the same filtering and coalescing and publishes its own fresh session snapshot to reconcile missed lifecycle updates.
+
+### Requirement: Visible code fence labels occupy their own line
+Pager 的 Markdown 渲染器 SHALL 将可见的围栏语言标签按原始起始围栏行的标签字节区间显示在其自己的行，正文行范围仅包含代码；当闭合的 `mermaid` 围栏成功渲染为内联图形时，渲染器 SHALL 隐藏起始 `mermaid` 标签行，不在图形上方残留多余标签文本。
+
+#### Scenario: 带语言标签的单行命令
+- **WHEN** 在实时输出或回放中渲染带 `bash` 标签或含转义/HTML 实体 info 标签（如 `c&#43;&#43;`）的代码块
+- **THEN** 原始标签与代码正文分别占独立行，正文行范围和代码内容均不包含标签。
+
+#### Scenario: 隐藏或省略语言标签及内联 Mermaid 图形
+- **WHEN** 当前样式隐藏语言标签、围栏没有标签，或闭合的 `mermaid` 围栏已渲染为内联图形
+- **THEN** 正文或内联图形之前不产生额外的标签行；尚未闭合或回退为源码显示的 `mermaid` 代码块仍按普通代码块保留可见标签行。
+
+### Requirement: Local `/trajectory` viewer enforces capability token, Host validation, XSS escaping, and bounded reads
+The local `/trajectory` HTTP server SHALL generate an unguessable per-launch capability token in its URL path, reject requests with non-loopback `Host` headers, send a restrictive `Content-Security-Policy`, HTML-escape all record metadata rendered in the DOM, serve `HEAD` requests via file metadata without parsing `journal.jsonl`, and bound per-request journal reads. Silent auto-update archive downloads SHALL enforce `RELEASE_ARCHIVE_MAX_BYTES`.
+
+#### Scenario: Unauthenticated root request or foreign Host header is rejected
+- **WHEN** a browser page probes `/api/records` without the launch capability token or sends `Host: attacker.rebind.invalid`
+- **THEN** the `/trajectory` server rejects the request without reading or returning `journal.jsonl` records.
+
+#### Scenario: Malicious HTML in record kind or conversation ID is escaped
+- **WHEN** a journal record contains `<img src=x onerror=alert(1)>` in `kind`, `type`, or `conversationId`
+- **THEN** the trajectory viewer escapes all HTML entities and renders the literal text without executing script.
+
+### Requirement: Goal availability, minimal-mode Goal projection, and session lifecycle hygiene
+Grow SHALL enable `BehaviorId::Goal` and `/goal` before a runtime `BehaviorAvailability` projection arrives (including on welcome tabs, unbound `/new` views, and `/dashboard`) whenever `GROW_GOAL` is enabled (default `true`), and defer to the session's authoritative `BehaviorAvailability` once projected. Minimal mode SHALL display the session's persisted `GoalState` status and objective summary in its prompt info bar even when the active Behavior switches away from `Goal`. Rebinding an agent view to a different session ID or unbinding it SHALL clear stale `goal_state`, `behavior_availability`, Goal overlays, and `TodoPane` items. Rewinding conversation history SHALL clamp any `GoalState` usage baseline that exceeds the rewound session's cumulative token totals so subsequent Goal token accounting remains monotonic and accurate.
+
+#### Scenario: Welcome screen and Dashboard allow Goal selection before session binding
+- **WHEN** `GROW_GOAL` is unset or `true` and the user invokes `/behavior goal`, `/goal`, or cycles Behaviors on an unbound `AgentView` or `/dashboard`
+- **THEN** `BehaviorId::Goal` is treated as supported without requiring a legacy `"goal"` entry in `available_commands`, whereas `GROW_GOAL=0` disables pre-session `Goal` selection.
+
+#### Scenario: Minimal mode displays Goal status across Behaviors
+- **WHEN** a session holds an active, paused, blocked, or budget-limited `GoalState` and the active Behavior is `Goal`, `Normal`, or `Orchestrator`
+- **THEN** `pager-minimal`'s prompt info bar renders the Goal status (and objective summary) alongside the active Behavior while keeping `"goal"` visible.
+
+#### Scenario: Rebinding or unbinding clears prior session Goal and TaskBoard state
+- **WHEN** an `AgentView` with an active `GoalState`, `BehaviorAvailability`, Goal detail/interrupt state, and `TodoPane` entries binds to a new session ID or unbinds
+- **THEN** those prior-session fields reset immediately before any new session snapshot arrives.
+
+#### Scenario: Conversation rewind clamps Goal token baseline
+- **WHEN** a session sets a `Goal` after accumulating conversation tokens and then rewinds conversation history to an earlier checkpoint with lower cumulative tokens
+- **THEN** the persisted `GoalState` clamps its `baseline_usage` and `baseline_tokens` down to the rewound cumulative usage and updates `tokens_used` without negative wraparound or suppressed post-rewind token counting.

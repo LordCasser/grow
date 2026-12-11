@@ -39,7 +39,6 @@ use crate::permission::{
     GateDisposition, ProtectedEditPermission, ProtectedPathDisposition,
     build_unified_diff_preview, decide_permission_disposition, evaluate_protected_edit_targets,
 };
-use crate::storage::ShadowGitCheckpoints;
 
 pub type ProgressCallback = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -78,7 +77,6 @@ pub struct LiveToolGateState {
     pub draft_queue_weak: RwLock<Weak<RwLock<crate::queue::DraftQueue>>>,
     pub session_event_tx: RwLock<Option<RuntimeEventSender>>,
     pub steered_tool_calls: Mutex<std::collections::VecDeque<String>>,
-    pub file_snapshots: Mutex<ShadowGitCheckpoints>,
     pub progress_sinks: RwLock<HashMap<String, ProgressCallback>>,
     pub call_conversations: RwLock<HashMap<String, String>>,
     pub call_io_cache: Mutex<indexmap::IndexMap<String, CachedToolCallIo>>,
@@ -104,7 +102,6 @@ impl LiveToolGateState {
         subagent_mode: Option<PermissionMode>,
         rules: PermissionRules,
         classifier_model: Option<String>,
-        file_snapshots: ShadowGitCheckpoints,
     ) -> Arc<Self> {
         Arc::new(Self {
             permission_mode: RwLock::new(mode),
@@ -117,7 +114,6 @@ impl LiveToolGateState {
             draft_queue_weak: RwLock::new(Weak::new()),
             session_event_tx: RwLock::new(None),
             steered_tool_calls: Mutex::new(std::collections::VecDeque::new()),
-            file_snapshots: Mutex::new(file_snapshots),
             progress_sinks: RwLock::new(HashMap::new()),
             call_conversations: RwLock::new(HashMap::new()),
             call_io_cache: Mutex::new(indexmap::IndexMap::new()),
@@ -623,7 +619,6 @@ fn wrap_native_tool(
                     .insert(ctx.call_id.clone(), Arc::clone(progress_fn));
             }
 
-            // Capture pre-mutation file baseline under the latest Solaris safe point for `/rewind`.
             let effective_cwd = ctx
                 .conversation_metadata
                 .as_ref()
@@ -632,27 +627,6 @@ fn wrap_native_tool(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| base_cwd.clone());
             let scoped_args = scope_tool_args_to_cwd(&tool_name, args, &base_cwd, &effective_cwd);
-            if is_workspace_checkpoint_tool(&tool_name)
-                && effective_cwd == base_cwd
-                && let Some(session) = gate.session_weak.read().upgrade()
-                && let Ok(points) = session.safe_points(None)
-                && let Some(latest_id) = points
-                    .last()
-                    .and_then(|p| p.get("pointId").or_else(|| p.get("id")))
-                    .and_then(Value::as_str)
-            {
-                if let Err(err) = gate
-                    .file_snapshots
-                    .lock()
-                    .capture_point_if_missing(latest_id)
-                {
-                    tracing::warn!(
-                        point_id = latest_id,
-                        error = %err,
-                        "shadow-git checkpoint capture failed"
-                    );
-                }
-            }
 
             // Hard Worktree Escape Fence: isolated worktree subagents (`effective_cwd != base_cwd`)
             // can NEVER write outside their assigned worktree via built-in file-edit tools.
@@ -1293,14 +1267,6 @@ fn is_file_edit_tool(tool_name: &str) -> bool {
     )
 }
 
-fn is_workspace_checkpoint_tool(tool_name: &str) -> bool {
-    is_file_edit_tool(tool_name)
-        || matches!(
-            tool_name,
-            "bash" | "run_terminal_cmd" | "run_terminal_command"
-        )
-}
-
 /// Enforce a hard worktree path fence whenever an isolated subagent (`effective_cwd != base_cwd`)
 /// invokes a built-in file-edit tool: every target path MUST resolve inside `effective_cwd`.
 fn check_worktree_write_fence(
@@ -1326,15 +1292,14 @@ fn check_worktree_write_fence(
 /// Build the root-only host tool `worktree_land(action: "diff" | "apply" | "discard", conversation_id)`.
 ///
 /// Validates the child conversation's authoritative `metadata.isolatedWorktree == true` and
-/// managed worktree path under `$GROW_HOME/state/worktrees/`, captures a Stage 4 shadow-git
-/// `/rewind` checkpoint on `base_cwd` before `apply`, applies changes cleanly (preserving the
+/// managed worktree path under `$GROW_HOME/state/worktrees/`, applies changes cleanly (preserving the
 /// worktree on conflict), and cleans up the child worktree on `apply` success or `discard`.
 fn build_worktree_land_tool(
     base_cwd: PathBuf,
     gate: Arc<LiveToolGateState>,
 ) -> anyhow::Result<ToolDefinition> {
     let name = crate::presets::WORKTREE_LAND_TOOL_NAME.to_owned();
-    let description = "Inspect, serially apply, or discard changes from an isolated child subagent Git worktree back into the primary workspace (automatically captures a /rewind checkpoint before applying).".to_owned();
+    let description = "Inspect, serially apply, or discard changes from an isolated child subagent Git worktree back into the primary workspace.".to_owned();
     let parameters = json!({
         "type": "object",
         "properties": {
@@ -1434,25 +1399,6 @@ fn build_worktree_land_tool(
                     }))
                 }
                 "apply" => {
-                    // Capture Stage 4 shadow-git `/rewind` checkpoint on `base_cwd` BEFORE mutating workspace!
-                    if let Ok(points) = session.safe_points(None)
-                        && let Some(latest_id) = points
-                            .last()
-                            .and_then(|p| p.get("pointId").or_else(|| p.get("id")))
-                            .and_then(Value::as_str)
-                    {
-                        if let Err(err) = gate
-                            .file_snapshots
-                            .lock()
-                            .capture_point_if_missing(latest_id)
-                        {
-                            tracing::warn!(
-                                point_id = latest_id,
-                                error = %err,
-                                "pre-worktree_land shadow-git checkpoint failed"
-                            );
-                        }
-                    }
                     let wt = wt_path.clone();
                     let target = base_cwd.clone();
                     let report = tokio::task::spawn_blocking(move || {
@@ -1931,13 +1877,11 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
 
         let hooks = Arc::new(RuntimeHooks::load_for_cwd_in(&ws, &grow_home));
-        let checkpoints = ShadowGitCheckpoints::open_deferred(&grow_home, &ws, "s1", &ws);
         let gate = LiveToolGateState::new(
             PermissionMode::AlwaysApprove,
             Some(PermissionMode::Ask),
             PermissionRules::default(),
             None,
-            checkpoints,
         );
         *gate.allow_all_edits_in_session.write() = true;
 
@@ -2071,7 +2015,6 @@ mod tests {
             None,
             Default::default(),
             None,
-            ShadowGitCheckpoints::open_deferred(&grow_home, &ws, "sess-1", &fresh_session_files_dir),
         );
         let built = build_session_toolset(
             &ws,

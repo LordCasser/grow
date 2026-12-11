@@ -1922,6 +1922,7 @@ pub(crate) mod test_fixtures {
             version: 2,
             text: "server one".into(),
             attachments: Vec::new(),
+            skill_information: None,
             held_by_edit_id: None,
         }];
         agent.queue.sync_from_merged(

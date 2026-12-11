@@ -191,6 +191,55 @@ pub(super) fn blocks_to_content_parts(blocks: &[event_model::ContentBlock]) -> V
     parts
 }
 
+/// Extract explicit `/skill` invocation metadata (`grow/skillSelection`) attached to text
+/// blocks by [`crate::slash::host_command`] / [`crate::app::root::dispatch::prompt`] so the
+/// host runtime expands `SKILL.md` (`$ARGUMENTS`, `${GROW_SKILL_DIR}`, etc.) before dispatch.
+pub(super) fn extract_explicit_skill_selections(
+    blocks: &[event_model::ContentBlock],
+) -> Vec<grow_runtime::ExplicitSkillSelection> {
+    let mut out = Vec::new();
+    for block in blocks {
+        let event_model::ContentBlock::Text(t) = block else {
+            continue;
+        };
+        let Some(sel) = t
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("grow/skillSelection"))
+        else {
+            continue;
+        };
+        let name = sel
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let path = sel
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if name.is_empty() && path.is_empty() {
+            continue;
+        }
+        let plugin_name = sel
+            .get("plugin_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(grow_runtime::ExplicitSkillSelection {
+            name,
+            path,
+            plugin_name,
+            raw_text: t.text.clone(),
+        });
+    }
+    out
+}
+
 fn is_disk_full_error(raw: &str) -> bool {
     raw.contains(fast_worktree::OUT_OF_DISK_CONTEXT)
         || raw.contains(fast_worktree::ENOSPC_OS_MESSAGE)

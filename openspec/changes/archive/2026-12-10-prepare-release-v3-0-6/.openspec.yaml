@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-10
+skip_specs: true
+skip_specs_reason: 仅更新 Grow 的发行版本、锁文件和发布说明。会话回退、信任与沙箱边界、技能展开及 Goal 面板行为已由各自归档规范同步更新。

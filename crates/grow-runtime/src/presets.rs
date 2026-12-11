@@ -327,7 +327,7 @@ pub async fn discover_available_skills_in_home(
     cwd: &Path,
     cfg: &RuntimeConfig,
 ) -> Vec<SkillInfo> {
-    let trusted = crate::trust::is_folder_trusted(cwd);
+    let trusted = crate::trust::is_folder_trusted_in(grow_home, cwd);
     discover_available_skills_in_home_with_trust(grow_home, cwd, cfg, trusted).await
 }
 
@@ -576,20 +576,29 @@ pub async fn render_agent_system_prompt_with_rules(
     extra_rules: Option<&str>,
     available_models: Option<&IndexMap<String, ResolvedModelEntry>>,
 ) -> String {
-    let mut prompt_body = def.prompt_body.clone();
-    if !def.skills.is_empty()
-        && let Ok(preloaded) = resolve_preloaded_skills(&def.skills, available_skills).await
-    {
-        let injection = format_skills_for_injection(&preloaded);
-        if !injection.is_empty() {
-            prompt_body = Some(format!("{injection}{}", prompt_body.unwrap_or_default()));
+    let preloaded_skills_section = if !def.skills.is_empty() {
+        match resolve_preloaded_skills(&def.skills, available_skills).await {
+            Ok(preloaded) => {
+                let injection = format_skills_for_injection(&preloaded);
+                (!injection.trim().is_empty()).then_some(injection)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    agent = %def.name,
+                    error = %err,
+                    "failed to resolve preloaded skills for agent preset"
+                );
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let ctx = PromptContext {
         prompt_composition: def.prompt_composition.clone(),
         audience,
-        prompt_body,
+        prompt_body: def.prompt_body.clone(),
         agents_md_files: Vec::new(),
         is_non_interactive,
         system_prompt_label: DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
@@ -600,6 +609,9 @@ pub async fn render_agent_system_prompt_with_rules(
         && !head.trim().is_empty()
     {
         sections.push(head);
+    }
+    if let Some(skills_block) = preloaded_skills_section {
+        sections.push(skills_block);
     }
     if let Some(role) = ctx.render_role_with_renderer(renderer)
         && !role.trim().is_empty()
@@ -1658,5 +1670,55 @@ mod tests {
                 spec.profile_id
             );
         }
+    }
+
+    #[tokio::test]
+    async fn preloaded_skill_with_template_delimiters_bypasses_minijinja_and_preserves_role() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let skill_dir = tmp.path().join("jinja-hazard");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_path,
+            "---\nname: jinja-hazard\ndescription: template delimiter stress\n---\nLiteral template syntax: {{ broken {% if unclosed %}\n",
+        )
+        .expect("write skill");
+
+        let skill = SkillInfo {
+            name: "jinja-hazard".to_owned(),
+            description: "template delimiter stress".to_owned(),
+            path: skill_path.to_string_lossy().into_owned(),
+            enabled: true,
+            user_invocable: true,
+            ..Default::default()
+        };
+
+        let mut def = AgentDefinition::default_grow_build();
+        def.skills = vec!["jinja-hazard".to_owned()];
+        def.prompt_body = Some("ROLE_SENTINEL_KEEP_ALIVE".to_owned());
+
+        let renderer = sample_renderer();
+        let rendered = render_agent_system_prompt_with_rules(
+            &def,
+            PromptAudience::Primary,
+            Some(BehaviorId::Normal),
+            tmp.path(),
+            &renderer,
+            false,
+            None,
+            &[skill],
+            None,
+            None,
+        )
+        .await;
+
+        assert!(
+            rendered.contains("Literal template syntax: {{ broken {% if unclosed %}"),
+            "preloaded skill body with template delimiters must be injected verbatim"
+        );
+        assert!(
+            rendered.contains("ROLE_SENTINEL_KEEP_ALIVE"),
+            "agent role body must still render cleanly when preloaded skills contain template delimiters"
+        );
     }
 }

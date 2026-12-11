@@ -230,6 +230,8 @@ const MAX_TODO_FRACTION: f32 = 0.15;
 pub struct TodoPane {
     /// Raw todo items for this conversation's own Solaris `TaskBoard`.
     todos: Vec<TodoItem>,
+    /// Optional single-line `TaskBoard.activeHeadline` summarizing current work.
+    active_headline: Option<String>,
     /// Last applied Solaris `TaskBoard.rev` for monotonic live-event ordering.
     rev: Option<u64>,
     /// Filtered + styled entries for `ListPane` rendering.
@@ -276,6 +278,7 @@ impl TodoPane {
         list_state.set_clipboard_provider(Box::new(crate::clipboard::SystemClipboard));
         Self {
             todos: Vec::new(),
+            active_headline: None,
             rev: None,
             entries: Vec::new(),
             list_state,
@@ -302,14 +305,44 @@ impl TodoPane {
         self.rev
     }
 
+    /// Normalized single-line `TaskBoard.activeHeadline` for this conversation, if set.
+    pub fn active_headline(&self) -> Option<&str> {
+        self.active_headline.as_deref()
+    }
+
+    fn normalize_headline(headline: Option<String>) -> Option<String> {
+        headline.and_then(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
+    /// Set or clear the normalized `active_headline` directly.
+    pub fn set_active_headline(&mut self, headline: Option<String>) {
+        self.active_headline = Self::normalize_headline(headline);
+    }
+
     /// Authoritatively hydrate todo items from a full `SessionRuntimeSnapshot`
     /// (initial bind, `/resume`, `/rewind`, or watch-lag resync).
     ///
     /// Resets `rev` unconditionally (so `/rewind` lowering `rev` converges) and
     /// does NOT arm the transient badge flash animation.
     pub fn hydrate_todos(&mut self, items: Vec<TodoItem>, rev: Option<u64>) {
+        self.hydrate_task_board(items, rev, None);
+    }
+
+    /// Authoritatively hydrate `todos`, `rev`, and `active_headline` from a snapshot.
+    pub fn hydrate_task_board(
+        &mut self,
+        items: Vec<TodoItem>,
+        rev: Option<u64>,
+        active_headline: Option<String>,
+    ) {
         self.todos = items;
         self.rev = rev;
+        self.active_headline = Self::normalize_headline(active_headline);
         self.prev_counts = TodoCounts::from_items(&self.todos);
         self.badge_flash_until = None;
     }
@@ -320,12 +353,24 @@ impl TodoPane {
     /// than `self.rev`. When `rev` is `None` or `>= self.rev`, replaces `todos`
     /// and flashes the badge when counts change.
     pub fn update_todos_with_rev(&mut self, items: Vec<TodoItem>, rev: Option<u64>) -> bool {
+        self.update_task_board_with_rev(items, rev, None)
+    }
+
+    /// Apply a live `TaskBoard` update (`items`, `rev`, and `active_headline`)
+    /// with monotonic `rev` protection.
+    pub fn update_task_board_with_rev(
+        &mut self,
+        items: Vec<TodoItem>,
+        rev: Option<u64>,
+        active_headline: Option<String>,
+    ) -> bool {
         if let (Some(incoming), Some(current)) = (rev, self.rev)
             && incoming < current
         {
             return false;
         }
         self.todos = items;
+        self.active_headline = Self::normalize_headline(active_headline);
         if let Some(incoming) = rev {
             self.rev = Some(incoming);
         }
@@ -425,13 +470,15 @@ impl TodoPane {
         if !self.overlay.visible {
             return 0;
         }
+        let header = u16::from(self.active_headline.is_some());
         let count = self.visible_count();
         if count == 0 {
-            return 1;
+            return 1 + header;
         }
+        let min_rows = 1 + header;
         let fraction_cap = (view_height as f32 * MAX_TODO_FRACTION).floor() as u16;
-        let max = MAX_TODO_HEIGHT.min(fraction_cap).max(1);
-        (count as u16).min(max).max(1)
+        let max = MAX_TODO_HEIGHT.min(fraction_cap).max(min_rows);
+        (count as u16 + header).min(max).max(min_rows)
     }
 
     /// Number of items that pass the `show_done` filter.
@@ -505,8 +552,17 @@ impl TodoPane {
     ///
     /// Returns `true` if the event was consumed.
     pub fn handle_mouse(&mut self, kind: MouseEventKind, col: u16, row: u16, area: Rect) -> bool {
+        let list_area = if self.active_headline.is_some() {
+            Rect {
+                y: area.y.saturating_add(1),
+                height: area.height.saturating_sub(1),
+                ..area
+            }
+        } else {
+            area
+        };
         self.list_state
-            .handle_mouse_event(kind, col, row, area, &self.entries)
+            .handle_mouse_event(kind, col, row, list_area, &self.entries)
     }
 
     // -- Rendering -----------------------------------------------------------
@@ -547,7 +603,25 @@ impl TodoPane {
         }
 
         self.rebuild_entries();
-        let inner = Self::content_area(area, layout_cfg);
+        let mut inner = Self::content_area(area, layout_cfg);
+        if let Some(headline) = self.active_headline.as_deref()
+            && inner.height > 0
+            && inner.width > 0
+        {
+            let theme = crate::theme::Theme::current();
+            let header_line = Line::from(vec![
+                Span::styled("◆ ", Style::default().fg(theme.accent_system)),
+                Span::styled(
+                    headline.to_owned(),
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            buf.set_line(inner.x, inner.y, &header_line, inner.width);
+            inner.y = inner.y.saturating_add(1);
+            inner.height = inner.height.saturating_sub(1);
+        }
         if self.entries.is_empty() {
             // Empty state: placeholder message in muted style.
             if inner.height > 0 && inner.width > 0 {
@@ -559,6 +633,9 @@ impl TodoPane {
                 );
                 buf.set_span(inner.x, inner.y, &span, inner.width);
             }
+            return;
+        }
+        if inner.height == 0 || inner.width == 0 {
             return;
         }
         self.list_state
@@ -678,5 +755,47 @@ mod tests {
         assert_eq!(pane.rev(), Some(2));
         assert_eq!(pane.todos().len(), 1);
         assert!(!pane.badge_flash_active_at(Instant::now()));
+    }
+
+    #[test]
+    fn active_headline_renders_header_row_and_preserves_rev_ordering() {
+        use tools::implementations::grow_build::todo::TodoPriority;
+        let mk = |content: &str| TodoItem {
+            content: content.into(),
+            priority: TodoPriority::Medium,
+            status: TodoStatus::InProgress,
+            meta: None,
+        };
+        let mut pane = TodoPane::new();
+        pane.overlay.show();
+        assert_eq!(pane.desired_height(40), 1);
+
+        pane.hydrate_task_board(
+            vec![mk("Wire headline")],
+            Some(3),
+            Some("\n  Restoring current goal headline  \nignored second line".into()),
+        );
+        assert_eq!(pane.active_headline(), Some("Restoring current goal headline"));
+        assert_eq!(pane.desired_height(40), 2);
+
+        // Stale revision does not overwrite active_headline.
+        assert!(!pane.update_task_board_with_rev(
+            vec![mk("Stale")],
+            Some(2),
+            Some("Stale headline".into()),
+        ));
+        assert_eq!(pane.active_headline(), Some("Restoring current goal headline"));
+
+        let area = Rect::new(0, 0, 60, 2);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, false, &LayoutConfig::default());
+        let row0: String = (0..area.width)
+            .map(|x| buf[(x, 0)].symbol())
+            .collect();
+        let row1: String = (0..area.width)
+            .map(|x| buf[(x, 1)].symbol())
+            .collect();
+        assert!(row0.contains("Restoring current goal headline"), "row0={row0:?}");
+        assert!(row1.contains("Wire headline"), "row1={row1:?}");
     }
 }

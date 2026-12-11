@@ -1488,6 +1488,7 @@ impl AppView {
             version: 1,
             text: text.to_string(),
             attachments: Vec::new(),
+            skill_information: None,
             held_by_edit_id: None,
         };
         let opt = self

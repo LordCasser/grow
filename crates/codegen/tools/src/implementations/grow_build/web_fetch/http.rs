@@ -1,17 +1,78 @@
-//! Cached HTTP client with atomic invalidation for `web_fetch`.
+//! Cached HTTP client with atomic invalidation and connection-time SSRF DNS pinning
+//! for `web_fetch`.
 //!
 //! The `reqwest::Client` is held behind an `ArcSwapOption` so it can be
 //! atomically invalidated on transport errors, forcing the next call to rebuild
-//! with a fresh connection pool. This prevents connection pool poisoning
-//! (half-read connections being returned to the pool and corrupting subsequent
-//! requests).
+//! with a fresh connection pool. When no egress proxy is configured, a custom
+//! `reqwest::dns::Resolve` implementation validates every resolved IP address against
+//! `ssrf::is_blocked_for_host` at socket-connect time, closing the TOCTOU DNS-rebinding
+//! window between preflight `check_ssrf` and pooled HTTP connections.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use super::config::WebFetchParams;
 use super::error::WebFetchError;
+use super::ssrf;
+
+/// Connection-layer DNS resolver enforcing Grow's SSRF policy on every resolved IP
+/// immediately prior to TCP socket connection.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SsrfSafeResolver {
+    allow_local: bool,
+}
+
+impl SsrfSafeResolver {
+    pub(crate) fn new(allow_local: bool) -> Self {
+        Self { allow_local }
+    }
+
+    fn filter_resolved_addrs(
+        host: &str,
+        addrs: Vec<SocketAddr>,
+        allow_local: bool,
+    ) -> Result<Vec<SocketAddr>, std::io::Error> {
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("DNS resolution returned no addresses for {host}"),
+            ));
+        }
+        if let Some(blocked) = addrs
+            .iter()
+            .find(|addr| ssrf::is_blocked_for_host(addr.ip(), host, allow_local))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "SSRF blocked resolved non-public address {} for host {host}",
+                    blocked.ip()
+                ),
+            ));
+        }
+        Ok(addrs)
+    }
+}
+
+impl Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let allow_local = self.allow_local;
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+                .collect();
+            let safe_addrs = Self::filter_resolved_addrs(&host, addrs, allow_local)
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let iter: Addrs = Box::new(safe_addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
 
 /// Cached, invalidatable HTTP client for web fetching.
 ///
@@ -67,11 +128,14 @@ impl HttpClient {
             .brotli(true)
             .deflate(true);
 
-        // Route all traffic through the egress proxy when configured.
+        // Route all traffic through the egress proxy when configured; otherwise pin
+        // connection-time DNS resolution through SsrfSafeResolver to close TOCTOU rebinding.
         if let Some(ref endpoint) = params.proxy_endpoint {
             let proxy = reqwest::Proxy::all(endpoint)
                 .map_err(|e| WebFetchError::ProxyConfigError(e.to_string()))?;
             builder = builder.proxy(proxy);
+        } else {
+            builder = builder.dns_resolver(Arc::new(SsrfSafeResolver::new(params.allow_local())));
         }
 
         builder.build().map_err(WebFetchError::ClientBuildError)
@@ -144,5 +208,56 @@ mod tests {
             err.contains("proxy"),
             "Expected proxy-related error, got: {err}"
         );
+    }
+
+    #[test]
+    fn ssrf_safe_resolver_rejects_rebinding_to_loopback_and_private_ips() {
+        // Public hostname resolving to 127.0.0.1 is rejected even when allow_local=true.
+        let rebind_err = SsrfSafeResolver::filter_resolved_addrs(
+            "rebind.attacker.example",
+            vec!["127.0.0.1:443".parse().unwrap()],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(rebind_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Mixed public + private DNS A records fail closed if ANY resolved IP is non-public.
+        let mixed_err = SsrfSafeResolver::filter_resolved_addrs(
+            "dual.attacker.example",
+            vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "169.254.169.254:443".parse().unwrap(),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(mixed_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Explicit localhost is permitted only when allow_local=true.
+        assert!(
+            SsrfSafeResolver::filter_resolved_addrs(
+                "localhost",
+                vec!["127.0.0.1:8080".parse().unwrap()],
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            SsrfSafeResolver::filter_resolved_addrs(
+                "localhost",
+                vec!["127.0.0.1:8080".parse().unwrap()],
+                true,
+            )
+            .is_ok()
+        );
+
+        // Public IP passes cleanly.
+        let ok = SsrfSafeResolver::filter_resolved_addrs(
+            "docs.rs",
+            vec!["1.1.1.1:443".parse().unwrap()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1);
     }
 }

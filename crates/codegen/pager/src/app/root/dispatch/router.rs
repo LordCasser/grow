@@ -34,11 +34,9 @@ use super::prompt::{
 use super::queue;
 use super::queue::dispatch_drain_queue;
 use super::rewind::{
-    dispatch_inline_edit_submit, dispatch_rewind, dispatch_rewind_back_to_mode_select,
-    dispatch_rewind_cancel_offer, dispatch_rewind_confirm,
-    dispatch_rewind_conversation_only_confirm, dispatch_rewind_dismiss,
-    dispatch_rewind_dismiss_error, dispatch_rewind_picker_select, dispatch_rewind_select_mode,
-    dispatch_rewind_show_picker,
+    dispatch_inline_edit_submit, dispatch_rewind, dispatch_rewind_back_to_picker,
+    dispatch_rewind_cancel_offer, dispatch_rewind_confirm, dispatch_rewind_dismiss,
+    dispatch_rewind_dismiss_error, dispatch_rewind_picker_select, dispatch_rewind_show_picker,
 };
 use super::session::fork::{
     apply_persist_worktree_mode, dispatch_fork, dispatch_fork_resolved, dispatch_project_selected,
@@ -1409,14 +1407,10 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::RewindPickerSelect(prompt_index) => {
             dispatch_rewind_picker_select(app, prompt_index)
         }
-        Action::RewindSelectMode(mode, target) => dispatch_rewind_select_mode(app, mode, target),
-        Action::RewindConfirm(target, mode) => dispatch_rewind_confirm(app, target, mode),
-        Action::RewindConversationOnlyConfirm(target) => {
-            dispatch_rewind_conversation_only_confirm(app, target)
-        }
+        Action::RewindConfirm(target) => dispatch_rewind_confirm(app, target),
         Action::RewindCancelOffer => dispatch_rewind_cancel_offer(app),
         Action::RewindDismiss => dispatch_rewind_dismiss(app),
-        Action::RewindBackToModeSelect => dispatch_rewind_back_to_mode_select(app),
+        Action::RewindBackToPicker => dispatch_rewind_back_to_picker(app),
         Action::RewindDismissError => dispatch_rewind_dismiss_error(app),
         Action::InlineEditSubmit => dispatch_inline_edit_submit(app),
         Action::JumpShowPicker => dispatch_jump_show_picker(app),

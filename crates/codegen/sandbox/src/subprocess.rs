@@ -54,6 +54,10 @@ pub struct ChildSandboxSpec {
     pub default_read: bool,
     pub read_only: Vec<PathBuf>,
     pub read_write: Vec<PathBuf>,
+    /// Workspace/git/hook control-plane paths that remain readable to subprocesses
+    /// but are strictly kernel write-denied (`<workspace>/.grow`, `.git/hooks`,
+    /// linked `<gitdir>/hooks`, and global hook sources).
+    pub write_deny_subpaths: Vec<PathBuf>,
     pub deny: Vec<PathBuf>,
     pub restrict_network: bool,
 }
@@ -69,9 +73,6 @@ pub fn resolve_git_common_dirs(effective_cwd: &Path) -> Vec<PathBuf> {
             continue;
         };
         if meta.file_type().is_dir() {
-            // Normal repository: `.git` is already inside `ancestor`.
-            // If `effective_cwd` is a subdirectory of `ancestor`, include `.git` explicitly
-            // so `git` works even when the child's `effective_cwd` is nested below repo root.
             let canon_git = dunce::canonicalize(&dot_git).unwrap_or(dot_git);
             return if canon_git.starts_with(&start) {
                 Vec::new()
@@ -139,21 +140,8 @@ pub fn build_child_sandbox_spec(
 }
 
 fn load_sandbox_config_in(grow_home: &Path, workspace: &Path) -> SandboxConfig {
-    let mut merged = load_profiles_from_config_toml(&grow_home.join("config.toml"))
-        .unwrap_or_default();
-    if let Some(proj) = load_profiles_from_config_toml(&workspace.join(".grow").join("config.toml"))
-    {
-        for (name, prof) in proj.profiles {
-            merged.profiles.entry(name).or_insert(prof);
-        }
-    }
-    merged
-}
-
-fn load_profiles_from_config_toml(path: &Path) -> Option<SandboxConfig> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let root: toml::Value = toml::from_str(&content).ok()?;
-    root.get("sandbox")?.clone().try_into::<SandboxConfig>().ok()
+    let trusted = crate::profiles::is_workspace_trusted_in(Some(grow_home), workspace);
+    crate::profiles::load_sandbox_config_in_with_trust(grow_home, workspace, trusted)
 }
 
 pub fn build_child_sandbox_spec_with_config(
@@ -165,6 +153,17 @@ pub fn build_child_sandbox_spec_with_config(
     let resolved = profile.resolve_profile(effective_cwd, config)?;
     let canon_ws = config::canonicalize_grow_path(effective_cwd);
     let canon_gh = config::canonicalize_grow_path(grow_home);
+
+    let is_devbox_like = matches!(profile, ProfileName::Devbox)
+        || matches!(
+            profile,
+            ProfileName::Custom(name)
+                if config
+                    .profiles
+                    .get(name)
+                    .and_then(|p| p.extends.as_deref())
+                    == Some("devbox")
+        );
 
     let allows_workspace_writes = !matches!(profile, ProfileName::ReadOnly)
         && !matches!(
@@ -198,19 +197,51 @@ pub fn build_child_sandbox_spec_with_config(
         if canon == canon_gh {
             continue;
         }
-        // Reject broad parent paths of `$GROW_HOME` only? No — keep `workspace` (e.g. if user
-        // ran inside `$HOME`) because the kernel write-deny on `$GROW_HOME` overrides it after!
         push_unique(&mut read_write, canon);
     }
 
+    let git_common_dirs = resolve_git_common_dirs(&canon_ws);
     if allows_workspace_writes {
         push_unique(&mut read_write, canon_ws.clone());
-        for git_dir in resolve_git_common_dirs(&canon_ws) {
-            push_unique(&mut read_write, git_dir);
+        for git_dir in &git_common_dirs {
+            push_unique(&mut read_write, git_dir.clone());
         }
     }
     for tmp in temp_writable_paths() {
         push_unique(&mut read_write, config::canonicalize_grow_path(&tmp));
+    }
+
+    let mut write_deny_subpaths: Vec<PathBuf> = Vec::new();
+    if !is_devbox_like {
+        push_unique(&mut write_deny_subpaths, canon_ws.join(".grow"));
+        if canon_ws.join(".git").is_dir() || !canon_ws.join(".git").exists() {
+            push_unique(&mut write_deny_subpaths, canon_ws.join(".git").join("hooks"));
+        }
+        for ancestor in canon_ws.ancestors() {
+            let dot_git = ancestor.join(".git");
+            if dot_git.exists() {
+                push_unique(&mut write_deny_subpaths, ancestor.join(".grow"));
+                if dot_git.is_dir() {
+                    push_unique(&mut write_deny_subpaths, dot_git.join("hooks"));
+                }
+                break;
+            }
+        }
+        for git_dir in &git_common_dirs {
+            push_unique(&mut write_deny_subpaths, git_dir.join("hooks"));
+        }
+        for src in &resolved.write_deny {
+            push_unique(
+                &mut write_deny_subpaths,
+                config::canonicalize_grow_path(&src.path),
+            );
+        }
+        #[cfg(unix)]
+        if let Ok(files) = config::validated_hook_json_files_for_sources(&resolved.write_deny) {
+            for f in files {
+                push_unique(&mut write_deny_subpaths, config::canonicalize_grow_path(&f));
+            }
+        }
     }
 
     let mut read_only: Vec<PathBuf> = resolved
@@ -231,6 +262,7 @@ pub fn build_child_sandbox_spec_with_config(
         default_read: resolved.default_read,
         read_only,
         read_write,
+        write_deny_subpaths,
         deny: resolved.deny,
         restrict_network: resolved.restrict_network,
     })
@@ -408,7 +440,7 @@ pub(crate) fn render_macos_seatbelt_profile(spec: &ChildSandboxSpec) -> anyhow::
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
     out.push_str("(allow process*)\n");
-    out.push_str("(allow signal)\n");
+    out.push_str("(allow signal (target same-sandbox))\n");
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow mach*)\n");
     out.push_str("(allow ipc*)\n");
@@ -496,6 +528,25 @@ pub(crate) fn render_macos_seatbelt_profile(spec: &ChildSandboxSpec) -> anyhow::
                 out.push_str(&format!("(allow file-write* {filter})\n"));
                 for action in SEATBELT_WRITE_DENY_ACTIONS {
                     out.push_str(&format!("(allow {action} {filter})\n"));
+                }
+            }
+        }
+    }
+
+    // 5b. Workspace/git/hook control-plane write-deny (`.grow`, `.git/hooks`, `<gitdir>/hooks`,
+    //     and global hook sources remain readable, even inside an assigned worktree).
+    for protected in &spec.write_deny_subpaths {
+        let canon = config::canonicalize_grow_path(protected);
+        for form in macos_deny_aliases(protected, &canon) {
+            if let Some(esc) = escape_seatbelt_path(&form) {
+                for filter in [
+                    format!("(subpath \"{esc}\")"),
+                    format!("(literal \"{esc}\")"),
+                ] {
+                    out.push_str(&format!("(deny file-write* {filter})\n"));
+                    for action in SEATBELT_WRITE_DENY_ACTIONS {
+                        out.push_str(&format!("(deny {action} {filter})\n"));
+                    }
                 }
             }
         }
@@ -606,6 +657,14 @@ fn build_linux_bwrap_args(
         args.push(wt.as_os_str().to_os_string());
     }
 
+    for ro_target in &spec.write_deny_subpaths {
+        if ro_target.exists() {
+            args.push(OsString::from("--ro-bind"));
+            args.push(ro_target.as_os_str().to_os_string());
+            args.push(ro_target.as_os_str().to_os_string());
+        }
+    }
+
     let (exact_deny, glob_deny) = partition_deny_entries(&spec.deny);
     let mut denied_targets = effective_deny_paths(&spec.workspace, &exact_deny);
     if !glob_deny.is_empty() {
@@ -697,6 +756,46 @@ mod tests {
         std::fs::write(grow_home.join("trust.toml"), "trusted = []\n").unwrap();
         std::fs::write(sessions.join("journal.jsonl"), "{}\n").unwrap();
 
+        std::fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
+
+        // Always verify generated Seatbelt SBPL invariants directly (even when running inside
+        // an already Seatbelt-sandboxed host runner where nested `sandbox_apply` is forbidden).
+        let ws_spec =
+            build_child_sandbox_spec(&ProfileName::Workspace, &workspace, &grow_home).unwrap();
+        let ws_sbpl = render_macos_seatbelt_profile(&ws_spec).unwrap();
+        assert!(
+            ws_sbpl.contains("(allow signal (target same-sandbox))")
+                && !ws_sbpl.contains("(allow signal)\n"),
+            "Seatbelt profile must scope signal delivery to same-sandbox"
+        );
+        for expected_write_deny in [
+            grow_home.display().to_string(),
+            workspace.join(".grow").display().to_string(),
+            workspace.join(".git/hooks").display().to_string(),
+        ] {
+            assert!(
+                ws_sbpl.contains(&format!(
+                    "(deny file-write* (subpath \"{expected_write_deny}\"))"
+                )),
+                "Seatbelt profile must write-deny {expected_write_deny}: {ws_sbpl}"
+            );
+        }
+        let wt_spec = build_child_sandbox_spec(&ProfileName::Workspace, &wt1, &grow_home).unwrap();
+        let wt_sbpl = render_macos_seatbelt_profile(&wt_spec).unwrap();
+        let wt1_allow_pos = wt_sbpl
+            .find(&format!("(allow file-write* (subpath \"{}\"))", wt1.display()))
+            .expect("assigned worktree write allow rule");
+        let wt1_grow_deny_pos = wt_sbpl
+            .rfind(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                wt1.join(".grow").display()
+            ))
+            .expect("assigned worktree .grow write deny rule");
+        assert!(
+            wt1_grow_deny_pos > wt1_allow_pos,
+            "worktree .grow write-deny must appear after assigned_worktree write-allow so last-match-wins enforces deny"
+        );
+
         let run_sh = |profile: &ProfileName, cwd: &Path, script: &str| {
             let plan =
                 plan_child_command_with_profile(profile, "/bin/sh", cwd, &grow_home).unwrap();
@@ -711,6 +810,14 @@ mod tests {
             &workspace,
             &format!("cat '{}'", grow_home.join("config.toml").display()),
         );
+        if !out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("sandbox-exec: sandbox_apply: Operation not permitted")
+        {
+            // Host runner is already inside an outer Seatbelt sandbox; XNU forbids nested
+            // `sandbox_apply`. SBPL invariants above have already been verified.
+            return;
+        }
         assert!(out.status.success(), "read failed: {:?}", out);
         assert!(String::from_utf8_lossy(&out.stdout).contains("ok = true"));
 
@@ -795,5 +902,48 @@ mod tests {
             &format!("cat '{}'", workspace.join(".env").display()),
         );
         assert!(!out.status.success(), "custom deny glob must block reading .env");
+
+        // 6. Workspace `.grow` and `.git/hooks` are kernel write-denied (even before `.grow` exists),
+        //    while non-hook `.git` metadata (`.git/index.lock`) remains writable for git commands.
+        std::fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
+        let out = run_sh(
+            &ProfileName::Workspace,
+            &workspace,
+            &format!("mkdir -p '{}'", workspace.join(".grow").display()),
+        );
+        assert!(!out.status.success(), "creating workspace .grow must be kernel write-denied");
+
+        std::fs::create_dir_all(workspace.join(".grow")).unwrap();
+        std::fs::write(workspace.join(".grow/config.toml"), "# readable\n").unwrap();
+        let out = run_sh(
+            &ProfileName::Workspace,
+            &workspace,
+            &format!("cat '{}'", workspace.join(".grow/config.toml").display()),
+        );
+        assert!(out.status.success(), "reading workspace .grow/config.toml must still succeed");
+
+        for protected in [
+            workspace.join(".grow/config.toml"),
+            workspace.join(".git/hooks/pre-commit"),
+            wt1.join(".grow/extra.toml"),
+        ] {
+            let out = run_sh(
+                &ProfileName::Workspace,
+                if protected.starts_with(&wt1) { &wt1 } else { &workspace },
+                &format!("echo deny-check > '{}'", protected.display()),
+            );
+            assert!(
+                !out.status.success(),
+                "expected kernel write-deny for {}",
+                protected.display()
+            );
+        }
+
+        let out = run_sh(
+            &ProfileName::Workspace,
+            &workspace,
+            &format!("echo lock > '{}'", workspace.join(".git/index.lock").display()),
+        );
+        assert!(out.status.success(), "non-hook .git metadata must remain writable");
     }
 }

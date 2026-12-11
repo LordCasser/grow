@@ -25,6 +25,11 @@ pub struct DraftQueueItem {
     pub version: u64,
     pub text: String,
     pub attachments: Vec<DraftAttachment>,
+    /// Optional host-expanded `<skill_information>` payload attached to an explicit `/skill`
+    /// prompt so model context still receives the expanded skill body when the draft drains
+    /// without polluting `QueuePane` editable `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_information: Option<String>,
     /// Optional held edit token when the user is actively editing this item in `QueuePane`.
     pub held_by_edit_id: Option<String>,
 }
@@ -71,6 +76,15 @@ impl DraftQueue {
         text: impl Into<String>,
         attachments: Vec<DraftAttachment>,
     ) -> DraftQueueItem {
+        self.enqueue_with_skill_info(text, attachments, None)
+    }
+
+    pub fn enqueue_with_skill_info(
+        &mut self,
+        text: impl Into<String>,
+        attachments: Vec<DraftAttachment>,
+        skill_information: Option<String>,
+    ) -> DraftQueueItem {
         self.next_id += 1;
         self.version += 1;
         let item = DraftQueueItem {
@@ -78,6 +92,7 @@ impl DraftQueue {
             version: 1,
             text: text.into(),
             attachments,
+            skill_information,
             held_by_edit_id: None,
         };
         self.items.push_back(item.clone());

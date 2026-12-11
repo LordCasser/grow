@@ -5,7 +5,7 @@
 //!   (`$GROW_HOME/state/sessions/<grow_session_id>/{journal.jsonl, artifacts/, index/, .lock}`),
 //!   Solaris-owned per-session lock exclusivity, crash recovery (`Session::recover`),
 //!   native `AgentServer::fork_session` & `AgentServer::delete_session`,
-//!   and synchronized conversation + shadow-git `/rewind`;
+//!   and conversation-timeline `/rewind`;
 //! - 3-protocol BYOK provider catalog (`chat-completions`, `openai-responses`, `anthropic-messages`);
 //! - Grow Coding Agent loading & live selection (`agents/` discovery, `PromptComposition::Extend|Full`,
 //!   `AGENTS.md`/`.grow/rules/`, preloaded `skills`, `tools`/`disallowedTools`, `--agent`/`--agents`,
@@ -61,6 +61,10 @@ use tools::implementations::grow_build::update_goal::{
     GoalCommand, GoalMutationAuthority, GoalMutationAuthorityResource, GoalRuntimeHandle,
     GoalUpdateStatus, GoalView,
 };
+use tools::implementations::skills::skill::{
+    SkillRef, SubstitutionContext, build_skill_block, build_skill_information, format_skill_name,
+    prepare_skill_content, skill_base_dir,
+};
 use tools::implementations::skills::types::SkillInfo;
 use tools::types::template_renderer::TemplateRenderer;
 
@@ -100,8 +104,8 @@ use crate::sideband::{
     should_suppress_auto_recap_display, title_fallback_from_user_text,
 };
 use crate::storage::{
-    GrowSessionMeta, SessionListEntry, ShadowGitCheckpoints, StorageError, clamp_utf8_bytes,
-    delete_session_via_server, fork_session_checkpoints, grow_storage_options, list_sessions_in,
+    GrowSessionMeta, SessionListEntry, StorageError, clamp_utf8_bytes,
+    delete_session_via_server, grow_storage_options, list_sessions_in,
     map_runtime_storage_error, open_maintenance_server, read_session_meta_in, rename_session_in,
     search_sessions_in, session_files_dir_in, session_volume_dir_in, sessions_root_in,
     usable_title_str,
@@ -267,13 +271,6 @@ pub enum PromptStatusSnapshot {
     Absent,
 }
 
-/// Requested scope for `/rewind` preview and execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RewindScope {
-    All,
-    ConversationOnly,
-    FilesOnly,
-}
 
 #[derive(Debug, Default, Clone)]
 struct PendingControlUpdates {
@@ -2187,7 +2184,6 @@ impl RuntimeController {
         };
 
         let effective_child_cwd = override_cwd.clone().unwrap_or_else(|| parent_cwd.clone());
-        let parent_ws = PathBuf::from(&parent_meta.cwd);
         let now = chrono::Utc::now().timestamp_millis();
         let mut child_meta = parent_meta;
         child_meta.id = child_id.clone();
@@ -2233,21 +2229,6 @@ impl RuntimeController {
             }
         }
 
-        // Share shadow-git `/rewind` checkpoint refs with the forked child session.
-        if let Err(err) = fork_session_checkpoints(
-            &self.grow_home,
-            &parent_ws,
-            &parent_id,
-            &effective_child_cwd,
-            &child_id,
-        ) {
-            tracing::warn!(
-                parent_id = %parent_id,
-                child_id = %child_id,
-                error = %err,
-                "failed to share shadow-git checkpoints on fork"
-            );
-        }
 
         let snap = self.load_session(&child_id).await?;
 
@@ -2293,83 +2274,92 @@ impl RuntimeController {
         Ok(snap)
     }
 
-    /// Synchronously rewind both the Solaris conversation timeline and edited workspace files
-    /// back to `point_id`.
+    /// Rewind the Solaris conversation timeline back to `point_id` while leaving workspace files untouched.
     pub async fn rewind_session(
         self: &Arc<Self>,
         point_id: &str,
-    ) -> anyhow::Result<(SessionRuntimeSnapshot, Vec<PathBuf>)> {
-        self.rewind_session_with_mode_for(None, point_id, RewindScope::All)
-            .await
+    ) -> anyhow::Result<SessionRuntimeSnapshot> {
+        self.rewind_session_for(None, point_id).await
     }
 
+    /// Rewind the Solaris conversation timeline for `session_id` (or the focused session when `None`)
+    /// back to `point_id`, leaving all workspace files on disk untouched.
     pub async fn rewind_session_for(
         self: &Arc<Self>,
         session_id: Option<&str>,
         point_id: &str,
-    ) -> anyhow::Result<(SessionRuntimeSnapshot, Vec<PathBuf>)> {
-        self.rewind_session_with_mode_for(session_id, point_id, RewindScope::All)
-            .await
-    }
-
-    /// Preview which workspace files would be affected by rewinding to `point_id` under `scope`
-    /// without modifying conversation history or workspace files on disk.
-    pub async fn preview_rewind_for(
-        &self,
-        session_id: Option<&str>,
-        point_id: &str,
-        scope: RewindScope,
-    ) -> anyhow::Result<Vec<PathBuf>> {
-        if scope == RewindScope::ConversationOnly {
-            return Ok(Vec::new());
-        }
-        let state = self.session_state(session_id).await?;
-        let files = state
-            .gate
-            .file_snapshots
-            .lock()
-            .preview_rewind_to_point(point_id)?;
-        Ok(files)
-    }
-
-    /// Rewind conversation history, workspace files, or both back to `point_id` according to `scope`.
-    pub async fn rewind_session_with_mode_for(
-        self: &Arc<Self>,
-        session_id: Option<&str>,
-        point_id: &str,
-        scope: RewindScope,
-    ) -> anyhow::Result<(SessionRuntimeSnapshot, Vec<PathBuf>)> {
+    ) -> anyhow::Result<SessionRuntimeSnapshot> {
         let state = self.session_state(session_id).await?;
         if is_root_conversation_active(&state.session) {
             anyhow::bail!("Cannot rewind while a turn is active; cancel the active turn first.");
         }
 
-        let rewind_conversation = matches!(scope, RewindScope::All | RewindScope::ConversationOnly);
-        let rewind_files = matches!(scope, RewindScope::All | RewindScope::FilesOnly);
+        state
+            .session
+            .rewind(point_id, None, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("rewind failed ({}): {e}", e.code))?;
+        state.recap_gate.bump_epoch();
+        sync_main_binding_into_state(&state, &self.event_tx.scoped(&state.session_id)).await;
 
-        if rewind_conversation {
-            state
-                .session
-                .rewind(point_id, None, None)
-                .await
-                .map_err(|e| anyhow::anyhow!("rewind failed ({}): {e}", e.code))?;
-            state.recap_gate.bump_epoch();
-            sync_main_binding_into_state(&state, &self.event_tx.scoped(&state.session_id)).await;
-        }
-
-        let restored_files = if rewind_files {
-            state
-                .gate
-                .file_snapshots
-                .lock()
-                .rewind_to_point(point_id)?
-        } else {
-            Vec::new()
+        let current_totals = read_goal_usage_totals(&state.session);
+        let clamped_goal = {
+            let mut guard = state.goal.write();
+            if let Some(ref mut goal) = *guard
+                && (goal.baseline_tokens > current_totals.total_tokens
+                    || goal.baseline_usage.total_tokens > current_totals.total_tokens
+                    || goal.baseline_usage.input_cache_hit_tokens
+                        > current_totals.input_cache_hit_tokens
+                    || goal.baseline_usage.input_cache_miss_tokens
+                        > current_totals.input_cache_miss_tokens
+                    || goal.baseline_usage.input_unclassified_tokens
+                        > current_totals.input_unclassified_tokens
+                    || goal.baseline_usage.output_tokens > current_totals.output_tokens)
+            {
+                goal.baseline_usage.input_cache_hit_tokens = goal
+                    .baseline_usage
+                    .input_cache_hit_tokens
+                    .min(current_totals.input_cache_hit_tokens);
+                goal.baseline_usage.input_cache_miss_tokens = goal
+                    .baseline_usage
+                    .input_cache_miss_tokens
+                    .min(current_totals.input_cache_miss_tokens);
+                goal.baseline_usage.input_unclassified_tokens = goal
+                    .baseline_usage
+                    .input_unclassified_tokens
+                    .min(current_totals.input_unclassified_tokens);
+                goal.baseline_usage.output_tokens = goal
+                    .baseline_usage
+                    .output_tokens
+                    .min(current_totals.output_tokens);
+                goal.baseline_usage.total_tokens = goal
+                    .baseline_usage
+                    .total_tokens
+                    .min(current_totals.total_tokens);
+                goal.baseline_tokens = goal.baseline_usage.total_tokens;
+                goal.record_session_usage(&current_totals);
+                Some(goal.clone())
+            } else {
+                None
+            }
         };
+        if let Some(updated_goal) = clamped_goal {
+            let meta_snapshot = {
+                let mut meta = state.meta.write();
+                meta.goal_state = Some(updated_goal.clone());
+                meta.updated_at_ms = chrono::Utc::now().timestamp_millis();
+                meta.clone()
+            };
+            persist_session_metadata(&state.session, &meta_snapshot).await;
+            let _ = self.event_tx.send_for(
+                &state.session_id,
+                RuntimeEvent::GoalUpdated(Some(updated_goal)),
+            );
+        }
 
         // Rehydrate branch-scoped `OverrideScope::Session` overrides after conversation rewind and
         // reconcile `McpPool` connections so re-enabled/disabled servers match the target branch state.
-        if rewind_conversation && let Ok(ov_view) = state.session.overrides() {
+        if let Ok(ov_view) = state.session.overrides() {
             let known_tools: Vec<(String, String)> = self
                 .mcp_pool
                 .list_servers_now()
@@ -2389,7 +2379,7 @@ impl RuntimeController {
         let _ = self
             .event_tx
             .send_for(&state.session_id, RuntimeEvent::Snapshot(Box::new(snap.clone())));
-        Ok((snap, restored_files))
+        Ok(snap)
     }
 
     /// Submit a user prompt (multimodal `ContentPart`s) to the focused session.
@@ -2410,6 +2400,20 @@ impl RuntimeController {
         self: &Arc<Self>,
         session_id: Option<&str>,
         parts: Vec<ContentPart>,
+        force_steer: bool,
+    ) -> anyhow::Result<()> {
+        self.submit_prompt_with_skills_for(session_id, parts, Vec::new(), force_steer)
+            .await
+    }
+
+    /// Submit a user prompt with optional explicit `/skill` selections (`grow/skillSelection`)
+    /// expanded host-side into a trailing `<skill_information>` part for model context while
+    /// keeping user-visible transcript, hooks, `last_prompt`, and `QueuePane` drafts clean.
+    pub async fn submit_prompt_with_skills_for(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        parts: Vec<ContentPart>,
+        explicit_skills: Vec<ExplicitSkillSelection>,
         force_steer: bool,
     ) -> anyhow::Result<()> {
         let state = self.session_state(session_id).await?;
@@ -2466,10 +2470,16 @@ impl RuntimeController {
         )
         .await;
 
+        let skill_info = expand_explicit_skill_selections(&state, &explicit_skills).await;
+        let mut wire_parts = parts.clone();
+        if let Some(ref info) = skill_info {
+            wire_parts.push(ContentPart::text(info.clone()));
+        }
+
         let is_active = is_root_conversation_active(&state.session);
         if is_active {
             if force_steer {
-                let parts_json: Vec<Value> = parts.iter().map(ContentPart::to_json).collect();
+                let parts_json: Vec<Value> = wire_parts.iter().map(ContentPart::to_json).collect();
                 let mut opts = DirectiveOptions::new();
                 opts.conversation_id = Some("main".to_owned());
                 opts.cancel_running_tools = false;
@@ -2509,7 +2519,7 @@ impl RuntimeController {
                 let attachments = content_parts_to_draft_attachments(&parts);
                 let items = {
                     let mut q = state.draft_queue.write();
-                    q.enqueue(plain_text, attachments);
+                    q.enqueue_with_skill_info(plain_text, attachments, skill_info);
                     q.snapshot().items
                 };
                 let _ = self
@@ -2529,7 +2539,7 @@ impl RuntimeController {
 
         state
             .session
-            .submit_parts(parts, Some("main"), None)
+            .submit_parts(wire_parts, Some("main"), None)
             .await
             .map_err(|e| anyhow::anyhow!("submit failed ({}): {e}", e.code))?;
         if force_steer && let Some(text) = display_text {
@@ -4641,20 +4651,11 @@ impl RuntimeController {
         // Host/tool files reside strictly outside the pure engine volume (`state/session-files/<id>/`).
         let session_files_dir = session_files_dir_in(&self.grow_home, &session_id)?;
 
-        // Defer activating shadow-git checkpoints until the engine acquires `.lock` so
-        // failed duplicate-open (`409 session-already-open`) never writes to disk.
-        let file_snapshots = ShadowGitCheckpoints::open_deferred(
-            &self.grow_home,
-            &cwd,
-            &session_id,
-            &session_files_dir,
-        );
         let gate = LiveToolGateState::new(
             perm_mode,
             cfg.subagent_permission_mode,
             cfg.permission_rules.clone(),
             cfg.classifier_model.clone(),
-            file_snapshots,
         );
         gate.set_goal_verify_completion(cfg.goal_verify_completion);
         for (child_cid, child_title) in &meta.child_titles {
@@ -4853,12 +4854,6 @@ impl RuntimeController {
                 .await
                 .map_err(|e| map_runtime_storage_error(&session_id, e))?;
 
-            *gate.file_snapshots.lock() = ShadowGitCheckpoints::open(
-                &self.grow_home,
-                &cwd,
-                &session_id,
-                &session_files_dir,
-            )?;
 
             let mut init_directives = Vec::new();
             if selected_model != profile_default_model {
@@ -4981,12 +4976,6 @@ impl RuntimeController {
                 m.model = Some(selected_model.clone());
                 m.reasoning_effort = effective_effort;
             }
-            *gate.file_snapshots.lock() = ShadowGitCheckpoints::open(
-                &self.grow_home,
-                &cwd,
-                &session_id,
-                &session_files_dir,
-            )?;
             let meta_snap = shared_meta.read().clone();
             persist_session_metadata(&s, &meta_snap).await;
             s
@@ -8643,8 +8632,127 @@ fn content_parts_to_draft_attachments(parts: &[ContentPart]) -> Vec<DraftAttachm
         .collect()
 }
 
+/// Explicit user `/skill` invocation metadata (`grow/skillSelection`) resolved host-side.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExplicitSkillSelection {
+    pub name: String,
+    pub path: String,
+    pub plugin_name: Option<String>,
+    pub raw_text: String,
+}
+
+fn extract_slash_skill_args(raw_text: &str) -> &str {
+    let trimmed = raw_text.trim();
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        rest.split_once(char::is_whitespace)
+            .map(|(_, args)| args.trim())
+            .unwrap_or("")
+    } else {
+        ""
+    }
+}
+
+fn is_synthetic_skill_information_block(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.starts_with("<skill_information>\n") && trimmed.ends_with("</skill_information>")
+}
+
+async fn expand_explicit_skill_selections(
+    state: &ActiveSessionState,
+    selections: &[ExplicitSkillSelection],
+) -> Option<String> {
+    if selections.is_empty() {
+        return None;
+    }
+    let mut catalog = state.available_skills.read().clone();
+    let overlay = state.overlay.read().clone();
+    apply_skill_overlay(&mut catalog, &overlay);
+
+    let mut blocks = Vec::new();
+    let mut matched_skills: Vec<SkillInfo> = Vec::new();
+    let cancel = CancellationToken::new();
+
+    for sel in selections {
+        // Only match enabled, user-invocable skills from the session's trusted skill catalog
+        // (never open arbitrary paths from untrusted prompt metadata). Skills with
+        // `disable_model_invocation: true` ARE explicitly allowed here when `user_invocable`.
+        let matched = catalog
+            .iter()
+            .filter(|s| s.enabled && s.user_invocable)
+            .find(|s| !sel.path.is_empty() && s.path == sel.path)
+            .or_else(|| {
+                catalog.iter().filter(|s| s.enabled && s.user_invocable).find(|s| {
+                    (s.name == sel.name || format_skill_name(s) == sel.name)
+                        && (sel.plugin_name.is_none() || s.plugin_name == sel.plugin_name)
+                })
+            });
+        let Some(skill) = matched else {
+            tracing::warn!(
+                session_id = %state.session_id,
+                skill_name = %sel.name,
+                skill_path = %sel.path,
+                "explicit /skill selection not found in enabled user-invocable catalog"
+            );
+            continue;
+        };
+        let args_str = extract_slash_skill_args(&sel.raw_text);
+        let base_dir_buf = skill_base_dir(skill);
+        let skill_dir_str = base_dir_buf
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let sub_ctx = SubstitutionContext {
+            skill_dir: skill_dir_str.as_deref(),
+            session_id: Some(state.session_id.as_str()),
+            plugin_root: skill.plugin_root.as_deref(),
+            plugin_data: skill.plugin_data.as_deref(),
+        };
+        match prepare_skill_content(
+            skill,
+            (!args_str.is_empty()).then_some(args_str),
+            &sub_ctx,
+            &cancel,
+        )
+        .await
+        {
+            Ok(body) => {
+                let final_body = if let Some(ref dir) = skill_dir_str {
+                    format!(
+                        "Base directory for this skill: {dir}\nResolve any relative paths mentioned in this skill against this base directory (not the project working directory), and strip any `#anchor` fragment before calling file-reading tools.\n\n{body}"
+                    )
+                } else {
+                    body
+                };
+                let display_name = format_skill_name(skill);
+                blocks.push(build_skill_block(&display_name, args_str, &final_body));
+                matched_skills.push(skill.clone());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %state.session_id,
+                    skill = %skill.name,
+                    error = %err,
+                    "failed to expand explicit /skill selection"
+                );
+            }
+        }
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+    let refs: Vec<SkillRef<'_>> = matched_skills
+        .iter()
+        .map(|s| SkillRef {
+            name: s.name.as_str(),
+            path: s.path.as_str(),
+        })
+        .collect();
+    let info = build_skill_information(&blocks, &refs);
+    (!info.trim().is_empty()).then_some(info)
+}
+
 fn draft_item_to_content_parts(item: &DraftQueueItem) -> Vec<ContentPart> {
-    let mut parts = Vec::with_capacity(1 + item.attachments.len());
+    let mut parts = Vec::with_capacity(2 + item.attachments.len());
     if !item.text.is_empty() || item.attachments.is_empty() {
         parts.push(ContentPart::text(item.text.clone()));
     }
@@ -8653,6 +8761,11 @@ fn draft_item_to_content_parts(item: &DraftQueueItem) -> Vec<ContentPart> {
         if !data.is_empty() {
             parts.push(ContentPart::image(att.media_type.clone(), data));
         }
+    }
+    if let Some(ref info) = item.skill_information
+        && !info.trim().is_empty()
+    {
+        parts.push(ContentPart::text(info.clone()));
     }
     parts
 }
@@ -9442,7 +9555,7 @@ fn format_prompt_display_text(parts: &[ContentPart]) -> Option<String> {
     for part in parts {
         match part {
             ContentPart::Text { text } => {
-                if !text.trim().is_empty() {
+                if !text.trim().is_empty() && !is_synthetic_skill_information_block(text) {
                     texts.push(text.as_str());
                 }
             }
@@ -9506,7 +9619,7 @@ fn extract_message_text(msg: &Value) -> Option<String> {
             .iter()
             .filter(|p| matches!(p.get("type").and_then(Value::as_str), Some("text") | None))
             .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !is_synthetic_skill_information_block(s))
             .collect();
         if !texts.is_empty() {
             return Some(texts.join("\n"));
@@ -9518,7 +9631,7 @@ fn extract_message_text(msg: &Value) -> Option<String> {
             let texts: Vec<&str> = arr
                 .iter()
                 .filter_map(|item| item.get("text").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !is_synthetic_skill_information_block(s))
                 .collect();
             (!texts.is_empty()).then(|| texts.join("\n"))
         }
@@ -11247,7 +11360,7 @@ display_name = "Flash"
     }
 
     #[tokio::test]
-    async fn rewind_modes_and_preview_honor_conversation_only_files_only_and_all() {
+    async fn rewind_session_rewinds_conversation_timeline_and_preserves_workspace_files() {
         let tmp = tempfile::tempdir().unwrap();
         let grow_home = tmp.path().join("grow-home");
         let ws = tmp.path().join("workspace");
@@ -11284,16 +11397,7 @@ display_name = "Flash"
             .unwrap();
         let sid = snap0.session_id.clone();
         let start_point = snap0.safe_points[0].point_id.clone();
-        {
-            let st = ctrl.session_state(Some(&sid)).await.unwrap();
-            st.gate
-                .file_snapshots
-                .lock()
-                .capture_point_if_missing(&start_point)
-                .unwrap();
-        }
 
-        // Complete a turn and modify `note.txt` on disk.
         ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("turn one")], false)
             .await
             .unwrap();
@@ -11311,31 +11415,56 @@ display_name = "Flash"
         .unwrap();
         std::fs::write(ws.join("note.txt"), "v1\n").unwrap();
 
-        // 1. Preview for ConversationOnly reports 0 files; preview for All / FilesOnly reports note.txt!
-        assert!(
-            ctrl.preview_rewind_for(Some(&sid), &start_point, RewindScope::ConversationOnly)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let canonical_note = std::fs::canonicalize(ws.join("note.txt")).unwrap();
-        let preview_files = ctrl
-            .preview_rewind_for(Some(&sid), &start_point, RewindScope::All)
+        let snap_conv = ctrl
+            .rewind_session_for(Some(&sid), &start_point)
             .await
             .unwrap();
-        assert_eq!(preview_files, vec![canonical_note.clone()]);
-
-        // 2. Rewind ConversationOnly: history rewinds, disk file stays `v1\n`!
-        let (snap_conv, restored_conv) = ctrl
-            .rewind_session_with_mode_for(Some(&sid), &start_point, RewindScope::ConversationOnly)
-            .await
-            .unwrap();
-        assert!(restored_conv.is_empty());
         assert_eq!(snap_conv.history.total_turns, 0);
         assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap(), "v1\n");
+        assert!(!grow_home.join("state/checkpoints").exists());
 
-        // 3. Do another turn, modify note.txt to v2, then Rewind FilesOnly: disk restores to v0, turn stays!
-        ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("turn two")], false)
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_conversation_clamps_goal_baseline_usage_for_post_rewind_accounting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            grow_home.join("config.toml"),
+            r#"
+[models]
+default = "magpie/flash"
+
+[provider.magpie]
+api_backend = "chat_completions"
+
+[provider.magpie.options]
+base_url = "http://127.0.0.1:9/v1"
+
+[provider.magpie.models.flash]
+display_name = "Flash"
+"#,
+        )
+        .unwrap();
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+        let proto = ScriptedProtocol::new(vec![]);
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+        let snap0 = ctrl
+            .new_session(NewSessionParams {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = snap0.session_id.clone();
+        let start_point = snap0.safe_points[0].point_id.clone();
+
+        // Turn 1 consumes 15 tokens (10 input + 5 output).
+        ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("pre-goal turn")], false)
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -11350,18 +11479,63 @@ display_name = "Flash"
         })
         .await
         .unwrap();
-        std::fs::write(ws.join("note.txt"), "v2\n").unwrap();
 
-        let (snap_files, restored_files) = ctrl
-            .rewind_session_with_mode_for(Some(&sid), &start_point, RewindScope::FilesOnly)
+        let baseline = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            read_goal_usage_totals(&st.session)
+        };
+        assert_eq!(baseline.total_tokens, 15);
+
+        // Seed a Goal carrying an inflated baseline (e.g. from a forked/imported branch or stale snapshot > current ledger)
+        // and verify `rewind_session_for` clamps baseline down to current session totals so post-rewind turns count immediately.
+        let inflated_baseline = GoalUsageTotals {
+            total_tokens: 500,
+            input_unclassified_tokens: 400,
+            output_tokens: 100,
+            ..Default::default()
+        };
+        let mut goal = GoalState::new_with_baseline_usage(
+            "Track tokens across rewind",
+            None,
+            inflated_baseline,
+        );
+        goal.status = GoalStatus::Paused;
+        ctrl.set_goal_for(Some(&sid), Some(goal)).await.unwrap();
+
+        let rewound_snap = ctrl
+            .rewind_session_for(Some(&sid), &start_point)
             .await
             .unwrap();
-        assert_eq!(restored_files, vec![canonical_note]);
-        assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap(), "v0\n");
-        assert!(
-            snap_files.history.total_turns >= 1,
-            "FilesOnly rewind must preserve conversation turns"
-        );
+        let rewound_goal = rewound_snap.goal.expect("goal must persist across rewind");
+        assert_eq!(rewound_goal.baseline_tokens, 15);
+        assert_eq!(rewound_goal.baseline_usage.total_tokens, 15);
+        assert_eq!(rewound_goal.usage.total_tokens, 0);
+
+        // Post-rewind turn consumes 15 tokens (cumulative 30) and must record 15 Goal tokens immediately.
+        ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("post-rewind turn")], false)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(PromptStatusSnapshot::Terminal { .. }) =
+                    ctrl.query_prompt_status_for(Some(&sid), None).await
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let after_goal = {
+            let st = ctrl.session_state(Some(&sid)).await.unwrap();
+            let totals = read_goal_usage_totals(&st.session);
+            let mut g = st.goal.read().clone().unwrap();
+            g.record_session_usage(&totals);
+            g
+        };
+        assert_eq!(after_goal.usage.total_tokens, 15);
 
         ctrl.shutdown().await;
     }

@@ -117,7 +117,7 @@ Completed Responses output with invalid tool JSON is discarded and resampled bef
 - Usage is charged by the immutable owner captured at admission, even when settlement follows pause or completion. Later Normal turns have no Goal owner and are not charged.
 - Graceful shutdown checkpoints already-accounted usage and elapsed time before the persistence barrier; it never guesses delegated consumption from a live context watermark.
 - Fork/copy does not clone Goal runtime ownership.
-- Rewind requires explicit Goal clear because prompt/file rewind has no prompt-indexed Goal snapshot.
+- Conversation rewind synchronizes the Goal usage baseline with the rewound token totals. See [the session rewind contract](../../openspec/specs/session-timeline/spec.md#requirement-rewind-restores-the-solaris-conversation-timeline).
 - An Active Goal keeps the session resident even when foreground is idle; all stopped statuses may unload normally.
 - A permanent durable turn-boundary failure ends the session writer epoch after local cleanup. Recovery closes the incomplete turn before any Goal continuation is re-armed.
 

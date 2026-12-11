@@ -1187,8 +1187,14 @@ pub(crate) fn execute(
                         }
                     };
                 let parts = blocks_to_content_parts(&merged_blocks);
+                let explicit_skills = helpers::extract_explicit_skill_selections(&merged_blocks);
                 match rt
-                    .submit_prompt_for(Some(session_id.0.as_ref()), parts, false)
+                    .submit_prompt_with_skills_for(
+                        Some(session_id.0.as_ref()),
+                        parts,
+                        explicit_skills,
+                        false,
+                    )
                     .await
                 {
                     Ok(()) => TaskResult::InteractionResolved {
@@ -2574,8 +2580,14 @@ pub(crate) fn execute(
                     }
                 };
                 let parts = blocks_to_content_parts(&merged_blocks);
+                let explicit_skills = helpers::extract_explicit_skill_selections(&merged_blocks);
                 match rt
-                    .submit_prompt_for(Some(session_id.0.as_ref()), parts, true)
+                    .submit_prompt_with_skills_for(
+                        Some(session_id.0.as_ref()),
+                        parts,
+                        explicit_skills,
+                        true,
+                    )
                     .await
                 {
                     Ok(()) => TaskResult::InterjectQueued { agent_id },
@@ -2767,9 +2779,7 @@ pub(crate) fn execute(
                             .map(|(idx, sp)| crate::views::rewind::RewindPointInfo {
                                 prompt_index: idx,
                                 created_at: sp.created_at,
-                                num_file_snapshots: 1,
                                 prompt_preview: (!sp.preview.is_empty()).then_some(sp.preview),
-                                has_file_changes: true,
                             })
                             .collect();
                         TaskResult::RewindPointsLoaded {
@@ -2787,105 +2797,15 @@ pub(crate) fn execute(
             });
         }
 
-        Effect::RewindPreview {
-            request_id,
-            agent_id,
-            session_id,
-            target_prompt_index,
-            mode,
-        } => {
-            let rt = Arc::clone(runtime);
-            tasks.spawn(async move {
-                let sid = Some(session_id.0.as_ref());
-                let scope = match mode {
-                    crate::views::rewind::RewindMode::All => grow_runtime::RewindScope::All,
-                    crate::views::rewind::RewindMode::ConversationOnly => {
-                        grow_runtime::RewindScope::ConversationOnly
-                    }
-                    crate::views::rewind::RewindMode::FilesOnly => {
-                        grow_runtime::RewindScope::FilesOnly
-                    }
-                };
-                match rt.snapshot_for(sid).await {
-                    Ok(snap) => {
-                        let Some(sp) = snap.safe_points.get(target_prompt_index) else {
-                            return TaskResult::RewindPreviewFailed {
-                                request_id,
-                                agent_id,
-                                error: "Selected rewind point no longer exists".to_owned(),
-                            };
-                        };
-                        let point_id = sp.point_id.clone();
-                        let prompt_text = Some(sp.preview.clone());
-                        let canonical_cwd = std::fs::canonicalize(&snap.cwd).ok();
-                        let clean_files: Vec<String> =
-                            match rt.preview_rewind_for(sid, &point_id, scope).await {
-                                Ok(files) => files
-                                    .into_iter()
-                                    .map(|p| {
-                                        canonical_cwd
-                                            .as_deref()
-                                            .and_then(|base| p.strip_prefix(base).ok())
-                                            .or_else(|| p.strip_prefix(&snap.cwd).ok())
-                                            .unwrap_or(p.as_path())
-                                            .to_string_lossy()
-                                            .into_owned()
-                                    })
-                                    .collect(),
-                                Err(e) => {
-                                    return TaskResult::RewindPreviewFailed {
-                                        request_id,
-                                        agent_id,
-                                        error: sanitize_user_error(&e.to_string()),
-                                    };
-                                }
-                            };
-                        let response = crate::views::rewind::RewindResponse {
-                            success: true,
-                            target_prompt_index,
-                            reverted_files: Vec::new(),
-                            clean_files,
-                            conflicts: Vec::new(),
-                            error: None,
-                            mode: Some(mode.wire_value().to_owned()),
-                            prompt_text,
-                        };
-                        TaskResult::RewindPreviewComplete {
-                            request_id,
-                            agent_id,
-                            response,
-                            target_prompt_index,
-                            mode,
-                        }
-                    }
-                    Err(e) => TaskResult::RewindPreviewFailed {
-                        request_id,
-                        agent_id,
-                        error: sanitize_user_error(&e.to_string()),
-                    },
-                }
-            });
-        }
-
         Effect::RewindExecute {
             agent_id,
             session_id,
             session_binding_epoch,
             target_prompt_index,
-            mode,
         } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
                 let sid = Some(session_id.0.as_ref());
-                let scope = match mode {
-                    crate::views::rewind::RewindMode::All => grow_runtime::RewindScope::All,
-                    crate::views::rewind::RewindMode::ConversationOnly => {
-                        grow_runtime::RewindScope::ConversationOnly
-                    }
-                    crate::views::rewind::RewindMode::FilesOnly => {
-                        grow_runtime::RewindScope::FilesOnly
-                    }
-                };
                 let snap = match rt.snapshot_for(sid).await {
                     Ok(s) => s,
                     Err(e) => {
@@ -2907,28 +2827,12 @@ pub(crate) fn execute(
                 };
                 let point_id = sp.point_id.clone();
                 let preview = sp.preview.clone();
-                match rt.rewind_session_with_mode_for(sid, &point_id, scope).await {
-                    Ok((_rewound_snap, restored_files)) => {
-                        let canonical_cwd = std::fs::canonicalize(&snap.cwd).ok();
+                match rt.rewind_session_for(sid, &point_id).await {
+                    Ok(_rewound_snap) => {
                         let response = crate::views::rewind::RewindResponse {
                             success: true,
                             target_prompt_index,
-                            reverted_files: restored_files
-                                .into_iter()
-                                .map(|p| {
-                                    canonical_cwd
-                                        .as_deref()
-                                        .and_then(|base| p.strip_prefix(base).ok())
-                                        .or_else(|| p.strip_prefix(&snap.cwd).ok())
-                                        .unwrap_or(p.as_path())
-                                        .to_string_lossy()
-                                        .into_owned()
-                                })
-                                .collect(),
-                            clean_files: Vec::new(),
-                            conflicts: Vec::new(),
                             error: None,
-                            mode: Some(mode.wire_value().to_owned()),
                             prompt_text: (!preview.is_empty()).then_some(preview),
                         };
                         TaskResult::RewindExecuteComplete {

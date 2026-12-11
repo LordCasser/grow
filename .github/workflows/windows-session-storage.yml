@@ -14,6 +14,7 @@ on:
       - "scripts/run_exact_cargo_test.py"
       - "scripts/tests/**"
       - "crates/grow-runtime/src/storage.rs"
+      - "crates/grow-runtime/src/controller.rs"
       - "crates/grow-runtime/tests/e2e_runtime.rs"
       - "crates/codegen/pager/Cargo.toml"
       - "crates/codegen/pager/src/local_drafts.rs"
@@ -32,6 +33,7 @@ on:
       - "scripts/run_exact_cargo_test.py"
       - "scripts/tests/**"
       - "crates/grow-runtime/src/storage.rs"
+      - "crates/grow-runtime/src/controller.rs"
       - "crates/grow-runtime/tests/e2e_runtime.rs"
       - "crates/codegen/pager/Cargo.toml"
       - "crates/codegen/pager/src/local_drafts.rs"
@@ -99,8 +101,7 @@ jobs:
           python -m unittest discover -s scripts/tests
           python scripts/run_exact_cargo_test.py --package grow-runtime --lib storage::tests::per_session_dir_metadata_search_rename_trace_and_locked_delete_respect_solaris_ownership
           python scripts/run_exact_cargo_test.py --package grow-runtime --lib storage::tests::metadata_serialization_clamps_within_solaris_16kib_limit
-          python scripts/run_exact_cargo_test.py --package grow-runtime --lib storage::tests::shadow_git_checkpoints_rewind_multi_turn_edits_bash_and_preserve_gitignore
-          python scripts/run_exact_cargo_test.py --package grow-runtime --lib storage::tests::shadow_git_checkpoints_fork_shares_history_and_delete_prunes_only_target_session
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::rewind_session_rewinds_conversation_timeline_and_preserves_workspace_files
           python scripts/run_exact_cargo_test.py --package grow-runtime --test e2e_runtime e2e_per_session_dir_concurrent_sessions_historical_fork_and_atomic_delete
           python scripts/run_exact_cargo_test.py --package pager --lib local_drafts::tests::store_round_trips_and_isolates_keys
           python scripts/run_exact_cargo_test.py --package pager --lib local_drafts::tests::quarantine_rename_never_replaces_an_existing_entry

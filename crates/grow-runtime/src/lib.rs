@@ -4,7 +4,7 @@
 //! - A session-wide filtered watch with lossless delta coalescing and snapshot recovery;
 //! - Declarative `PerSessionDir` storage with session-scoped locks (`StorageLockScope::Session`)
 //!   at `$GROW_HOME/sessions/<id>/{journal.jsonl, artifacts/, index/, .lock, grow-session.json, file-baselines/}`,
-//!   native cross-process safe-point `/fork`, atomic `delete_session`, and file-snapshot `/rewind`;
+//!   native cross-process safe-point `/fork`, atomic `delete_session`, and conversation-timeline `/rewind`;
 //! - Layered BYOK provider/model catalog (`chat-completions`, `openai-responses`, `anthropic-messages`),
 //!   folder trust, permission rules, and conservative command safety checks;
 //! - Process-scoped MCP connection pool (`mcp::McpPool`), local Coding tools, and native Lane-1 `TaskBoard`;
@@ -37,8 +37,8 @@ pub use config::{
     ResolvedModelEntry, RuntimeConfig,
 };
 pub use controller::{
-    ControlApplyOutcome, ControlWatermark, DEFAULT_ROOT_PROFILE_ID, NewSessionParams,
-    PromptStatusSnapshot, RewindScope, RuntimeController, format_turn_failed_detail,
+    ControlApplyOutcome, ControlWatermark, DEFAULT_ROOT_PROFILE_ID, ExplicitSkillSelection,
+    NewSessionParams, PromptStatusSnapshot, RuntimeController, format_turn_failed_detail,
 };
 pub use events::{
     DEFAULT_HISTORY_PAGE_LIMIT, DEFAULT_HISTORY_PAGE_MAX_BYTES, HistoryMeta, HistoryPage,

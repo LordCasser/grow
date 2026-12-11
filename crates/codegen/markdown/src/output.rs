@@ -253,6 +253,121 @@ mod code_block_span_tests {
     }
 
     #[test]
+    fn visible_fence_label_precedes_code_during_streaming_and_replay() {
+        let style = crate::MarkdownStyle {
+            code_language: anstyle::Style::new().dimmed(),
+            ..STYLE
+        };
+        let src = "```bash\ngemini-proxy\n```";
+        for syntax in [Some(crate::syntax::test_syntect()), None] {
+            let mut stream = StreamingMarkdownRenderer::new(style, true);
+            stream.push_and_render("```bash", syntax);
+            stream.push_and_render("\ngemini-proxy", syntax);
+            let open = stream.view();
+            assert_eq!(lines_text(open.lines), ["bash", "gemini-proxy"]);
+            assert!(open.code_blocks.is_empty());
+
+            stream.push("\n```");
+            let finished = stream.finish(syntax);
+            let (replayed, _) = render_markdown_ratatui_full(src, style, true, syntax);
+            for view in [finished, replayed.as_view()] {
+                assert_eq!(lines_text(view.lines), ["bash", "gemini-proxy"]);
+                let [span] = view.code_blocks else {
+                    panic!("expected one closed fence");
+                };
+                assert_eq!(body_lines(view.lines, span), ["gemini-proxy"]);
+                assert_eq!(span.body, "gemini-proxy\n");
+                assert_eq!(body_source(src, span), span.body);
+            }
+        }
+
+        for src in ["```bash\ngemini-proxy\n```", "```\ngemini-proxy\n```"] {
+            let (lines, _) = blocks(src, true);
+            assert_eq!(lines_text(&lines), ["gemini-proxy"]);
+        }
+
+        let padded = "```bash  \r\ngemini-proxy\n```";
+        let (out, _) = render_markdown_ratatui_full(padded, style, true, None);
+        assert_eq!(lines_text(&out.lines), ["bash", "gemini-proxy"]);
+    }
+
+    #[test]
+    fn visible_fence_label_handles_escaped_info_nested_containers_and_inline_mermaid() {
+        let style = crate::MarkdownStyle {
+            code_language: anstyle::Style::new().dimmed(),
+            ..STYLE
+        };
+
+        // 1. HTML entity / backslash-escaped info strings slice directly from raw opening fence bytes
+        //    while `CodeBlockSpan::info` keeps pulldown-cmark's normalized language string.
+        let escaped = "```  c&#43;&#43;  \nint x = 1;\n```\n";
+        let (out, _) = render_markdown_ratatui_full(escaped, style, true, None);
+        assert_eq!(lines_text(&out.lines), ["c&#43;&#43;", "int x = 1;"]);
+        assert_eq!(out.code_blocks.len(), 1);
+        assert_eq!(out.code_blocks[0].info, "c++");
+        assert_eq!(body_lines(&out.lines, &out.code_blocks[0]), ["int x = 1;"]);
+
+        // 2. List-indented and blockquoted fences keep visible labels on their own prefixed line
+        //    without leaking the label into `CodeBlockSpan` body lines.
+        let in_list = "- item\n  ```rust\n  let y = 2;\n  ```\n";
+        let (list_out, _) = render_markdown_ratatui_full(in_list, style, true, None);
+        assert_eq!(list_out.code_blocks.len(), 1);
+        assert_eq!(
+            body_lines(&list_out.lines, &list_out.code_blocks[0]),
+            ["let y = 2;"]
+        );
+        assert!(
+            lines_text(&list_out.lines)
+                .iter()
+                .any(|l| l.trim() == "rust"),
+            "list-nested fence must show visible label line: {:?}",
+            lines_text(&list_out.lines)
+        );
+
+        let in_quote = "> ```sh\n> echo hi\n> ```\n";
+        let (quote_out, _) = render_markdown_ratatui_full(in_quote, style, true, None);
+        assert_eq!(quote_out.code_blocks.len(), 1);
+        assert!(
+            lines_text(&quote_out.lines)
+                .first()
+                .is_some_and(|l| l.contains("sh") && !l.contains("echo hi")),
+            "blockquoted fence must keep label on opening line: {:?}",
+            lines_text(&quote_out.lines)
+        );
+        assert!(
+            body_lines(&quote_out.lines, &quote_out.code_blocks[0])
+                .iter()
+                .all(|l| l.contains("echo hi") && !l.contains("sh"))
+        );
+
+        // 3. Closed Mermaid diagrams that render inline suppress the opening `mermaid` label row,
+        //    whereas open/streaming Mermaid fences still show `mermaid` above the raw source.
+        let mut stream = StreamingMarkdownRenderer::new(style, true);
+        stream.push_and_render("```mermaid\nflowchart TD\n  A --> B", None);
+        let open_lines = lines_text(stream.view().lines);
+        assert_eq!(open_lines.first().map(String::as_str), Some("mermaid"));
+
+        stream.push("\n```\n");
+        let finished = stream.finish(None);
+        let finished_lines = lines_text(finished.lines);
+        assert!(
+            !finished_lines.iter().any(|l| l.trim() == "mermaid"),
+            "closed inline Mermaid diagram must not leave a stray `mermaid` label row: {finished_lines:?}"
+        );
+        assert_eq!(finished.code_blocks.len(), 1);
+        assert_eq!(finished.code_blocks[0].output_line_range.start, 0);
+
+        let (full_mermaid, _) = render_markdown_ratatui_full(
+            "```mermaid\nflowchart TD\n  A --> B\n```\n",
+            style,
+            true,
+            None,
+        );
+        assert_eq!(lines_text(&full_mermaid.lines), finished_lines);
+        assert_eq!(full_mermaid.code_blocks, finished.code_blocks);
+    }
+
+    #[test]
     fn closed_fence_top_level_pretty_and_raw() {
         // A non-rendered language (`text`): its rendered body lines are the
         // verbatim source, so the span's `output_line_range` maps back to them.

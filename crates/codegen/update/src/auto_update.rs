@@ -1395,10 +1395,10 @@ pub async fn download_with_progress(url: &str, dest: &std::path::Path) -> Result
     transfer
 }
 
-/// Download a file silently (no progress bar).
+/// Download a file silently (no progress bar), enforcing `RELEASE_ARCHIVE_MAX_BYTES`.
 #[doc(hidden)]
 pub async fn download_silent(url: &str, dest: &std::path::Path) -> Result<()> {
-    match try_parallel_download(url, dest, false, None).await {
+    match try_parallel_download(url, dest, false, Some(RELEASE_ARCHIVE_MAX_BYTES)).await {
         Ok(()) => return Ok(()),
         Err(e) => {
             tracing::debug!("parallel download failed, falling back to single connection: {e}")
@@ -1414,12 +1414,28 @@ pub async fn download_silent(url: &str, dest: &std::path::Path) -> Result<()> {
         anyhow::bail!("Download failed: HTTP {}", resp.status());
     }
 
+    if resp
+        .content_length()
+        .is_some_and(|size| size == 0 || size > RELEASE_ARCHIVE_MAX_BYTES)
+    {
+        anyhow::bail!("download size is outside the allowed range");
+    }
+
     let tmp = tmp_download_path(dest);
     let mut file = tokio::fs::File::create(&tmp).await?;
     let mut stream = resp.bytes_stream();
     let transfer = async {
+        let mut downloaded = 0_u64;
         while let Some(chunk) = stream.next().await {
-            file.write_all(&chunk?).await?;
+            let chunk = chunk?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > RELEASE_ARCHIVE_MAX_BYTES {
+                anyhow::bail!("download exceeds the {RELEASE_ARCHIVE_MAX_BYTES}-byte limit");
+            }
+            file.write_all(&chunk).await?;
+        }
+        if downloaded == 0 {
+            anyhow::bail!("download is empty");
         }
         file.flush().await?;
         drop(file);
@@ -1495,8 +1511,7 @@ async fn smoke_test_binary(binary_path: &std::path::Path) -> bool {
 async fn regenerate_completions(binary: &std::path::Path, grow_home: &std::path::Path) {
     // Derive $HOME independently — grow_home may be overridden via GROW_HOME
     // env var, so grow_home.parent() isn't necessarily the user's home dir.
-    #[allow(deprecated)]
-    let user_home = std::env::home_dir().unwrap_or_default();
+    let user_home = dirs::home_dir().unwrap_or_default();
     let comp_root = config::GrowPaths::from_root(grow_home).completions_dir();
 
     let completions: &[(&str, std::path::PathBuf)] = &[

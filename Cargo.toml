@@ -51,8 +51,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-license = "Apache-2.0"
-version = "3.0.5"
+version = "3.0.6"
 
 [workspace.dependencies]
 alacritty_terminal = "0.26.0"

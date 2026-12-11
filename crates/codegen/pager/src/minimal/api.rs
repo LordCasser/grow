@@ -249,6 +249,21 @@ pub fn agent_is_auto(agent: &AgentView) -> bool {
     agent.session.is_auto()
 }
 
+/// Summary of the session's persisted `GoalState`: `(status_slug, objective, is_warning)`.
+pub fn agent_goal_summary(agent: &AgentView) -> Option<(&'static str, &str, bool)> {
+    let goal = agent.session.goal_state.as_ref()?;
+    let status = match goal.status {
+        crate::app::session::GoalDisplayStatus::Active => "active",
+        crate::app::session::GoalDisplayStatus::Paused => "paused",
+        crate::app::session::GoalDisplayStatus::Blocked => "blocked",
+        crate::app::session::GoalDisplayStatus::BudgetLimited => "budget limited",
+        crate::app::session::GoalDisplayStatus::Complete => "complete",
+    };
+    let warn = goal.status.uses_warning_chip()
+        || goal.status == crate::app::session::GoalDisplayStatus::BudgetLimited;
+    Some((status, goal.objective.as_str(), warn))
+}
+
 pub fn agent_scrollback(agent: &AgentView) -> &ScrollbackState {
     &agent.scrollback
 }
@@ -1669,6 +1684,14 @@ pub fn set_question_view(v: &mut AgentView, val: Option<QuestionViewState>) {
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_behavior_mode_for_test(v: &mut AgentView, mode: BehaviorId) {
     v.session.behavior_mode = mode;
+}
+
+/// Test-only setter for the session's `GoalState` projection.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_goal_state_for_test(v: &mut AgentView, goal: Option<grow_runtime::GoalState>) {
+    v.session.goal_state = goal
+        .as_ref()
+        .map(|g| crate::app::session::GoalDisplayState::from_runtime_goal(g, 0));
 }
 
 /// Test-only mutable access to `PromptWidget::suggestions`.

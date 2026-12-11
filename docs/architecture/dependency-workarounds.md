@@ -39,33 +39,7 @@ call site in the tree.
 **Unblock condition**: a future reqwest/rmcp release exposing a ring-based TLS
 feature, or a decision to accept aws-lc-rs (re-evaluate the OHOS constraint).
 
-## 2. `[patch.crates-io] nix` → `third_party/nix-ohos` (0.26.4)
-
-**Why**: the locked pprof 0.15.0 requires `nix ^0.26`. nix 0.26.x
-predates OpenHarmony support, so the vendored copy patches
-`target_env="ohos"` to behave like musl. Microsecond value accessors now return
-`i64` instead of the deprecated musl `suseconds_t` alias; the raw
-`libc::timeval` layout, constructor and FFI boundary stay unchanged. See the
-[diagnostic repair](../../openspec/changes/archive/2026-10-20-repair-third-party-build-diagnostics/verification.md).
-
-**Blocking evidence**: pprof 0.15.0's `Cargo.toml`:
-`nix = { version = "0.26", default-features = false, features = ["signal", "fs"] }`.
-Remaining locked nix versions resolve from the registry:
-
-- 0.28.0 ← portable-pty 0.9.0 (`nix ^0.28`)
-- 0.29.0 ← mac_address 1.1.8 (`nix ^0.29`)
-- 0.31.3 ← workspace crates + vendored nono
-
-The path patch applies only to the 0.26.4 package satisfying pprof; it does not
-replace all nix versions in the workspace. These are the current Cargo.lock
-entries, not a statement about the latest upstream releases.
-
-**Unblock condition**: pprof no longer requires nix ^0.26 and the replacement
-supports the required OHOS ABI. Recheck the resolved target graph and the
-maintained TimeVal/ABI fixes before removing this copy; a version bump alone
-is not evidence that every local fix is covered.
-
-## 3. `[patch.crates-io] nono` → `third_party/nono` (=0.53.0)
+## 2. `[patch.crates-io] nono` → `third_party/nono` (=0.53.0)
 
 **Why**: nono 0.54.0 through 0.71.0 require Rust 1.95; the workspace is pinned
 to 1.93.1 (`rust-toolchain.toml`). v0.53.0 is the newest compatible release.
@@ -76,34 +50,7 @@ to 1.93.1 (`rust-toolchain.toml`). v0.53.0 is the newest compatible release.
 **Unblock condition**: toolchain bump to >= 1.95 (then re-vendor or return to
 the registry).
 
-## 4. `[patch.crates-io] sqlite-vec` → `third_party/sqlite-vec` (=0.1.10-alpha.4)
-
-**Why**: every published package containing the upstream musl typedef fix
-(0.1.10-alpha.2 through alpha.4) omits four C implementation files included by
-`sqlite-vec.c`; crates.io 0.1.9 lacks the musl fix. The vendored copy restores
-the omitted files from the upstream tag and maintains a small source patch
-for missing-IN dispatch, unsupported vector/metric errors, initialization and
-portable warning-free compilation. The float parser initializes error ownership
-before allocation so scalar cleanup never reads an undefined pointer; see the
-[allocation-failure repair](../../openspec/changes/archive/2026-10-31-fix-native-vector-error-initialization/verification.md). The shared destructor also releases metadata
-shadow-table names on disconnect, drop and constructor failure, while statement
-cleanup retains names for live tables. Full native SQL runs under leak detection;
-see the [metadata ownership repair](../../openspec/changes/archive/2026-10-20-release-vector-metadata-names/verification.md).
-This copy is no longer byte-identical to
-upstream; see `third_party/sqlite-vec/Cargo.toml` VENDORING NOTES and the
-[repair evidence](../../openspec/changes/archive/2026-10-20-repair-third-party-build-diagnostics/verification.md).
-
-**Unblock condition**: a crates.io release that both contains the musl fix and
-packages every included C file and incorporates equivalent boundary fixes.
-Do not drop the maintained fixes merely because packaging is corrected.
-Before switching source, review every repair in the vendor header and run
-`third_party/sqlite-vec/tests/native_boundaries.c` with the strict normal and
-ASan/UBSan configurations in
-[Core regression](../../.github/workflows/core-regression.yml). That harness
-covers the boundary and supported SQL paths; it is not a proof of all vector
-algorithms or every target ABI.
-
-## 5. rmcp's reqwest 0.13 integration
+## 3. rmcp's reqwest 0.13 integration
 
 **Why**: rmcp 3.5.1 (the MCP protocol client used by the mcp crate) requires
 `reqwest >= 0.13.2`.

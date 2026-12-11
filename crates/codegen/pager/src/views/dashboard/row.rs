@@ -885,7 +885,16 @@ fn top_level_activity(agent: &AgentView, state: RowState) -> Option<String> {
             if let Some(cmd) = agent.session.state.command_in_flight() {
                 Some(format!("{}…", cmd.display_name()))
             } else if let Some(activity) = agent.resolve_turn_activity() {
-                Some(sanitize(&format_activity_label(&activity)))
+                if matches!(
+                    activity,
+                    TurnActivity::Waiting(crate::stream::tracker::WaitingReason::Model)
+                )
+                    && let Some(headline) = agent.todo.active_headline()
+                {
+                    Some(sanitize(headline))
+                } else {
+                    Some(sanitize(&format_activity_label(&activity)))
+                }
             } else if agent.session.loading_replay {
                 Some("Loading…".to_string())
             } else if let Some(bg) = background_work_label(agent) {
@@ -2243,5 +2252,13 @@ mod tests {
         assert!(!is_empty_top_level(agent));
         assert_eq!(top_level_label(agent), "Manual Renamed Title");
         assert!(!top_level_label(agent).contains('\u{FFFD}'));
+
+        // 4. Root `TaskBoard.active_headline` surfaces in `top_level_activity` while waiting on the model.
+        agent.session.state = crate::app::session::AgentState::TurnRunning;
+        agent.todo.set_active_headline(Some("Auditing Goal surfaces".into()));
+        assert_eq!(
+            top_level_activity(agent, RowState::Working).as_deref(),
+            Some("Auditing Goal surfaces")
+        );
     }
 }

@@ -39,15 +39,26 @@ impl ViewerBudget {
     }
 
     fn reserve(self: &Arc<Self>, bytes: usize) -> Option<ViewerBudgetLease> {
-        self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|total| *total <= self.limit)
-            })
-            .ok()?;
-        Some(ViewerBudgetLease {
-            budget: Arc::clone(self),
-            bytes,
-        })
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let next = current
+                .checked_add(bytes)
+                .filter(|total| *total <= self.limit)?;
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ViewerBudgetLease {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 
@@ -67,16 +78,23 @@ impl ViewerBudgetLease {
             return true;
         }
         let extra = bytes - self.bytes;
-        if self
-            .budget
-            .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(extra)
-                    .filter(|total| *total <= self.budget.limit)
-            })
-            .is_err()
-        {
-            return false;
+        let mut current = self.budget.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current
+                .checked_add(extra)
+                .filter(|total| *total <= self.budget.limit)
+            else {
+                return false;
+            };
+            match self.budget.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
         self.bytes = bytes;
         true

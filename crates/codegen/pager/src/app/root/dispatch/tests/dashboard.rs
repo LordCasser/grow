@@ -1101,6 +1101,43 @@ fn dashboard_behavior_and_permission_are_staged_independently() {
     assert!(spawned.session.is_always_approve());
 }
 
+#[serial_test::serial(GROW_AGENT_DASHBOARD, GROW_GOAL)]
+#[test]
+fn dashboard_allows_staging_goal_behavior_when_grow_goal_enabled() {
+    let prev = std::env::var_os("GROW_GOAL");
+    unsafe {
+        std::env::remove_var("GROW_GOAL");
+    }
+
+    let mut app = test_app();
+    open_dashboard(&mut app);
+    let _ = dispatch_dashboard_dispatch_slash(&mut app, "/behavior goal".into());
+    assert_eq!(
+        app.dashboard.as_ref().unwrap().pending_behavior,
+        tools::types::BehaviorId::Goal,
+        "Dashboard must allow /behavior goal when GROW_GOAL defaults to enabled"
+    );
+
+    unsafe {
+        std::env::set_var("GROW_GOAL", "0");
+    }
+    let mut disabled_app = test_app();
+    open_dashboard(&mut disabled_app);
+    let _ = dispatch_dashboard_dispatch_slash(&mut disabled_app, "/behavior goal".into());
+    assert_ne!(
+        disabled_app.dashboard.as_ref().unwrap().pending_behavior,
+        tools::types::BehaviorId::Goal,
+        "Dashboard must reject /behavior goal when GROW_GOAL=0"
+    );
+
+    unsafe {
+        match prev {
+            Some(val) => std::env::set_var("GROW_GOAL", val),
+            None => std::env::remove_var("GROW_GOAL"),
+        }
+    }
+}
+
 #[serial_test::serial(GROW_AGENT_DASHBOARD)]
 #[test]
 fn dashboard_bare_selector_enters_shared_slash_args_phase() {

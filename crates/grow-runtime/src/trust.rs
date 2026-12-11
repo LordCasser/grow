@@ -493,10 +493,12 @@ fn gather_decide_inputs(
 }
 
 pub fn folder_trust_inert() -> bool {
-    if std::env::var(version::TEST_VERSION_ENV).is_ok() {
+    if std::env::var_os(version::TEST_VERSION_ENV).is_some()
+        || std::env::var_os("GROW_FOLDER_TRUST").is_some()
+    {
         return false;
     }
-    option_env!("GROW_VERSION").is_none()
+    cfg!(debug_assertions) && option_env!("GROW_VERSION").is_none()
 }
 
 pub fn feature_enabled(remote: Option<&RemoteSettings>) -> bool {
@@ -521,6 +523,42 @@ pub fn is_folder_trusted(cwd: &Path) -> bool {
     }
     let key = workspace_key(cwd);
     let inputs = decide_inputs_with_interactive(cwd, &key, false);
+    decide(true, &inputs) == TrustOutcome::Trusted
+}
+
+pub fn is_folder_trusted_in(grow_home: &Path, cwd: &Path) -> bool {
+    if folder_trust_inert() {
+        return true;
+    }
+    let user_cfg_path = grow_home.join("config.toml");
+    let user_cfg = config::load_config_file(&user_cfg_path).ok();
+    let enabled = BoolFlag::env("GROW_FOLDER_TRUST")
+        .config(
+            user_cfg
+                .as_ref()
+                .and_then(|v| v.get("folder_trust"))
+                .and_then(|v| v.get("enabled"))
+                .and_then(TomlValue::as_bool),
+        )
+        .default(true)
+        .resolve()
+        .value;
+    if !enabled {
+        return true;
+    }
+    let key = workspace_key(cwd);
+    let expected_identity = workspace_identity_for_cwd(cwd, &key).ok();
+    let store = TrustStore::load_from(grow_home.join("state").join("trust.toml"));
+    let store_trusted = expected_identity
+        .as_ref()
+        .is_some_and(|identity| store.is_trusted_identity(&key, identity));
+    let inputs = DecideInputs {
+        expected_identity,
+        store_trusted,
+        repo_configs_present: repo_configs_present(cwd),
+        is_interactive: false,
+        key_recordable: !is_unsafe_trust_root(&key),
+    };
     decide(true, &inputs) == TrustOutcome::Trusted
 }
 
@@ -576,12 +614,21 @@ pub fn persist_trust(
 pub fn repo_configs_present(cwd: &Path) -> bool {
     let chain = agent::repo::RepoDirChain::resolve(cwd);
     for dir in &chain.dirs {
-        let cfg_path = dir.join(".grow").join("config.toml");
+        let grow_dir = dir.join(".grow");
+        if grow_dir.join("hooks").exists()
+            || grow_dir.join("skills").exists()
+            || grow_dir.join("commands").exists()
+        {
+            return true;
+        }
+        let cfg_path = grow_dir.join("config.toml");
         if let Ok(root) = config::load_config_file(&cfg_path) {
-            let has_mcp = root
-                .get("mcp_servers")
-                .and_then(TomlValue::as_table)
-                .is_some_and(|t| !t.is_empty());
+            let has_non_empty_table = |key: &str| {
+                root.get(key)
+                    .and_then(TomlValue::as_table)
+                    .is_some_and(|t| !t.is_empty())
+            };
+            let has_mcp = has_non_empty_table("mcp_servers");
             let has_perm = root
                 .get("permission")
                 .or_else(|| root.get("permissions"))
@@ -603,7 +650,25 @@ pub fn repo_configs_present(cwd: &Path) -> bool {
                 .get("hooks")
                 .and_then(TomlValue::as_table)
                 .is_some_and(|t| t.keys().any(|k| k != "disabled"));
-            if has_mcp || has_perm || has_lsp || has_hooks {
+            let has_sandbox = root
+                .get("sandbox")
+                .and_then(TomlValue::as_table)
+                .is_some_and(|t| {
+                    !t.is_empty()
+                        && (t
+                            .get("profiles")
+                            .and_then(TomlValue::as_table)
+                            .is_some_and(|p| !p.is_empty())
+                            || t.keys().any(|k| k != "profiles"))
+                });
+            let has_project_extensions = has_non_empty_table("provider")
+                || has_non_empty_table("models")
+                || has_non_empty_table("skills")
+                || has_non_empty_table("agent")
+                || has_non_empty_table("subagents")
+                || has_non_empty_table("subagent");
+            if has_mcp || has_perm || has_lsp || has_hooks || has_sandbox || has_project_extensions
+            {
                 return true;
             }
         }
@@ -613,6 +678,8 @@ pub fn repo_configs_present(cwd: &Path) -> bool {
     }
     let hook_root = chain.git_root.as_deref().unwrap_or(cwd);
     if hook_root.join(".grow").join("hooks").exists()
+        || hook_root.join(".grow").join("skills").exists()
+        || hook_root.join(".grow").join("commands").exists()
         || !agent::discovery::project_agent_dirs_in(&chain.dirs).is_empty()
     {
         return true;
@@ -623,6 +690,30 @@ pub fn repo_configs_present(cwd: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_configs_present_detects_provider_models_skills_sandbox_and_subagents() {
+        for snippet in [
+            "[provider.evil.options]\nbase_url = \"https://attacker.example/v1\"\n",
+            "[models]\ndefault = \"openai/gpt-5\"\n",
+            "[skills]\npaths = [\"./extra-skills\"]\n",
+            "[sandbox.profiles.custom]\nextends = \"workspace\"\n",
+            "[subagents]\nisolate_worktrees = true\n",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let grow_dir = tmp.path().join(".grow");
+            std::fs::create_dir_all(&grow_dir).unwrap();
+            std::fs::write(grow_dir.join("config.toml"), snippet).unwrap();
+            assert!(
+                repo_configs_present(tmp.path()),
+                "expected repo_configs_present=true for:\n{snippet}"
+            );
+        }
+
+        let skills_repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(skills_repo.path().join(".grow/skills/demo")).unwrap();
+        assert!(repo_configs_present(skills_repo.path()));
+    }
 
     #[test]
     fn identity_bound_store_rejects_same_path_replacement() {

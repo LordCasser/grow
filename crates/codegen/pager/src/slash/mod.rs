@@ -322,7 +322,7 @@ impl SlashController {
             agent_catalog: Vec::new(),
             current_agent: None,
             behavior_mode: tools::types::BehaviorId::Normal,
-            goal_available: false,
+            goal_available: crate::app::agent_view::AgentView::grow_goal_enabled(),
             current_goal_objective: None,
             auto_permission_available: false,
             current_permission: "ask".to_string(),

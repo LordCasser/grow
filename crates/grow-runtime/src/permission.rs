@@ -257,18 +257,37 @@ fn is_exact_scoped_shell_allow(pattern: &str, tool_name: &str, cmd: &str) -> boo
     tool_matches && arg_trimmed == cmd.trim()
 }
 
+fn is_benign_file_redirect(text: &str) -> bool {
+    let rest = text.trim().trim_start_matches(|c: char| c.is_ascii_digit());
+    // Reject POSIX `<>` read-write open (creates missing files), allow pure input redirects.
+    if rest.starts_with('<') && !rest.starts_with("<>") {
+        return true;
+    }
+    if matches!(rest, ">&1" | ">&2") {
+        return true;
+    }
+    if let Some(raw_target) = rest
+        .strip_prefix("&>>")
+        .or_else(|| rest.strip_prefix("&>"))
+        .or_else(|| rest.strip_prefix(">>"))
+        .or_else(|| rest.strip_prefix(">|"))
+        .or_else(|| rest.strip_prefix('>'))
+    {
+        let trimmed = raw_target.trim();
+        let decoded = crate::bash_splitting::decode_shell_literal_spelling(trimmed)
+            .unwrap_or_else(|| trimmed.to_owned());
+        return decoded == "/dev/null";
+    }
+    false
+}
+
 fn script_has_unsafe_file_redirect(tree: &tree_sitter::Tree, src: &str) -> bool {
     let mut stack = vec![tree.root_node()];
     let mut cursor = tree.root_node().walk();
     while let Some(node) = stack.pop() {
         if node.kind() == "file_redirect" {
             let text = node.utf8_text(src.as_bytes()).unwrap_or("").trim();
-            // Allow benign fd duplication (`2>&1`, `1>&2`) or `/dev/null` sink only;
-            // any file-writing redirect (`>`, `>>`, `&>`, `&>>`, `>|`) blocks scoped allowlists.
-            let is_benign = matches!(text, "2>&1" | "1>&2" | ">&2" | ">&1")
-                || text.ends_with("/dev/null")
-                || text.starts_with('<');
-            if !is_benign {
+            if !is_benign_file_redirect(text) {
                 return true;
             }
         }
@@ -279,9 +298,23 @@ fn script_has_unsafe_file_redirect(tree: &tree_sitter::Tree, src: &str) -> bool 
     false
 }
 
+fn script_has_variable_assignment(tree: &tree_sitter::Tree) -> bool {
+    let mut stack = vec![tree.root_node()];
+    let mut cursor = tree.root_node().walk();
+    while let Some(node) = stack.pop() {
+        if node.kind() == "variable_assignment" {
+            return true;
+        }
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    false
+}
+
 fn extract_shell_segments_for_allow(cmd: &str) -> Option<Vec<String>> {
     let tree = crate::bash_splitting::try_parse_shell(cmd)?;
-    if script_has_unsafe_file_redirect(&tree, cmd) {
+    if script_has_variable_assignment(&tree) || script_has_unsafe_file_redirect(&tree, cmd) {
         return None;
     }
     let cmds = crate::bash_splitting::try_parse_word_only_commands_sequence(&tree, cmd)?;
@@ -2598,5 +2631,54 @@ mod tests {
             decide_permission_disposition(PermissionMode::Auto, &denied, "kill_task", None, false),
             GateDisposition::DenyImmediately(_)
         ));
+    }
+
+    #[test]
+    fn scoped_allowlist_rejects_env_var_assignments_and_non_dev_null_redirects() {
+        let rules = PermissionRules {
+            allow: vec!["Bash(cargo test*)".into(), "Bash(echo *)".into()],
+            ..Default::default()
+        };
+
+        for must_prompt in [
+            "LD_PRELOAD=/tmp/hook.so cargo test",
+            "RUSTC_WRAPPER=/tmp/wrap cargo test --lib",
+            "BASH_ENV=/tmp/init echo hello",
+            "echo payload > /tmp/fake/dev/null",
+            "echo payload >> my_dev/null",
+            "echo payload <> /tmp/created_rw",
+        ] {
+            assert!(
+                matches!(
+                    decide_permission_disposition(
+                        PermissionMode::Ask,
+                        &rules,
+                        "bash",
+                        Some(must_prompt),
+                        false,
+                    ),
+                    GateDisposition::RequireUserApproval { .. }
+                ),
+                "expected scoped allowlist to reject '{must_prompt}'"
+            );
+        }
+
+        for benign_sink in [
+            "cargo test --lib >/dev/null 2>&1",
+            "echo quiet > /dev/null",
+            "echo quiet &>/dev/null",
+        ] {
+            assert_eq!(
+                decide_permission_disposition(
+                    PermissionMode::Ask,
+                    &rules,
+                    "bash",
+                    Some(benign_sink),
+                    false,
+                ),
+                GateDisposition::AllowImmediately,
+                "expected true /dev/null sink '{benign_sink}' to remain allowed"
+            );
+        }
     }
 }

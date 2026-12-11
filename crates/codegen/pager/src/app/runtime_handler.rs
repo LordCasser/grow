@@ -819,16 +819,20 @@ fn ensure_child_subagent_inner(
         }
         if let Some(entry) = entry_hint {
             if authoritative_snapshot {
-                child_view
-                    .todo
-                    .hydrate_todos(entry.todos.clone(), entry.task_board_rev);
+                child_view.todo.hydrate_task_board(
+                    entry.todos.clone(),
+                    entry.task_board_rev,
+                    entry.active_headline.clone(),
+                );
             } else if let Some(entry_rev) = entry.task_board_rev
-                && !entry.todos.is_empty()
+                && (!entry.todos.is_empty() || entry.active_headline.is_some())
                 && child_view.todo.rev().is_none_or(|cur| entry_rev > cur)
             {
-                child_view
-                    .todo
-                    .hydrate_todos(entry.todos.clone(), Some(entry_rev));
+                child_view.todo.hydrate_task_board(
+                    entry.todos.clone(),
+                    Some(entry_rev),
+                    entry.active_headline.clone(),
+                );
                 if let Some(info) = root.session.subagent_sessions.get_mut(conversation_id) {
                     info.task_board_counts =
                         crate::views::todo_pane::TodoCounts::from_items(&entry.todos);
@@ -907,9 +911,11 @@ pub(crate) fn apply_snapshot_to_agent(
 
     agent.apply_full_context_info(snap.context.clone());
     agent.session.session_usage = Some(snap.usage.clone());
-    agent
-        .todo
-        .hydrate_todos(snap.todos.clone(), snap.task_board_rev);
+    agent.todo.hydrate_task_board(
+        snap.todos.clone(),
+        snap.task_board_rev,
+        snap.active_headline.clone(),
+    );
 
     let prev_floor = agent
         .session
@@ -2662,13 +2668,19 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 return false;
             };
             if conversation_id == "main" {
-                root.todo.update_todos_with_rev(todos, rev);
+                root.todo
+                    .update_task_board_with_rev(todos, rev, active_headline);
             } else {
                 ensure_child_subagent(root, &conversation_id, None);
-                let applied = root
-                    .subagent_views
-                    .get_mut(&conversation_id)
-                    .is_none_or(|child| child.todo.update_todos_with_rev(todos.clone(), rev));
+                let applied = root.subagent_views.get_mut(&conversation_id).is_none_or(
+                    |child| {
+                        child.todo.update_task_board_with_rev(
+                            todos.clone(),
+                            rev,
+                            active_headline.clone(),
+                        )
+                    },
+                );
                 if applied
                     && let Some(info) = root.session.subagent_sessions.get_mut(&conversation_id)
                 {
@@ -6296,12 +6308,34 @@ label = "X-High"
         ));
         let child_view = &app.agents[&id].subagent_views["conv_coder"];
         assert_eq!(child_view.todo.rev(), Some(3));
+        assert_eq!(
+            child_view.todo.active_headline(),
+            Some("Post-rewind live step")
+        );
         assert_eq!(child_view.todo.counts().completed, 2);
         assert_eq!(child_view.todo.counts().blocked, 0);
         let child_info = &app.agents[&id].session.subagent_sessions["conv_coder"];
         assert_eq!(child_info.active_headline.as_deref(), Some("Post-rewind live step"));
         assert_eq!(child_info.task_board_counts.completed, 2);
         assert_eq!(child_info.task_board_counts.blocked, 0);
+
+        // 8. Root `main` TaskBoardUpdated also preserves `active_headline` on `root.todo`.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TaskBoardUpdated {
+                    conversation_id: "main".into(),
+                    rev: Some(9),
+                    active_headline: Some("Synthesizing root goal report".into()),
+                    todos: vec![mk("Root step", TodoStatus::InProgress)],
+                },
+            ),
+            &mut app,
+        ));
+        assert_eq!(
+            app.agents[&id].todo.active_headline(),
+            Some("Synthesizing root goal report")
+        );
     }
 
     #[test]

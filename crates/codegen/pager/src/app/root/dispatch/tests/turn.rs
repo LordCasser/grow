@@ -182,6 +182,7 @@ fn cancel_turn_leaves_shared_queue_for_agent_to_drain() {
                 version: 1,
                 text: "first queued".into(),
                 attachments: Vec::new(),
+                skill_information: None,
                 held_by_edit_id: None,
             },
             DraftQueueItem {
@@ -189,6 +190,7 @@ fn cancel_turn_leaves_shared_queue_for_agent_to_drain() {
                 version: 1,
                 text: "second queued".into(),
                 attachments: Vec::new(),
+                skill_information: None,
                 held_by_edit_id: None,
             },
         ];

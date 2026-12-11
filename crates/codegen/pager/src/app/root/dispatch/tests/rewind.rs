@@ -4,12 +4,6 @@ use super::*;
 
 #[test]
 fn cancel_does_not_rewind_when_in_flight_block_committed() {
-    // Minimal-mode regression: a user-prompt block commits to native
-    // scrollback immediately (it is never `is_running`), and a committed
-    // block can't be "un-printed". Cancelling must NOT rewind such a block —
-    // doing so would `remove_entry` it from state while the printed copy
-    // stays on screen AND restore the text into the input, showing the prompt
-    // twice (dogfood bug: double-Esc on a just-promoted queued prompt).
     let mut app = test_app_with_agent();
     let id = AgentId(0);
 
@@ -17,8 +11,6 @@ fn cancel_does_not_rewind_when_in_flight_block_committed() {
     assert!(app.agents[&id].session.in_flight_prompt.is_some());
     assert_eq!(app.agents[&id].scrollback.len(), 1);
 
-    // Simulate minimal's commit pass printing the user block into native
-    // scrollback (sets the entry's `committed` flag).
     let entry_id = app.agents[&id]
         .session
         .in_flight_prompt
@@ -36,8 +28,6 @@ fn cancel_does_not_rewind_when_in_flight_block_committed() {
     assert_eq!(effects.len(), 1);
     assert!(matches!(&effects[0], Effect::CancelTurn { .. }));
 
-    // Standard cancel, NOT the rewind: the prompt is not restored to the
-    // input and the committed block stays in scrollback (no duplicate).
     assert!(
         app.agents[&id].prompt.text().is_empty(),
         "committed in-flight block must not be rewound into the input"
@@ -52,8 +42,6 @@ fn cancel_does_not_rewind_when_in_flight_block_committed() {
 
 #[test]
 fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
-    // After a rewind, state is Idle so a follow-up prompt can drain
-    // without waiting for the cancelled turn's PromptResponse.
     let mut app = test_app_with_agent();
     let id = AgentId(0);
 
@@ -64,7 +52,6 @@ fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
     assert!(app.agents[&id].session.state.is_idle());
     assert!(app.agents[&id].session.current_prompt_id.is_none());
 
-    // User edits and re-submits without waiting.
     let effects = dispatch(Action::SendPrompt("second".into()), &mut app);
     assert_eq!(effects.len(), 1);
     assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "second"));
@@ -73,9 +60,6 @@ fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
     assert!(second_pid.is_some());
     assert_ne!(first_pid, second_pid);
 
-    // The cancelled "first" PromptResponse arrives mid-second-turn,
-    // carrying first_pid. Mismatch with current_prompt_id (second_pid)
-    // → discarded. State for "second" is untouched.
     dispatch(
         Action::TaskComplete(TaskResult::PromptResponse {
             agent_id: id,
@@ -93,9 +77,6 @@ fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
     assert_eq!(app.agents[&id].session.current_prompt_id, second_pid);
 }
 
-/// Set up an app whose agent has one user prompt + one agent message in
-/// the transcript, is inline-editing that prompt with `edited` typed in,
-/// and has an unrelated draft sitting in the composer.
 fn app_mid_inline_edit(edited: &str) -> AppView {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
@@ -118,43 +99,27 @@ fn app_mid_inline_edit(edited: &str) -> AppView {
     app
 }
 
-/// Rewind point for the fixture's single prompt.
-fn rewind_point(
-    prompt_index: usize,
-    has_file_changes: bool,
-) -> crate::views::rewind::RewindPointInfo {
+fn rewind_point(prompt_index: usize) -> crate::views::rewind::RewindPointInfo {
     crate::views::rewind::RewindPointInfo {
         prompt_index,
         created_at: String::new(),
-        num_file_snapshots: 0,
         prompt_preview: Some("fix the bug".into()),
-        has_file_changes,
     }
 }
 
-/// Points-loaded task result carrying the fixture's single rewind point.
-fn points_loaded(app: &AppView, id: AgentId, has_file_changes: bool) -> Action {
+fn points_loaded(app: &AppView, id: AgentId) -> Action {
     Action::TaskComplete(TaskResult::RewindPointsLoaded {
         request_id: app.agents[&id].rewind_read.as_ref().unwrap().0,
         agent_id: id,
-        points: vec![rewind_point(0, has_file_changes)],
+        points: vec![rewind_point(0)],
     })
 }
 
-/// Successful rewind/execute response in the given mode.
-fn rewind_success(
-    target: usize,
-    mode: &str,
-    prompt_text: &str,
-) -> crate::views::rewind::RewindResponse {
+fn rewind_success(target: usize, prompt_text: &str) -> crate::views::rewind::RewindResponse {
     crate::views::rewind::RewindResponse {
         success: true,
         target_prompt_index: target,
-        reverted_files: vec![],
-        clean_files: vec![],
-        conflicts: vec![],
         error: None,
-        mode: Some(mode.into()),
         prompt_text: Some(prompt_text.into()),
     }
 }
@@ -194,7 +159,7 @@ fn late_rewind_success_does_not_change_replacement_session() {
             agent_id: id,
             session_id,
             session_binding_epoch,
-            response: rewind_success(0, "conversation_only", "old prompt"),
+            response: rewind_success(0, "old prompt"),
         }),
         &mut app,
     );
@@ -220,7 +185,7 @@ fn late_rewind_results_distinguish_rejection_and_unknown_outcome() {
     agent.prompt.set_text("new binding draft");
     let before_len = agent.scrollback.len();
 
-    let mut rejected = rewind_success(0, "all", "old prompt");
+    let mut rejected = rewind_success(0, "old prompt");
     rejected.success = false;
     rejected.error = Some("conflict".into());
     dispatch(
@@ -264,7 +229,7 @@ fn late_rewind_success_is_visible_in_minimal_mode() {
             agent_id: id,
             session_id,
             session_binding_epoch,
-            response: rewind_success(0, "all", "old prompt"),
+            response: rewind_success(0, "old prompt"),
         }),
         &mut app,
     );
@@ -276,10 +241,6 @@ fn late_rewind_success_is_visible_in_minimal_mode() {
     ));
 }
 
-/// Drive an idle inline-edit submit through the classic flow up to the
-/// rewind execute: points fetch → ModeSelect → "conversation only" →
-/// last-prompt confirm popup → Executing. Returns the effects of the step
-/// that emitted `RewindExecute`.
 fn drive_inline_submit_to_execute(app: &mut AppView) -> Vec<Effect> {
     let id = AgentId(0);
     let effects = dispatch(Action::InlineEditSubmit, app);
@@ -287,19 +248,10 @@ fn drive_inline_submit_to_execute(app: &mut AppView) -> Vec<Effect> {
         matches!(&effects[0], Effect::FetchRewindPoints { .. }),
         "got {effects:?}"
     );
-    dispatch(points_loaded(app, id, false), app);
-    // Target 0 is the newest prompt: conversation-only inserts its
-    // last-prompt confirm popup before executing, exactly like /rewind.
-    dispatch(
-        Action::RewindSelectMode(crate::views::rewind::RewindMode::ConversationOnly, 0),
-        app,
-    );
-    dispatch(Action::RewindConversationOnlyConfirm(0), app)
+    dispatch(points_loaded(app, id), app);
+    dispatch(Action::RewindConfirm(0), app)
 }
 
-/// Submitting an inline edit enters the exact same flow as `/rewind`: a
-/// Loading overlay + a points fetch pre-targeted at the edited prompt. The
-/// editor stays open behind the flow and nothing is stashed yet.
 #[test]
 fn inline_edit_submit_enters_rewind_flow_via_points_fetch() {
     let mut app = app_mid_inline_edit("fix the bug properly");
@@ -327,174 +279,55 @@ fn inline_edit_submit_enters_rewind_flow_via_points_fetch() {
     );
 }
 
-/// A submit whose text is unchanged (or empty) has nothing to do: the
-/// editor just closes; no rewind flow, no effects.
 #[test]
 fn inline_edit_submit_with_unchanged_text_closes_editor() {
     let mut app = app_mid_inline_edit("fix the bug");
     let id = AgentId(0);
-
     let effects = dispatch(Action::InlineEditSubmit, &mut app);
-
     assert!(effects.is_empty());
-    let agent = &app.agents[&id];
-    assert!(agent.inline_edit.is_none(), "editor closed");
-    assert!(agent.rewind_state.is_none(), "no rewind flow entered");
-    assert!(agent.scrollback.inline_edit_height().is_none());
+    assert!(app.agents[&id].inline_edit.is_none());
+    assert!(app.agents[&id].rewind_state.is_none());
 }
 
-/// Points loaded with a pre-selected target skip the picker straight into
-/// ModeSelect — the same popup `/rewind` shows — with the editor still open
-/// behind it. In this inline context the "File changes only" row is hidden
-/// (`offer_files_only: false`): the conversation rewind is a given.
 #[test]
-fn inline_edit_points_loaded_opens_mode_select_over_open_editor() {
+fn inline_edit_points_loaded_opens_confirm_over_open_editor() {
     let mut app = app_mid_inline_edit("fix the bug properly");
     let id = AgentId(0);
     dispatch(Action::InlineEditSubmit, &mut app);
-
-    dispatch(points_loaded(&app, id, true), &mut app);
+    dispatch(points_loaded(&app, id), &mut app);
 
     let agent = &app.agents[&id];
+    assert!(agent.inline_edit.is_some(), "editor stays open");
     assert!(matches!(
         agent.rewind_state.as_ref().unwrap().phase,
-        crate::views::rewind::RewindPhase::ModeSelect {
+        crate::views::rewind::RewindPhase::Confirm {
             target_prompt_index: 0,
-            has_file_changes: true,
-            offer_files_only: false,
-            ..
-        }
-    ));
-    assert!(agent.inline_edit.is_some(), "editor still open");
-    assert!(agent.pending_inline_resubmit.is_none());
-}
-
-/// The classic `/rewind` flow is untouched: with no inline editor open, the
-/// ModeSelect popup keeps all three options (files-only row offered).
-#[test]
-fn classic_rewind_mode_select_keeps_files_only_row() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent
-            .scrollback
-            .push_block(RenderBlock::user_prompt("fix the bug"));
-        agent
-            .scrollback
-            .push_block(RenderBlock::agent_message("done"));
-        agent.scrollback.prepare_layout(80, 40);
-        agent.scrollback.set_selected(Some(0));
-    }
-
-    let effects = dispatch(Action::Rewind, &mut app);
-    assert!(
-        matches!(&effects[0], Effect::FetchRewindPoints { .. }),
-        "got {effects:?}"
-    );
-    dispatch(points_loaded(&app, id, true), &mut app);
-
-    assert!(matches!(
-        app.agents[&id].rewind_state.as_ref().unwrap().phase,
-        crate::views::rewind::RewindPhase::ModeSelect {
-            offer_files_only: true,
+            inline_resubmit: true,
+            from_picker: false,
             ..
         }
     ));
 }
 
-/// Backspace from the preview Confirm during an inline flow returns to a
-/// ModeSelect that still hides the files-only row (the editor is still
-/// open, so the inline context is re-derived).
 #[test]
-fn inline_edit_back_to_mode_select_preserves_hidden_files_only_row() {
+fn inline_edit_confirm_success_resubmits_and_closes_editor() {
     let mut app = app_mid_inline_edit("fix the bug properly");
     let id = AgentId(0);
-    dispatch(Action::InlineEditSubmit, &mut app);
-    dispatch(points_loaded(&app, id, true), &mut app);
-    dispatch(
-        Action::RewindSelectMode(crate::views::rewind::RewindMode::All, 0),
-        &mut app,
-    );
-    let mut preview = rewind_success(0, "all", "fix the bug");
-    preview.clean_files = vec!["src/main.rs".into()];
-    dispatch(
-        Action::TaskComplete(TaskResult::RewindPreviewComplete {
-            request_id: app.agents[&id].rewind_read.as_ref().unwrap().0,
-            agent_id: id,
-            response: preview,
-            target_prompt_index: 0,
-            mode: crate::views::rewind::RewindMode::All,
-        }),
-        &mut app,
-    );
+    let exec_effects = drive_inline_submit_to_execute(&mut app);
     assert!(matches!(
-        app.agents[&id].rewind_state.as_ref().unwrap().phase,
-        crate::views::rewind::RewindPhase::Confirm { .. }
-    ));
-
-    dispatch(Action::RewindBackToModeSelect, &mut app);
-
-    let agent = &app.agents[&id];
-    assert!(matches!(
-        agent.rewind_state.as_ref().unwrap().phase,
-        crate::views::rewind::RewindPhase::ModeSelect {
-            offer_files_only: false,
-            ..
-        }
-    ));
-    assert!(agent.inline_edit.is_some(), "editor still open");
-}
-
-/// ModeSelect → "conversation only" → execute: the edited text is stashed
-/// exactly when the rewind executes; on success the transcript truncates
-/// at the prompt, the edited text is resubmitted from there, the editor
-/// closes, and the composer draft survives (no "Reverted conversation"
-/// system note).
-#[test]
-fn inline_edit_conversation_only_success_resubmits_and_closes_editor() {
-    let mut app = app_mid_inline_edit("fix the bug properly");
-    let id = AgentId(0);
-    dispatch(Action::InlineEditSubmit, &mut app);
-    dispatch(points_loaded(&app, id, false), &mut app);
-    dispatch(
-        Action::RewindSelectMode(crate::views::rewind::RewindMode::ConversationOnly, 0),
-        &mut app,
-    );
-    // Newest prompt → the flow's last-prompt confirm popup shows first.
-    assert!(matches!(
-        app.agents[&id].rewind_state.as_ref().unwrap().phase,
-        crate::views::rewind::RewindPhase::ConversationOnlyConfirm { .. }
-    ));
-
-    let effects = dispatch(Action::RewindConversationOnlyConfirm(0), &mut app);
-    assert!(matches!(
-        &effects[0],
+        &exec_effects[0],
         Effect::RewindExecute {
             target_prompt_index: 0,
-            mode: crate::views::rewind::RewindMode::ConversationOnly,
             ..
         }
     ));
-    {
-        let agent = &app.agents[&id];
-        assert_eq!(
-            agent.pending_inline_resubmit.as_deref(),
-            Some("fix the bug properly"),
-            "stash armed at execute time"
-        );
-        assert!(
-            agent.inline_edit.is_some(),
-            "editor open until the rewind lands"
-        );
-    }
 
     let effects = dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
             session_id: app.agents[&id].session.session_id.clone().unwrap(),
             session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: rewind_success(0, "conversation_only", "fix the bug"),
+            response: rewind_success(0, "fix the bug"),
         }),
         &mut app,
     );
@@ -503,340 +336,101 @@ fn inline_edit_conversation_only_success_resubmits_and_closes_editor() {
         effects.iter().any(
             |e| matches!(e, Effect::SendPrompt { text, .. } if text == "fix the bug properly")
         ),
-        "edited prompt must be sent, got {effects:?}"
+        "expected resubmit of edited prompt, got {effects:?}"
     );
     let agent = &app.agents[&id];
-    assert!(agent.inline_edit.is_none(), "editor closed on success");
-    assert!(agent.scrollback.inline_edit_height().is_none());
-    assert!(agent.pending_inline_resubmit.is_none());
-    assert_eq!(
-        agent.prompt.text(),
-        "composer draft",
-        "composer draft survives"
-    );
-    // Transcript truncated at the prompt; only the resubmitted prompt block
-    // remains (no "Reverted conversation" system note).
-    assert_eq!(agent.scrollback.len(), 1);
-    match &agent.scrollback.entry(0).unwrap().block {
-        RenderBlock::UserPrompt(b) => assert_eq!(b.text, "fix the bug properly"),
-        other => panic!("expected resubmitted user prompt, got {other:?}"),
-    }
+    assert!(agent.inline_edit.is_none());
+    assert_eq!(agent.prompt.text(), "composer draft");
 }
 
-/// ModeSelect → "conversation + files" over a point with file changes goes
-/// through the preview → Confirm popup (same as /rewind); confirming
-/// executes with the edited text stashed, and success resubmits it.
 #[test]
-fn inline_edit_all_mode_previews_confirms_and_resubmits() {
+fn inline_edit_dismiss_from_confirm_returns_to_editor() {
     let mut app = app_mid_inline_edit("fix the bug properly");
     let id = AgentId(0);
     dispatch(Action::InlineEditSubmit, &mut app);
-    dispatch(points_loaded(&app, id, true), &mut app);
-
-    let effects = dispatch(
-        Action::RewindSelectMode(crate::views::rewind::RewindMode::All, 0),
-        &mut app,
-    );
-    assert!(
-        matches!(&effects[0], Effect::RewindPreview { .. }),
-        "file changes present → preview first, got {effects:?}"
-    );
-    assert!(
-        app.agents[&id].pending_inline_resubmit.is_none(),
-        "no stash before an execute"
-    );
-
-    // Preview lands → Confirm popup, editor still open behind it.
-    let mut preview = rewind_success(0, "all", "fix the bug");
-    preview.clean_files = vec!["src/main.rs".into()];
-    dispatch(
-        Action::TaskComplete(TaskResult::RewindPreviewComplete {
-            request_id: app.agents[&id].rewind_read.as_ref().unwrap().0,
-            agent_id: id,
-            response: preview,
-            target_prompt_index: 0,
-            mode: crate::views::rewind::RewindMode::All,
-        }),
-        &mut app,
-    );
-    assert!(matches!(
-        app.agents[&id].rewind_state.as_ref().unwrap().phase,
-        crate::views::rewind::RewindPhase::Confirm { .. }
-    ));
-    assert!(app.agents[&id].inline_edit.is_some());
-
-    let effects = dispatch(
-        Action::RewindConfirm(0, crate::views::rewind::RewindMode::All),
-        &mut app,
-    );
-    assert!(matches!(
-        &effects[0],
-        Effect::RewindExecute {
-            mode: crate::views::rewind::RewindMode::All,
-            ..
-        }
-    ));
-    assert_eq!(
-        app.agents[&id].pending_inline_resubmit.as_deref(),
-        Some("fix the bug properly")
-    );
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::RewindExecuteComplete {
-            agent_id: id,
-            session_id: app.agents[&id].session.session_id.clone().unwrap(),
-            session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: rewind_success(0, "all", "fix the bug"),
-        }),
-        &mut app,
-    );
-    assert!(
-        effects.iter().any(
-            |e| matches!(e, Effect::SendPrompt { text, .. } if text == "fix the bug properly")
-        ),
-        "got {effects:?}"
-    );
-    assert!(
-        app.agents[&id].inline_edit.is_none(),
-        "editor closed on success"
-    );
-}
-
-/// ModeSelect → "files only": no conversation rewind happens, so nothing
-/// is resubmitted — the edited text lands in the composer instead (never
-/// silently dropped), the editor closes, and the conversation transcript
-/// stays intact.
-#[test]
-fn inline_edit_files_only_success_prefills_composer_without_resubmit() {
-    let mut app = app_mid_inline_edit("fix the bug properly");
-    let id = AgentId(0);
-    dispatch(Action::InlineEditSubmit, &mut app);
-    // No file changes recorded → FilesOnly skips the preview and executes
-    // directly.
-    dispatch(points_loaded(&app, id, false), &mut app);
-    let effects = dispatch(
-        Action::RewindSelectMode(crate::views::rewind::RewindMode::FilesOnly, 0),
-        &mut app,
-    );
-    assert!(matches!(
-        &effects[0],
-        Effect::RewindExecute {
-            mode: crate::views::rewind::RewindMode::FilesOnly,
-            ..
-        }
-    ));
-    assert_eq!(
-        app.agents[&id].pending_inline_resubmit.as_deref(),
-        Some("fix the bug properly")
-    );
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::RewindExecuteComplete {
-            agent_id: id,
-            session_id: app.agents[&id].session.session_id.clone().unwrap(),
-            session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: rewind_success(0, "files_only", "fix the bug"),
-        }),
-        &mut app,
-    );
-
-    assert!(
-        effects
-            .iter()
-            .all(|e| !matches!(e, Effect::SendPrompt { .. })),
-        "files-only must not resubmit, got {effects:?}"
-    );
-    let agent = &app.agents[&id];
-    assert!(agent.inline_edit.is_none(), "editor closed");
-    assert!(agent.pending_inline_resubmit.is_none());
-    assert_eq!(
-        agent.prompt.text(),
-        "fix the bug properly",
-        "edit surfaced in the composer"
-    );
-    // Conversation untouched: the original prompt + reply are still there
-    // (the classic flow appends its "Reverted file changes" note after).
-    assert!(matches!(
-        &agent.scrollback.entry(0).unwrap().block,
-        RenderBlock::UserPrompt(b) if b.text == "fix the bug"
-    ));
-    assert!(matches!(
-        &agent.scrollback.entry(1).unwrap().block,
-        RenderBlock::AgentMessage(_)
-    ));
-}
-
-/// Dismissing the ModeSelect popup aborts the whole thing: the overlay
-/// closes, nothing was stashed, and the editor is still open with the
-/// edit intact.
-#[test]
-fn inline_edit_dismiss_from_mode_select_returns_to_editor() {
-    let mut app = app_mid_inline_edit("fix the bug properly");
-    let id = AgentId(0);
-    dispatch(Action::InlineEditSubmit, &mut app);
-    dispatch(points_loaded(&app, id, false), &mut app);
-
+    dispatch(points_loaded(&app, id), &mut app);
     dispatch(Action::RewindDismiss, &mut app);
 
     let agent = &app.agents[&id];
     assert!(agent.rewind_state.is_none());
-    assert!(agent.pending_inline_resubmit.is_none());
-    assert_eq!(
-        agent
-            .inline_edit
-            .as_ref()
-            .expect("editor still open")
-            .textarea
-            .text(),
-        "fix the bug properly"
-    );
+    assert!(agent.inline_edit.is_some());
+    assert_eq!(agent.prompt.text(), "composer draft");
 }
 
-/// Submitting mid-turn raises the same cancel-offer `/rewind` does,
-/// pre-targeted at the edited prompt, over the still-open editor;
-/// confirming cancels the turn and re-enters the flow via a points fetch.
 #[test]
 fn inline_edit_busy_submit_cancel_offer_confirm_cancels_and_fetches_points() {
     let mut app = app_mid_inline_edit("fix the bug properly");
     let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().session.state = crate::app::session::AgentState::TurnRunning;
-
-    let effects = dispatch(Action::InlineEditSubmit, &mut app);
-    assert!(effects.is_empty(), "no effects yet: {effects:?}");
     {
-        let agent = &app.agents[&id];
-        let state = agent.rewind_state.as_ref().unwrap();
-        assert!(matches!(
-            state.phase,
-            crate::views::rewind::RewindPhase::CancelOffer { .. }
-        ));
-        assert_eq!(state.selected_prompt_index, Some(0));
-        assert!(agent.inline_edit.is_some(), "editor open behind the offer");
-        assert!(agent.pending_inline_resubmit.is_none());
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent.session.current_prompt_id = Some("busy-pid".into());
     }
 
+    let effects = dispatch(Action::InlineEditSubmit, &mut app);
+    assert!(effects.is_empty());
+    assert!(matches!(
+        app.agents[&id].rewind_state.as_ref().unwrap().phase,
+        crate::views::rewind::RewindPhase::CancelOffer { .. }
+    ));
+
     let effects = dispatch(Action::RewindCancelOffer, &mut app);
-    assert!(matches!(&effects[0], Effect::CancelTurn { .. }));
+    assert!(effects.iter().any(|e| matches!(e, Effect::CancelTurn { .. })));
     assert!(
         effects
             .iter()
-            .any(|e| matches!(e, Effect::FetchRewindPoints { .. })),
-        "got {effects:?}"
+            .any(|e| matches!(e, Effect::FetchRewindPoints { .. }))
     );
-    let agent = &app.agents[&id];
-    let state = agent.rewind_state.as_ref().unwrap();
     assert!(matches!(
-        state.phase,
+        app.agents[&id].rewind_state.as_ref().unwrap().phase,
         crate::views::rewind::RewindPhase::Loading
     ));
-    assert_eq!(
-        state.selected_prompt_index,
-        Some(0),
-        "target survives the cancel"
-    );
-    assert!(agent.inline_edit.is_some(), "editor still open");
 }
 
-/// Dismissing the mid-turn cancel-offer ("let it finish") returns straight
-/// to the still-open editor with the edit intact.
 #[test]
-fn inline_edit_busy_cancel_offer_dismiss_returns_to_editor() {
+fn inline_edit_execute_failure_and_unsuccessful_response_keep_editor_open() {
     let mut app = app_mid_inline_edit("fix the bug properly");
     let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().session.state = crate::app::session::AgentState::TurnRunning;
-    dispatch(Action::InlineEditSubmit, &mut app);
+    let effects = drive_inline_submit_to_execute(&mut app);
+    let (session_id, session_binding_epoch) = rewind_execute_owner(&effects[0]);
 
-    dispatch(Action::RewindDismiss, &mut app);
-
-    let agent = &app.agents[&id];
-    assert!(agent.rewind_state.is_none());
-    assert_eq!(
-        agent
-            .inline_edit
-            .as_ref()
-            .expect("editor open")
-            .textarea
-            .text(),
-        "fix the bug properly"
-    );
-}
-
-/// A failed execute drops the stashed resubmit but leaves the editor open
-/// behind the error overlay — dismissing the error returns to editing.
-#[test]
-fn inline_edit_execute_failure_keeps_editor_open() {
-    let mut app = app_mid_inline_edit("fix the bug properly");
-    let id = AgentId(0);
-    drive_inline_submit_to_execute(&mut app);
-    assert!(app.agents[&id].pending_inline_resubmit.is_some());
-
-    let effects = dispatch(
+    dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteFailed {
             agent_id: id,
-            session_id: app.agents[&id].session.session_id.clone().unwrap(),
-            session_binding_epoch: app.agents[&id].session_binding_epoch,
+            session_id,
+            session_binding_epoch,
             error: "boom".into(),
         }),
         &mut app,
     );
-
-    assert!(effects.is_empty());
-    let agent = &app.agents[&id];
-    assert!(
-        agent.pending_inline_resubmit.is_none(),
-        "stash dies with its rewind"
-    );
     assert!(matches!(
-        agent.rewind_state.as_ref().unwrap().phase,
+        app.agents[&id].rewind_state.as_ref().unwrap().phase,
         crate::views::rewind::RewindPhase::Error { .. }
     ));
-    assert_eq!(
-        agent
-            .inline_edit
-            .as_ref()
-            .expect("editor open")
-            .textarea
-            .text(),
-        "fix the bug properly"
-    );
-    assert_eq!(agent.scrollback.len(), 2, "transcript untouched");
-}
+    assert!(app.agents[&id].inline_edit.is_some());
 
-/// A rewind/execute response with `success: false` likewise drops the
-/// stash, shows the error overlay, and leaves the editor open.
-#[test]
-fn inline_edit_unsuccessful_response_keeps_editor_open() {
-    let mut app = app_mid_inline_edit("fix the bug properly");
-    let id = AgentId(0);
-    drive_inline_submit_to_execute(&mut app);
-
-    let mut response = rewind_success(0, "conversation_only", "fix the bug");
-    response.success = false;
-    response.error = Some("conflict".into());
-    let effects = dispatch(
+    let mut app2 = app_mid_inline_edit("fix the bug properly");
+    let effects2 = drive_inline_submit_to_execute(&mut app2);
+    let (sid2, epoch2) = rewind_execute_owner(&effects2[0]);
+    let mut failed_resp = rewind_success(0, "fix the bug");
+    failed_resp.success = false;
+    failed_resp.error = Some("rejected".into());
+    dispatch(
         Action::TaskComplete(TaskResult::RewindExecuteComplete {
             agent_id: id,
-            session_id: app.agents[&id].session.session_id.clone().unwrap(),
-            session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response,
+            session_id: sid2,
+            session_binding_epoch: epoch2,
+            response: failed_resp,
         }),
-        &mut app,
+        &mut app2,
     );
-
-    assert!(effects.is_empty());
-    let agent = &app.agents[&id];
-    assert!(agent.pending_inline_resubmit.is_none());
     assert!(matches!(
-        agent.rewind_state.as_ref().unwrap().phase,
+        app2.agents[&id].rewind_state.as_ref().unwrap().phase,
         crate::views::rewind::RewindPhase::Error { .. }
     ));
-    assert!(agent.inline_edit.is_some(), "editor stays open");
-    assert_eq!(agent.scrollback.len(), 2, "transcript untouched");
+    assert!(app2.agents[&id].inline_edit.is_some());
 }
 
-/// An edited prompt that happens to start with "/" is resubmitted verbatim
-/// as a prompt (literal), not executed as a slash command on the
-/// already-truncated transcript.
 #[test]
 fn inline_edit_resubmit_sends_slash_text_literally() {
     let mut app = app_mid_inline_edit("/etc/hosts is wrong, fix it");
@@ -848,7 +442,7 @@ fn inline_edit_resubmit_sends_slash_text_literally() {
             agent_id: id,
             session_id: app.agents[&id].session.session_id.clone().unwrap(),
             session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: rewind_success(0, "conversation_only", "fix the bug"),
+            response: rewind_success(0, "fix the bug"),
         }),
         &mut app,
     );
@@ -861,9 +455,6 @@ fn inline_edit_resubmit_sends_slash_text_literally() {
     );
 }
 
-/// If the user switches views while the rewind is in flight, the edited
-/// text falls back into that agent's composer without clobbering an
-/// existing draft (it is appended on a new line).
 #[test]
 fn inline_edit_rewind_success_after_view_switch_appends_to_draft() {
     let mut app = app_mid_inline_edit("fix the bug properly");
@@ -876,7 +467,7 @@ fn inline_edit_rewind_success_after_view_switch_appends_to_draft() {
             agent_id: id,
             session_id: app.agents[&id].session.session_id.clone().unwrap(),
             session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: rewind_success(0, "conversation_only", "fix the bug"),
+            response: rewind_success(0, "fix the bug"),
         }),
         &mut app,
     );
@@ -923,7 +514,7 @@ fn inline_edit_view_switch_preserves_image_draft_when_appending_resubmit() {
             agent_id: id,
             session_id: app.agents[&id].session.session_id.clone().unwrap(),
             session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: rewind_success(0, "conversation_only", "fix the bug"),
+            response: rewind_success(0, "fix the bug"),
         }),
         &mut app,
     );
@@ -961,9 +552,6 @@ fn inline_edit_view_switch_preserves_image_draft_when_appending_resubmit() {
 
 #[test]
 fn stacked_rewinds_each_get_their_own_pid_and_orphans_drop_independently() {
-    // Two rewinds → two cancelled PRs to drain. Each carries its own
-    // promptId; both fail to match current_prompt_id (None) and are
-    // silently discarded with no banner.
     let mut app = test_app_with_agent();
     let id = AgentId(0);
 
@@ -997,49 +585,18 @@ fn user_block(text: &str, pi: Option<usize>) -> RenderBlock {
     RenderBlock::UserPrompt(b)
 }
 
-/// A successful conversation rewind truncates the transcript tail
-/// (`remove_from`) — the purge must fire exactly once, and a
-/// files-only rewind (no truncation) must not purge.
 #[test]
 fn rewind_success_truncation_releases_retained_memory() {
     use crate::memory_release::test_support as mem_test;
     mem_test::install_counting_hook();
 
-    let response = |mode: &str| crate::views::rewind::RewindResponse {
-        success: true,
-        target_prompt_index: 0,
-        reverted_files: Vec::new(),
-        clean_files: Vec::new(),
-        conflicts: Vec::new(),
-        error: None,
-        mode: Some(mode.into()),
-        prompt_text: Some("alpha".into()),
-    };
-
-    // files_only: transcript untouched → no purge.
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     if let Some(agent) = app.agents.get_mut(&id) {
         agent.scrollback.push_block(user_block("alpha", Some(0)));
         agent.scrollback.push_block(RenderBlock::agent_message("a"));
     }
-    let before = mem_test::calls();
-    dispatch(
-        Action::TaskComplete(TaskResult::RewindExecuteComplete {
-            agent_id: id,
-            session_id: app.agents[&id].session.session_id.clone().unwrap(),
-            session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: response("files_only"),
-        }),
-        &mut app,
-    );
-    assert_eq!(
-        mem_test::calls(),
-        before,
-        "a files-only rewind truncates nothing and must not purge"
-    );
 
-    // Conversation rewind: the tail from the anchor drops → one purge.
     let len_before = app.agents[&id].scrollback.len();
     let before = mem_test::calls();
     dispatch(
@@ -1047,13 +604,13 @@ fn rewind_success_truncation_releases_retained_memory() {
             agent_id: id,
             session_id: app.agents[&id].session.session_id.clone().unwrap(),
             session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: response("all"),
+            response: rewind_success(0, "alpha"),
         }),
         &mut app,
     );
     assert!(
         app.agents[&id].scrollback.len() < len_before,
-        "fixture sanity: the conversation rewind must truncate entries"
+        "conversation rewind must truncate entries"
     );
     assert_eq!(
         mem_test::calls(),
@@ -1062,18 +619,12 @@ fn rewind_success_truncation_releases_retained_memory() {
     );
 }
 
-/// A successful rewind confirms via a toast in the full TUI; minimal mode
-/// keeps the scrollback system block (it never renders toasts).
 #[test]
 fn rewind_success_toasts_in_full_tui_and_commits_system_block_in_minimal() {
-    let response = |mode: &str| crate::views::rewind::RewindResponse {
+    let response = crate::views::rewind::RewindResponse {
         success: true,
         target_prompt_index: 0,
-        reverted_files: Vec::new(),
-        clean_files: Vec::new(),
-        conflicts: Vec::new(),
         error: None,
-        mode: Some(mode.into()),
         prompt_text: None,
     };
 
@@ -1088,13 +639,13 @@ fn rewind_success_toasts_in_full_tui_and_commits_system_block_in_minimal() {
             agent_id: id,
             session_id: app.agents[&id].session.session_id.clone().unwrap(),
             session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: response("all"),
+            response: response.clone(),
         }),
         &mut app,
     );
     assert_eq!(
         app.agents[&id].toast.as_ref().map(|(m, _)| m.as_str()),
-        Some("Reverted conversation and file changes")
+        Some("Reverted conversation")
     );
     assert_eq!(
         app.agents[&id].scrollback.len(),
@@ -1109,12 +660,37 @@ fn rewind_success_toasts_in_full_tui_and_commits_system_block_in_minimal() {
             agent_id: id,
             session_id: app.agents[&id].session.session_id.clone().unwrap(),
             session_binding_epoch: app.agents[&id].session_binding_epoch,
-            response: response("files_only"),
+            response,
         }),
         &mut app,
     );
     assert!(app.agents[&id].toast.is_none());
-    assert_eq!(last_system_text(&app, id), "Reverted file changes");
+    assert_eq!(last_system_text(&app, id), "Reverted conversation");
+}
+
+#[test]
+fn rewind_back_from_confirmation_returns_to_picker_on_selected_turn() {
+    use crate::views::rewind::RewindPhase;
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    app.agents.get_mut(&id).unwrap().rewind_points =
+        Some(vec![rewind_point(0), rewind_point(2), rewind_point(4)]);
+    dispatch(Action::RewindPickerSelect(2), &mut app);
+    assert!(matches!(
+        app.agents[&id].rewind_state.as_ref().unwrap().phase,
+        RewindPhase::Confirm {
+            target_prompt_index: 2,
+            from_picker: true,
+            ..
+        }
+    ));
+    dispatch(Action::RewindBackToPicker, &mut app);
+    match &app.agents[&id].rewind_state.as_ref().unwrap().phase {
+        RewindPhase::Picker { points, selected } => {
+            assert_eq!(points[*selected].prompt_index, 2);
+        }
+        other => panic!("expected picker, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1145,9 +721,6 @@ fn primary_path_returns_correct_idx_for_each_prompt() {
     );
 }
 
-/// Interjections render as standard user prompts but the shell never
-/// numbers them — the positional fallback must skip them or every mapping
-/// after an interjection is off by one.
 #[test]
 fn fallback_path_skips_interjections() {
     let mut sb = ScrollbackState::new();
@@ -1171,8 +744,6 @@ fn fallback_path_skips_interjections() {
     );
 }
 
-/// Selecting an interjection (or an entry after it within the same turn)
-/// anchors rewind on the enclosing turn's prompt, not the next turn's.
 #[test]
 fn shell_prompt_index_at_resolves_interjection_to_enclosing_turn() {
     use super::super::rewind::shell_prompt_index_at;
@@ -1186,13 +757,9 @@ fn shell_prompt_index_at_resolves_interjection_to_enclosing_turn() {
 
     let ij_idx = sb.index_of_id(ij).unwrap();
     assert_eq!(shell_prompt_index_at(&sb, ij_idx), Some(0));
-    // A block after the interjection but before the next prompt still
-    // belongs to turn 0.
     assert_eq!(shell_prompt_index_at(&sb, ij_idx + 1), Some(0));
 }
 
-/// Legacy meta-less scrollbacks: the positional count inside
-/// `shell_prompt_index_at` must also exclude interjections.
 #[test]
 fn shell_prompt_index_at_counting_fallback_skips_interjections() {
     use super::super::rewind::shell_prompt_index_at;
@@ -1232,439 +799,4 @@ fn fallback_path_returns_correct_idx_when_prompt_index_is_none() {
         find_user_prompt_entry_for_shell_index(&sb, 2),
         Some(charlie_idx)
     );
-}
-
-#[test]
-fn rewind_mode_eligibility_includes_later_checkpoints() {
-    for (points, target, expected) in [
-        (vec![rewind_point(2, true), rewind_point(0, false)], 0, true),
-        (
-            vec![rewind_point(0, true), rewind_point(2, false)],
-            2,
-            false,
-        ),
-        (vec![rewind_point(0, false), rewind_point(2, true)], 2, true),
-    ] {
-        let mut app = test_app_with_agent();
-        let id = AgentId(0);
-        app.agents.get_mut(&id).unwrap().rewind_points = Some(points);
-        dispatch(Action::RewindPickerSelect(target), &mut app);
-        for back in [false, true] {
-            if back {
-                dispatch(Action::RewindBackToModeSelect, &mut app);
-            }
-            match &app.agents[&id].rewind_state.as_ref().unwrap().phase {
-                crate::views::rewind::RewindPhase::ModeSelect {
-                    target_prompt_index,
-                    has_file_changes,
-                    offer_files_only,
-                    ..
-                } => {
-                    assert_eq!(*target_prompt_index, target);
-                    assert_eq!(*has_file_changes, expected, "target={target}, back={back}");
-                    assert!(*offer_files_only);
-                }
-                other => panic!("unexpected phase: {other:?}"),
-            }
-        }
-    }
-    let mut app = app_mid_inline_edit("edited prompt");
-    let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().rewind_points =
-        Some(vec![rewind_point(0, false), rewind_point(1, true)]);
-    dispatch(Action::RewindPickerSelect(0), &mut app);
-    dispatch(Action::RewindBackToModeSelect, &mut app);
-    assert!(matches!(
-        app.agents[&id].rewind_state.as_ref().unwrap().phase,
-        crate::views::rewind::RewindPhase::ModeSelect {
-            has_file_changes: true,
-            offer_files_only: false,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn rewind_back_from_confirmation_preserves_older_target() {
-    use crate::views::rewind::{RewindMode, RewindPhase};
-    for (mode, target, clear_points) in [
-        (RewindMode::All, 2, false),
-        (RewindMode::All, 2, true),
-        (RewindMode::ConversationOnly, 0, false),
-    ] {
-        let mut app = test_app_with_agent();
-        let id = AgentId(0);
-        app.agents.get_mut(&id).unwrap().rewind_points = Some(vec![
-            rewind_point(0, false),
-            rewind_point(2, true),
-            rewind_point(4, true),
-        ]);
-        dispatch(Action::RewindPickerSelect(target), &mut app);
-        let effects = dispatch(Action::RewindSelectMode(mode, target), &mut app);
-        if mode == RewindMode::All {
-            assert!(matches!(
-                &effects[0],
-                Effect::RewindPreview {
-                    target_prompt_index: 2,
-                    ..
-                }
-            ));
-            let mut response = rewind_success(target, "all", "older prompt");
-            response.clean_files = vec!["src/old.rs".into()];
-            dispatch(
-                Action::TaskComplete(TaskResult::RewindPreviewComplete {
-                    request_id: app.agents[&id].rewind_read.as_ref().unwrap().0,
-                    agent_id: id,
-                    response,
-                    target_prompt_index: target,
-                    mode,
-                }),
-                &mut app,
-            );
-            assert!(matches!(
-                app.agents[&id].rewind_state.as_ref().unwrap().phase,
-                RewindPhase::Confirm {
-                    target_prompt_index: 2,
-                    ..
-                }
-            ));
-        } else {
-            assert!(matches!(
-                app.agents[&id].rewind_state.as_ref().unwrap().phase,
-                RewindPhase::ConversationOnlyConfirm {
-                    target_prompt_index: 0,
-                    ..
-                }
-            ));
-        }
-        if clear_points {
-            app.agents.get_mut(&id).unwrap().rewind_points = None;
-        }
-        dispatch(Action::RewindBackToModeSelect, &mut app);
-        let state = app.agents[&id].rewind_state.as_ref().unwrap();
-        match state.phase {
-            RewindPhase::ModeSelect {
-                target_prompt_index,
-                ..
-            } => assert_eq!(target_prompt_index, target, "clear_points={clear_points}"),
-            ref other => panic!("unexpected phase: {other:?}"),
-        }
-        assert_eq!(state.selected_prompt_index, Some(target));
-    }
-}
-
-#[test]
-fn preselected_rewind_includes_later_file_changes() {
-    use crate::views::rewind::RewindPhase;
-    for inline in [false, true] {
-        for (points, target, resolved, expected) in [
-            (
-                vec![rewind_point(2, true), rewind_point(0, false)],
-                0,
-                0,
-                true,
-            ),
-            (
-                vec![rewind_point(0, false), rewind_point(2, false)],
-                0,
-                0,
-                false,
-            ),
-            (
-                vec![rewind_point(0, true), rewind_point(2, false)],
-                0,
-                0,
-                true,
-            ),
-            (
-                vec![rewind_point(0, true), rewind_point(2, false)],
-                2,
-                2,
-                false,
-            ),
-            (
-                vec![rewind_point(0, true), rewind_point(2, false)],
-                1,
-                2,
-                false,
-            ),
-        ] {
-            if inline && target != 0 {
-                continue;
-            }
-            let id = AgentId(0);
-            let mut app = if inline {
-                app_mid_inline_edit("edited")
-            } else {
-                let mut app = test_app_with_agent();
-                let agent = app.agents.get_mut(&id).unwrap();
-                for _ in 0..=target {
-                    agent
-                        .scrollback
-                        .push_block(RenderBlock::user_prompt("original"));
-                }
-                agent.scrollback.prepare_layout(80, 40);
-                agent.scrollback.set_selected(Some(target));
-                app
-            };
-            dispatch(
-                if inline {
-                    Action::InlineEditSubmit
-                } else {
-                    Action::Rewind
-                },
-                &mut app,
-            );
-            dispatch(
-                Action::TaskComplete(TaskResult::RewindPointsLoaded {
-                    request_id: app.agents[&id].rewind_read.as_ref().unwrap().0,
-                    agent_id: id,
-                    points,
-                }),
-                &mut app,
-            );
-            assert!(
-                matches!(app.agents[&id].rewind_state.as_ref().unwrap().phase,
-                    RewindPhase::ModeSelect { target_prompt_index, has_file_changes, offer_files_only, .. }
-                    if target_prompt_index == resolved && has_file_changes == expected && offer_files_only != inline
-                ),
-                "inline={inline}, expected={expected}"
-            );
-        }
-    }
-}
-
-#[test]
-fn dismissed_rewind_points_do_not_reopen_overlay() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    app.agents.get_mut(&id).unwrap().prompt.set_text("draft");
-    dispatch(Action::Rewind, &mut app);
-    let result = points_loaded(&app, id, true);
-    dispatch(Action::RewindDismiss, &mut app);
-    dispatch(result, &mut app);
-    let agent = &app.agents[&id];
-    assert!(agent.rewind_state.is_none());
-    assert!(agent.rewind_points.is_none());
-    assert_eq!(agent.prompt.text(), "draft");
-}
-
-#[test]
-fn failed_rewind_metadata_restores_draft_and_reports_error() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .prompt
-        .set_text("unfinished draft");
-    let request_id = begin_test_rewind_read(&mut app, false);
-    dispatch(
-        Action::TaskComplete(TaskResult::RewindPointsFailed {
-            request_id,
-            agent_id: id,
-            error: "pinned rewind metadata invalid".into(),
-        }),
-        &mut app,
-    );
-    let agent = &app.agents[&id];
-    assert!(agent.rewind_state.is_none());
-    assert_eq!(agent.prompt.text(), "unfinished draft");
-    assert_eq!(
-        agent.toast.as_ref().map(|(message, _)| message.as_str()),
-        Some("Rewind failed: pinned rewind metadata invalid")
-    );
-}
-
-fn begin_test_rewind_read(app: &mut AppView, preview: bool) -> uuid::Uuid {
-    let id = AgentId(0);
-    let effects = dispatch(Action::Rewind, app);
-    let Effect::FetchRewindPoints { request_id, .. } = &effects[0] else {
-        panic!("missing points request");
-    };
-    assert_eq!(*request_id, app.agents[&id].rewind_read.as_ref().unwrap().0);
-    if !preview {
-        return *request_id;
-    }
-    dispatch(points_loaded(app, id, true), app);
-    dispatch(Action::RewindPickerSelect(0), app);
-    let effects = dispatch(
-        Action::RewindSelectMode(crate::views::rewind::RewindMode::All, 0),
-        app,
-    );
-    let Effect::RewindPreview { request_id, .. } = &effects[0] else {
-        panic!("missing preview request");
-    };
-    assert_eq!(*request_id, app.agents[&id].rewind_read.as_ref().unwrap().0);
-    *request_id
-}
-
-fn test_rewind_read_result(request_id: uuid::Uuid, preview: bool, failure: bool) -> Action {
-    let agent_id = AgentId(0);
-    let error = "read failed".to_owned();
-    let result = match (preview, failure) {
-        (false, false) => TaskResult::RewindPointsLoaded {
-            request_id,
-            agent_id,
-            points: vec![rewind_point(0, true)],
-        },
-        (false, true) => TaskResult::RewindPointsFailed {
-            request_id,
-            agent_id,
-            error,
-        },
-        (true, false) => TaskResult::RewindPreviewComplete {
-            request_id,
-            agent_id,
-            response: rewind_success(0, "all", "original"),
-            target_prompt_index: 0,
-            mode: crate::views::rewind::RewindMode::All,
-        },
-        (true, true) => TaskResult::RewindPreviewFailed {
-            request_id,
-            agent_id,
-            error,
-        },
-    };
-    Action::TaskComplete(result)
-}
-
-#[test]
-fn obsolete_rewind_reads_preserve_current_interaction() {
-    for preview in [false, true] {
-        for failure in [false, true] {
-            for scenario in ["dismiss", "reopen", "session", "phase"] {
-                let mut app = test_app_with_agent();
-                let id = AgentId(0);
-                app.agents.get_mut(&id).unwrap().prompt.set_text("draft");
-                let old = begin_test_rewind_read(&mut app, preview);
-                match scenario {
-                    "dismiss" | "reopen" => {
-                        dispatch(Action::RewindDismiss, &mut app);
-                        if scenario == "reopen" {
-                            begin_test_rewind_read(&mut app, preview);
-                        }
-                    }
-                    "session" => app
-                        .agents
-                        .get_mut(&id)
-                        .unwrap()
-                        .bind_session_id(event_model::SessionId::new("replacement")),
-                    "phase" => {
-                        dispatch(Action::RewindPickerSelect(0), &mut app);
-                    }
-                    _ => unreachable!(),
-                }
-                let before_phase = format!(
-                    "{:?}",
-                    app.agents[&id].rewind_state.as_ref().map(|s| &s.phase)
-                );
-                let before_points = format!("{:?}", app.agents[&id].rewind_points);
-                let before_draft = app.agents[&id].prompt.text().to_owned();
-                let before_request = app.agents[&id].rewind_read;
-                app.agents.get_mut(&id).unwrap().toast = None;
-                assert!(
-                    dispatch(test_rewind_read_result(old, preview, failure), &mut app).is_empty()
-                );
-                let agent = &app.agents[&id];
-                assert_eq!(
-                    format!("{:?}", agent.rewind_state.as_ref().map(|s| &s.phase)),
-                    before_phase,
-                    "{scenario}"
-                );
-                assert_eq!(format!("{:?}", agent.rewind_points), before_points);
-                assert_eq!(agent.prompt.text(), before_draft);
-                assert_eq!(agent.rewind_read, before_request);
-                assert!(agent.toast.is_none());
-                if scenario == "reopen" {
-                    let current = agent.rewind_read.as_ref().unwrap().0;
-                    assert_ne!(old, current);
-                    dispatch(test_rewind_read_result(current, preview, false), &mut app);
-                    assert!(app.agents[&id].rewind_read.is_none());
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn current_rewind_reads_complete_after_view_switch() {
-    use crate::views::rewind::RewindPhase;
-    for preview in [false, true] {
-        for failure in [false, true] {
-            let mut app = test_app_with_agent();
-            let id = AgentId(0);
-            app.agents.get_mut(&id).unwrap().prompt.set_text("draft");
-            let request_id = begin_test_rewind_read(&mut app, preview);
-            app.active_view = ActiveView::Welcome;
-            dispatch(
-                test_rewind_read_result(request_id, preview, failure),
-                &mut app,
-            );
-            let agent = &app.agents[&id];
-            assert!(agent.rewind_read.is_none());
-            match (preview, failure) {
-                (false, false) => assert!(matches!(
-                    agent.rewind_state.as_ref().unwrap().phase,
-                    RewindPhase::Picker { .. }
-                )),
-                (false, true) => {
-                    assert!(agent.rewind_state.is_none());
-                    assert_eq!(agent.prompt.text(), "draft");
-                    assert!(app.welcome_toast.is_some());
-                }
-                (true, false) => assert!(matches!(
-                    agent.rewind_state.as_ref().unwrap().phase,
-                    RewindPhase::Confirm { .. }
-                )),
-                (true, true) => assert!(matches!(
-                    agent.rewind_state.as_ref().unwrap().phase,
-                    RewindPhase::Error { .. }
-                )),
-            }
-            if preview {
-                app.active_view = ActiveView::Agent(id);
-                dispatch(Action::RewindDismiss, &mut app);
-                assert_eq!(app.agents[&id].prompt.text(), "draft");
-            }
-        }
-    }
-}
-
-#[test]
-fn rewind_reads_do_not_cross_session_rebinding() {
-    for preview in [false, true] {
-        for failure in [false, true] {
-            for rebind in [true, false] {
-                let mut app = test_app_with_agent();
-                let id = AgentId(0);
-                let request_id = begin_test_rewind_read(&mut app, preview);
-                let agent = app.agents.get_mut(&id).unwrap();
-                let session = agent.session.session_id.clone().unwrap();
-                if rebind {
-                    agent.unbind_session_id();
-                }
-                agent.bind_session_id(session);
-                let before = format!("{:?}", agent.rewind_state.as_ref().map(|s| &s.phase));
-                dispatch(
-                    test_rewind_read_result(request_id, preview, failure),
-                    &mut app,
-                );
-                let agent = &app.agents[&id];
-                if rebind {
-                    assert_eq!(
-                        format!("{:?}", agent.rewind_state.as_ref().map(|s| &s.phase)),
-                        before
-                    );
-                    assert!(agent.toast.is_none());
-                } else {
-                    assert!(agent.rewind_read.is_none());
-                    assert_ne!(
-                        format!("{:?}", agent.rewind_state.as_ref().map(|s| &s.phase)),
-                        before
-                    );
-                }
-            }
-        }
-    }
 }

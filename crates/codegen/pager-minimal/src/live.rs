@@ -690,23 +690,37 @@ fn render_prompt_info(
             segs.push((label, base));
         }
         let behavior = minimal_api::effective_behavior_mode(agent);
-        let behavior_label = match behavior {
-            minimal_api::BehaviorId::Normal => "normal",
-            minimal_api::BehaviorId::Orchestrator => "orchestrator",
-            minimal_api::BehaviorId::Plan => match minimal_api::plan_phase(agent) {
-                Some("awaiting_approval") => "plan · awaiting approval",
-                Some("executing") => "plan · executing",
-                Some("amending") => "plan · amending",
-                _ => "plan · drafting",
-            },
-            minimal_api::BehaviorId::Goal => "goal",
-        };
-        let behavior_color = if behavior == minimal_api::BehaviorId::Plan {
-            theme.accent_plan
+        let goal_summary = minimal_api::agent_goal_summary(agent);
+        if behavior == minimal_api::BehaviorId::Goal {
+            if let Some((status, objective, warn)) = goal_summary {
+                let color = if warn { theme.warning } else { theme.accent_system };
+                segs.push((format_minimal_goal_segment(status, objective), base.fg(color)));
+            } else {
+                segs.push(("goal".to_string(), base.fg(theme.accent_system)));
+            }
         } else {
-            theme.accent_system
-        };
-        segs.push((behavior_label.to_string(), base.fg(behavior_color)));
+            let behavior_label = match behavior {
+                minimal_api::BehaviorId::Normal => "normal",
+                minimal_api::BehaviorId::Orchestrator => "orchestrator",
+                minimal_api::BehaviorId::Plan => match minimal_api::plan_phase(agent) {
+                    Some("awaiting_approval") => "plan · awaiting approval",
+                    Some("executing") => "plan · executing",
+                    Some("amending") => "plan · amending",
+                    _ => "plan · drafting",
+                },
+                minimal_api::BehaviorId::Goal => "goal",
+            };
+            let behavior_color = if behavior == minimal_api::BehaviorId::Plan {
+                theme.accent_plan
+            } else {
+                theme.accent_system
+            };
+            segs.push((behavior_label.to_string(), base.fg(behavior_color)));
+            if let Some((status, objective, warn)) = goal_summary {
+                let color = if warn { theme.warning } else { theme.accent_system };
+                segs.push((format_minimal_goal_segment(status, objective), base.fg(color)));
+            }
+        }
         let (permission_label, permission_style) = if minimal_api::agent_is_always_approve(agent) {
             ("always-approve", base.fg(theme.warning))
         } else if minimal_api::agent_is_auto(agent) {
@@ -745,6 +759,20 @@ fn render_prompt_info(
         spans.push(Span::styled(text, style));
     }
     buf.set_line(area.x, area.y, &Line::from(spans), area.width);
+}
+
+fn format_minimal_goal_segment(status: &str, objective: &str) -> String {
+    let collapsed: String = objective.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return format!("goal · {status}");
+    }
+    let short = if collapsed.chars().count() <= 28 {
+        collapsed
+    } else {
+        let prefix: String = collapsed.chars().take(27).collect();
+        format!("{prefix}…")
+    };
+    format!("goal · {status}: {short}")
 }
 /// The double-press confirmation hint to show under the prompt (e.g. "press
 /// Ctrl+q again to quit"), or `None` when nothing is armed / it has expired or
@@ -1310,6 +1338,17 @@ mod tests {
         assert!(render(&a).contains("plan"), "plan flag: {:?}", render(&a));
         minimal_api::set_behavior_mode_for_test(&mut a, minimal_api::BehaviorId::Goal);
         assert!(render(&a).contains("goal"), "goal flag: {:?}", render(&a));
+        minimal_api::set_goal_state_for_test(
+            &mut a,
+            Some(grow_runtime::GoalState::new("Ship minimal indicator", None)),
+        );
+        minimal_api::set_behavior_mode_for_test(&mut a, minimal_api::BehaviorId::Orchestrator);
+        let with_goal = render(&a);
+        assert!(
+            with_goal.contains("orchestrator") && with_goal.contains("goal · active: Ship minimal indicator"),
+            "goal state must remain visible across behavior switches: {with_goal:?}"
+        );
+        minimal_api::set_goal_state_for_test(&mut a, None);
         minimal_api::set_permission_mode_for_test(
             &mut a,
             grow_runtime::PermissionMode::AlwaysApprove,

@@ -95,7 +95,7 @@ jobs:
           python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::permission_downgrade_clears_session_edits_and_subagent_profiles_enforce_boundaries
           python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::query_prompt_status_resolves_child_conversation_and_builds_subagent_metadata
           python scripts/run_exact_cargo_test.py --package grow-runtime --lib controller::tests::snapshot_and_watch_project_per_conversation_task_boards_with_rev
-          python scripts/run_exact_cargo_test.py --package grow-runtime --lib trajectory::tests::trajectory_server_serves_solaris_jsonl_records
+          python scripts/run_exact_cargo_test.py --package grow-runtime --lib trajectory::tests::trajectory_server_enforces_token_host_csp_and_serves_solaris_jsonl_records
           python scripts/run_exact_cargo_test.py --package grow-runtime --test e2e_runtime e2e_subagent_spawn_metadata_and_custom_subagent_profile
           python scripts/run_exact_cargo_test.py --package grow-runtime --test e2e_runtime e2e_multi_session_pool_inplace_fork_and_strict_session_routing
       - if: ${{ !inputs.process_only }}
