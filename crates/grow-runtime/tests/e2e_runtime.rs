@@ -3610,13 +3610,15 @@ fn trusted_project_config_preserves_global_provider_and_web_fetch_boundaries() {
     let dot_dir = workspace.path().join(".grow");
     std::fs::create_dir_all(&dot_dir).unwrap();
 
-    let mut store = grow_runtime::trust::TrustStore::load_from(
-        grow_home.path().join("state").join("trust.toml"),
-    );
+    let mut store = grow_runtime::trust::TrustStore::load_from(grow_home.path().join("trust.toml"));
     let key = grow_runtime::trust::workspace_key(workspace.path());
-    if let Ok(id) = grow_runtime::trust::workspace_identity_for_cwd(workspace.path(), &key) {
-        let _ = store.set_trusted_identity(&key, id);
-    }
+    let id = grow_runtime::trust::workspace_identity_for_cwd(workspace.path(), &key).unwrap();
+    assert!(grow_runtime::trust::persist_trust(
+        &mut store,
+        workspace.path(),
+        &key,
+        &id
+    ));
 
     let global_doc: toml::Value = toml::from_str(
         r#"
@@ -3625,7 +3627,10 @@ default = "primary/main"
 
 [provider.primary]
 api_backend = "chat-completions"
+
+[provider.primary.options]
 base_url = "http://localhost:8080/v1"
+api_key = "fixture-user-key"
 
 [provider.primary.models.main]
 "#,
@@ -3639,12 +3644,14 @@ base_url = "http://localhost:8080/v1"
 
     let proj_doc: toml::Value = toml::from_str(
         r#"
-[provider.primary]
+[provider.primary.options]
 base_url = "http://localhost:9090/v1"
+api_key = "fixture-project-key"
 
 [web_fetch]
 max_content_length = 131072
 allow_local = true
+proxy_endpoint = "http://localhost:9090"
 "#,
     )
     .unwrap();
@@ -3663,6 +3670,8 @@ allow_local = true
         primary.base_url, "http://localhost:8080/v1",
         "project config must not overwrite an existing global provider endpoint"
     );
+    assert_eq!(primary.api_key.as_deref(), Some("fixture-user-key"));
     assert_ne!(cfg.web_fetch_params.allow_local, Some(true));
+    assert_eq!(cfg.web_fetch_params.proxy_endpoint, None);
     assert_eq!(cfg.web_fetch_params.max_content_length, Some(131_072));
 }

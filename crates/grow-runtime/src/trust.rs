@@ -1,10 +1,10 @@
-//! Folder-trust store and decision precedence (`$GROW_HOME/trusted_folders.toml`).
+//! Folder-trust store and decision precedence (`$GROW_HOME/trust.toml`).
 //!
 //! Preserves Grow's schema-2 filesystem-entity trust invariant:
 //! - Decisions bind to `(device, inode)` of the workspace root + `.git` marker + git commondir,
 //!   preventing same-path checkout replacement or worktree inheritance from bypassing consent.
 //! - Rooted strictly at `config::user_grow_home()` (fail-closed when no user home resolves,
-//!   never falling back to a repo-controlled `./.grow/trusted_folders.toml`).
+//!   never falling back to a repo-controlled `./.grow/trust.toml`).
 //! - Local/dev builds without `GROW_VERSION` auto-trust (`folder_trust_inert()`), while
 //!   release builds gate repo-local MCP, LSP, hooks, agents, `.envrc`, and permissions.
 
@@ -530,6 +530,11 @@ pub fn is_folder_trusted_in(grow_home: &Path, cwd: &Path) -> bool {
     if folder_trust_inert() {
         return true;
     }
+    if config::canonicalize_grow_path(grow_home)
+        == config::canonicalize_grow_path(&cwd.join(".grow"))
+    {
+        return false;
+    }
     let user_cfg_path = grow_home.join("config.toml");
     let user_cfg = config::load_config_file(&user_cfg_path).ok();
     let enabled = BoolFlag::env("GROW_FOLDER_TRUST")
@@ -548,7 +553,7 @@ pub fn is_folder_trusted_in(grow_home: &Path, cwd: &Path) -> bool {
     }
     let key = workspace_key(cwd);
     let expected_identity = workspace_identity_for_cwd(cwd, &key).ok();
-    let store = TrustStore::load_from(grow_home.join("state").join("trust.toml"));
+    let store = TrustStore::load_from(grow_home.join(TRUST_FILE_NAME));
     let store_trusted = expected_identity
         .as_ref()
         .is_some_and(|identity| store.is_trusted_identity(&key, identity));

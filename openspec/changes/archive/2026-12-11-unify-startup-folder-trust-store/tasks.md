@@ -1,0 +1,2 @@
+- [x] Align the runtime trust reader with the startup grant and subprocess sandbox.
+- [x] Verify the project-layering regression with Folder Trust enabled, run the runtime suites, and validate OpenSpec.
