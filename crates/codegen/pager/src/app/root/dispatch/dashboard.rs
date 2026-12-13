@@ -1699,7 +1699,7 @@ fn stop_top_level_activity(agent: &mut crate::app::agent_view::AgentView) -> Opt
                 cancel_subagents: true,
                 pause_goal: activity.goal_active,
                 trigger: None,
-                rewind_if_pristine: false,
+                rewind_prompt: None,
             });
         } else if activity.goal_active {
             effects.push(Effect::ExecuteSlashCommand {

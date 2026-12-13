@@ -925,7 +925,8 @@ pub enum Effect {
         cancel_subagents: bool,
         pause_goal: bool,
         trigger: Option<CancelTrigger>,
-        rewind_if_pristine: bool,
+        /// The exact local submission eligible for withdrawal before first output.
+        rewind_prompt: Option<String>,
     },
     Compact {
         agent_id: AgentId,
@@ -1264,6 +1265,7 @@ pub enum Effect {
         cwd: std::path::PathBuf,
     },
     FetchRewindPoints {
+        cancel_active: bool,
         request_id: uuid::Uuid,
         agent_id: AgentId,
         session_id: event_model::SessionId,
@@ -1272,7 +1274,7 @@ pub enum Effect {
         agent_id: AgentId,
         session_id: event_model::SessionId,
         session_binding_epoch: u32,
-        target_prompt_index: usize,
+        point: crate::views::rewind::RewindPointInfo,
     },
     FetchSessionUsage {
         agent_id: AgentId,
@@ -1679,6 +1681,11 @@ pub enum TaskResult {
         result: Result<ControlRpcOutcome, ControlRequestFailure>,
     },
     CancelComplete,
+    PromptWithdrawalComplete {
+        session_id: event_model::SessionId,
+        prompt_id: String,
+        result: Result<String, String>,
+    },
     KillSubagentComplete {
         session_id: event_model::SessionId,
         subagent_id: String,

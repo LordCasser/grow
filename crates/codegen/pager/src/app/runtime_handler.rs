@@ -38,7 +38,7 @@ use crate::app::subagent::{
 };
 use crate::event_model;
 use crate::scrollback::block::RenderBlock;
-use crate::scrollback::blocks::SessionEvent;
+use crate::scrollback::blocks::{IntegrationSearchToolCallBlock, SessionEvent};
 use crate::scrollback::blocks::{
     NoticeBlock, NoticeCategory, NoticeTone, SubagentBlock,
 };
@@ -1012,7 +1012,11 @@ fn format_turn_failed_detail(code: &str, message: &str) -> String {
 
 /// Format child conversation activity text so Solaris SDK control primitives
 /// and Async ReAct lifecycle states display friendly verbs instead of raw `Running: conversation_observe`.
-fn format_child_tool_activity(tool_name: &str, status: ToolCallLifecycle) -> String {
+fn format_child_tool_activity(
+    tool_name: &str,
+    status: ToolCallLifecycle,
+    input: Option<&Value>,
+) -> String {
     let normalized = strip_grow_tool_prefix(tool_name);
     let mcp_label = crate::scrollback::blocks::tool::structured::format_mcp_display_label(normalized);
     let display_name = mcp_label.as_deref().unwrap_or(normalized);
@@ -1037,6 +1041,9 @@ fn format_child_tool_activity(tool_name: &str, status: ToolCallLifecycle) -> Str
         "task_board" => "Updating task board".to_owned(),
         "worktree_land" => "Landing worktree".to_owned(),
         "load_skill" => "Loading skill".to_owned(),
+        "search_tools" | "search_tool" => {
+            IntegrationSearchToolCallBlock::activity(input).to_owned()
+        }
         "search_skills" => "Searching skills".to_owned(),
         "recall_context" => "Recalling context".to_owned(),
         "read_artifact" => "Reading artifact".to_owned(),
@@ -1062,6 +1069,20 @@ fn note_live_turn_activity(target: &mut AgentView) {
     ) {
         target.session.prompt_status_waiting_reason = None;
     }
+}
+
+// Only the local prompt that owns this turn can be withdrawn. Its cancellation
+// and the rewind acknowledgement arrive through different channels.
+fn accept_turn_output(root: &mut AgentView, turn_id: &str) -> bool {
+    if root.session.is_withdrawing_prompt() || root.is_rewound_prompt(turn_id) {
+        return false;
+    }
+    if let Some(prompt) = &root.session.in_flight_prompt
+        && prompt.prompt_id == root.session.current_prompt_id
+    {
+        root.session.in_flight_prompt = None;
+    }
+    true
 }
 
 fn ensure_streaming_turn_active(target: &mut AgentView, turn_id: &str) {
@@ -1612,6 +1633,9 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 event_model::ContentBlock::Text(event_model::TextContent::new(delta)),
             ));
             if conversation_id == "main" {
+                if !accept_turn_output(root, &turn_id) {
+                    return false;
+                }
                 ensure_streaming_turn_active(root, &turn_id);
                 root.session.handle_update(update, &meta, &mut root.scrollback);
             } else {
@@ -1655,6 +1679,9 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 event_model::ContentBlock::Text(event_model::TextContent::new(delta)),
             ));
             if conversation_id == "main" {
+                if !accept_turn_output(root, &turn_id) {
+                    return false;
+                }
                 ensure_streaming_turn_active(root, &turn_id);
                 root.session.handle_update(update, &meta, &mut root.scrollback);
             } else {
@@ -1764,6 +1791,9 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 return false;
             };
             if conversation_id == "main" {
+                if root.session.is_withdrawing_prompt() || root.is_rewound_prompt(&turn_id) {
+                    return false;
+                }
                 ensure_streaming_turn_active(root, &turn_id);
             } else {
                 ensure_child_subagent(root, &conversation_id, None);
@@ -1935,6 +1965,9 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                     let Some(root) = app.agents.get_mut(&root_id) else {
                         return false;
                     };
+                    if root.session.is_withdrawing_prompt() || root.is_rewound_prompt(&turn_id) {
+                        return false;
+                    }
                     ensure_streaming_turn_active(root, &turn_id);
                     let pid = root
                         .session
@@ -1987,6 +2020,10 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 return false;
             };
             let target: &mut AgentView = if conversation_id == "main" {
+                // A steer is another accepted input in this turn.
+                if is_interjection {
+                    root.session.in_flight_prompt = None;
+                }
                 root
             } else {
                 ensure_child_subagent(root, &conversation_id, None);
@@ -2172,12 +2209,19 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             tool_meta.insert("grow/tool".into(), tool_info);
 
             let target: &mut AgentView = if conversation_id == "main" {
+                if !accept_turn_output(root, &turn_id) {
+                    return false;
+                }
                 ensure_streaming_turn_active(root, &turn_id);
                 root
             } else {
                 ensure_child_subagent(root, &conversation_id, None);
                 if let Some(info) = root.session.subagent_sessions.get_mut(&conversation_id) {
-                    info.activity_label = Some(format_child_tool_activity(&tool_name, status));
+                    info.activity_label = Some(format_child_tool_activity(
+                        &tool_name,
+                        status,
+                        raw_input.as_ref(),
+                    ));
                     info.last_progress_at = Instant::now();
                 }
                 let Some(child) = root.subagent_views.get_mut(&conversation_id) else {
@@ -3700,6 +3744,109 @@ mod tests {
         assert!(!resumed.finished);
         assert_eq!(resumed.status, None);
         assert_eq!(resumed.turns, Some(2));
+    }
+
+    #[test]
+    fn discovery_receipts_match_live_updates_and_history() {
+        use crate::scrollback::blocks::ToolCallBlock;
+        use crate::scrollback::state::ScrollbackState;
+        use crate::transcript_projection::TranscriptProjection;
+        use grow_runtime::{TranscriptMessage, TranscriptToolCall};
+
+        fn rows(state: &ScrollbackState) -> Vec<String> {
+            state
+                .iter_entries()
+                .filter_map(|(_, entry)| match &entry.block {
+                    RenderBlock::ToolCall(tool @ ToolCallBlock::IntegrationSearch(block)) => {
+                        assert_eq!(
+                            tool.verb_group_kind(),
+                            Some(crate::scrollback::blocks::tool::VerbGroupKind::ToolActivation)
+                        );
+                        assert_eq!(block.label(), "Tool activation");
+                        assert!(block.selection);
+                        assert_eq!(block.summary(), "2 activated");
+                        Some(block.copy_text())
+                    }
+                    RenderBlock::ToolCall(ToolCallBlock::Other(block))
+                        if block.is_system_action() =>
+                    {
+                        assert_eq!(block.name, "Search skills: docs/ · notes");
+                        assert_eq!(block.summary, "1 of 5 results");
+                        Some(block.summary.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+        let names = json!(["mcp__docs__open", "mcp__docs__save"]);
+        let mut calls = Vec::new();
+        for (name, arguments, receipt) in [
+            (
+                "search_tools",
+                json!({"names": names}),
+                json!({
+                    "tools": [
+                        {"name":"mcp__docs__open","group":"mcp:docs","description":"Open"},
+                        {"name":"mcp__docs__save","group":"mcp:docs","description":"Save"}
+                    ],
+                    "totalMatched": 2, "admitted": names
+                }),
+            ),
+            (
+                "search_skills",
+                json!({"query":"notes","prefix":"docs/"}),
+                json!({
+                    "matches":[{"id":"docs/notes","name":"notes","description":"Write notes"}],
+                    "totalMatched": 5
+                }),
+            ),
+        ] {
+            assert!(handle_runtime_event(
+                RuntimeEventEnvelope::session(
+                    sid.0.to_string(),
+                    RuntimeEvent::ToolCallState {
+                        conversation_id: "main".into(),
+                        turn_id: "t1".into(),
+                        call_id: name.into(),
+                        call_ref: name.into(),
+                        tool_name: name.into(),
+                        status: ToolCallLifecycle::Completed,
+                        raw_input: Some(arguments.clone()),
+                        raw_output: Some(receipt.clone()),
+                        output_text: None,
+                        diff_preview: None,
+                        schedule: None,
+                        is_error: false,
+                    }
+                ),
+                &mut app,
+            ));
+            calls.push(TranscriptToolCall {
+                call_id: name.into(),
+                name: name.into(),
+                arguments,
+                result_text: Some(receipt.to_string()),
+                is_error: false,
+            });
+        }
+        let live = rows(&app.agents[&id].scrollback);
+        assert_eq!(live.len(), 2);
+        assert!(live[0].contains("mcp__docs__save"));
+        let replay = TranscriptProjection::from_messages(&[TranscriptMessage {
+            index: 0,
+            role: "assistant".into(),
+            text: String::new(),
+            reasoning: None,
+            images_count: 0,
+            tool_calls: calls,
+            synthetic: false,
+            created_at: None,
+        }]);
+        assert_eq!(live, rows(&replay.scrollback));
     }
 
     #[test]
@@ -5837,45 +5984,65 @@ label = "X-High"
 
     #[test]
     fn format_child_tool_activity_formats_mcp_and_builtin_tools_cleanly() {
+        for (args, expected) in [
+            (json!({"query":"notes"}), "Searching tools"),
+            (json!({"names":["mcp__docs__open"]}), "Activating tools"),
+        ] {
+            assert_eq!(
+                format_child_tool_activity("search_tools", ToolCallLifecycle::Running, Some(&args)),
+                expected,
+            );
+        }
         assert_eq!(
-            format_child_tool_activity("mcp__atlas__project", ToolCallLifecycle::Running),
+            format_child_tool_activity("mcp__atlas__project", ToolCallLifecycle::Running, None),
             "Calling Atlas · project"
         );
         assert_eq!(
-            format_child_tool_activity("mcp__atlas__project", ToolCallLifecycle::Queued),
+            format_child_tool_activity("mcp__atlas__project", ToolCallLifecycle::Queued, None),
             "Queued: Atlas · project"
         );
         assert_eq!(
-            format_child_tool_activity("mcp__atlas__project", ToolCallLifecycle::AwaitingApproval),
+            format_child_tool_activity(
+                "mcp__atlas__project",
+                ToolCallLifecycle::AwaitingApproval,
+                None
+            ),
             "Waiting approval: Atlas · project"
         );
         assert_eq!(
-            format_child_tool_activity("mcp__atlas__project", ToolCallLifecycle::Backgrounded),
+            format_child_tool_activity(
+                "mcp__atlas__project",
+                ToolCallLifecycle::Backgrounded,
+                None
+            ),
             "Backgrounded: Atlas · project"
         );
         assert_eq!(
-            format_child_tool_activity("lsp", ToolCallLifecycle::Running),
+            format_child_tool_activity("lsp", ToolCallLifecycle::Running, None),
             "Running LSP"
         );
         assert_eq!(
-            format_child_tool_activity("conversation_terminate", ToolCallLifecycle::Running),
+            format_child_tool_activity("conversation_terminate", ToolCallLifecycle::Running, None),
             "Terminating conversation"
         );
         assert_eq!(
-            format_child_tool_activity("conversation_configure", ToolCallLifecycle::Running),
+            format_child_tool_activity("conversation_configure", ToolCallLifecycle::Running, None),
             "Configuring conversation"
         );
         assert_eq!(
-            format_child_tool_activity("conversation_delegate", ToolCallLifecycle::Running),
+            format_child_tool_activity("conversation_delegate", ToolCallLifecycle::Running, None),
             "Delegating to conversation"
         );
         assert_eq!(
-            format_child_tool_activity("plan_control", ToolCallLifecycle::Running),
+            format_child_tool_activity("plan_control", ToolCallLifecycle::Running, None),
             "Updating plan"
         );
         assert_eq!(infer_tool_kind("list_dir"), event_model::ToolKind::Other);
         assert_eq!(infer_tool_kind("lsp"), event_model::ToolKind::Other);
-        assert_eq!(infer_tool_kind("hashline_edit"), event_model::ToolKind::Edit);
+        assert_eq!(
+            infer_tool_kind("hashline_edit"),
+            event_model::ToolKind::Edit
+        );
     }
 
     #[test]

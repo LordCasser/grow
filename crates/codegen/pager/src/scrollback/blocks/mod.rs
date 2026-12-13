@@ -32,11 +32,10 @@ pub use subagent_permission::{
 };
 pub use thinking::ThinkingBlock;
 pub use tool::{
-    DiffLineOutput, DiffRenderConfig, DiscoveredTool, EditToolCallBlock, ExecuteToolCallBlock,
+    DiffLineOutput, DiffRenderConfig, EditToolCallBlock, ExecuteToolCallBlock,
     IntegrationSearchToolCallBlock, LineRange, ListDirToolCallBlock, OtherToolCallBlock,
     ReadToolCallBlock, SearchFileMatch, SearchLineMatch, SearchToolCallBlock, ToolCallBlock,
-    UseToolCallBlock, discovered_tool_action, render_diff_hunk_highlighted,
-    render_diff_hunks_highlighted,
+    UseToolCallBlock, render_diff_hunk_highlighted, render_diff_hunks_highlighted,
 };
 pub use user::UserPromptBlock;
 

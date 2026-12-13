@@ -1,4 +1,4 @@
-//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.2.0.
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.3.0.
 //!
 //! Manages:
 //! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes
@@ -74,9 +74,9 @@ use crate::config::{
 };
 use crate::events::{
     HistoryMeta, HistoryPage, HistoryPageQuery, InteractionPrompt, InteractionResolution,
-    RuntimeEvent, RuntimeEventEnvelope, RuntimeEventSender, SafePointEntry, SessionRuntimeSnapshot,
-    SubagentEntry, TimelineCatalogEntry, ToolCallLifecycle, ToolCallSchedule, TranscriptMessage,
-    TranscriptToolCall,
+    RewindPointInfo, RuntimeEvent, RuntimeEventEnvelope, RuntimeEventSender, SafePointEntry,
+    SessionRuntimeSnapshot, SubagentEntry, TimelineCatalogEntry, ToolCallLifecycle,
+    ToolCallSchedule, TranscriptMessage, TranscriptToolCall,
 };
 use crate::goal::{
     ContinuationDecision, GOAL_CRITIC_TIMEOUT, GoalCriticVerdict, GoalState, GoalStatus,
@@ -369,6 +369,8 @@ struct ActiveSessionState {
     title_generation_claimed: Arc<AtomicBool>,
     title_persist_mutex: Arc<AsyncMutex<()>>,
     recap_gate: Arc<RecapGateState>,
+    // A cancellation can land during hooks, before Solaris has admitted the prompt.
+    prompt_submission: AsyncMutex<()>,
     control_mutex: AsyncMutex<()>,
     pending_controls: parking_lot::Mutex<PendingControlUpdates>,
     control_watermarks: parking_lot::Mutex<ControlWatermarks>,
@@ -2282,12 +2284,65 @@ impl RuntimeController {
         self.rewind_session_for(None, point_id).await
     }
 
+    /// Resolve prompts only when the picker opens. Control snapshots stay body-free.
+    pub async fn read_rewind_points_for(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<RewindPointInfo>> {
+        let state = self.session_state(Some(session_id)).await?;
+        tokio::task::spawn_blocking(move || read_rewind_points(&state.session)).await?
+    }
+
+    /// Fetch the original text before removing it from this branch. The SDK checks
+    /// the picker's branch and head atomically with the rewind.
+    pub async fn rewind_prompt_for(
+        self: &Arc<Self>,
+        session_id: &str,
+        point: &RewindPointInfo,
+    ) -> anyhow::Result<(HistoryMeta, String)> {
+        let page = self
+            .read_messages_page(
+                session_id,
+                "main",
+                HistoryPageQuery::Around {
+                    target_index: point.message_index,
+                    before: 0,
+                    after: 0,
+                },
+                None,
+            )
+            .await?;
+        let prompt = page
+            .messages
+            .into_iter()
+            .find(|m| m.index == point.message_index && m.role == "user")
+            .ok_or_else(|| anyhow::anyhow!("Selected prompt no longer exists"))?;
+        let snapshot = self
+            .rewind_session_for_at_head(
+                Some(session_id),
+                &point.point_id,
+                Some((&point.branch_id, &point.head)),
+            )
+            .await?;
+        Ok((snapshot.history, prompt.text))
+    }
+
     /// Rewind the Solaris conversation timeline for `session_id` (or the focused session when `None`)
     /// back to `point_id`, leaving all workspace files on disk untouched.
     pub async fn rewind_session_for(
         self: &Arc<Self>,
         session_id: Option<&str>,
         point_id: &str,
+    ) -> anyhow::Result<SessionRuntimeSnapshot> {
+        self.rewind_session_for_at_head(session_id, point_id, None)
+            .await
+    }
+
+    pub(crate) async fn rewind_session_for_at_head(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        point_id: &str,
+        expected_head: Option<(&str, &str)>,
     ) -> anyhow::Result<SessionRuntimeSnapshot> {
         let state = self.session_state(session_id).await?;
         if is_root_conversation_active(&state.session) {
@@ -2296,7 +2351,7 @@ impl RuntimeController {
 
         state
             .session
-            .rewind(point_id, None, None)
+            .rewind(point_id, expected_head, None)
             .await
             .map_err(|e| anyhow::anyhow!("rewind failed ({}): {e}", e.code))?;
         state.recap_gate.bump_epoch();
@@ -2402,21 +2457,24 @@ impl RuntimeController {
         parts: Vec<ContentPart>,
         force_steer: bool,
     ) -> anyhow::Result<()> {
-        self.submit_prompt_with_skills_for(session_id, parts, Vec::new(), force_steer)
+        self.submit_prompt_with_skills_for(session_id, parts, Vec::new(), force_steer, None)
             .await
     }
 
     /// Submit a user prompt with optional explicit `/skill` selections (`grow/skillSelection`)
     /// expanded host-side into a trailing `<skill_information>` part for model context while
     /// keeping user-visible transcript, hooks, `last_prompt`, and `QueuePane` drafts clean.
+    /// Keep the sending client's prompt identity on the root directive for cancellation.
     pub async fn submit_prompt_with_skills_for(
         self: &Arc<Self>,
         session_id: Option<&str>,
         parts: Vec<ContentPart>,
         explicit_skills: Vec<ExplicitSkillSelection>,
         force_steer: bool,
+        prompt_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let state = self.session_state(session_id).await?;
+        let _submission = state.prompt_submission.lock().await;
         let plain_text: String = parts
             .iter()
             .filter_map(|p| match p {
@@ -2537,9 +2595,10 @@ impl RuntimeController {
         flush_pending_controls_if_idle(&state, &self.event_tx).await?;
         maybe_bootstrap_goal_from_user_prompt(&state, &self.event_tx, &parts).await;
 
+        let request_id = compose_prompt_request_id(&state.session, prompt_id)?;
         state
             .session
-            .submit_parts(wire_parts, Some("main"), None)
+            .submit_parts(wire_parts, Some("main"), Some(&request_id))
             .await
             .map_err(|e| anyhow::anyhow!("submit failed ({}): {e}", e.code))?;
         if force_steer && let Some(text) = display_text {
@@ -2577,6 +2636,54 @@ impl RuntimeController {
             .map_err(|e| anyhow::anyhow!("cancel failed: {e}"))?;
         let _ = flush_pending_controls_if_idle(&state, &self.event_tx).await;
         Ok(())
+    }
+
+    /// Cancel only the submitted root turn. A concurrent settlement, later prompt,
+    /// or changed branch must never make us roll back some other turn.
+    pub async fn withdraw_prompt_for(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt_id: &str,
+        cascade_children: bool,
+    ) -> anyhow::Result<String> {
+        let state = self.session_state(Some(session_id)).await?;
+        let _submission = state.prompt_submission.lock().await;
+        let session = &state.session;
+        let turn = session
+            .turns(Some("main"))?
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("No submitted turn to withdraw"))?;
+        let request = turn["requestId"].as_str().unwrap_or_default();
+        anyhow::ensure!(
+            parse_prompt_request_id(request).is_some_and(|(_, _, id)| id == prompt_id)
+                && turn["status"] == "running",
+            "This prompt is no longer the active turn"
+        );
+        let turn_id = turn["turnId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing turn ID"))?;
+        let point = rewind_point_before_request(session, request)?;
+        self.cancel_turn_for(Some(session_id), cascade_children)
+            .await?;
+        let head = session
+            .branches()?
+            .into_iter()
+            .find(|b| b.is_current)
+            .ok_or_else(|| anyhow::anyhow!("Missing active conversation branch"))?;
+        anyhow::ensure!(
+            session
+                .turns(Some("main"))?
+                .last()
+                .is_some_and(|last| { last["turnId"] == turn_id && last["status"] == "cancelled" }),
+            "The conversation advanced during cancellation"
+        );
+        self.rewind_session_for_at_head(
+            Some(session_id),
+            &point,
+            Some((&head.branch_id, &head.head)),
+        )
+        .await?;
+        Ok(turn_id.to_owned())
     }
 
     pub async fn switch_model(
@@ -3450,7 +3557,10 @@ impl RuntimeController {
         if let Some(pid) = prompt_id {
             if let Some(matched) = turns.iter().rev().find(|t| {
                 t.get("turnId").and_then(Value::as_str) == Some(pid)
-                    || t.get("requestId").and_then(Value::as_str) == Some(pid)
+                    || t["requestId"].as_str().is_some_and(|request| {
+                        request == pid
+                            || parse_prompt_request_id(request).is_some_and(|(_, _, id)| id == pid)
+                    })
             }) && let Some(status) = classify_turn(matched)
             {
                 return Some(status);
@@ -3690,24 +3800,18 @@ impl RuntimeController {
                     Err(_e) if !is_root_conversation_active(&state.session) => {
                         let _ = flush_pending_controls_if_idle(&state, &self.event_tx).await;
                         maybe_bootstrap_goal_from_user_prompt(&state, &self.event_tx, &parts).await;
-                        state
-                            .session
-                            .submit_parts(parts, Some("main"), None)
+                        submit_queued_prompt(&state.session, parts)
                             .await
                             .map(|_| false)
-                            .map_err(|se| anyhow::anyhow!("queue submit failed: {se}"))
                     }
                     Err(e) => Err(anyhow::anyhow!("queue interrupt failed: {e}")),
                 }
             } else {
                 let _ = flush_pending_controls_if_idle(&state, &self.event_tx).await;
                 maybe_bootstrap_goal_from_user_prompt(&state, &self.event_tx, &parts).await;
-                state
-                    .session
-                    .submit_parts(parts, Some("main"), None)
+                submit_queued_prompt(&state.session, parts)
                     .await
                     .map(|_| false)
-                    .map_err(|e| anyhow::anyhow!("queue submit failed: {e}"))
             };
             match dispatch_res {
                 Ok(was_interjection) => {
@@ -5153,6 +5257,7 @@ impl RuntimeController {
             title_generation_claimed,
             title_persist_mutex,
             recap_gate: Arc::clone(&recap_gate),
+            prompt_submission: AsyncMutex::new(()),
             control_mutex: AsyncMutex::new(()),
             pending_controls: parking_lot::Mutex::new(PendingControlUpdates::default()),
             control_watermarks: parking_lot::Mutex::new(ControlWatermarks::default()),
@@ -7336,14 +7441,14 @@ async fn drain_next_ready_draft_if_idle(
     let display_text = format_prompt_display_text(&parts);
     let msg_id = format!("queue-{}", draft.id);
     maybe_bootstrap_goal_from_user_prompt(state, event_tx, &parts).await;
-    if let Err(err) = state.session.submit_parts(parts, Some("main"), None).await {
+    if let Err(err) = submit_queued_prompt(&state.session, parts).await {
         let restored = {
             let mut q = state.draft_queue.write();
             q.push_front(draft);
             q.snapshot().items
         };
         let _ = event_tx.send_for(&state.session_id, RuntimeEvent::QueueUpdated(restored));
-        return Err(anyhow::anyhow!("queued draft submit failed ({}): {err}", err.code));
+        return Err(err);
     }
     if let Some(text) = display_text {
         let _ = event_tx.send_for(
@@ -8039,7 +8144,7 @@ async fn project_watch_event(
                     if let Some(state) = state_weak.upgrade() {
                         maybe_bootstrap_goal_from_user_prompt(&state, event_tx, &parts).await;
                     }
-                    if let Err(err) = session.submit_parts(parts, Some("main"), None).await {
+                    if let Err(err) = submit_queued_prompt(session, parts).await {
                         tracing::warn!(
                             error = %err,
                             "idle draft queue submission failed; restoring item to front of queue"
@@ -9432,6 +9537,132 @@ fn single_line_preview(raw: &str, max_chars: usize) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+async fn submit_queued_prompt(
+    session: &Arc<Session>,
+    parts: Vec<ContentPart>,
+) -> anyhow::Result<()> {
+    let request_id = compose_prompt_request_id(session, None)?;
+    session
+        .submit_parts(parts, Some("main"), Some(&request_id))
+        .await
+        .map_err(|err| anyhow::anyhow!("queued draft submit failed ({}): {err}", err.code))?;
+    Ok(())
+}
+
+/// The current branch head is available without loading the full timeline. Keep
+/// it in the SDK's public request identifier so a later picker can distinguish
+/// turn boundaries from extra control-only safe points.
+pub(crate) fn compose_prompt_request_id(
+    session: &Session,
+    prompt_id: Option<&str>,
+) -> anyhow::Result<String> {
+    let branch = session
+        .branches()?
+        .into_iter()
+        .find(|b| b.is_current)
+        .ok_or_else(|| anyhow::anyhow!("Missing active conversation branch"))?;
+    let prompt = prompt_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let node = if branch.head_seq == branch.created_seq {
+        &branch.base_head
+    } else {
+        &branch.head
+    };
+    Ok(format!("grow.{node}.{}.{prompt}", branch.head_seq))
+}
+
+pub(crate) fn parse_prompt_request_id(id: &str) -> Option<(&str, u64, &str)> {
+    let (node, rest) = id.strip_prefix("grow.")?.split_once('.')?;
+    let (seq, prompt) = rest.split_once('.')?;
+    Some((node, seq.parse().ok()?, prompt))
+}
+
+fn point_before_request<'a>(points: &'a [Value], request_id: &str) -> Option<&'a Value> {
+    let (node, seq, _) = parse_prompt_request_id(request_id)?;
+    // Fork preserves node IDs but may renumber commit sequences. An unmarked
+    // head (e.g. an override) falls back to its preceding safe boundary.
+    let end = points.partition_point(|p| p["seq"].as_u64().is_some_and(|n| n <= seq));
+    let by_seq = points[..end].last();
+    if by_seq.is_some_and(|p| p["nodeId"].as_str() == Some(node)) {
+        return by_seq;
+    }
+    points
+        .iter()
+        .find(|p| p["nodeId"].as_str() == Some(node))
+        .or(by_seq)
+}
+
+pub(crate) fn rewind_point_before_request(
+    session: &Session,
+    request_id: &str,
+) -> anyhow::Result<String> {
+    point_before_request(&session.safe_points(None)?, request_id)
+        .and_then(|point| point["pointId"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("No safe point before the submitted turn"))
+}
+
+fn read_rewind_points(session: &Session) -> anyhow::Result<Vec<RewindPointInfo>> {
+    let timeline = session.list_safe_points(None, None, 0)?;
+    let branch = timeline["branch"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Missing branch"))?;
+    let head = timeline["head"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Missing branch head"))?;
+    let points = timeline["items"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("Missing safe points"))?;
+    let turns = session.turns(Some("main"))?;
+    let requests: BTreeMap<_, _> = turns
+        .iter()
+        .filter_map(|turn| Some((turn["turnId"].as_str()?, turn["requestId"].as_str()?)))
+        .collect();
+    let mut seen = HashSet::new();
+    let prompts: Vec<_> = collect_message_summaries(session, "main", &["user"], 256)?
+        .into_iter()
+        .filter(|msg| {
+            msg.turn_id
+                .as_ref()
+                .is_some_and(|id| seen.insert(id.clone()))
+        })
+        .collect();
+    // Plain histories created before Grow recorded the head have the start
+    // boundary, one point per completed turn and no extra control-only points.
+    let plain = points.len() == prompts.len() + 1;
+    let mut choices = Vec::with_capacity(prompts.len());
+    let mut used = HashSet::new();
+    for (prompt_index, msg) in prompts.into_iter().enumerate() {
+        let id = msg.turn_id.as_deref().and_then(|tid| requests.get(tid));
+        let point = id
+            .and_then(|rid| point_before_request(points, rid))
+            .or_else(|| {
+                if plain {
+                    points.get(prompt_index)
+                } else {
+                    None
+                }
+            });
+        let Some(point_id) = point.and_then(|p| p["pointId"].as_str()) else {
+            continue;
+        };
+        if !used.insert(point_id) {
+            continue;
+        }
+        choices.push(RewindPointInfo {
+            prompt_index,
+            message_index: msg.index,
+            point_id: point_id.to_owned(),
+            branch_id: branch.to_owned(),
+            head: head.to_owned(),
+            created_at: msg.created_at.unwrap_or_default(),
+            prompt_preview: Some(single_line_preview(&msg.preview, 160)),
+        });
+    }
+    Ok(choices)
 }
 
 fn read_timeline_catalog_indexed<R: IndexedHistoryReader>(

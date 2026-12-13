@@ -30,6 +30,30 @@ pub enum ToolCallLifecycle {
     Cancelled,
 }
 
+/// The native search_tools evidence is also the JSON receipt stored in history.
+/// A page is independent of the names selected for subsequent requests.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSearchReceipt {
+    pub tools: Vec<DiscoveredTool>,
+    pub admitted: Vec<String>,
+    pub total_matched: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscoveredTool {
+    pub name: String,
+    pub group: String,
+    pub description: String,
+}
+
+/// Skill search already renders the original receipt in the system action's details.
+pub fn skill_search_counts(receipt: &serde_json::Value) -> Option<(usize, usize)> {
+    let returned = receipt.get("matches")?.as_array()?.len();
+    let total = usize::try_from(receipt.get("totalMatched")?.as_u64()?).ok()?;
+    Some((returned, total))
+}
+
 /// Async ReAct cross-step scheduling metadata projected from Solaris v0.12.0
 /// `WatchEvent(type: "tool").schedule`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +73,18 @@ pub struct SafePointEntry {
     pub turn_index: u64,
     pub created_at: String,
     pub preview: String,
+}
+
+/// A prompt and its preceding safe point, pinned to the branch shown in the picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindPointInfo {
+    pub prompt_index: usize,
+    pub message_index: u64,
+    pub point_id: String,
+    pub branch_id: String,
+    pub head: String,
+    pub created_at: String,
+    pub prompt_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

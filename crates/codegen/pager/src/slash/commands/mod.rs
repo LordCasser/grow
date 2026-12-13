@@ -54,6 +54,7 @@ pub mod tutorial;
 pub mod usage;
 
 use super::command::SlashCommand;
+use crate::views::extensions_modal::ExtensionsTab;
 use std::sync::Arc;
 
 /// All pager-local builtin commands, in display order.
@@ -86,6 +87,9 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(behavior::BehaviorCommand),
         Arc::new(multiline::MultilineCommand),
         Arc::new(mcps::ExtensionsCommand),
+        Arc::new(ExtensionsTab::McpServers),
+        Arc::new(ExtensionsTab::Skills),
+        Arc::new(ExtensionsTab::Hooks),
         Arc::new(rename::RenameCommand),
         Arc::new(dashboard::DashboardCommand),
         Arc::new(cd::CdCommand),
@@ -245,10 +249,12 @@ mod tests {
             "goal",
             "help",
             "home",
+            "hooks",
             "info",
             "jump",
             "limits",
             "loop",
+            "mcps",
             "minimal",
             "model",
             "multiline",
@@ -262,6 +268,7 @@ mod tests {
             "resume",
             "rewind",
             "settings",
+            "skills",
             "tasks",
             "theme",
             "timeline",
@@ -321,9 +328,6 @@ mod tests {
             "history",
             "context",
             "session-info",
-            "mcps",
-            "skills",
-            "hooks",
             "view-plan",
             "shortcuts",
             "compact-mode",
@@ -628,6 +632,43 @@ mod tests {
             info::InfoCommand.run(&mut ctx, "extra"),
             CommandResult::Error(_)
         ));
+    }
+
+    #[test]
+    fn extension_tab_commands_complete_and_dispatch_in_each_mode() {
+        use crate::app::ScreenMode;
+        use crate::slash::{SlashController, SlashState};
+
+        let models = ModelState::default();
+        let mut ctx = make_ctx(&models);
+        let mut ctrl = SlashController::with_builtins(".".into());
+        for mode in [
+            ScreenMode::Fullscreen,
+            ScreenMode::Inline,
+            ScreenMode::Minimal,
+        ] {
+            ctx.screen_mode = mode;
+            ctrl.set_screen_mode(mode);
+            for (query, expected) in [
+                ("/mcps", ExtensionsTab::McpServers),
+                ("/skills", ExtensionsTab::Skills),
+                ("/hooks", ExtensionsTab::Hooks),
+            ] {
+                let state = SlashState::default();
+                ctrl.refresh(&state, query, query.len(), &models);
+                let menu = state.snapshot();
+                assert!(
+                    menu.matches.iter().any(|row| row.display == query),
+                    "{mode:?} should offer {query}"
+                );
+                let command = ctrl.registry().get_for_dispatch(&query[1..]).unwrap();
+                assert!(!command.takes_args());
+                assert!(matches!(
+                    command.run(&mut ctx, ""),
+                    CommandResult::Action(Action::OpenExtensionsModal { tab, .. }) if tab == expected
+                ));
+            }
+        }
     }
 
     #[test]

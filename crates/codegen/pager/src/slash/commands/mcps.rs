@@ -1,8 +1,41 @@
-//! `/extensions` — unified entry for MCP servers, Skills, and lifecycle Hooks.
+//! `/extensions` and the direct commands for each tab of the same modal.
 
 use crate::app::actions::Action;
 use crate::slash::command::{AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand};
 use crate::views::extensions_modal::ExtensionsTab;
+
+impl SlashCommand for ExtensionsTab {
+    fn name(&self) -> &str {
+        match self {
+            Self::McpServers => "mcps",
+            Self::Skills => "skills",
+            Self::Hooks => "hooks",
+        }
+    }
+
+    fn description(&self) -> &str {
+        match self {
+            Self::McpServers => "Manage MCP servers and tools",
+            Self::Skills => "Browse and toggle available skills",
+            Self::Hooks => "Manage lifecycle hooks",
+        }
+    }
+
+    fn usage(&self) -> &str {
+        match self {
+            Self::McpServers => "/mcps",
+            Self::Skills => "/skills",
+            Self::Hooks => "/hooks",
+        }
+    }
+
+    fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
+        CommandResult::Action(Action::OpenExtensionsModal {
+            tab: *self,
+            trigger: diagnostics::events::ExtensionsModalTrigger::SlashCommand,
+        })
+    }
+}
 
 pub struct ExtensionsCommand;
 
@@ -32,29 +65,24 @@ impl SlashCommand for ExtensionsCommand {
         if q.contains(char::is_whitespace) {
             return None;
         }
-        Some(vec![
-            ArgItem {
-                display: "mcps".into(),
-                match_text: "mcps mcp servers".into(),
-                insert_text: "mcps".into(),
-                description: "Manage MCP servers and tools".into(),
-            },
-            ArgItem {
-                display: "skills".into(),
-                match_text: "skills".into(),
-                insert_text: "skills".into(),
-                description: "Browse and toggle available skills".into(),
-            },
-            ArgItem {
-                display: "hooks".into(),
-                match_text: "hooks lifecycle".into(),
-                insert_text: "hooks".into(),
-                description: "Manage lifecycle hooks".into(),
-            },
-        ])
+        Some(
+            [
+                (ExtensionsTab::McpServers, "mcps mcp servers"),
+                (ExtensionsTab::Skills, "skills"),
+                (ExtensionsTab::Hooks, "hooks lifecycle"),
+            ]
+            .into_iter()
+            .map(|(tab, keywords)| ArgItem {
+                display: tab.name().into(),
+                match_text: keywords.into(),
+                insert_text: tab.name().into(),
+                description: tab.description().into(),
+            })
+            .collect(),
+        )
     }
 
-    fn run(&self, _ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
+    fn run(&self, ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
         let tab = match args.trim().to_ascii_lowercase().as_str() {
             "" | "mcps" | "mcp" => ExtensionsTab::McpServers,
             "skills" | "skill" => ExtensionsTab::Skills,
@@ -65,9 +93,6 @@ impl SlashCommand for ExtensionsCommand {
                 ));
             }
         };
-        CommandResult::Action(Action::OpenExtensionsModal {
-            tab,
-            trigger: diagnostics::events::ExtensionsModalTrigger::SlashCommand,
-        })
+        tab.run(ctx, "")
     }
 }

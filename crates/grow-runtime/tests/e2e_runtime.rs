@@ -1461,6 +1461,83 @@ async fn e2e_scheduler_loop_create_list_delete_and_local_shell_cmd() {
     ctrl.shutdown().await;
 }
 
+#[tokio::test]
+async fn discovery_ranks_skills_before_limiting_without_loading_bodies() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    // Exceed the host's 4096-token inline budget. Every description also matches the last ID.
+    let description = format!("z-notes {}", "Detailed guidance. ".repeat(24));
+    for id in (0..32)
+        .map(|i| format!("a-{i}"))
+        .chain(["z-notes".to_owned()])
+    {
+        let dir = workspace.path().join(".grow/skills").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: {description}\n---\nSKILL_BODY_MARKER"),
+        )
+        .unwrap();
+    }
+    let proto = ScriptedProtocol::new(vec![
+        json!({"text":"", "stop":"tools", "toolCalls":[{
+            "id":"find-skill", "name":"search_skills",
+            "arguments":json!({"query":"z-notes", "limit":1}).to_string()
+        }]}),
+        json!({"text":"Found the skill", "stop":"stop"}),
+    ]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+    ctrl.new_session(NewSessionParams::default()).await.unwrap();
+    ctrl.submit_prompt(vec![ContentPart::text("Find notes")], false)
+        .await
+        .unwrap();
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await.unwrap().event {
+                RuntimeEvent::ToolCallState {
+                    tool_name,
+                    raw_output: Some(raw),
+                    status: ToolCallLifecycle::Completed,
+                    ..
+                } if tool_name == "search_skills" => break raw,
+                end @ (RuntimeEvent::TurnCompleted { .. } | RuntimeEvent::TurnFailed { .. }) => {
+                    panic!("expected a skill search receipt before {end:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        grow_runtime::events::skill_search_counts(&receipt),
+        Some((1, 33))
+    );
+    assert_eq!(receipt["matches"][0]["id"], "z-notes");
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    {
+        let requests = proto.requests.lock().unwrap();
+        assert!(
+            requests[0]["payload"]["messages"]
+                .to_string()
+                .contains("<available_skills mode=")
+        );
+        assert!(
+            !requests[1]["payload"]["messages"]
+                .to_string()
+                .contains("SKILL_BODY_MARKER")
+        );
+    }
+    ctrl.shutdown().await;
+}
 
 #[tokio::test]
 async fn e2e_skills_knowledge_file_toolset_hashline_webfetch_and_headless_clamps() {
@@ -1874,15 +1951,24 @@ startup_timeout_sec = 10
     std::fs::write(&cfg_path, &cfg_toml).unwrap();
 
     let cfg = RuntimeConfig::load_in(grow_home.path(), Some(workspace.path())).unwrap();
+    let echo = "mcp__echo_srv__ping_box";
+    let search = |id: &str, args: Value| {
+        json!({"text":"", "stop":"tools", "toolCalls":[{
+            "id":id, "name":"search_tools", "arguments":args.to_string()
+        }]})
+    };
     let proto = ScriptedProtocol::new(vec![
-        json!({"text": "turn-1", "stop": "stop"}),
-        json!({"text": "turn-2", "stop": "stop"}),
+        search("find", json!({"query":"payload", "group":"mcp:echo_srv"})),
+        search("invalid", json!({"names":[echo, "mcp__echo_srv__missing"]})),
+        search("select", json!({"names":[echo, echo]})),
+        search("exact", json!({"query":echo})),
+        json!({"text":"Found echo", "stop":"stop"}),
     ]);
     let ctrl = RuntimeController::new(
         workspace.path().to_path_buf(),
         Some(grow_home.path().to_path_buf()),
         cfg,
-        Some(proto),
+        Some(proto.clone()),
     );
     let mut rx = ctrl.subscribe();
 
@@ -1919,6 +2005,32 @@ startup_timeout_sec = 10
         saw_dynamic_tool,
         "async MCP server tool must dynamically enter Solaris v0.8.0 ToolPool without restarting session"
     );
+
+    // Search through the native SDK and check the structured evidence the client actually gets.
+    ctrl.submit_prompt(vec![ContentPart::text("Find echo")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    {
+        let requests = proto.requests.lock().unwrap();
+        let schemas = |request: &Value| {
+            request["payload"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|tool| tool["name"] == echo)
+                .count()
+        };
+        let initial = requests[0]["payload"]["messages"].to_string();
+        assert!(initial.contains("<deferred_tools mode=") && initial.contains(echo));
+        // Fuzzy hits and a rejected batch leave the schema hidden. Selecting it twice is idempotent.
+        assert_eq!(
+            requests.iter().map(schemas).collect::<Vec<_>>(),
+            [0, 0, 0, 1, 1]
+        );
+    }
 
     // 3. Disable `echo_srv` for THIS SESSION ONLY (durable branch-scoped override, zero disk write!).
     let after_mem_disable = ctrl
@@ -2042,11 +2154,41 @@ startup_timeout_sec = 10
     );
 
     let mut saw_progress = false;
+    let mut pages = IndexMap::new();
+    let mut batch_failed = false;
     while let Ok(env) = rx.try_recv() {
-        if matches!(env.event, RuntimeEvent::McpInitProgress { .. }) {
-            saw_progress = true;
+        match env.event {
+            RuntimeEvent::McpInitProgress { .. } => saw_progress = true,
+            RuntimeEvent::ToolCallState {
+                call_id,
+                status: ToolCallLifecycle::Failed,
+                ..
+            } if call_id == "invalid" => batch_failed = true,
+            RuntimeEvent::ToolCallState {
+                call_id,
+                tool_name,
+                raw_output: Some(raw),
+                status: ToolCallLifecycle::Completed,
+                ..
+            } if tool_name == "search_tools" => {
+                let page =
+                    serde_json::from_value::<grow_runtime::events::ToolSearchReceipt>(raw).unwrap();
+                pages.insert(call_id, page);
+            }
+            _ => {}
         }
     }
+    assert!(batch_failed);
+    for id in ["find", "select", "exact"] {
+        let page = &pages[id];
+        assert_eq!(page.total_matched, Some(1));
+        assert_eq!(page.tools.len(), 1);
+        assert_eq!(page.tools[0].name, echo);
+        assert_eq!(page.tools[0].group, "mcp:echo_srv");
+    }
+    assert!(pages["find"].admitted.is_empty());
+    assert_eq!(pages["select"].admitted, [echo]);
+    assert_eq!(pages["exact"].admitted, [echo]);
     assert!(saw_progress, "expected RuntimeEvent::McpInitProgress events");
 
     ctrl.shutdown().await;
@@ -2465,6 +2607,77 @@ async fn e2e_multi_session_pool_inplace_fork_and_strict_session_routing() {
         "unexpected error: {err}"
     );
 
+    ctrl.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_rewind_binds_prompt_and_head_across_control_changes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(ScriptedProtocol::new(Vec::new())),
+    );
+    let session = ctrl.new_session(NewSessionParams::default()).await.unwrap();
+    let sid = session.session_id.as_str();
+    assert!(ctrl.read_rewind_points_for(sid).await.unwrap().is_empty());
+
+    let second = format!("second prompt\n{}end", "long body ".repeat(60));
+    for (i, text) in ["first", second.as_str(), "third"].into_iter().enumerate() {
+        if i == 1 {
+            // This control-only commit produces its own safe point, but no prompt.
+            ctrl.switch_behavior(BehaviorId::Plan).await.unwrap();
+        }
+        ctrl.submit_prompt(vec![ContentPart::text(text)], false)
+            .await
+            .unwrap();
+        ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+            .await
+            .unwrap();
+    }
+    ctrl.close_session(sid, "test_rewind").await;
+    ctrl.load_session(sid).await.unwrap();
+    let points = ctrl.read_rewind_points_for(sid).await.unwrap();
+    assert_eq!(points.len(), 3);
+    assert_eq!(points[0].prompt_preview.as_deref(), Some("first"));
+    assert!(
+        points[1]
+            .prompt_preview
+            .as_deref()
+            .unwrap()
+            .starts_with("second prompt")
+    );
+    assert_eq!(points[2].prompt_preview.as_deref(), Some("third"));
+    let (history, text) = ctrl.rewind_prompt_for(sid, &points[1]).await.unwrap();
+    assert_eq!(text, second);
+    assert_eq!(history.total_turns, 1);
+    assert_eq!(ctrl.snapshot().await.unwrap().behavior, BehaviorId::Plan);
+    assert!(ctrl.rewind_prompt_for(sid, &points[0]).await.is_err());
+    let remaining = ctrl.read_rewind_points_for(sid).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].point_id, points[0].point_id);
+    assert_ne!(remaining[0].branch_id, points[0].branch_id);
+    ctrl.submit_prompt(vec![ContentPart::text("replacement")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let replaced = ctrl.read_rewind_points_for(sid).await.unwrap();
+    assert_eq!(replaced.len(), 2);
+    assert_eq!(replaced[1].prompt_preview.as_deref(), Some("replacement"));
+    assert_eq!(replaced[1].point_id, points[1].point_id);
+    assert!(ctrl.rewind_prompt_for(sid, &remaining[0]).await.is_err());
+    assert_eq!(
+        ctrl.rewind_prompt_for(sid, &replaced[0])
+            .await
+            .unwrap()
+            .0
+            .total_turns,
+        0
+    );
     ctrl.shutdown().await;
 }
 
@@ -3550,6 +3763,7 @@ async fn explicit_slash_skill_expands_disable_model_invocation_skill_without_pol
             },
         ],
         false,
+        None,
     )
     .await
     .unwrap();
@@ -3674,4 +3888,45 @@ proxy_endpoint = "http://localhost:9090"
     assert_ne!(cfg.web_fetch_params.allow_local, Some(true));
     assert_eq!(cfg.web_fetch_params.proxy_endpoint, None);
     assert_eq!(cfg.web_fetch_params.max_content_length, Some(131_072));
+}
+
+#[tokio::test]
+async fn pristine_withdrawal_removes_only_its_own_prompt_across_reopen_and_resend() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (proto, started, _release) =
+        ScriptedProtocol::with_slow_first_turn(vec![json!({"text": "done", "stop": "stop"})]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let session = ctrl.new_session(NewSessionParams::default()).await.unwrap();
+    let sid = session.session_id.as_str();
+    let input = || vec![ContentPart::text("WITHDRAW_ONCE")];
+    let pending = started.notified();
+    tokio::pin!(pending);
+    pending.as_mut().enable();
+    ctrl.submit_prompt_with_skills_for(Some(sid), input(), Vec::new(), false, Some("original"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .unwrap();
+    assert!(ctrl.withdraw_prompt_for(sid, "other", false).await.is_err());
+    ctrl.withdraw_prompt_for(sid, "original", false)
+        .await
+        .unwrap();
+    ctrl.close_session(sid, "reopen").await;
+    let reopened = ctrl.load_session(sid).await.unwrap();
+    assert_eq!(reopened.history.total_messages, 0);
+    ctrl.submit_prompt(input(), false).await.unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(ctrl.snapshot().await.unwrap().history.total_turns, 1);
+    let messages = proto.requests.lock().unwrap()[1]["payload"]["messages"].to_string();
+    assert_eq!(messages.matches("WITHDRAW_ONCE").count(), 1);
+    ctrl.shutdown().await;
 }

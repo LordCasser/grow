@@ -1312,6 +1312,14 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
+        TaskResult::PromptWithdrawalComplete {
+            session_id,
+            prompt_id,
+            result,
+        } => {
+            super::turn::finish_prompt_withdrawal(app, &session_id.0, &prompt_id, result);
+            vec![]
+        }
         TaskResult::CancelComplete => {
             tracing::trace!("Cancel notification sent successfully");
             vec![]

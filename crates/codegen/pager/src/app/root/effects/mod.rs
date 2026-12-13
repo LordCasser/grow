@@ -1138,7 +1138,13 @@ pub(crate) fn execute(
                 let block = plain_prompt_content_block(text, &skill_token_ranges);
                 let parts = blocks_to_content_parts(&[block]);
                 match rt
-                    .submit_prompt_for(Some(session_id.0.as_ref()), parts, false)
+                    .submit_prompt_with_skills_for(
+                        Some(session_id.0.as_ref()),
+                        parts,
+                        Vec::new(),
+                        false,
+                        Some(&prompt_id),
+                    )
                     .await
                 {
                     Ok(()) => TaskResult::InteractionResolved {
@@ -1194,6 +1200,7 @@ pub(crate) fn execute(
                         parts,
                         explicit_skills,
                         false,
+                        Some(&prompt_id),
                     )
                     .await
                 {
@@ -1244,7 +1251,7 @@ pub(crate) fn execute(
             cancel_subagents,
             pause_goal,
             trigger: _,
-            rewind_if_pristine: _,
+            rewind_prompt,
         } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
@@ -1256,8 +1263,24 @@ pub(crate) fn execute(
                     goal.pause("User cancelled turn");
                     let _ = rt.set_goal_for(sid, Some(goal)).await;
                 }
-                let _ = rt.cancel_turn_for(sid, cancel_subagents).await;
-                TaskResult::CancelComplete
+                if let Some(prompt_id) = rewind_prompt {
+                    let result = rt
+                        .withdraw_prompt_for(&session_id.0, &prompt_id, cancel_subagents)
+                        .await
+                        .map_err(|e| sanitize_user_error(&e.to_string()));
+                    return TaskResult::PromptWithdrawalComplete {
+                        session_id,
+                        prompt_id,
+                        result,
+                    };
+                }
+                match rt.cancel_turn_for(sid, cancel_subagents).await {
+                    Ok(()) => TaskResult::CancelComplete,
+                    Err(e) => TaskResult::InteractionResolved {
+                        interaction_id: String::new(),
+                        error: Some(sanitize_user_error(&e.to_string())),
+                    },
+                }
             });
         }
 
@@ -2587,6 +2610,7 @@ pub(crate) fn execute(
                         parts,
                         explicit_skills,
                         true,
+                        None,
                     )
                     .await
                 {
@@ -2764,30 +2788,28 @@ pub(crate) fn execute(
         }
 
         Effect::FetchRewindPoints {
+            cancel_active,
             request_id,
             agent_id,
             session_id,
         } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
-                match rt.snapshot_for(Some(session_id.0.as_ref())).await {
-                    Ok(snap) => {
-                        let points = snap
-                            .safe_points
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, sp)| crate::views::rewind::RewindPointInfo {
-                                prompt_index: idx,
-                                created_at: sp.created_at,
-                                prompt_preview: (!sp.preview.is_empty()).then_some(sp.preview),
-                            })
-                            .collect();
-                        TaskResult::RewindPointsLoaded {
-                            request_id,
-                            agent_id,
-                            points,
-                        }
+                let sid = session_id.0.as_ref();
+                let result = async {
+                    if cancel_active {
+                        rt.cancel_turn_for(Some(sid), true).await?;
+                        rt.wait_until_idle_for(Some(sid), None).await?;
                     }
+                    rt.read_rewind_points_for(sid).await
+                }
+                .await;
+                match result {
+                    Ok(points) => TaskResult::RewindPointsLoaded {
+                        request_id,
+                        agent_id,
+                        points,
+                    },
                     Err(e) => TaskResult::RewindPointsFailed {
                         request_id,
                         agent_id,
@@ -2801,53 +2823,32 @@ pub(crate) fn execute(
             agent_id,
             session_id,
             session_binding_epoch,
-            target_prompt_index,
+            point,
         } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
-                let sid = Some(session_id.0.as_ref());
-                let snap = match rt.snapshot_for(sid).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return TaskResult::RewindExecuteFailed {
-                            agent_id,
-                            session_id,
-                            session_binding_epoch,
-                            error: sanitize_user_error(&e.to_string()),
-                        };
-                    }
-                };
-                let Some(sp) = snap.safe_points.get(target_prompt_index) else {
-                    return TaskResult::RewindExecuteFailed {
-                        agent_id,
-                        session_id,
-                        session_binding_epoch,
-                        error: "Selected rewind point no longer exists".to_owned(),
-                    };
-                };
-                let point_id = sp.point_id.clone();
-                let preview = sp.preview.clone();
-                match rt.rewind_session_for(sid, &point_id).await {
-                    Ok(_rewound_snap) => {
-                        let response = crate::views::rewind::RewindResponse {
-                            success: true,
-                            target_prompt_index,
-                            error: None,
-                            prompt_text: (!preview.is_empty()).then_some(preview),
-                        };
-                        TaskResult::RewindExecuteComplete {
-                            agent_id,
-                            session_id,
-                            session_binding_epoch,
-                            response,
-                        }
-                    }
-                    Err(e) => TaskResult::RewindExecuteFailed {
-                        agent_id,
-                        session_id,
-                        session_binding_epoch,
-                        error: sanitize_user_error(&e.to_string()),
+                let result = rt.rewind_prompt_for(session_id.0.as_ref(), &point).await;
+                let response = match result {
+                    Ok((history, text)) => crate::views::rewind::RewindResponse {
+                        success: true,
+                        target_prompt_index: point.prompt_index,
+                        error: None,
+                        prompt_text: Some(text),
+                        history,
                     },
+                    Err(e) => crate::views::rewind::RewindResponse {
+                        success: false,
+                        target_prompt_index: point.prompt_index,
+                        error: Some(sanitize_user_error(&e.to_string())),
+                        prompt_text: None,
+                        history: Default::default(),
+                    },
+                };
+                TaskResult::RewindExecuteComplete {
+                    agent_id,
+                    session_id,
+                    session_binding_epoch,
+                    response,
                 }
             });
         }

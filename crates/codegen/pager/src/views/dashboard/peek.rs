@@ -408,7 +408,7 @@ pub fn extract_last_response_type(agent: &AgentView) -> String {
                     ToolCallBlock::ListDir(_) => Some("List"),
                     ToolCallBlock::Search(_) => Some("Search"),
                     ToolCallBlock::WebFetch(_) => Some("Fetch"),
-                    ToolCallBlock::IntegrationSearch(_) => Some("Tool search"),
+                    ToolCallBlock::IntegrationSearch(b) => Some(b.label()),
                     ToolCallBlock::UseTool(_) => unreachable!("handled above"),
                     ToolCallBlock::Skill(_) => Some("Skill"),
                     ToolCallBlock::Other(b) => {

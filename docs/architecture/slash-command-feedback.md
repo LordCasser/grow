@@ -10,6 +10,8 @@
 | 自主生命周期变化 | 后台提交后的 Lifecycle notice | 独立持久化，例如预算耗尽；不能被普通命令上下文吞掉 |
 | 查询结果 | 对应查询的内容或视图 | 展示查询内容，不额外加“查询成功” |
 
+`/mcps`、`/skills` 和 `/hooks` 在 Pager 命令目录中直接对应 `ExtensionsTab`。`/extensions` 的参数解析也使用相同的标签页和 `OpenExtensionsModal` 动作。两种入口沿用同一份会话绑定和数据加载逻辑。见[扩展命令契约](../../openspec/specs/client-surfaces/spec.md#requirement-converged-grow-v3-slash-command-catalog-eliminates-v2-leftovers-and-duplicate-entry-points)。
+
 `invocation_id` 标识用户调用，`event_id` 标识不可变事件。不能用文案或当前 Behavior 去重，也不能把相同 correlation 的不同事实全部删掉。TUI 仅用调用 ID 判断晚到的 RPC 错误或进度是否已被后台结果取代。重复执行相同命令仍有不同调用 ID。
 
 交互式 `/export` 和 `/copy` 的显式文件任务在派发时冻结活动视图的内容、cwd、Agent ID 与 session ID。后台写入完成后，状态反馈按这两个身份查找原根视图或子 Agent 视图；切换当前视图不会转移反馈，原视图移除或重绑后也不会向新会话显示旧结果。任务队列仍按提交顺序继续。行为契约见 [子视图文件反馈](../../openspec/specs/client-surfaces/spec.md#requirement-child-transcript-file-notices-retain-the-export-origin)。

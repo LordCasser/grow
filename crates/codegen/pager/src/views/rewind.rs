@@ -7,13 +7,7 @@ use ratatui::text::{Line, Span};
 use crate::theme::Theme;
 use crate::views::prompt_widget::StashedPrompt;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RewindPointInfo {
-    pub prompt_index: usize,
-    pub created_at: String,
-    pub prompt_preview: Option<String>,
-}
+pub use grow_runtime::events::RewindPointInfo;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -22,6 +16,7 @@ pub struct RewindResponse {
     pub target_prompt_index: usize,
     pub error: Option<String>,
     pub prompt_text: Option<String>,
+    pub history: grow_runtime::HistoryMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -645,6 +640,10 @@ mod tests {
     fn point(prompt_index: usize) -> RewindPointInfo {
         RewindPointInfo {
             prompt_index,
+            message_index: prompt_index as u64,
+            point_id: format!("point-{prompt_index}"),
+            branch_id: "branch".into(),
+            head: "head".into(),
             created_at: String::new(),
             prompt_preview: Some(format!("turn {prompt_index}")),
         }

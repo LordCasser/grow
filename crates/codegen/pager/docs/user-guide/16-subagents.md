@@ -199,7 +199,7 @@ Classifier input and verdicts are ephemeral and never become primary model histo
 
 ## MCP inheritance
 
-Children inherit the parent's connected and enabled MCP catalog by default. Inheritance establishes exact-tool eligibility, not session authorization. `search_tool` labels eligible results `call_bound`; call `use_tool` with the returned schema. If the server's projected access is outside initial RWX, that exact invocation enters Ask/Auto.
+Writable child profiles can use the parent's eligible MCP servers. With an explicit tool list, include `mcp` to enable the dynamic catalog. Read-only profiles such as `explore` omit it. Each child uses [tool discovery](07-mcp-servers.md#tool-discovery) to select deferred tools in its own conversation and calls active tools directly. Execution still requires authorization. If the server's projected access is outside initial RWX, that exact invocation enters Ask/Auto.
 
 The inherited ceiling stays live: removing a parent server or hiding a tool immediately makes it ineligible for descendants.
 
@@ -218,7 +218,7 @@ Agent frontmatter controls inheritance:
 ---
 name: research-only
 description: Research with selected MCP tools
-tools: search_tool, use_tool, Read
+tools: read_file, mcp
 mcpInheritance:
   except:
     - internal-tools

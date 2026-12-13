@@ -11,9 +11,9 @@ use crate::scrollback::blocks::tool::search::{
     SearchFileMatch, SearchInputMeta, SearchLineMatch, SearchOutputMode, SearchToolCallBlock,
 };
 use crate::scrollback::blocks::tool::{
-    DiscoveredTool, EditHighlightPhase, EditToolCallBlock, ExecuteToolCallBlock,
-    IntegrationSearchToolCallBlock, LineRange, OtherToolCallBlock, ReadMediaKind,
-    ReadToolCallBlock, SkillDisplayStatus, ToolCallBlock, UseToolCallBlock, WebFetchToolCallBlock,
+    EditHighlightPhase, EditToolCallBlock, ExecuteToolCallBlock, IntegrationSearchToolCallBlock,
+    LineRange, OtherToolCallBlock, ReadMediaKind, ReadToolCallBlock, SkillDisplayStatus,
+    ToolCallBlock, UseToolCallBlock, WebFetchToolCallBlock,
 };
 use crate::scrollback::entry::{EntryId, ScrollbackEntry};
 use crate::scrollback::state::ScrollbackState;
@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tools::types::output::{BashOutput, ToolOutput};
-use tools::types::output::{ReadFileOutput, SearchToolOutput, WebFetchOutput};
+use tools::types::output::{ReadFileOutput, WebFetchOutput};
 use tools::util::strip_redundant_session_cd;
 use tracing::debug;
 
@@ -2421,7 +2421,9 @@ fn system_tool_activity_description(tc: &event_model::ToolCall) -> Option<String
         "search_skills" => Some("Searching skills".to_owned()),
         "recall_context" => Some("Recalling context".to_owned()),
         "read_artifact" => Some("Reading artifact".to_owned()),
-        "search_tools" | "search_tool" => Some("Searching tools".to_owned()),
+        "search_tools" | "search_tool" => {
+            Some(IntegrationSearchToolCallBlock::activity(tc.raw_input.as_ref()).to_owned())
+        }
         "ask_user" => Some("Waiting for answer".to_owned()),
         "lsp" => {
             let op = extract_raw_field(tc, "operation");
@@ -2981,20 +2983,26 @@ fn system_control_tool_call_to_block(tc: &event_model::ToolCall) -> Option<Other
             )
         }
         "search_skills" => {
-            let query = extract_raw_field(tc, "query").unwrap_or_default();
+            let query = discovery_scope(tc, "prefix");
             let title = if query.is_empty() {
                 "Search skills".to_owned()
             } else {
                 format!("Search skills: {}", clamp_activity_subject(&query))
             };
             let status = if pending {
-                "Searching"
+                "Searching".to_owned()
             } else if failed {
-                "Failed"
+                "Failed".to_owned()
+            } else if let Some((count, total)) = tc
+                .raw_output
+                .as_ref()
+                .and_then(grow_runtime::events::skill_search_counts)
+            {
+                crate::scrollback::blocks::tool::search_count(count, total)
             } else {
-                ""
+                "Results unavailable".to_owned()
             };
-            (title, status.to_owned(), true, None)
+            (title, status, true, None)
         }
         "recall_context" => {
             let query = extract_raw_field(tc, "query")
@@ -3393,6 +3401,43 @@ fn tool_call_to_block(tc: &event_model::ToolCall, session_cwd: Option<&Path>) ->
     let success = !matches!(tc.status, event_model::ToolCallStatus::Failed);
     let eff_name = effective_tool_name(tc);
 
+    if matches!(eff_name, "search_tools" | "search_tool") {
+        let names = IntegrationSearchToolCallBlock::requested_names(tc.raw_input.as_ref());
+        let subject = match names {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => discovery_scope(tc, "group"),
+        };
+        let mut block = IntegrationSearchToolCallBlock::new(subject);
+        block.selection = names.is_some();
+        block.limit = tc
+            .raw_input
+            .as_ref()
+            .and_then(|args| args.get("limit")?.as_u64());
+        match tc.status {
+            event_model::ToolCallStatus::Failed => {
+                let fallback = if block.selection {
+                    "Activation failed"
+                } else {
+                    "Search failed"
+                };
+                block = block.with_error(extract_tool_failure_message(tc, fallback));
+            }
+            event_model::ToolCallStatus::Completed => {
+                block.pending = false;
+                block.receipt = tc
+                    .raw_output
+                    .as_ref()
+                    .and_then(|value| serde::Deserialize::deserialize(value).ok());
+            }
+            _ => {}
+        }
+        return RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(block));
+    }
+
     // Tier 1 workspace built-ins whose tool name must win over generic `ToolKind::Search`/`Other`.
     if eff_name == "list_dir" || extract_raw_field(tc, "target_directory").is_some() {
         let raw_path = extract_raw_field(tc, "target_directory")
@@ -3683,38 +3728,6 @@ fn tool_call_to_block(tc: &event_model::ToolCall, session_cwd: Option<&Path>) ->
                 }
             }
             RenderBlock::ToolCall(ToolCallBlock::WebFetch(block))
-        }
-        _ if extract_raw_field(tc, "variant").as_deref() == Some("SearchTool")
-            || matches!(effective_tool_name(tc), "search_tool" | "search_tools") =>
-        {
-            let query = extract_raw_field(tc, "query").unwrap_or_default();
-            let mut block = IntegrationSearchToolCallBlock::new(query);
-            block.limit = tc
-                .raw_input
-                .as_ref()
-                .and_then(|v| v.get("limit"))
-                .and_then(|v| v.as_u64())
-                .map(|n| n as u8);
-            if !success {
-                block = block.with_error(extract_tool_failure_message(tc, "Search failed"));
-            } else if let Some(ref raw) = tc.raw_output
-                && let Ok(ToolOutput::SearchTool(SearchToolOutput {
-                    result_count,
-                    content,
-                })) = serde_json::from_value::<ToolOutput>(raw.clone())
-            {
-                block.result_count = result_count;
-                block.results = parse_search_tool_results(&content);
-                block.content = Some(content);
-            } else {
-                let text = content_text(tc);
-                if !text.is_empty() {
-                    block.results = parse_search_tool_results(&text);
-                    block.result_count = block.results.len();
-                    block.content = Some(text);
-                }
-            }
-            RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(block))
         }
         _ => {
             if is_execute_tool_function_name(&tc.title) {
@@ -4460,47 +4473,14 @@ fn meta_summary(meta: &NotificationMeta) -> String {
             .map_or_else(|| "-".to_string(), |v| v.to_string()),
     )
 }
-/// Parse the JSON content from a SearchToolOutput into DiscoveredTool entries.
-///
-/// Results are grouped by server: `{"results": [{"server": "...", "tools": [...]}]}`.
-/// Each tool has `tool_name`, `description`, `score`, and `input_schema`.
-fn parse_search_tool_results(content: &str) -> Vec<DiscoveredTool> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
-    let Some(groups) = val.get("results").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for group in groups {
-        let server = group
-            .get("server")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-        let Some(tools) = group.get("tools").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for r in tools {
-            let Some(name) = r.get("tool_name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let description = r
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let score = r.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            out.push(DiscoveredTool {
-                name: name.to_owned(),
-                server: server.clone(),
-                description,
-                score,
-            });
-        }
+fn discovery_scope(tc: &event_model::ToolCall, scope: &str) -> String {
+    let query = extract_raw_field(tc, "query").unwrap_or_default();
+    match extract_raw_field(tc, scope) {
+        Some(group) => format!("{group} · {query}"),
+        None => query,
     }
-    out
 }
+
 /// Extract output text from a use_tool's raw_output.
 ///
 /// MCP tools don't put content in ACP content blocks — they only set raw_output.
@@ -7897,74 +7877,67 @@ mod tests {
         assert_eq!(cmds[1].name, "new_b");
     }
     #[test]
-    fn parse_search_tool_results_grouped_format() {
-        let json = serde_json::json!({
-            "results": [
-                {
-                    "server": "linear",
-                    "tools": [
-                        {
-                            "tool_name": "linear__save_issue",
-                            "description": "Create an issue",
-                            "score": 0.8,
-                            "parameters": ["stale_param_a", "stale_param_b"],
-                            "input_schema": {"type": "object", "properties": {"title": {"type": "string"}, "team": {"type": "string"}}, "required": ["title"]}
-                        },
-                        {
-                            "tool_name": "linear__list_issues",
-                            "description": "List issues",
-                            "score": 0.5,
-                            "parameters": ["stale_query"],
-                            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}
-                        }
-                    ]
-                },
-                {
-                    "server": "slack",
-                    "tools": [
-                        {
-                            "tool_name": "slack__send_message",
-                            "description": "Send a message",
-                            "score": 0.3,
-                            "input_schema": {}
-                        }
-                    ]
-                }
-            ],
-            "total_hidden_tools": 10,
-            "status": "ready"
-        });
-        let content = serde_json::to_string_pretty(&json).unwrap();
-        let results = parse_search_tool_results(&content);
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].name, "linear__save_issue");
-        assert_eq!(results[0].server, "linear");
-        assert_eq!(results[0].description, "Create an issue");
-        assert!((results[0].score - 0.8).abs() < f64::EPSILON);
-        assert_eq!(results[1].name, "linear__list_issues");
-        assert_eq!(results[1].server, "linear");
-        assert_eq!(results[2].name, "slack__send_message");
-        assert_eq!(results[2].server, "slack");
-    }
-    #[test]
-    fn parse_search_tool_results_old_flat_format_returns_empty() {
-        let json = serde_json::json!({
-            "results": [
-                {
-                    "tool_name": "linear__save_issue",
-                    "server_name": "linear",
-                    "description": "Create an issue",
-                    "score": 0.8
-                }
-            ]
-        });
-        let content = serde_json::to_string_pretty(&json).unwrap();
-        let results = parse_search_tool_results(&content);
-        assert!(
-            results.is_empty(),
-            "old flat format should not parse: {results:?}"
+    fn native_tool_search_distinguishes_matches_admissions_and_unavailable_results() {
+        let call = event_model::ToolCall::new("search", "search_tools")
+            .kind(event_model::ToolKind::Other)
+            .raw_input(Some(
+                serde_json::json!({"group":"mcp:docs", "query":"find", "limit":1}),
+            ));
+        let project = |tc: &event_model::ToolCall| {
+            let RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(block)) =
+                tool_call_to_block(tc, None)
+            else {
+                panic!("expected tool search");
+            };
+            block
+        };
+        assert_eq!(project(&call).summary(), "Searching");
+        assert_eq!(
+            system_tool_activity_description(&call).as_deref(),
+            Some("Searching tools")
         );
+        let selection = call.clone().raw_input(Some(serde_json::json!({
+            "names": ["mcp__docs__open", "mcp__docs__save"]
+        })));
+        assert_eq!(
+            system_tool_activity_description(&selection).as_deref(),
+            Some("Activating tools")
+        );
+        assert_eq!(project(&selection).summary(), "Activating");
+        let failed = project(
+            &call
+                .clone()
+                .status(event_model::ToolCallStatus::Failed)
+                .content(vec![event_model::ToolCallContent::from("Unknown tool")]),
+        );
+        assert_eq!(failed.summary(), "Failed");
+        assert!(failed.copy_text().contains("Unknown tool"));
+        let completed = call.status(event_model::ToolCallStatus::Completed);
+        for raw in [
+            None,
+            Some(serde_json::json!({"results": []})),
+            Some(serde_json::json!("broken")),
+        ] {
+            assert_eq!(
+                project(&completed.clone().raw_output(raw)).summary(),
+                "Results unavailable"
+            );
+        }
+        let empty = project(&completed.clone().raw_output(Some(serde_json::json!({
+            "tools": [], "admitted": []
+        }))));
+        assert_eq!(empty.summary(), "0 results");
+        let page = project(&completed.raw_output(Some(serde_json::json!({
+            "tools": [{"name":"mcp__docs__find_note", "group":"mcp:docs", "kind":"mcp",
+                       "description":"Find a note"}],
+            "admitted": [], "totalMatched": 12
+        }))));
+        assert_eq!(page.summary(), "1 of 12 results");
+        assert_eq!(page.query, "mcp:docs · find");
+        assert!(page.copy_text().contains("mcp__docs__find_note"));
+        assert!(!page.copy_text().contains("activated"));
     }
+
     #[test]
     fn tracker_extracts_tools_meta_from_available_commands_update() {
         let mut tracker = StreamUpdateTracker::new();

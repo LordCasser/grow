@@ -661,6 +661,7 @@ fn dashboard_image_dispatch_cancel_rewind_resends_attachment() {
     }
     app.active_view = ActiveView::Agent(new_id);
     let _ = dispatch(Action::CancelTurn, &mut app);
+    confirm_prompt_withdrawal(&mut app, new_id);
     let agent = app.agents.get(&new_id).unwrap();
     assert_eq!(agent.prompt.images.len(), 1);
     assert_eq!(

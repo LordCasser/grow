@@ -12,7 +12,6 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::StatefulWidget;
-use grow_runtime::permission::mcp_titleize_segment;
 
 use crate::clipboard::SystemClipboard;
 use crate::render::scrollbar::SCROLLBAR_TOTAL_COLS;
@@ -622,11 +621,7 @@ impl BlockViewerPane {
                 Span::styled(limit.to_string(), value),
             ]));
         }
-        let s = if st.result_count == 1 { "" } else { "s" };
-        lines.push(Line::from(Span::styled(
-            format!("{} result{s}", st.result_count),
-            label,
-        )));
+        lines.push(Line::from(Span::styled(st.summary(), label)));
 
         // Error details if the search failed
         if let Some(err) = st.error.as_deref().filter(|s| !s.is_empty()) {
@@ -640,15 +635,13 @@ impl BlockViewerPane {
         }
 
         // Tool list
-        for (i, tool) in st.results.iter().enumerate() {
+        for (i, (tool, admitted)) in st.rows().enumerate() {
             lines.push(Line::from(""));
-            let action =
-                mcp_titleize_segment(crate::scrollback::blocks::discovered_tool_action(tool));
-            let server = mcp_titleize_segment(&tool.server);
+            let status = if admitted { "  activated" } else { "" };
             lines.push(Line::from(vec![
                 Span::styled(format!("{}. ", i + 1), dim),
-                Span::styled(action, Style::default().fg(theme.text_primary)),
-                Span::styled(format!("  {}", server), dim),
+                Span::styled(tool.name.clone(), value),
+                Span::styled(format!("  {}{status}", tool.group), dim),
             ]));
             if !tool.description.is_empty() {
                 lines.push(Line::from(Span::styled(

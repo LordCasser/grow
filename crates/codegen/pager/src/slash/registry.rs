@@ -634,6 +634,14 @@ mod tests {
     }
 
     #[test]
+    fn skills_tab_and_same_named_local_skill_survive_catalog_refresh() {
+        let mut registry = CommandRegistry::new(crate::slash::commands::builtin_commands());
+        registry.set_host_commands(&[acp_skill("skills", "local")]);
+        assert!(registry.is_builtin("skills"));
+        assert!(registry.get("local:skills").unwrap().is_skill());
+    }
+
+    #[test]
     fn acp_nonplugin_skill_colliding_with_builtin_is_requalified() {
         let builtin: Arc<dyn SlashCommand> = Arc::new(DummyCommand { name: "login" });
         let mut registry = CommandRegistry::new(vec![builtin]);

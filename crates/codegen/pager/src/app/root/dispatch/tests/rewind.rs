@@ -49,6 +49,7 @@ fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
     let first_pid = app.agents[&id].session.current_prompt_id.clone();
     assert!(first_pid.is_some());
     dispatch(Action::CancelTurn, &mut app);
+    confirm_prompt_withdrawal(&mut app, id);
     assert!(app.agents[&id].session.state.is_idle());
     assert!(app.agents[&id].session.current_prompt_id.is_none());
 
@@ -59,6 +60,18 @@ fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
     let second_pid = app.agents[&id].session.current_prompt_id.clone();
     assert!(second_pid.is_some());
     assert_ne!(first_pid, second_pid);
+    let sid = app.agents[&id].session.session_id.clone().unwrap();
+    crate::app::runtime_handler::handle_runtime_event(
+        grow_runtime::RuntimeEventEnvelope::session(
+            sid.0.to_string(),
+            grow_runtime::RuntimeEvent::TurnCancelled {
+                conversation_id: "main".into(),
+                turn_id: "withdrawn-turn".into(),
+            },
+        ),
+        &mut app,
+    );
+    assert_eq!(app.agents[&id].session.current_prompt_id, second_pid);
 
     dispatch(
         Action::TaskComplete(TaskResult::PromptResponse {
@@ -102,6 +115,10 @@ fn app_mid_inline_edit(edited: &str) -> AppView {
 fn rewind_point(prompt_index: usize) -> crate::views::rewind::RewindPointInfo {
     crate::views::rewind::RewindPointInfo {
         prompt_index,
+        message_index: prompt_index as u64,
+        point_id: format!("point-{prompt_index}"),
+        branch_id: "branch".into(),
+        head: "head".into(),
         created_at: String::new(),
         prompt_preview: Some("fix the bug".into()),
     }
@@ -121,6 +138,7 @@ fn rewind_success(target: usize, prompt_text: &str) -> crate::views::rewind::Rew
         target_prompt_index: target,
         error: None,
         prompt_text: Some(prompt_text.into()),
+        history: Default::default(),
     }
 }
 
@@ -316,10 +334,7 @@ fn inline_edit_confirm_success_resubmits_and_closes_editor() {
     let exec_effects = drive_inline_submit_to_execute(&mut app);
     assert!(matches!(
         &exec_effects[0],
-        Effect::RewindExecute {
-            target_prompt_index: 0,
-            ..
-        }
+        Effect::RewindExecute { point, .. } if point.prompt_index == 0 && point.point_id == "point-0"
     ));
 
     let effects = dispatch(
@@ -375,12 +390,13 @@ fn inline_edit_busy_submit_cancel_offer_confirm_cancels_and_fetches_points() {
     ));
 
     let effects = dispatch(Action::RewindCancelOffer, &mut app);
-    assert!(effects.iter().any(|e| matches!(e, Effect::CancelTurn { .. })));
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::FetchRewindPoints { .. }))
-    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::FetchRewindPoints {
+            cancel_active: true,
+            ..
+        }]
+    ));
     assert!(matches!(
         app.agents[&id].rewind_state.as_ref().unwrap().phase,
         crate::views::rewind::RewindPhase::Loading
@@ -558,9 +574,11 @@ fn stacked_rewinds_each_get_their_own_pid_and_orphans_drop_independently() {
     dispatch(Action::SendPrompt("a".into()), &mut app);
     let pid_a = app.agents[&id].session.current_prompt_id.clone();
     dispatch(Action::CancelTurn, &mut app);
+    confirm_prompt_withdrawal(&mut app, id);
     dispatch(Action::SendPrompt("b".into()), &mut app);
     let pid_b = app.agents[&id].session.current_prompt_id.clone();
     dispatch(Action::CancelTurn, &mut app);
+    confirm_prompt_withdrawal(&mut app, id);
     assert_ne!(pid_a, pid_b);
     assert!(app.agents[&id].session.current_prompt_id.is_none());
 
@@ -620,12 +638,49 @@ fn rewind_success_truncation_releases_retained_memory() {
 }
 
 #[test]
+fn rewind_beyond_the_loaded_page_replaces_history_and_restores_the_selected_prompt() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent
+        .scrollback
+        .push_block(user_block("discarded", Some(8)));
+    let mut response = rewind_success(3, "target original");
+    response.history = grow_runtime::HistoryMeta {
+        total_messages: 6,
+        total_turns: 3,
+        latest_index: Some(11),
+    };
+    let complete = Action::TaskComplete(TaskResult::RewindExecuteComplete {
+        agent_id: id,
+        session_id: agent.session.session_id.clone().unwrap(),
+        session_binding_epoch: agent.session_binding_epoch,
+        response,
+    });
+    let effects = dispatch(complete, &mut app);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::ReadHistoryPage {
+            query: grow_runtime::HistoryPageQuery::Before {
+                before_index: 12,
+                ..
+            },
+            ..
+        }
+    )));
+    let agent = &app.agents[&id];
+    assert_eq!(agent.scrollback.len(), 0);
+    assert_eq!(agent.prompt.text(), "target original");
+}
+
+#[test]
 fn rewind_success_toasts_in_full_tui_and_commits_system_block_in_minimal() {
     let response = crate::views::rewind::RewindResponse {
         success: true,
         target_prompt_index: 0,
         error: None,
         prompt_text: None,
+        history: Default::default(),
     };
 
     let mut app = test_app_with_agent();

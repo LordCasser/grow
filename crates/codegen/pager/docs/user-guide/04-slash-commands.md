@@ -59,7 +59,15 @@ Choose how the primary agent collaborates (`Ctrl+X` then `b`):
 Enter Plan mode, open the current saved plan preview (`/plan view`), or switch to Plan mode and immediately start planning `<description>`.
 
 ### `/extensions [mcps | skills | hooks]`
-Open the Extensions modal to inspect and toggle MCP servers (`mcps`), discovered Skills (`skills`), or lifecycle Hooks (`hooks`). Session-scoped MCP toggles persist in the session journal across `--resume`, `/fork`, and `/rewind` without editing `config.toml`.
+Open Extensions to inspect and toggle MCP servers, discovered skills, or lifecycle hooks. Session-scoped MCP toggles persist in the session journal across `--resume`, `/fork`, and `/rewind` without editing `config.toml`.
+
+| Direct command | Equivalent command | Opens |
+| --- | --- | --- |
+| `/mcps` | `/extensions mcps` | MCP servers and tools |
+| `/skills` | `/extensions skills` | Installed skills |
+| `/hooks` | `/extensions hooks` | Lifecycle hooks |
+
+In minimal mode, `/mcps` shows a list below the prompt. Use `Esc` to close any of these views.
 
 ### `/limits [key=value ...]`
 Inspect or update durable positive-integer (`>= 1`) session hard ceilings (`max_session_tokens`, `max_turn_steps`, `max_turn_model_calls`, `max_turn_tool_calls`, `turn_duration_ms`, `max_queued_inputs`, `stream_idle_timeout_ms`, `tool_execution_timeout_ms`), independent of resettable Goal soft budgets.

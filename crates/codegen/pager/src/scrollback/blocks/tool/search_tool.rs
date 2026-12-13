@@ -1,8 +1,10 @@
 //! SearchToolCallBlock — integration tool discovery results.
 
+use grow_runtime::events::{DiscoveredTool, ToolSearchReceipt};
+use grow_runtime::permission::mcp_titleize_segment;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span, Text};
-use grow_runtime::permission::mcp_titleize_segment;
+use serde_json::Value;
 
 use super::TOOL_HEADER_RANGE;
 use crate::appearance::AppearanceConfig;
@@ -13,28 +15,25 @@ use crate::scrollback::types::{
 };
 use crate::theme::Theme;
 
-/// A tool discovered via search_tool.
-#[derive(Debug, Clone)]
-pub struct DiscoveredTool {
-    pub name: String,
-    pub server: String,
-    pub description: String,
-    pub score: f64,
+pub(crate) fn search_count(returned: usize, total: usize) -> String {
+    if returned < total {
+        format!("{returned} of {total} results")
+    } else if returned == 1 {
+        "1 result".to_owned()
+    } else {
+        format!("{returned} results")
+    }
 }
 
-/// Search tool call — discovering MCP integration tools by keyword.
+/// One deferred tool query or explicit selection.
 #[derive(Debug, Clone)]
 pub struct SearchToolCallBlock {
-    /// The search query.
+    /// The scoped search query or list of requested names.
     pub query: String,
-    /// Limit parameter from the input (None = default 8).
-    pub limit: Option<u8>,
-    /// Number of results found.
-    pub result_count: usize,
-    /// Discovered tools (parsed from output).
-    pub results: Vec<DiscoveredTool>,
-    /// Raw output content (full JSON) for the fullscreen viewer.
-    pub content: Option<String>,
+    pub limit: Option<u64>,
+    pub selection: bool,
+    pub pending: bool,
+    pub receipt: Option<ToolSearchReceipt>,
     /// Error message if the tool call failed.
     pub error: Option<String>,
     /// When the tool started running.
@@ -43,21 +42,44 @@ pub struct SearchToolCallBlock {
     pub elapsed_ms: Option<i64>,
 }
 
-pub fn discovered_tool_action(tool: &DiscoveredTool) -> &str {
+fn discovered_tool_action(tool: &DiscoveredTool) -> &str {
+    let server = tool.group.strip_prefix("mcp:").unwrap_or(&tool.group);
     tool.name
-        .strip_prefix(&tool.server)
+        .strip_prefix("mcp__")
+        .unwrap_or(&tool.name)
+        .strip_prefix(server)
         .and_then(|rest| rest.strip_prefix("__"))
         .unwrap_or(&tool.name)
 }
 
 impl SearchToolCallBlock {
+    pub(crate) fn requested_names(input: Option<&Value>) -> Option<&[Value]> {
+        input?.get("names")?.as_array().map(Vec::as_slice)
+    }
+
+    pub(crate) fn activity(input: Option<&Value>) -> &'static str {
+        if Self::requested_names(input).is_some() {
+            "Activating tools"
+        } else {
+            "Searching tools"
+        }
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        if self.selection {
+            "Tool activation"
+        } else {
+            "Tool search"
+        }
+    }
+
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
             limit: None,
-            result_count: 0,
-            results: Vec::new(),
-            content: None,
+            selection: false,
+            pending: true,
+            receipt: None,
             error: None,
             started_at: None,
             elapsed_ms: None,
@@ -65,6 +87,7 @@ impl SearchToolCallBlock {
     }
 
     pub fn with_error(mut self, error: impl Into<String>) -> Self {
+        self.pending = false;
         self.error = Some(error.into());
         self
     }
@@ -83,6 +106,7 @@ impl SearchToolCallBlock {
     }
 
     pub fn finish(&mut self) {
+        self.pending = false;
         if self.elapsed_ms.is_some() {
             return;
         }
@@ -98,19 +122,58 @@ impl SearchToolCallBlock {
         })
     }
 
+    pub(crate) fn summary(&self) -> String {
+        if self.error.is_some() {
+            return "Failed".to_owned();
+        }
+        if self.pending {
+            return if self.selection {
+                "Activating"
+            } else {
+                "Searching"
+            }
+            .to_owned();
+        }
+        let Some(page) = &self.receipt else {
+            return "Results unavailable".to_owned();
+        };
+        let count = page.tools.len();
+        let results = search_count(count, page.total_matched.unwrap_or(count));
+        if page.admitted.is_empty() {
+            results
+        } else if self.selection {
+            format!("{} activated", page.admitted.len())
+        } else {
+            format!("{results} · {} activated", page.admitted.len())
+        }
+    }
+
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&DiscoveredTool, bool)> {
+        self.receipt.iter().flat_map(|page| {
+            page.tools
+                .iter()
+                .map(|tool| (tool, page.admitted.contains(&tool.name)))
+        })
+    }
+
     pub fn copy_text(&self) -> String {
-        let mut out = format!("query: {}\n", self.query);
+        let label = if self.selection { "names" } else { "query" };
+        let mut out = format!("{label}: {}\n", self.query);
         if let Some(limit) = self.limit {
             out.push_str(&format!("limit: {limit}\n"));
         }
-        let s = if self.result_count == 1 { "" } else { "s" };
-        out.push_str(&format!("{} result{s}\n", self.result_count));
-
-        for (i, tool) in self.results.iter().enumerate() {
-            out.push('\n');
-            let action = mcp_titleize_segment(discovered_tool_action(tool));
-            let server = mcp_titleize_segment(&tool.server);
-            out.push_str(&format!("{}. {}  {}\n", i + 1, action, server));
+        out.push_str(&self.summary());
+        if let Some(err) = &self.error {
+            out.push_str(&format!("\n{err}"));
+        }
+        for (i, (tool, admitted)) in self.rows().enumerate() {
+            let status = if admitted { " (activated)" } else { "" };
+            out.push_str(&format!(
+                "\n{}. {}  {}{status}\n",
+                i + 1,
+                tool.name,
+                tool.group
+            ));
             if !tool.description.is_empty() {
                 out.push_str(&format!("   {}\n", tool.description));
             }
@@ -132,12 +195,15 @@ impl SearchToolCallBlock {
             theme.fg(theme.command)
         };
 
-        let prefix = "Search Tools ";
+        let prefix = if self.selection {
+            "Activate Tools "
+        } else {
+            "Search Tools "
+        };
 
         match max_width {
             Some(w) => {
-                let s = if self.result_count == 1 { "" } else { "s" };
-                let suffix = format!(" ({} result{s})", self.result_count);
+                let suffix = format!(" ({})", self.summary());
 
                 let suffix_fits = prefix.len() + suffix.len() < w;
                 let effective_suffix = if suffix_fits { &suffix } else { "" };
@@ -217,17 +283,22 @@ impl BlockContent for SearchToolCallBlock {
                     })
                     .collect();
 
-                if !self.results.is_empty() {
-                    lines.push(BlockLine::separator(Line::from("")));
+                if self.rows().next().is_some() {
+                    lines.push(
+                        Line::from(Span::styled(format!("  {}", self.summary()), theme.dim()))
+                            .into(),
+                    );
 
-                    for (i, tool) in self.results.iter().enumerate() {
+                    for (i, (tool, admitted)) in self.rows().enumerate() {
                         let idx_span = Span::styled(format!("  {}. ", i + 1), theme.muted());
 
                         // Strip the trusted server prefix from tool_name and
                         // title-case both halves; show the action bold and
                         // the server name ghosted on the right.
                         let action = mcp_titleize_segment(discovered_tool_action(tool));
-                        let server_label = mcp_titleize_segment(&tool.server);
+                        let server_label = mcp_titleize_segment(
+                            tool.group.strip_prefix("mcp:").unwrap_or(&tool.group),
+                        );
 
                         let name_span =
                             Span::styled(action, theme.primary().add_modifier(Modifier::BOLD));
@@ -236,12 +307,19 @@ impl BlockContent for SearchToolCallBlock {
                         if !server_label.is_empty() {
                             spans.push(Span::styled(format!("  {server_label}"), theme.dim()));
                         }
+                        if admitted {
+                            spans.push(Span::styled("  activated", theme.muted()));
+                        }
                         lines.push(BlockLine::styled(Line::from(spans)));
                     }
                 } else if self.error.is_none() {
                     lines.push(Line::from("").into());
                     lines.push(
-                        Line::from(Span::styled("  (no results found)", theme.muted())).into(),
+                        Line::from(Span::styled(
+                            format!("  ({})", self.summary()),
+                            theme.muted(),
+                        ))
+                        .into(),
                     );
                 }
 
@@ -298,7 +376,7 @@ impl BlockContent for SearchToolCallBlock {
     }
 
     fn is_foldable(&self) -> bool {
-        !self.results.is_empty() || self.error.is_some()
+        self.rows().next().is_some() || self.error.is_some()
     }
 
     fn default_display_mode(&self) -> DisplayMode {
@@ -325,10 +403,9 @@ mod tests {
     #[test]
     fn discovered_tool_action_strips_local_mcp_prefix() {
         let tool = DiscoveredTool {
-            name: "linear__save_issue".into(),
-            server: "linear".into(),
+            name: "mcp__linear__save_issue".into(),
+            group: "mcp:linear".into(),
             description: String::new(),
-            score: 1.0,
         };
         assert_eq!(discovered_tool_action(&tool), "save_issue");
     }
@@ -337,9 +414,8 @@ mod tests {
     fn discovered_tool_action_keeps_gateway_flat_name() {
         let tool = DiscoveredTool {
             name: "google_calendar_search".into(),
-            server: "Google Calendar".into(),
+            group: "Google Calendar".into(),
             description: String::new(),
-            score: 1.0,
         };
         assert_eq!(discovered_tool_action(&tool), "google_calendar_search");
     }
@@ -348,9 +424,8 @@ mod tests {
     fn discovered_tool_action_strips_gateway_mcp_prefix() {
         let tool = DiscoveredTool {
             name: "google_calendar__search".into(),
-            server: "google_calendar".into(),
+            group: "google_calendar".into(),
             description: String::new(),
-            score: 1.0,
         };
         assert_eq!(discovered_tool_action(&tool), "search");
     }

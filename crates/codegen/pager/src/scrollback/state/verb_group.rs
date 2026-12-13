@@ -417,6 +417,27 @@ mod tests {
     }
 
     #[test]
+    fn selection_and_search_count_requests_in_the_same_group() {
+        use crate::scrollback::blocks::IntegrationSearchToolCallBlock;
+
+        let mut batch = IntegrationSearchToolCallBlock::new("mcp__docs__open, mcp__docs__save");
+        batch.selection = true;
+        let entries = [
+            entry(ToolCallBlock::IntegrationSearch(
+                IntegrationSearchToolCallBlock::new("docs"),
+            )),
+            entry(ToolCallBlock::IntegrationSearch(batch)),
+            entry(ToolCallBlock::IntegrationSearch(
+                IntegrationSearchToolCallBlock::new("notes"),
+            )),
+        ];
+        assert_eq!(
+            label(&entries).text,
+            "Ran 2 tool searches, Ran 1 activation request"
+        );
+    }
+
+    #[test]
     fn ordinary_skill_md_reads_are_counted_as_file_reads() {
         let entries = vec![
             read("a.rs"),

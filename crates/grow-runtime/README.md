@@ -1,6 +1,6 @@
 # `grow-runtime`
 
-`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v1.2.0`，crates.io）之间。
+`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v1.3.0`，crates.io）之间。
 
 ## 职责边界
 
@@ -12,7 +12,8 @@
    - 每个会话通过 `Session::watch_with` 观察主对话和子代理。SDK 在默认有界队列中合并同一流未读的文本片段，保留每个对话内文本、推理、用量、重试及终态的相对顺序。Grow 过滤 SDK 的 `snapshot`、`activity` 和 `skills_changed`；若订阅溢出，重连后发送 Grow 的 `SessionRuntimeSnapshot`。待答审批由独立的 `interactions().subscribe(true)` 投递。见[实时事件订阅契约](../../openspec/specs/client-surfaces/spec.md#requirement-grow-filters-and-coalesces-the-live-solaris-session-watch)。
    - 独占写锁完全交由 Solaris 内核维护（宿主代码从不直接打开 `.lock`），多终端并发打开不同会话零争用，重复打开同一活跃会话触发 `409 session-already-open -> StorageError::VolumeLocked`；
    - 对已打开的静止父会话执行 `/fork` 时原位调用 `parent_state.server.fork_session` 而不关闭父会话、不丢失父会话易失 `SessionOverlay`，删除直调 `AgentServer::delete_session`；
-   - `/rewind` 调用 `Session::rewind(point_id)` 回退对话时间线并同步会话覆盖与 Goal 用量基线，保留工作区文件。[会话回退契约](../../openspec/specs/session-timeline/spec.md#requirement-rewind-restores-the-solaris-conversation-timeline)
+   - `/rewind` 按需通过 `read_rewind_points_for` 将用户提示关联到提交前的 Solaris 安全点。确认后 `rewind_prompt_for` 读取原文并用所选分支和头节点校验回退，同步会话覆盖、Goal 用量基线与分页历史，保留工作区文件。见[手动回退契约](../../openspec/specs/session-timeline/spec.md#requirement-manual-rewind-targets-the-start-of-a-selected-user-turn)。
+   - 首次输出前，`withdraw_prompt_for` 用提交标识核对当前轮，等待取消并回到提交前的安全点。Pager 收到成功回执后才恢复草稿。见[取消与撤回契约](../../openspec/specs/client-surfaces/spec.md#requirement-cancellation-reconciles-the-editable-prompt-with-the-active-conversation)。
    - 受保护编辑在批准并开始派发后显示为运行中。Solaris 在调用记录上保留审批 ID，客户端按实际派发进度显示状态。[工具状态规范](../../openspec/specs/client-surfaces/spec.md#requirement-dispatched-edits-leave-the-approval-waiting-state)
 2. **控制面优先快照、Solaris `v0.10.1` 索引分页/无锁检视与启动缓存（[`events`](src/events.rs)、[`controller`](src/controller.rs)、[`storage`](src/storage.rs)）**：
    - `SessionRuntimeSnapshot` 仅返回控制面状态与轻量 `history: HistoryMeta`（经 `Session::message_summaries` 零正文 `pread` 计算），彻底与全量 transcript 解耦；
@@ -30,6 +31,7 @@
    - 通过 Solaris `CompletionGate.on_before_settle` + `settle_presets["hooks" | "goal"]` 原生承接本地 `Stop` / `SubagentStop` Hooks 与轮内 `Goal` 续跑门控（支持 `SettleDecision::Continue` / `Pause`，无虚假 `Idle`；按 `ctx.bounce_count >= ctx.max_settle_bounces` 短路杜绝重复计数，结合真实 `session.usage()` 累计 token 与 `LiveToolGateState` 根工具推进计数执行预算/阻塞判定，并支持可选 `[goal].verify_completion` 12s 有界超时 fail-open 同模型单次 `ctx.probe()` 完成度审计）。
 5. **原生 Lane-1 `TaskBoard`、多会话常驻 MCP 池、子代理隔离与异步任务统合（[`tools`](src/tools.rs)、[`queue`](src/queue.rs)、[`goal`](src/goal.rs)、[`sideband`](src/sideband.rs)、[`trajectory`](src/trajectory.rs)）**：
    - 在主 `grow` 与可写子代理上原生启用 Solaris Lane-1 `TaskBoard`（取代旧串行 `todo_write`/`todo_read`），经由唯一事件 `RuntimeEvent::TaskBoardUpdated`（含 `rev`、`active_headline` 与 5 态 `TodoItem`）及 `SessionRuntimeSnapshot` 按对话严格隔离投影至各自 `TodoPane`，并在 `TasksPane` 中按 `parent_id` 树形呈现子对话进度徽章与 `active_headline`；
+   - Solaris 按当前会话的有效工具池生成有界目录。`search_tools` 的模糊命中仅用于发现，精确完整名、查询范围内唯一的精确短名或显式 `names` 选择可让后续请求获得相应工具定义。`search_skills` 返回候选，技能正文由 `load_skill` 独立加载。实时工具事件与回放使用 [events.rs](src/events.rs) 定义的搜索回执展示命中与准入，详见[搜索结果契约](../../openspec/specs/client-surfaces/spec.md#requirement-discovery-results-reflect-the-conversation-receipt)。
    - 共享 `McpPool` 按池内所有已打开会话的并集维护后端连接，单会话 MCP 与核心内置工具覆盖通过 Solaris 分支级 `OverrideScope::Session` 持久化于会话日志中（跨 `--resume`/`/fork`/`/rewind` 自动回填并按需连接磁盘禁用但本会话启用的 MCP server），另提供 `update_session_limits_for` 封装 `Session::update_limits` 正整数硬上限（与 Goal 软预算解耦）；热更新与 `tools/list_changed` 自动广播刷新全部已打开会话；
    - 通过 `AgentServerOptions.resolve_spawn` 在 `conversation_spawn` 时绑定只读 `conversation_metadata`（含动态 `fast-worktree` 隔离路径）并透传至 `ToolContext`、`ApprovalEvaluationContext` 与 `TurnSettleContext`；
    - `Monitor`、`scheduler_*`（`/loop`）与跨安全点 `Goal` 续跑通过 `Session::post_to_inbox(...)`（Schema v7 原生 `role: "event"`）唤醒主循环；

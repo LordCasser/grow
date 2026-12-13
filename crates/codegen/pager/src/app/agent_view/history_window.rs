@@ -158,6 +158,9 @@ impl AgentView {
                 self.history_window.turn_message_indices = page.turn_message_indices;
             }
             HistoryPageQuery::Before { .. } => {
+                if self.history_window.newest_index.is_none() {
+                    self.history_window.newest_index = page.newest_index;
+                }
                 if added_entries > 0 {
                     self.scrollback.prepend_child_seed_history(page.scrollback);
                     self.history_window.prefix_entry_count += added_entries;

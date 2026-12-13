@@ -92,7 +92,7 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
                 // the hint; consume it so the re-sent cancel still carries the trigger.
                 trigger: agent.cancel_trigger_hint.take(),
                 // Retry cancel of a stuck turn — no local prompt rewind here.
-                rewind_if_pristine: false,
+                rewind_prompt: None,
             }];
         }
         // Goal interrupt: while the Goal is Active, an interrupt gesture ALWAYS
@@ -320,43 +320,15 @@ pub(super) fn do_cancel_turn_with_pause(
             cancel_subagents,
             pause_goal,
             trigger: agent.cancel_trigger_hint.take(),
-            rewind_if_pristine: false,
+            rewind_prompt: None,
         }];
     }
     if !agent.session.state.is_turn_running() {
         return vec![];
     }
-    // If the server hasn't emitted any activity yet AND there are no other
-    // queued prompts, "rewind" the prompt back into the input box and remove
-    // its scrollback block. The cancel notification still flies to the
-    // server, but the local turn state is reset to Idle immediately so the
-    // UI looks like the user never hit Send.
-    //
-    // Skip rewind when queued prompts exist: restoring the in-flight prompt
-    // to the input box while the next queued prompt drains would mix two
-    // user intentions in confusing ways. Fall back to the standard cancel
-    // flow in that case.
-    //
-    // Clearing `current_prompt_id` (via `finish_turn`) is what makes orphan
-    // chunks/PR for the cancelled turn get dropped by the `promptId` gate
-    // in acp_handler / PromptResponse handler.
-    // A non-empty server-authoritative shared queue also prevents rewind.
-    // Cancel leaves those inputs queued for the server to promote; the pager
-    // adopts that promotion from queue updates rather than restoring a queued
-    // input into the composer.
-    //
-    // Minimal mode prints each committed block once into the terminal's native
-    // scrollback, and that print can't be "un-printed". A user-prompt block
-    // commits immediately (it is never `is_running`), so a just-promoted queued
-    // prompt's block is already in native scrollback by the time the user can
-    // cancel it. Rewinding then `remove_entry`s it from scrollback *state* while
-    // the printed copy stays on screen AND restores the text into the input —
-    // showing the prompt twice (dogfood bug: double-Esc on a queued prompt). Skip
-    // the rewind when the in-flight block has already committed and fall back to
-    // the standard cancel. `committed` is always false in alt-screen / inline, so
-    // this is a no-op outside minimal.
-    // A server-queued submission may own the stash while a different
-    // prompt owns the foreground, even after steering empties the queue.
+    // An eligible stash belongs to this prompt and has not already been
+    // committed to a terminal's native scrollback. Keep it until Solaris
+    // acknowledges withdrawal, so a resend cannot race the old turn.
     let can_restore_current_prompt =
         agent
             .session
@@ -378,27 +350,13 @@ pub(super) fn do_cancel_turn_with_pause(
         && can_restore_current_prompt
         && agent.session.pending_prompts.is_empty()
         && !composer_has_draft;
-    if rewinding && let Some(stashed) = agent.session.in_flight_prompt.take() {
-        if let Some(pid) = agent.session.current_prompt_id.clone() {
-            agent.note_rewound_prompt(&pid);
-        }
-        agent.prompt.set_text(&stashed.text);
-        agent.prompt.restore_chip_elements(&stashed.chip_elements);
-        agent.prompt.set_images(stashed.images);
-        agent.prompt.set_cursor(stashed.text.len());
-        for id in stashed.combined_scrollback_entries {
-            agent.scrollback.remove_entry(id);
-        }
-        agent.scrollback.remove_entry(stashed.scrollback_entry);
-        // Full state reset: tracker cleanup + state Idle + clear timing
-        // fields + clear current_prompt_id.
-        agent.session.finish_turn(&mut agent.scrollback);
-        agent.mark_turn_finished();
-        agent.session.activity_started_at = None;
-        agent.session.last_activity = None;
+    let rewind_prompt = if rewinding && !pause_goal {
+        agent.session.current_prompt_id.clone()
     } else {
-        agent.session.cancel_turn(&mut agent.scrollback);
-    }
+        agent.session.in_flight_prompt = None;
+        None
+    };
+    agent.session.cancel_turn(&mut agent.scrollback);
     agent.cancel_turn_view = None;
     agent.cancel_turn_buttons.clear();
     drain_root_permission_queue(agent);
@@ -428,11 +386,55 @@ pub(super) fn do_cancel_turn_with_pause(
         // through the subagent picker until this final build). `None` for
         // non-gesture callers.
         trigger: agent.cancel_trigger_hint.take(),
-        // Mirror the local rewind on the wire: when we restored the prompt to
-        // the composer above, ask the shell to trim its pristine copy too so a
-        // resend can't pair the kept copy with the new send.
-        rewind_if_pristine: rewinding,
+        rewind_prompt,
     }]
+}
+
+/// The cancellation terminal and the command acknowledgement arrive on
+/// different channels. Only the acknowledgement proves the branch changed.
+pub(super) fn finish_prompt_withdrawal(
+    app: &mut AppView,
+    session_id: &str,
+    prompt_id: &str,
+    result: Result<String, String>,
+) {
+    let Some(agent) = find_agent_by_session_id(&mut app.agents, session_id) else {
+        return;
+    };
+    if !agent.session.is_withdrawing_prompt()
+        || agent.session.current_prompt_id.as_deref() != Some(prompt_id)
+    {
+        return;
+    }
+    let Some(stashed) = agent.session.in_flight_prompt.take() else {
+        return;
+    };
+    let turn_id = match result {
+        Ok(id) => id,
+        Err(error) => {
+            agent.show_toast(&format!("Could not withdraw prompt: {error}"));
+            // Keep the visible prompt. The normal status watchdog can now
+            // reconcile a cancellation that committed without the rewind.
+            return;
+        }
+    };
+    agent.note_rewound_prompt(prompt_id);
+    agent.note_rewound_prompt(&turn_id);
+    for id in stashed.combined_scrollback_entries {
+        agent.scrollback.remove_entry(id);
+    }
+    agent.scrollback.remove_entry(stashed.scrollback_entry);
+    if agent.prompt.text().is_empty() && agent.prompt.images.is_empty() {
+        agent.prompt.set_text(&stashed.text);
+        agent.prompt.restore_chip_elements(&stashed.chip_elements);
+        agent.prompt.set_images(stashed.images);
+        agent.prompt.set_cursor(stashed.text.len());
+    }
+    agent.session.finish_turn(&mut agent.scrollback);
+    agent.mark_turn_finished();
+    agent.session.activity_started_at = None;
+    agent.session.last_activity = None;
+    agent.rewind_points = None;
 }
 
 /// A submitting prompt that receives no queue or terminal signal asks the

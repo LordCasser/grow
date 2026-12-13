@@ -102,7 +102,9 @@ fn tool_summary(tc: &ToolCallBlock) -> String {
         ToolCallBlock::Search(s) => format!("Search: {}", s.pattern),
         ToolCallBlock::WebFetch(w) => format!("WebFetch: {}", w.url),
         ToolCallBlock::UseTool(u) => format!("UseTool: {}", u.tool_name),
-        ToolCallBlock::IntegrationSearch(_) => "IntegrationSearch (MCP tool discovery)".into(),
+        ToolCallBlock::IntegrationSearch(b) => {
+            format!("{}: {} ({})", b.label(), b.query, b.summary())
+        }
         ToolCallBlock::Skill(o) | ToolCallBlock::Other(o) => format!("Tool: {}", o.name),
         ToolCallBlock::Lifecycle(_) => "Lifecycle event".into(),
     }

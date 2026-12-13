@@ -210,12 +210,14 @@ From the modal you can:
 
 ### Tool Discovery
 
-The model has access to two built-in tools for working with MCP servers:
+Grow shows the model a short catalog of eligible tools. For a large catalog, the model sees the tool count for each server group. The model can then use `search_tools` in two ways.
 
-- `search_tool` — Discover available integration tools across all enabled MCP servers. Use this to find tools by name or description.
-- `use_tool` — Call an integration tool discovered via `search_tool`. Specify the fully-qualified tool name (e.g., `github__create_issue`).
+- **Find tools.** `{"query":"notes","group":"mcp:docs"}` searches the docs group. The result lists a page of `tools`, the full `totalMatched` count and any `admitted` names. A description match or an ambiguous short name leaves the tool inactive. An exact full name or a unique exact short name in scope activates the tool.
+- **Activate tools.** `{"names":["mcp__docs__open","mcp__docs__save"]}` selects known names in one request. If any name is unavailable, the entire request fails.
 
-Grow keeps the request prefix stable by sending these two discovery tools rather than every dynamic MCP schema. A system reminder lists connected servers and tells the model to search proactively when a server can provide authoritative data or an in-scope action; `search_tool` returns the exact schema required by `use_tool`.
+To check several names on one server, use its exact group ID and a space-separated query such as `{"group":"mcp:docs","query":"open_file list_files save_file","limit":20}`. Compare the returned names. If `totalMatched` exceeds the page size, search again only for unresolved names. A wildcard lists at most 20 tools. If the server is missing from the catalog and the lookup returns nothing, check `/mcps` for its connection status before trying more names.
+
+The next model request includes the selected definitions. The model can call each tool directly by its full name. Normal permission checks apply when it runs.
 
 ---
 
@@ -293,14 +295,9 @@ See the [MCP Server Registry](https://github.com/modelcontextprotocol/servers) f
 
 ## Subagents and MCP
 
-Subagents inherit the parent session’s enabled, connected MCP server catalog by default, including plugin-sourced agents. Use agent frontmatter `mcpInheritance` to restrict that hard-eligible set (`all`, `none`, `named`, or `except`). `search_tool` labels inherited results `call_bound`; invoke `use_tool` with the exact returned schema. A call covered by initial RWX follows the normal path, while a locked hard-eligible call enters Ask/Auto and can receive only a one-shot permit. Details are in [Subagents — MCP inheritance](16-subagents.md#mcp-inheritance).
+A subagent searches its own eligible catalog. A parent's tool selection applies only to that conversation. See [MCP inheritance](16-subagents.md#mcp-inheritance) for how the parent limits a child's catalog.
 
-If a child lists `search_tool` / `use_tool` but returns an empty catalog, check that:
-
-1. The parent session actually connected the server (see Extensions / `grow inspect`)
-2. The agent’s `mcpInheritance` is not `none` or a filter that excludes the server
-3. Plugin agents cannot declare their own `mcpServers` in frontmatter — they only see parent-connected servers
-4. The `search_tool` result's `access` field is `call_bound`; a missing result is outside the live inherited catalog
+If a child cannot find a tool, check that the server is connected and enabled, that the agent's `mcpInheritance` includes the server, and that the search uses the correct group. A nonempty `tools` page with an empty `admitted` list means the model found candidates and still needs to select one.
 
 ---
 

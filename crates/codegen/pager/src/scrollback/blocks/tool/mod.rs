@@ -29,9 +29,8 @@ pub use read::{ReadMediaKind, ReadToolCallBlock};
 pub use search::{
     SearchFileMatch, SearchInputMeta, SearchLineMatch, SearchOutputMode, SearchToolCallBlock,
 };
-pub use search_tool::{
-    DiscoveredTool, SearchToolCallBlock as IntegrationSearchToolCallBlock, discovered_tool_action,
-};
+pub use search_tool::SearchToolCallBlock as IntegrationSearchToolCallBlock;
+pub(crate) use search_tool::search_count;
 pub use use_tool::UseToolCallBlock;
 pub use web_fetch::WebFetchToolCallBlock;
 
@@ -92,8 +91,10 @@ pub enum VerbGroupKind {
     Dir,
     /// Web fetches.
     WebFetch,
-    /// MCP tool discovery (`search_tool`).
+    /// Deferred tool queries, counted once per request.
     IntegrationSearch,
+    /// Explicit selection, regardless of how many names the batch contains.
+    ToolActivation,
     /// Subagent lifecycle rows (`RenderBlock::Subagent`).
     Subagent,
     /// Shell command calls.
@@ -131,11 +132,14 @@ impl VerbGroupKind {
     pub fn verb(self, running: bool) -> &'static str {
         let (past, present) = match self {
             VerbGroupKind::File | VerbGroupKind::Artifact => ("Read", "Reading"),
-            VerbGroupKind::Search | VerbGroupKind::IntegrationSearch => ("Searched", "Searching"),
+            VerbGroupKind::Search => ("Searched", "Searching"),
             VerbGroupKind::Dir => ("Listed", "Listing"),
             VerbGroupKind::WebFetch => ("Fetched", "Fetching"),
             VerbGroupKind::Subagent => ("Started", "Running"),
-            VerbGroupKind::Command | VerbGroupKind::OtherTool => ("Ran", "Running"),
+            VerbGroupKind::Command
+            | VerbGroupKind::IntegrationSearch
+            | VerbGroupKind::ToolActivation
+            | VerbGroupKind::OtherTool => ("Ran", "Running"),
             VerbGroupKind::EditFile => ("Edited", "Editing"),
             VerbGroupKind::McpCall => ("Called", "Calling"),
         };
@@ -150,7 +154,9 @@ impl VerbGroupKind {
             VerbGroupKind::Search => ("pattern", "patterns"),
             VerbGroupKind::Dir => ("dir", "dirs"),
             VerbGroupKind::WebFetch => ("website", "websites"),
-            VerbGroupKind::IntegrationSearch | VerbGroupKind::McpCall => ("MCP tool", "MCP tools"),
+            VerbGroupKind::IntegrationSearch => ("tool search", "tool searches"),
+            VerbGroupKind::ToolActivation => ("activation request", "activation requests"),
+            VerbGroupKind::McpCall => ("MCP tool", "MCP tools"),
             VerbGroupKind::Subagent => ("conversation", "conversations"),
             VerbGroupKind::Command => ("command", "commands"),
             VerbGroupKind::OtherTool => ("tool", "tools"),
@@ -570,9 +576,7 @@ impl ToolCallBlock {
             ToolCallBlock::WebFetch(b) => {
                 join_searchable([Some(b.url.clone()), b.output.clone(), b.error.clone()])
             }
-            ToolCallBlock::IntegrationSearch(b) => {
-                join_searchable([Some(b.copy_text()), b.content.clone(), b.error.clone()])
-            }
+            ToolCallBlock::IntegrationSearch(b) => Some(b.copy_text()),
             ToolCallBlock::UseTool(b) => join_searchable([Some(b.copy_text()), b.error.clone()]),
             ToolCallBlock::Skill(b) | ToolCallBlock::Other(b) => {
                 let args_text = (!b.input_args.is_empty()).then(|| {
@@ -603,6 +607,7 @@ impl ToolCallBlock {
             Self::ListDir(_) => Some(VerbGroupKind::Dir),
             Self::Search(_) => Some(VerbGroupKind::Search),
             Self::WebFetch(_) => Some(VerbGroupKind::WebFetch),
+            Self::IntegrationSearch(b) if b.selection => Some(VerbGroupKind::ToolActivation),
             Self::IntegrationSearch(_) => Some(VerbGroupKind::IntegrationSearch),
             Self::Execute(_) => Some(VerbGroupKind::Command),
             Self::Edit(_) => Some(VerbGroupKind::EditFile),
@@ -670,7 +675,8 @@ mod tests {
         assert_eq!(VerbGroupKind::Dir.verb(true), "Listing");
         assert_eq!(VerbGroupKind::WebFetch.verb(false), "Fetched");
         assert_eq!(VerbGroupKind::WebFetch.verb(true), "Fetching");
-        assert_eq!(VerbGroupKind::IntegrationSearch.verb(true), "Searching");
+        assert_eq!(VerbGroupKind::IntegrationSearch.verb(true), "Running");
+        assert_eq!(VerbGroupKind::ToolActivation.verb(false), "Ran");
         assert_eq!(VerbGroupKind::Subagent.verb(false), "Started");
         assert_eq!(VerbGroupKind::Subagent.verb(true), "Running");
         assert_eq!(VerbGroupKind::Command.verb(false), "Ran");
@@ -689,8 +695,9 @@ mod tests {
         assert_eq!(VerbGroupKind::Search.noun(1), "pattern");
         assert_eq!(VerbGroupKind::Dir.noun(2), "dirs");
         assert_eq!(VerbGroupKind::WebFetch.noun(1), "website");
-        assert_eq!(VerbGroupKind::IntegrationSearch.noun(1), "MCP tool");
-        assert_eq!(VerbGroupKind::IntegrationSearch.noun(2), "MCP tools");
+        assert_eq!(VerbGroupKind::IntegrationSearch.noun(1), "tool search");
+        assert_eq!(VerbGroupKind::IntegrationSearch.noun(2), "tool searches");
+        assert_eq!(VerbGroupKind::ToolActivation.noun(1), "activation request");
         assert_eq!(VerbGroupKind::Subagent.noun(1), "conversation");
         assert_eq!(VerbGroupKind::Subagent.noun(2), "conversations");
         assert_eq!(VerbGroupKind::Command.noun(1), "command");

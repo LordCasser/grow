@@ -1809,6 +1809,14 @@ impl AgentSession {
             .any(|t| t.status == BgTaskStatus::Running)
     }
 
+    pub(crate) fn is_withdrawing_prompt(&self) -> bool {
+        self.state.is_cancelling()
+            && self
+                .in_flight_prompt
+                .as_ref()
+                .is_some_and(|p| p.prompt_id.is_some() && p.prompt_id == self.current_prompt_id)
+    }
+
     pub fn cancel_turn(&mut self, _scrollback: &mut ScrollbackState) {
         if self.state.is_turn_running() {
             self.state = AgentState::TurnCancelling;

@@ -750,6 +750,7 @@ fn cancel_before_first_activity_resets_state_and_discards_orphan_response() {
     let cancelled_pid = app.agents[&id].session.current_prompt_id.clone();
     assert!(cancelled_pid.is_some());
     let effects = dispatch(Action::CancelTurn, &mut app);
+    confirm_prompt_withdrawal(&mut app, id);
     assert_eq!(effects.len(), 1);
     assert!(matches!(&effects[0], Effect::CancelTurn { .. }));
     assert!(app.agents[&id].session.state.is_idle());

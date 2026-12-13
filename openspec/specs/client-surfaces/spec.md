@@ -5736,15 +5736,23 @@ Pager SHALL start one ordinary in-place session load for the bound primary sessi
 - **THEN** `RuntimeController::start_trajectory_viewer_for(Some(session_id))` is invoked with that exact session identifier.
 
 ### Requirement: Converged Grow v3 slash command catalog eliminates v2 leftovers and duplicate entry points
-The Pager builtin slash command catalog SHALL remove retired v2 commands, workflow entry points, and memory entry points (`/release-notes`, `/remember`, `/memory`, `/flush`, `/dream`, `/share`, `/announcements`, `/workflow`, `/workflows`, `/workflow-run`) and converge overlapping entry points into orthogonal namespaces: `/permission`, `/behavior`, `/plan [view|<prompt>]`, `/goal`, `/resume [query|--prompts]`, `/usage [context]`, `/info`, `/extensions [mcps|skills|hooks]`, `/help [shortcuts]`, `/dashboard` (renamed from `/agents`), and `/settings` (absorbing `/compact-mode`, `/timestamps`, `/vim-mode`).
+The Pager builtin slash command catalog SHALL remove retired v2 commands, workflow entry points, and memory entry points (`/release-notes`, `/remember`, `/memory`, `/flush`, `/dream`, `/share`, `/announcements`, `/workflow`, `/workflows`, `/workflow-run`) and converge overlapping entry points into orthogonal namespaces including `/permission`, `/behavior`, `/plan [view|<prompt>]`, `/goal`, `/resume [query|--prompts]`, `/usage [context]`, `/info`, `/extensions [mcps|skills|hooks]`, `/help [shortcuts]`, `/dashboard` (renamed from `/agents`), and `/settings` (absorbing `/compact-mode`, `/timestamps`, `/vim-mode`). Pager SHALL also expose `/mcps`, `/skills` and `/hooks` as direct commands for the corresponding Extensions tabs.
 
 #### Scenario: Converged commands route sub-arguments to their unified targets
 - **WHEN** a user invokes `/usage context`, `/info`, `/plan view`, `/help shortcuts`, `/extensions mcps`, `/extensions skills`, `/extensions hooks`, `/resume --prompts`, or `/resume <query>`
-- **THEN** each command dispatches the corresponding modal tab, preview, search, or workspace action with argument completion, while retired duplicate or removed top-level commands (`/ask`, `/always-approve`, `/auto`, `/normal`, `/clarify`, `/workflow`, `/workflows`, `/workflow-run`, `/history`, `/context`, `/session-info`, `/mcps`, `/skills`, `/hooks`, `/compact-mode`, `/timestamps`, `/vim-mode`, `/shortcuts`, `/view-plan`, `/agents`, `/release-notes`, `/remember`) and the removed `/usage info` sub-argument are no longer registered or accepted.
+- **THEN** each command dispatches the corresponding modal tab, preview, search, or workspace action with argument completion, while retired duplicate or removed top-level commands (`/ask`, `/always-approve`, `/auto`, `/normal`, `/clarify`, `/workflow`, `/workflows`, `/workflow-run`, `/history`, `/context`, `/session-info`, `/compact-mode`, `/timestamps`, `/vim-mode`, `/shortcuts`, `/view-plan`, `/agents`, `/release-notes`, `/remember`) and the removed `/usage info` sub-argument are no longer registered or accepted.
 
 #### Scenario: Extensions modal stays accessible independently of legacy plugin flags
 - **WHEN** a user invokes `/extensions` (including `mcps` or `skills`)
 - **THEN** the Extensions modal opens without being silently swallowed by legacy `disable_plugins` gating.
+
+#### Scenario: Open a specific Extensions tab directly
+- **WHEN** a user completes and runs `/mcps`, `/skills` or `/hooks` in fullscreen, inline or minimal mode
+- **THEN** the menu offers the builtin and execution opens the same tab as the corresponding `/extensions` argument without starting a model turn.
+
+#### Scenario: A local Skill shares a tab command name
+- **WHEN** the command catalog refreshes with a local Skill named `skills`
+- **THEN** `/skills` still opens the Skills tab and the Skill remains available as `/local:skills`.
 
 ### Requirement: Cross-session memory subsystem is removed from Grow v3
 Grow v3 SHALL NOT expose cross-session memory storage, tools, CLI subcommands/flags, prompt remember mode, or memory slash/UI entry points.
@@ -6326,3 +6334,48 @@ Grow SHALL enable `BehaviorId::Goal` and `/goal` before a runtime `BehaviorAvail
 #### Scenario: Conversation rewind clamps Goal token baseline
 - **WHEN** a session sets a `Goal` after accumulating conversation tokens and then rewinds conversation history to an earlier checkpoint with lower cumulative tokens
 - **THEN** the persisted `GoalState` clamps its `baseline_usage` and `baseline_tokens` down to the rewound cumulative usage and updates `tokens_used` without negative wraparound or suppressed post-rewind token counting.
+
+### Requirement: Discovery results reflect the conversation receipt
+Grow SHALL project live and replayed Solaris search_tools and search_skills receipts with consistent counts. The client SHALL separate returned tools from admitted tools, show explicit names selection and scoped queries, preserve the Skill system action, and distinguish pending, missing or malformed, empty and failed results.
+
+#### Scenario: Native search returns a page
+- **WHEN** a scoped search returns tools or skills with a totalMatched larger than the page
+- **THEN** the client shows the returned count and total, retains the page details and identifies tool admissions independently of matches.
+
+#### Scenario: Batch tool selection
+- **WHEN** search_tools selects canonical names and Solaris admits them
+- **THEN** the client labels the selection, shows requested names and actual admissions and replays the same information from history.
+
+#### Scenario: Empty or unavailable results
+- **WHEN** an in-flight search, an unparseable or absent receipt, a failed call and a successful empty page are rendered
+- **THEN** only an explicit successful empty result is labelled zero and the failure remains inspectable.
+
+#### Scenario: Selection remains distinct from searching during activity and replay
+- **WHEN** a parent or child conversation issues `search_tools` with a names array
+- **THEN** the running activity and Dashboard identify activation. The live and replayed activity group counts one activation request for the entire batch separately from searches, without splitting the group.
+
+### Requirement: Cancellation reconciles the editable prompt with the active conversation
+Grow SHALL restore an eligible pristine prompt only after its cancellation and rewind are confirmed. Once text, reasoning or a tool has been emitted, cancellation SHALL keep the conversation visible. A stale terminal SHALL NOT end a replacement turn.
+
+#### Scenario: Interrupt before the first output
+- **WHEN** the user cancels an uncommitted current prompt before output with an empty composer and no queued drafts
+- **THEN** a successful rewind restores it for editing, omits it from resumed history and sends exactly one copy on resubmission.
+
+#### Scenario: Partial answer or newer input
+- **WHEN** output has started, a newer draft exists or the original block has committed to native scrollback
+- **THEN** cancellation retains the prompt and preceding answers and preserves the newer draft.
+
+#### Scenario: Late cancellation or failed rewind
+- **WHEN** a cancelled turn reports again after rewind, or the runtime rejects an outdated rewind
+- **THEN** a late event cannot finalize the new turn and a rejected rewind never claims successful removal.
+
+### Requirement: Discovery guidance uses the effective MCP directory
+Grow SHALL guide model requests to use the published group identifier and avoid repetitive lookups when a server is missing.
+
+#### Scenario: Server missing from the current catalog
+- **WHEN** the requested server is absent from the effective catalog and a scoped lookup finds no tools
+- **THEN** guidance asks the model to report the unavailable group and avoid repeating per-name queries against an unchanged catalog.
+
+#### Scenario: Check several names on a large server
+- **WHEN** a user wants to check several tool names from one catalog group
+- **THEN** guidance asks the model to query the names together, compare the returned identities, and narrow a truncated page only for unresolved names. A presence check needs no separate selection.

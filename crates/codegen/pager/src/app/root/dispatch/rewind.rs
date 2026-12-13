@@ -114,6 +114,7 @@ pub(super) fn dispatch_rewind(app: &mut AppView) -> Vec<Effect> {
     });
 
     vec![Effect::FetchRewindPoints {
+        cancel_active: false,
         request_id: begin_rewind_read(agent),
         agent_id: id,
         session_id,
@@ -152,6 +153,7 @@ pub(super) fn dispatch_rewind_show_picker(app: &mut AppView) -> Vec<Effect> {
     });
 
     vec![Effect::FetchRewindPoints {
+        cancel_active: false,
         request_id: begin_rewind_read(agent),
         agent_id: id,
         session_id,
@@ -166,7 +168,7 @@ pub(super) fn dispatch_rewind_picker_select(app: &mut AppView, prompt_index: usi
         return vec![];
     };
 
-    let anchor = find_user_prompt_entry_for_shell_index(&agent.scrollback, prompt_index);
+    let anchor = agent.rewind_entry_index(prompt_index);
     if let Some(entry_idx) = anchor {
         agent.scrollback.set_selected(Some(entry_idx));
     }
@@ -215,19 +217,12 @@ pub(super) fn dispatch_rewind_cancel_offer(app: &mut AppView) -> Vec<Effect> {
         stashed_draft: draft,
         selected_prompt_index: selected,
     });
-    let mut effects = vec![Effect::CancelTurn {
-        session_id: session_id.clone(),
-        cancel_subagents: true,
-        pause_goal: false,
-        trigger: None,
-        rewind_if_pristine: false,
-    }];
-    effects.push(Effect::FetchRewindPoints {
+    vec![Effect::FetchRewindPoints {
+        cancel_active: true,
         request_id: begin_rewind_read(agent),
         agent_id: id,
         session_id,
-    });
-    effects
+    }]
 }
 
 pub(super) fn dispatch_rewind_confirm(app: &mut AppView, target: usize) -> Vec<Effect> {
@@ -239,6 +234,14 @@ pub(super) fn dispatch_rewind_confirm(app: &mut AppView, target: usize) -> Vec<E
     };
     let Some(session_id) = agent.session.session_id.clone() else {
         return vec![];
+    };
+    let Some(point) = agent
+        .rewind_points
+        .as_ref()
+        .and_then(|points| points.iter().find(|point| point.prompt_index == target))
+        .cloned()
+    else {
+        return dispatch_rewind_dismiss(app);
     };
     let anchor = agent
         .rewind_state
@@ -259,7 +262,7 @@ pub(super) fn dispatch_rewind_confirm(app: &mut AppView, target: usize) -> Vec<E
         agent_id: id,
         session_id,
         session_binding_epoch: agent.session_binding_epoch,
-        target_prompt_index: target,
+        point,
     }]
 }
 
@@ -294,22 +297,19 @@ pub(super) fn dispatch_rewind_back_to_picker(app: &mut AppView) -> Vec<Effect> {
     }
     let mut sorted = points.clone();
     sorted.sort_by(|a, b| b.prompt_index.cmp(&a.prompt_index));
-    let target = agent
-        .rewind_state
-        .as_ref()
-        .and_then(|s| match &s.phase {
-            crate::views::rewind::RewindPhase::Confirm {
-                target_prompt_index,
-                ..
-            } => Some(*target_prompt_index),
-            _ => s.selected_prompt_index,
-        });
+    let target = agent.rewind_state.as_ref().and_then(|s| match &s.phase {
+        crate::views::rewind::RewindPhase::Confirm {
+            target_prompt_index,
+            ..
+        } => Some(*target_prompt_index),
+        _ => s.selected_prompt_index,
+    });
     let selected = target
         .and_then(|t| sorted.iter().position(|p| p.prompt_index == t))
         .unwrap_or(0);
     let anchor = sorted
         .get(selected)
-        .and_then(|p| find_user_prompt_entry_for_shell_index(&agent.scrollback, p.prompt_index))
+        .and_then(|p| agent.rewind_entry_index(p.prompt_index))
         .unwrap_or(0);
     let draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
     agent.rewind_state = Some(crate::views::rewind::RewindState {
@@ -381,6 +381,7 @@ pub(super) fn dispatch_inline_edit_submit(app: &mut AppView) -> Vec<Effect> {
     });
 
     vec![Effect::FetchRewindPoints {
+        cancel_active: false,
         request_id: begin_rewind_read(agent),
         agent_id: id,
         session_id,
@@ -416,22 +417,37 @@ pub(super) fn dispatch_rewind_success(
         return vec![];
     }
 
-    agent.retire_history_window();
-
     if inline_resubmit.is_some() {
         agent.inline_edit = None;
         agent.scrollback.set_inline_edit_height(None);
     }
 
-    let target = response.target_prompt_index;
     let stashed_draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
-
-    let target_idx = find_user_prompt_entry_for_shell_index(&agent.scrollback, target);
-    if let Some(anchor_idx) = target_idx {
-        let removed = agent.scrollback.remove_from(anchor_idx);
-        drop(removed);
-        crate::memory_release::release_retained_memory_with("rewind-truncate");
+    let latest = response.history.latest_index;
+    if app.screen_mode.is_minimal() {
+        // Committed native terminal lines cannot be reprinted. Retain the
+        // existing prefix in memory and mark the boundary below.
+        let anchor = agent
+            .rewind_entry_index(response.target_prompt_index)
+            .unwrap_or(0);
+        drop(agent.scrollback.remove_from(anchor));
+        agent.retire_history_window();
+        agent.update_history_meta(response.history);
+    } else {
+        agent.scrollback.clear();
+        agent.arm_history_load_with_meta(response.history);
+        if let Some(index) = latest {
+            // Pin the upper bound before inline resubmission can add a live tail.
+            agent.request_history_page(
+                grow_runtime::HistoryPageQuery::Before {
+                    before_index: index + 1,
+                    limit: grow_runtime::DEFAULT_HISTORY_PAGE_LIMIT,
+                },
+                &mut effects,
+            );
+        }
     }
+    crate::memory_release::release_retained_memory_with("rewind-truncate");
 
     if inline_resubmit.is_none() {
         let msg = "Reverted conversation";
@@ -444,14 +460,17 @@ pub(super) fn dispatch_rewind_success(
         }
     }
 
-    if inline_resubmit.is_some() {
-        if let Some(draft) = stashed_draft {
-            agent.prompt.restore(draft);
-        }
-    } else if let Some(ref prompt_text) = response.prompt_text {
-        agent.prompt.set_text(prompt_text);
-    } else if let Some(draft) = stashed_draft {
+    if let Some(draft) = stashed_draft {
         agent.prompt.restore(draft);
+    }
+    if inline_resubmit.is_none()
+        && let Some(text) = response.prompt_text.filter(|text| !text.is_empty())
+    {
+        if agent.prompt.text().is_empty() {
+            agent.prompt.set_text(&text);
+        } else {
+            agent.prompt.append_text(&format!("\n{text}"));
+        }
     }
 
     agent.set_active_pane(crate::app::agent_view::ActivePane::Prompt, &mut effects);
@@ -503,15 +522,9 @@ pub(super) fn handle_rewind_points_loaded(
     }
 
     if let Some(dt) = desired_target {
-        let resolved = points
-            .iter()
-            .find(|p| p.prompt_index == dt)
-            .or_else(|| points.iter().max_by_key(|p| p.prompt_index))
-            .cloned();
-
-        if let Some(point) = resolved {
+        if let Some(point) = agent.rewind_point_for_local_index(dt, &points) {
             let target = point.prompt_index;
-            let anchor = find_user_prompt_entry_for_shell_index(&agent.scrollback, target);
+            let anchor = agent.rewind_entry_index(target);
             let draft = stashed.or_else(|| stash_prompt(&mut agent.prompt));
             if let Some(entry_idx) = anchor {
                 agent.scrollback.set_selected(Some(entry_idx));
@@ -519,11 +532,17 @@ pub(super) fn handle_rewind_points_loaded(
             agent.rewind_state = Some(crate::views::rewind::RewindState::new_confirm(
                 anchor.unwrap_or(0),
                 target,
-                point.prompt_preview,
+                point.prompt_preview.clone(),
                 agent.inline_edit.is_some(),
                 false,
                 draft,
             ));
+        } else {
+            agent.rewind_points = None;
+            if let Some(draft) = stashed {
+                agent.prompt.restore(draft);
+            }
+            app.show_toast("No safe point before the selected prompt");
         }
     } else {
         let mut sorted = points.clone();
@@ -531,10 +550,7 @@ pub(super) fn handle_rewind_points_loaded(
         let draft = stashed.or_else(|| stash_prompt(&mut agent.prompt));
         let initial_anchor = sorted
             .first()
-            .map(|p| {
-                find_user_prompt_entry_for_shell_index(&agent.scrollback, p.prompt_index)
-                    .unwrap_or(0)
-            })
+            .map(|p| agent.rewind_entry_index(p.prompt_index).unwrap_or(0))
             .unwrap_or(0);
         agent.rewind_state = Some(crate::views::rewind::RewindState {
             phase: crate::views::rewind::RewindPhase::Picker {

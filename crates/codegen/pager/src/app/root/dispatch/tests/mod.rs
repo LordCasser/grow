@@ -688,3 +688,19 @@ fn reset_mouse_capture_enabled(on: bool) {
 fn mouse_capture_is_enabled() -> bool {
     crate::app::MOUSE_CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
 }
+
+/// Complete the runtime half of a pristine interrupt before testing user input again.
+fn confirm_prompt_withdrawal(app: &mut AppView, id: AgentId) {
+    let agent = &app.agents[&id];
+    assert!(agent.session.is_withdrawing_prompt());
+    let session_id = agent.session.session_id.clone().unwrap();
+    let prompt_id = agent.session.current_prompt_id.clone().unwrap();
+    dispatch(
+        Action::TaskComplete(TaskResult::PromptWithdrawalComplete {
+            session_id,
+            prompt_id,
+            result: Ok("withdrawn-turn".into()),
+        }),
+        app,
+    );
+}

@@ -4,6 +4,46 @@ use crate::app::actions::Action;
 use crate::app::root::InputOutcome;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 impl AgentView {
+    /// The local turn number of a paginated transcript can start anywhere on
+    /// the branch. Match its message index before falling back to live rows.
+    pub(in crate::app) fn rewind_point_for_local_index<'a>(
+        &self,
+        local: usize,
+        points: &'a [crate::views::rewind::RewindPointInfo],
+    ) -> Option<&'a crate::views::rewind::RewindPointInfo> {
+        if let Some(index) = self.history_window.turn_message_indices.get(local) {
+            return points.iter().find(|point| point.message_index == *index);
+        }
+        points
+            .iter()
+            .find(|point| point.prompt_index == local + self.rewind_turn_offset())
+    }
+
+    fn rewind_turn_offset(&self) -> usize {
+        if self.history_window.has_older {
+            self.history_window
+                .total_turns
+                .saturating_sub(self.history_window.turn_message_indices.len())
+        } else {
+            0
+        }
+    }
+
+    pub(in crate::app) fn rewind_entry_index(&self, prompt_index: usize) -> Option<usize> {
+        let local = if let Some(point) = self
+            .rewind_points
+            .as_deref()
+            .and_then(|points| points.iter().find(|p| p.prompt_index == prompt_index))
+            && let Some(last) = self.history_window.newest_index
+            && point.message_index <= last
+        {
+            self.local_turn_index_for_message(point.message_index)?
+        } else {
+            prompt_index.checked_sub(self.rewind_turn_offset())?
+        };
+        crate::app::root::dispatch::find_user_prompt_entry_for_shell_index(&self.scrollback, local)
+    }
+
     pub(super) fn sync_rewind_anchor_to_picker(&mut self) {
         let prompt_index = {
             let Some(ref rw) = self.rewind_state else {
@@ -21,10 +61,7 @@ impl AgentView {
             };
             point.prompt_index
         };
-        let entry_idx = crate::app::root::dispatch::find_user_prompt_entry_for_shell_index(
-            &self.scrollback,
-            prompt_index,
-        );
+        let entry_idx = self.rewind_entry_index(prompt_index);
         if let Some(ref mut rw) = self.rewind_state {
             rw.anchor_entry_idx = entry_idx.unwrap_or(0);
         }
@@ -222,6 +259,10 @@ mod sync_rewind_anchor_to_picker_tests {
         use crate::views::rewind::{RewindPhase, RewindPointInfo, RewindState};
         let pt = |pi: usize, preview: &str| RewindPointInfo {
             prompt_index: pi,
+            message_index: pi as u64,
+            point_id: format!("point-{pi}"),
+            branch_id: "branch".into(),
+            head: "head".into(),
             created_at: String::new(),
             prompt_preview: Some(preview.into()),
         };
@@ -235,6 +276,31 @@ mod sync_rewind_anchor_to_picker_tests {
             stashed_draft: None,
             selected_prompt_index: None,
         });
+    }
+    #[test]
+    fn paged_history_binds_rewind_anchors_by_message_index() {
+        let (mut agent, _, bravo_idx, _) = run_with_indices([None; 3]);
+        agent.history_window.turn_message_indices = vec![12, 14, 16];
+        agent.history_window.newest_index = Some(17);
+        agent.history_window.total_turns = 9;
+        agent.history_window.has_older = true;
+        agent.rewind_points = Some(vec![crate::views::rewind::RewindPointInfo {
+            prompt_index: 7,
+            message_index: 14,
+            point_id: "point-7".into(),
+            branch_id: "branch".into(),
+            head: "head".into(),
+            created_at: String::new(),
+            prompt_preview: Some("bravo".into()),
+        }]);
+        let points = agent.rewind_points.as_deref().unwrap();
+        assert_eq!(
+            agent.rewind_point_for_local_index(1, points),
+            points.first()
+        );
+        assert_eq!(agent.rewind_entry_index(7), Some(bravo_idx));
+        assert_eq!(agent.rewind_entry_index(5), None);
+        assert!(agent.rewind_point_for_local_index(0, points).is_none());
     }
     #[test]
     fn anchor_tracks_each_picker_row_when_prompt_index_is_set() {

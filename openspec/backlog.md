@@ -11,6 +11,7 @@
 
 | 项目 | 独立 owner / 修复边界 | 当前证据与启动门槛 |
 | --- | --- | --- |
+| 流式中断后的历史回放 | Solaris 消息提交语义与 Pager 历史投影 | 取消时终端仍显示已输出片段，Solaris 1.3.0 日志只保留该轮提问和取消状态。若要求重开后还原未提交片段，需先确定 SDK 的持久化契约，避免另建客户端消息副本。 |
 | macOS 文件监听退役抖动 · P2 | 通用 fsnotify watcher 的 native `Drop`/join 与进程退出尾部 | 历史长会话验证中曾观察到个别轮次退出尾部等待约 4.7s，源码存在同步 join；需采集动态栈后独立定位，不借机重写通用 fsnotify backend。 |
 | MD-1 · 已测量性能债务 | `crates/codegen/markdown` 开放 fence 输出复用边界 | 见 [优化构建测量](changes/archive/2026-11-09-measure-open-fence-copy-costs/verification.md)：累计复制呈二次增长，实际增长帧中位 7.772ms、最大 8.638ms；待独立优化生产表示。 |
 | 共享布局以外的字素边界 | `ratatui-inline/src/segment.rs`（ANSI 行按 scalar 计宽）与 `pager-render/src/render/terminal_output.rs::TermSink::put`（按字符推进） | 见 [字素布局修复](changes/archive/2026-11-03-fix-tui-grapheme-layout/design.md)；出现对应 Minimal resize、带 cursor movement 的宽字符输出或跨 span 组合符号复现后独立处理。 |

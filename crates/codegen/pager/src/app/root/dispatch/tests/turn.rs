@@ -2089,6 +2089,7 @@ fn cancel_rewind_removes_all_combined_segment_blocks() {
     };
 
     let _ = dispatch(Action::CancelTurn, &mut app);
+    confirm_prompt_withdrawal(&mut app, id);
 
     let agent = &app.agents[&id];
     assert!(
@@ -2664,4 +2665,85 @@ fn missing_session_reloads_the_current_root_once_and_preserves_its_draft() {
     )));
     assert!(app.agents[&id].session_reload.is_none());
     assert_eq!(app.agents[&id].prompt.text(), "continue here");
+}
+
+#[test]
+fn failed_withdrawal_keeps_the_only_visible_copy_and_the_new_draft() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    dispatch(Action::SendPrompt("keep me".into()), &mut app);
+    let effects = dispatch(Action::CancelTurn, &mut app);
+    let Effect::CancelTurn {
+        session_id,
+        rewind_prompt: Some(pid),
+        ..
+    } = &effects[0]
+    else {
+        panic!("expected targeted withdrawal");
+    };
+    let agent = app.agents.get_mut(&id).unwrap();
+    assert!(agent.prompt.text().is_empty());
+    assert_eq!(agent.scrollback.len(), 1);
+    agent.prompt.set_text("newer");
+    dispatch(
+        Action::TaskComplete(TaskResult::PromptWithdrawalComplete {
+            session_id: session_id.clone(),
+            prompt_id: pid.clone(),
+            result: Err("branch changed".into()),
+        }),
+        &mut app,
+    );
+    let agent = &app.agents[&id];
+    assert_eq!(agent.prompt.text(), "newer");
+    assert_eq!(agent.scrollback.len(), 1);
+    assert!(!agent.session.is_withdrawing_prompt());
+    assert!(
+        agent
+            .toast
+            .as_ref()
+            .unwrap()
+            .0
+            .message
+            .contains("branch changed")
+    );
+}
+
+#[test]
+fn streamed_text_and_reasoning_end_pristine_withdrawal() {
+    use grow_runtime::{RuntimeEvent, RuntimeEventEnvelope};
+    for event in [
+        RuntimeEvent::TextDelta {
+            conversation_id: "main".into(),
+            turn_id: "streaming".into(),
+            request_ref: None,
+            attempt: None,
+            delta: "partial".into(),
+        },
+        RuntimeEvent::ReasoningDelta {
+            conversation_id: "main".into(),
+            turn_id: "streaming".into(),
+            request_ref: None,
+            attempt: None,
+            delta: "thinking".into(),
+        },
+    ] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        dispatch(Action::SendPrompt("question".into()), &mut app);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+        crate::app::runtime_handler::handle_runtime_event(
+            RuntimeEventEnvelope::session(sid.0.to_string(), event),
+            &mut app,
+        );
+        let cancel = dispatch(Action::CancelTurn, &mut app);
+        assert!(matches!(
+            cancel.as_slice(),
+            [Effect::CancelTurn {
+                rewind_prompt: None,
+                ..
+            }]
+        ));
+        assert!(app.agents[&id].prompt.text().is_empty());
+        assert!(app.agents[&id].scrollback.len() >= 2);
+    }
 }
