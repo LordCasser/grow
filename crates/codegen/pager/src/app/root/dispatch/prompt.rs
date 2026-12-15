@@ -518,17 +518,21 @@ pub(super) fn dispatch_send_prompt_inner(
         return vec![];
     }
 
-    // The picker intercepts only real, user-authored prompts; slash commands,
-    // exit aliases, empty input, and literal chip submissions pass through so
-    // they never spawn it (a chip is a model suggestion for an already-running
-    // session, not the first-prompt project choice).
-    if !literal && input_can_trigger_project_picker(&text) && app.needs_project_picker() {
-        return open_project_question(app, text);
-    }
-
     let ActiveView::Agent(id) = app.active_view else {
         return vec![];
     };
+    // Dashboard navigation can change the default directory while the
+    // destination session is already bound or starting.
+    if !literal
+        && let Some(agent) = app.agents.get(&id)
+        && agent.session.can_create_session()
+        && (!consume_input || agent.paste_probe_in_flight == 0)
+        && (input_can_trigger_project_picker(&text)
+            || (text.trim().is_empty() && !agent.prompt.images.is_empty()))
+        && app.needs_project_picker()
+    {
+        return open_project_question(app, text);
+    }
     // Capture app-level fields before the mut-borrow on `agent`.
     let show_tips_from_app = app.show_tips;
     let auto_update_from_app = app.auto_update;
@@ -1032,6 +1036,10 @@ pub(super) fn dispatch_send_prompt_inner(
         // Local queue while a turn is running (e.g. images attached): tip after
         // this branch so the agent mut-borrow is released first.
         tip_send_now_after_queue = queued_while_running;
+        // A Welcome draft can outlive the directory choice (e.g. Dashboard /cd).
+        if !literal && agent.session.created_via_new && agent.session.can_create_session() {
+            effects = skip_picker_and_create_session(app, id);
+        }
     }
 
     // Mid-turn local queue: advertise send-now via the ephemeral tip (skip during

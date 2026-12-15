@@ -252,6 +252,9 @@ fn extensions_modal_in_non_project_dir_creates_session() {
     let mut app = project_picker_app();
     dispatch(Action::NewSession, &mut app);
     let id = AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.update_mcp_init_progress(2, 1);
+    agent.question_view.as_mut().unwrap().stashed_prompt.text = "keep my draft".into();
 
     let effects = dispatch(
         Action::OpenExtensionsModal {
@@ -267,6 +270,8 @@ fn extensions_modal_in_non_project_dir_creates_session() {
             .any(|e| matches!(e, Effect::CreateSession { .. })),
         "session-less modal open must create the deferred session"
     );
+    assert!(app.agents[&id].question_view.is_none());
+    assert_eq!(app.agents[&id].prompt.text(), "keep my draft");
     assert!(app.agents[&id].session.pending_extensions_fetch());
 }
 

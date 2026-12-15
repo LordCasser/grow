@@ -33,6 +33,7 @@
    - 在主 `grow` 与可写子代理上原生启用 Solaris Lane-1 `TaskBoard`（取代旧串行 `todo_write`/`todo_read`），经由唯一事件 `RuntimeEvent::TaskBoardUpdated`（含 `rev`、`active_headline` 与 5 态 `TodoItem`）及 `SessionRuntimeSnapshot` 按对话严格隔离投影至各自 `TodoPane`，并在 `TasksPane` 中按 `parent_id` 树形呈现子对话进度徽章与 `active_headline`；
    - Solaris 按当前会话的有效工具池生成有界目录。`search_tools` 的模糊命中仅用于发现，精确完整名、查询范围内唯一的精确短名或显式 `names` 选择可让后续请求获得相应工具定义。`search_skills` 返回候选，技能正文由 `load_skill` 独立加载。实时工具事件与回放使用 [events.rs](src/events.rs) 定义的搜索回执展示命中与准入，详见[搜索结果契约](../../openspec/specs/client-surfaces/spec.md#requirement-discovery-results-reflect-the-conversation-receipt)。
    - 共享 `McpPool` 按池内所有已打开会话的并集维护后端连接，单会话 MCP 与核心内置工具覆盖通过 Solaris 分支级 `OverrideScope::Session` 持久化于会话日志中（跨 `--resume`/`/fork`/`/rewind` 自动回填并按需连接磁盘禁用但本会话启用的 MCP server），另提供 `update_session_limits_for` 封装 `Session::update_limits` 正整数硬上限（与 Goal 软预算解耦）；热更新与 `tools/list_changed` 自动广播刷新全部已打开会话；
+   - Grow 按服务并发握手和执行 `tools/list`，把 50 ms 内的变化合并为 Solaris `update_surface` 补丁。新会话注册时从内存快照补齐打开期间到达的变化。服务返回空目录时移除该组。见[工具目录同步契约](../../openspec/specs/extension-runtime/spec.md#requirement-fresh-sessions-observe-concurrent-mcp-catalog-changes)。
    - 通过 `AgentServerOptions.resolve_spawn` 在 `conversation_spawn` 时绑定只读 `conversation_metadata`（含动态 `fast-worktree` 隔离路径）并透传至 `ToolContext`、`ApprovalEvaluationContext` 与 `TurnSettleContext`；
    - `Monitor`、`scheduler_*`（`/loop`）与跨安全点 `Goal` 续跑通过 `Session::post_to_inbox(...)`（Schema v7 原生 `role: "event"`）唤醒主循环；
    - `/btw` 与 `/recap` 走 Solaris `probe()` 旁路零主历史污染；`/trajectory` 读取 `journal.jsonl` 启动本地只读 HTTP 检视服务。

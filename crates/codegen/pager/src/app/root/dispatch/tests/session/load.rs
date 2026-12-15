@@ -26,6 +26,16 @@ impl Drop for CombineQueuedPromptsGuard {
 }
 
 #[test]
+fn dashboard_directory_change_does_not_intercept_a_bound_session_prompt() {
+    let mut app = test_app_with_agent();
+    app.cwd = PathBuf::from("/tmp");
+    app.project_picker_shown = false;
+    assert!(app.needs_project_picker());
+    let effects = dispatch(Action::SendPrompt("hello".into()), &mut app);
+    assert!(matches!(&effects[..], [Effect::SendPrompt { text, .. }] if text == "hello"));
+}
+
+#[test]
 fn follow_up_chip_bypasses_project_picker() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);

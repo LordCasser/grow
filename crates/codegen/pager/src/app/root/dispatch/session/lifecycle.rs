@@ -253,7 +253,25 @@ pub(in crate::app::root::dispatch) fn dispatch_new_session_inner_with_id(
     app: &mut AppView,
     model_id: Option<ModelId>,
 ) -> (AgentId, Vec<Effect>) {
-    let mut effects =
+    let (agent_id, mut effects) = new_session_placeholder(app);
+    if !app.needs_project_picker() {
+        let agent = app.agents.get_mut(&agent_id).expect("new placeholder");
+        agent.session.begin_session_creation();
+        effects.push(Effect::CreateSession {
+            agent_id,
+            cwd: agent.session.cwd.clone(),
+            model_id,
+            preferred_session_id: app.deferred_startup.preferred_session_id.take(),
+        });
+    }
+    (agent_id, effects)
+}
+
+/// Mount a composer before its owner chooses the directory or starts a fork.
+pub(in crate::app::root::dispatch) fn new_session_placeholder(
+    app: &mut AppView,
+) -> (AgentId, Vec<Effect>) {
+    let effects =
         unregister_session_effect(get_active_agent(app).and_then(|a| a.session.session_id.clone()));
     let (effective_cwd, inherit_worktree) = get_active_agent(app)
         .map(|a| (a.session.cwd.clone(), a.session.is_worktree))
@@ -269,7 +287,7 @@ pub(in crate::app::root::dispatch) fn dispatch_new_session_inner_with_id(
                 agent_id,
                 None,
                 app.models.clone(),
-                effective_cwd.clone(),
+                effective_cwd,
                 inherit_permission_mode(app),
             );
             session.set_worktree(inherit_worktree);
@@ -297,19 +315,6 @@ pub(in crate::app::root::dispatch) fn dispatch_new_session_inner_with_id(
     switch_to_agent(app, agent_id, SwitchCause::New);
     if app.screen_mode.is_minimal() {
         app.minimal_state.welcome_pending = true;
-    }
-    if !app.needs_project_picker() {
-        if let Some(agent) = app.agents.get_mut(&agent_id) {
-            agent.session.update_mcp_init_progress(0, 0);
-            agent.session.prompt_history_loading = true;
-        }
-        let preferred_session_id = app.deferred_startup.preferred_session_id.take();
-        effects.push(Effect::CreateSession {
-            agent_id,
-            cwd: effective_cwd,
-            model_id,
-            preferred_session_id,
-        });
     }
     (agent_id, effects)
 }
@@ -607,45 +612,31 @@ pub(in crate::app::root::dispatch) fn skip_picker_and_create_session(
     app: &mut AppView,
     agent_id: AgentId,
 ) -> Vec<Effect> {
-    let pending = app
-        .agents
-        .get_mut(&agent_id)
-        .and_then(|agent| agent.pending_project_create.take());
-    if pending.is_none() && app.needs_project_picker() {
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return vec![];
+    };
+    if !agent.session.can_create_session() {
         return vec![];
     }
-    if app
-        .agents
-        .get(&agent_id)
-        .is_some_and(|a| a.session.session_id.is_some() || a.session.mcp_init_progress().is_some())
-    {
-        return vec![];
-    }
-    let mut model_id = pending
-        .as_ref()
-        .and_then(|pending| pending.model_id.clone());
+    let pending = agent.pending_project_create.take();
+    let mut model_id = pending.as_ref().and_then(|p| p.model_id.clone());
     if model_id.is_none()
-        && let Some(agent) = app.agents.get_mut(&agent_id)
-        && let Some((deferred_model, deferred_effort)) =
-            agent.session.deferred_model_switch.clone()
+        && let Some((deferred_model, deferred_effort)) = agent.session.deferred_model_switch.clone()
     {
         model_id = Some(deferred_model);
         if deferred_effort.is_none() && app.cli_effort_token.is_none() {
             agent.session.deferred_model_switch = None;
         }
     }
-    app.mark_project_picker_done();
-    if let Some(agent) = app.agents.get_mut(&agent_id) {
-        agent.session.update_mcp_init_progress(0, 0);
-        agent.session.prompt_history_loading = true;
-        if let Some(pending) = pending {
-            if let Some(prompt) = pending.prompt {
-                agent.prompt.restore(prompt);
-            }
-        } else if let Some(qv) = agent.take_question_view() {
-            agent.prompt.restore(qv.stashed_prompt);
-        }
+    // A shortcut can bypass the question before it transfers its draft.
+    let prompt = pending
+        .and_then(|p| p.prompt)
+        .or_else(|| agent.take_question_view().map(|q| q.stashed_prompt));
+    if let Some(prompt) = prompt {
+        agent.prompt.restore(prompt);
     }
+    agent.session.begin_session_creation();
+    app.mark_project_picker_done();
     let preferred_session_id = app.deferred_startup.preferred_session_id.take();
     vec![Effect::CreateSession {
         agent_id,

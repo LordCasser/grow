@@ -1,5 +1,5 @@
 //! Fork and project-selection dispatchers and fork placeholder builders.
-use super::lifecycle::dispatch_new_session_inner_with_id;
+use super::lifecycle::new_session_placeholder;
 use crate::app::actions::Effect;
 use crate::app::agent_view::AgentView;
 use crate::app::root::dispatch::ctx::{SwitchCause, switch_to_agent};
@@ -275,11 +275,7 @@ pub(in crate::app::root::dispatch) fn open_project_question_with_context(
     let Some(agent) = app.agents.get_mut(&id) else {
         return vec![];
     };
-    // A bound session (or a session whose MCP init has already started) owns
-    // its lifecycle. A stale picker flag/event must not create a second
-    // pending placeholder or session.
-    if agent.session.session_id.is_some()
-        || agent.session.mcp_init_progress().is_some()
+    if !agent.session.can_create_session()
         || (agent.pending_project_create.is_some() && agent.question_view.is_none())
     {
         return vec![];
@@ -363,10 +359,7 @@ pub(in crate::app::root::dispatch) fn handle_project_picker_recents_loaded(
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
-    if agent.session.session_id.is_some()
-        || agent.session.mcp_init_progress().is_some()
-        || agent.pending_project_create.is_none()
-    {
+    if !agent.session.can_create_session() || agent.pending_project_create.is_none() {
         return vec![];
     }
     let Some(question) = agent.question_view.as_mut() else {
@@ -426,7 +419,7 @@ pub(in crate::app::root::dispatch) fn dispatch_project_selected(
         let Some(agent) = app.agents.get_mut(&id) else {
             return vec![];
         };
-        if agent.session.session_id.is_some() || agent.session.mcp_init_progress().is_some() {
+        if !agent.session.can_create_session() {
             return vec![];
         }
         agent.pending_project_create.take()
@@ -482,8 +475,7 @@ pub(in crate::app::root::dispatch) fn dispatch_project_selected(
         }
     }
     if let Some(agent) = app.agents.get_mut(&id) {
-        agent.session.update_mcp_init_progress(0, 0);
-        agent.session.prompt_history_loading = true;
+        agent.session.begin_session_creation();
     }
     let mut prompt_effect = None;
     if let Some(agent) = app.agents.get_mut(&id) {
@@ -616,14 +608,11 @@ pub(in crate::app::root::dispatch) fn dispatch_startup_fork_session(
             });
         return vec![];
     }
-    let (_agent_id, mut effects) = dispatch_new_session_inner_with_id(app, None);
-    let agent_id = app
-        .agents
-        .keys()
-        .next_back()
-        .copied()
-        .expect("fork placeholder agent");
-    effects.retain(|e| !matches!(e, Effect::CreateSession { .. }));
+    app.mark_project_picker_done();
+    let (agent_id, mut effects) = new_session_placeholder(app);
+    let agent = app.agents.get_mut(&agent_id).expect("fork placeholder");
+    agent.session.start_command(AgentCommand::ForkSession);
+    agent.session.turn_started_at = Some(Instant::now());
     let cwd = parent_cwd.unwrap_or_else(|| app.cwd.clone());
     let parent_is_worktree =
         crate::app::session_startup::parent_session_is_worktree(&parent_session_id, &cwd);

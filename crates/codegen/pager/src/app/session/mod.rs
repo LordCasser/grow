@@ -978,6 +978,22 @@ impl AgentSession {
         self.created_via_new = true;
     }
 
+    /// Every CreateSession starts history loading before the effect is sent.
+    /// MCP progress is shared by all views, including unbound placeholders.
+    pub(crate) fn can_create_session(&self) -> bool {
+        self.session_id.is_none()
+            && self.state.is_idle()
+            && !self.prompt_history_loading
+            && !self.loading_replay
+    }
+
+    pub(crate) fn begin_session_creation(&mut self) {
+        self.prompt_history_loading = true;
+        if self.mcp_init_progress.is_none() {
+            self.update_mcp_init_progress(0, 0);
+        }
+    }
+
     pub(crate) fn agent_name(&self) -> Option<&str> {
         self.session_agent_name.as_deref()
     }

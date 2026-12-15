@@ -40,6 +40,21 @@ pub(crate) use prompt::dispatch_initial_prompt;
 pub(in crate::app) use prompt::{show_small_screen_tip, show_ssh_wrap_tip};
 pub(crate) use queue::{maybe_drain_queue, maybe_drain_queue_and_note_peek, note_peek_page_flip};
 pub(in crate::app) use rewind::{find_user_prompt_entry_for_shell_index, shell_prompt_index_at};
+/// Keep Welcome typing in the composer until submission. An explicit New
+/// Session still asks for the directory immediately.
+pub(crate) fn dispatch_before_forward(
+    action: crate::app::actions::Action,
+    app: &mut crate::app::root::AppView,
+) -> Vec<crate::app::actions::Effect> {
+    if matches!(action, crate::app::actions::Action::NewSession)
+        && app.session_startup_allowed()
+        && app.needs_project_picker()
+    {
+        return session::lifecycle::new_session_placeholder(app).1;
+    }
+    dispatch(action, app)
+}
+
 pub(crate) fn dispatch(
     action: crate::app::actions::Action,
     app: &mut crate::app::root::AppView,

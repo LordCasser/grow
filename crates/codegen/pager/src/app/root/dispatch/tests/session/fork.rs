@@ -277,6 +277,46 @@ fn dispatch_fork_without_session_id_toasts_and_returns_no_effect() {
 }
 
 #[test]
+fn extensions_cannot_start_a_second_session_during_fork_or_worktree_creation() {
+    for worktree in [false, true] {
+        let mut app = fork_test_app();
+        dispatch(Action::Fork(fork_args(Some(worktree), None)), &mut app);
+        let effects = dispatch(
+            Action::OpenExtensionsModal {
+                tab: crate::views::extensions_modal::ExtensionsTab::McpServers,
+                trigger: diagnostics::events::ExtensionsModalTrigger::SlashCommand,
+            },
+            &mut app,
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::CreateSession { .. }))
+        );
+        assert!(app.agents[&AgentId(1)].session.pending_extensions_fetch());
+    }
+}
+
+#[test]
+fn startup_fork_from_home_queues_its_initial_prompt_without_a_picker() {
+    let mut app = project_picker_app();
+    let effects = dispatch(
+        Action::StartupForkSession {
+            parent_session_id: "parent".into(),
+            parent_cwd: Some(app.cwd.clone()),
+            new_session_id: None,
+        },
+        &mut app,
+    );
+    assert!(matches!(effects.as_slice(), [Effect::ForkSession { .. }]));
+    crate::app::root::dispatch::dispatch_initial_prompt(&mut app, "hello".into());
+    let agent = &app.agents[&AgentId(0)];
+    assert!(agent.question_view.is_none());
+    assert_eq!(agent.session.queue_len(), 1);
+    assert!(!agent.session.can_create_session());
+}
+
+#[test]
 fn dispatch_fork_worktree_flag_skips_modal() {
     let mut app = fork_test_app();
     let effects = dispatch(Action::Fork(fork_args(Some(true), None)), &mut app);

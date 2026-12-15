@@ -2616,8 +2616,7 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 return InputOutcome::Unchanged;
             }
             // Any uncaught key starts a session and becomes the first draft
-            // input. The event loop parks it behind a project picker when the
-            // new session is gated on directory selection.
+            // input. Directory selection can wait for the first submission.
             return InputOutcome::ActionThenForward(Action::NewSession);
         }
     }

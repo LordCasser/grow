@@ -1551,6 +1551,17 @@ impl RuntimeController {
     ) {
         let _guard = self.reconcile_lock.lock().await;
         let open_sessions = self.all_open_sessions().await;
+        self.apply_mcp_groups(&open_sessions, changed_servers, removed_servers)
+            .await;
+    }
+
+    // Caller holds reconcile_lock so an earlier snapshot cannot overwrite a later one.
+    async fn apply_mcp_groups(
+        &self,
+        open_sessions: &[Arc<ActiveSessionState>],
+        changed_servers: &HashSet<String>,
+        removed_servers: &HashSet<String>,
+    ) {
         if open_sessions.is_empty() || (changed_servers.is_empty() && removed_servers.is_empty()) {
             return;
         }
@@ -1581,17 +1592,9 @@ impl RuntimeController {
                     .map(|s| s.tools.as_slice())
                     .unwrap_or(&[]);
                 if tools.is_empty() {
-                    // Only remove the group if the server is disabled or failed/disconnected;
-                    // while Connecting we keep whatever was previously mounted (if any).
-                    if snap_opt.is_none_or(|s| {
-                        matches!(
-                            s.status,
-                            mcp::McpServerStatus::Disabled | mcp::McpServerStatus::Failed { .. }
-                        )
-                    }) {
-                        patch = patch.remove_tool_group(gid);
-                        has_changes = true;
-                    }
+                    // A replacement connection cannot inherit the retired catalog.
+                    patch = patch.remove_tool_group(gid);
+                    has_changes = true;
                     continue;
                 }
                 let disabled_tools = cfg
@@ -4703,6 +4706,8 @@ impl RuntimeController {
         is_non_interactive: bool,
     ) -> anyhow::Result<Arc<ActiveSessionState>> {
         self.ensure_background_services();
+        // The reconciler cannot see this session until it joins the pool below.
+        let mcp_updates = self.mcp_pool.subscribe();
         let cfg = self.config.read().clone();
 
         let profile_default_model = cfg
@@ -5287,8 +5292,16 @@ impl RuntimeController {
                 .insert(state.session_id.clone(), Arc::clone(&state));
         }
 
-        // Zero-blocking background MCP initialization: kick off connections immediately and
-        // push current progress so the top status bar chip reflects live background work.
+        // Catch up only this session from the latest snapshots. The initial tool
+        // groups predate restored overrides. Sync itself broadcasts progress.
+        if !mcp_updates.is_empty() || !state.overlay.read().mcp_tools.is_empty() {
+            let _guard = self.reconcile_lock.lock().await;
+            let mut names: HashSet<_> = cfg.mcp_servers.keys().cloned().collect();
+            names.extend(self.config.read().mcp_servers.keys().cloned());
+            self.apply_mcp_groups(std::slice::from_ref(&state), &names, &HashSet::new())
+                .await;
+        }
+        // Handshakes and tools/list run on the pool's independent per-server tasks.
         self.sync_mcp_servers_background(&cwd_for_bg).await;
         let (connected, total, ready) = self.mcp_pool.progress_snapshot();
         let _ = self.event_tx.send(RuntimeEvent::McpInitProgress {

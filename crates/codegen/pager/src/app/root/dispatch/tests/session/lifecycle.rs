@@ -1710,6 +1710,7 @@ fn project_picker_recents_complete_only_for_untouched_picker() {
         2
     );
     let recent = PathBuf::from("/projects/recent");
+    report_mcp_progress(&mut app, 1);
     dispatch(
         Action::TaskComplete(TaskResult::ProjectPickerRecentsLoaded {
             agent_id,
@@ -1820,6 +1821,7 @@ fn closed_project_picker_recents_completion_is_a_noop() {
 fn initial_prompt_is_attached_to_the_already_open_project_picker() {
     let mut app = project_picker_app();
     dispatch(Action::NewSession, &mut app);
+    report_mcp_progress(&mut app, 1);
 
     let effects = dispatch(Action::SendPrompt("hello".into()), &mut app);
 
@@ -1837,6 +1839,127 @@ fn initial_prompt_is_attached_to_the_already_open_project_picker() {
     assert!(effects.is_empty());
 }
 
+fn report_mcp_progress(app: &mut AppView, connected: usize) {
+    use grow_runtime::{RuntimeEvent, RuntimeEventEnvelope};
+
+    let event = RuntimeEvent::McpInitProgress {
+        connected,
+        ready: connected,
+        total: 2,
+    };
+    crate::app::runtime_handler::handle_runtime_event(RuntimeEventEnvelope::global(event), app);
+}
+
+#[test]
+fn project_picker_accepts_input_once_while_mcp_servers_connect() {
+    use crate::app::root::dispatch::session::lifecycle::skip_picker_and_create_session;
+
+    for skip in [false, true] {
+        let mut app = project_picker_app();
+        dispatch(Action::NewSession, &mut app);
+        let id = AgentId(0);
+        report_mcp_progress(&mut app, 1);
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.question_view.as_mut().unwrap().selections[0] =
+            crate::views::question_view::QuestionSelection::Single(Some(0));
+        let crate::app::root::InputOutcome::Action(action) =
+            agent.submit_question_answers_for_test(skip)
+        else {
+            panic!("expected a project selection");
+        };
+        let effects = dispatch(action, &mut app);
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|e| matches!(e, Effect::CreateSession { .. }))
+                .count(),
+            1
+        );
+        assert!(app.agents[&id].pending_project_create.is_none());
+        dispatch(Action::SendPrompt("hello".into()), &mut app);
+        assert_eq!(app.agents[&id].session.queue_len(), 1);
+
+        report_mcp_progress(&mut app, 2);
+        assert!(skip_picker_and_create_session(&mut app, id).is_empty());
+        let effects = dispatch(
+            Action::TaskComplete(TaskResult::SessionCreated {
+                agent_id: id,
+                session_id: event_model::SessionId::new("picker-ready"),
+                models: None,
+                behavior: None,
+                snapshot: None,
+            }),
+            &mut app,
+        );
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|e| matches!(e, Effect::SendPrompt { .. }))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn welcome_draft_after_dashboard_directory_choice_starts_one_session() {
+    let mut app = project_picker_app();
+    crate::app::root::dispatch::dispatch_before_forward(Action::NewSession, &mut app);
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join(".git")).unwrap();
+    app.cwd = project.path().to_owned();
+    let effects = dispatch(Action::SendPrompt("first".into()), &mut app);
+    assert!(matches!(&effects[..], [Effect::CreateSession { cwd, .. }] if cwd == &app.cwd));
+    assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 1);
+    let second = dispatch(Action::SendPrompt("next".into()), &mut app);
+    assert!(!second.iter().any(|e| matches!(e, Effect::CreateSession { .. })));
+}
+
+#[test]
+fn welcome_typing_and_paste_stay_in_composer_until_submission() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = project_picker_app();
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let first = key(KeyCode::Char('h'));
+    let InputOutcome::ActionThenForward(action) = app.handle_input(&first) else {
+        panic!("expected welcome input");
+    };
+    let effects = crate::app::root::dispatch::dispatch_before_forward(action, &mut app);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::CreateSession { .. }))
+    );
+    for event in [
+        first,
+        key(KeyCode::Char('2')),
+        key(KeyCode::Backspace),
+        Event::Paste("ello".into()),
+    ] {
+        app.handle_input(&event);
+    }
+    let agent = &app.agents[&AgentId(0)];
+    assert_eq!(agent.prompt.text(), "hello");
+    assert!(agent.question_view.is_none());
+    dispatch(Action::SendPrompt("hello".into()), &mut app);
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    assert_eq!(
+        agent.question_view.as_ref().unwrap().stashed_prompt.text,
+        "hello"
+    );
+    let InputOutcome::Action(action) = agent.submit_question_answers_for_test(true) else {
+        panic!("expected current directory");
+    };
+    let effects = dispatch(action, &mut app);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CreateSession { .. }))
+    );
+    assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 1);
+}
+
 #[test]
 fn welcome_draft_survives_picker_with_model_and_preferred_session_id() {
     use crate::views::question_view::QuestionSelection;
@@ -1851,26 +1974,13 @@ fn welcome_draft_survives_picker_with_model_and_preferred_session_id() {
             .any(|effect| matches!(effect, Effect::CreateSession { .. }))
     );
 
-    let registry = crate::actions::ActionRegistry::defaults();
-    let mut child_effects = Vec::new();
     let agent = app.agents.get_mut(&AgentId(0)).expect("placeholder agent");
-    agent
-        .handle_project_picker_backing_prompt_input(
-            &crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Char('h'),
-                crossterm::event::KeyModifiers::NONE,
-            )),
-            &registry,
-            &mut child_effects,
-        )
-        .expect("project picker owns the backing prompt");
-    agent
-        .handle_project_picker_backing_prompt_input(
-            &crossterm::event::Event::Paste("ello".into()),
-            &registry,
-            &mut child_effects,
-        )
-        .expect("paste is parked behind the picker");
+    agent.question_view.as_mut().unwrap().stashed_prompt =
+        crate::views::prompt_widget::StashedPrompt::from_submission(
+            "hello".into(),
+            Vec::new(),
+            Vec::new(),
+        );
     agent
         .question_view
         .as_mut()

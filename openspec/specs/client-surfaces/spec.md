@@ -6379,3 +6379,33 @@ Grow SHALL guide model requests to use the published group identifier and avoid 
 #### Scenario: Check several names on a large server
 - **WHEN** a user wants to check several tool names from one catalog group
 - **THEN** guidance asks the model to query the names together, compare the returned identities, and narrow a truncated page only for unresolved names. A presence check needs no separate selection.
+
+### Requirement: Project selection remains usable during background MCP startup
+Pager SHALL let the user resolve or skip a pending project choice while MCP connections change. Each placeholder SHALL start at most one session and preserve its initial input.
+
+#### Scenario: Select the current directory during a partial handshake
+- **WHEN** the project picker is open, one server is ready and another is still connecting, and the user confirms the current directory or presses Escape
+- **THEN** the selected session starts immediately, the composer retains the draft, and the first submitted prompt reaches that session once.
+
+#### Scenario: A command starts the session before project selection
+- **WHEN** a command requires the deferred session during MCP initialization and MCP finishes before session creation returns
+- **THEN** the command starts the session in the current directory, dismisses the picker and preserves its draft. Later actions and progress updates cannot launch a duplicate session.
+
+### Requirement: First input stays with its intended session
+Pager SHALL keep user input attached to the target session across project selection, session binding and asynchronous startup.
+
+#### Scenario: Type directly on Welcome outside a project
+- **WHEN** the user starts typing or pasting a draft on Welcome in a directory requiring project selection
+- **THEN** the composer accepts the complete draft, including numbers and editing keys. Submitting a normal prompt asks for a directory and confirmation queues the full prompt exactly once. Explicit New Session still prompts immediately.
+
+#### Scenario: A fork or worktree is starting
+- **WHEN** the user requests an extension view or a mode change during a fork or worktree launch
+- **THEN** Pager retains the request for the original operation and cannot issue a second plain session creation.
+
+#### Scenario: The selected session already has a directory
+- **WHEN** a user submits a message to a bound session after a dashboard directory change or supplies an initial or subsequent prompt to a CLI fork from a non-project directory
+- **THEN** the message takes the selected session's normal delivery path without reopening the directory picker or dropping the input.
+
+#### Scenario: A Welcome draft outlives the need for a picker
+- **WHEN** the user begins editing on Welcome and chooses a project through the dashboard before submitting the draft
+- **THEN** submitting creates one session in the chosen directory and queues the draft for delivery.

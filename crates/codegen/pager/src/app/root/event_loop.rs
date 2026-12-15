@@ -2222,36 +2222,15 @@ async fn drain_and_process(
                 // Dispatch the action (e.g. create session), then re-process
                 // the same event through the now-active view so the input
                 // (character, paste) lands in the session's prompt.
-                let starts_new_session = matches!(&action, Action::NewSession);
-                let effs = dispatch::dispatch(action, app);
+                let effs = dispatch::dispatch_before_forward(action, app);
                 if process_effects(effs, tasks, app) {
                     return true;
                 }
-                let forwarded = if starts_new_session {
-                    let registry = &app.registry;
-                    let mut child_effects = Vec::new();
-                    let outcome = match app.active_view {
-                        ActiveView::Agent(id) => app.agents.get_mut(&id).and_then(|agent| {
-                            agent.handle_project_picker_backing_prompt_input(
-                                ev,
-                                registry,
-                                &mut child_effects,
-                            )
-                        }),
-                        _ => None,
-                    };
-                    app.pending_effects.append(&mut child_effects);
-                    outcome
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| {
-                    app.handle_input_at_with_paste_provenance(
-                        ev,
-                        routed.arrived_at,
-                        routed.paste_provenance,
-                    )
-                });
+                let forwarded = app.handle_input_at_with_paste_provenance(
+                    ev,
+                    routed.arrived_at,
+                    routed.paste_provenance,
+                );
                 if let InputOutcome::Action(follow_up) = forwarded {
                     let effs = dispatch::dispatch(follow_up, app);
                     if process_effects(effs, tasks, app) {

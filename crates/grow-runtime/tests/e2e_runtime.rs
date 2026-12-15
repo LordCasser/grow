@@ -1848,11 +1848,14 @@ fn write_mock_stdio_mcp_server(dir: &std::path::Path, delay_ms: u64) -> std::pat
     let script = format!(
         r#"#!/usr/bin/env python3
 import json, sys, time
+from pathlib import Path
 
 DELAY = {delay_ms} / 1000.0
 if DELAY > 0:
     time.sleep(DELAY)
 
+gate = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+notify_empty = gate and gate.name == "fast"
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -1876,6 +1879,10 @@ for raw in sys.stdin:
             }}
         }}
     elif method == "tools/list":
+        if gate:
+            gate.with_suffix(".listing").touch()
+            while not gate.exists():
+                time.sleep(0.01)
         resp = {{
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1909,12 +1916,107 @@ for raw in sys.stdin:
             "id": req_id,
             "result": {{}}
         }}
+    if method == "tools/list" and gate and gate.with_suffix(".empty").exists():
+        resp["result"]["tools"] = []
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
+    if method == "tools/list" and notify_empty:
+        notify_empty = False
+        while not gate.with_suffix(".empty").exists():
+            time.sleep(0.01)
+        print(json.dumps({{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}}), flush=True)
 "#
     );
     std::fs::write(&script_path, script).unwrap();
     script_path
+}
+
+#[tokio::test]
+async fn e2e_mcp_catalogs_settle_independently_across_session_registration() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let script = write_mock_stdio_mcp_server(workspace.path(), 0);
+    let mut cfg = test_runtime_config();
+    for name in ["slow", "fast"] {
+        let server = serde_json::from_value(json!({
+            "command": "python3",
+            "args": [script, workspace.path().join(name)],
+            "startup_timeout_sec": 30
+        }))
+        .unwrap();
+        cfg.mcp_servers.insert(name.to_owned(), server);
+    }
+    let ctrl = RuntimeController::new(
+        workspace.path().to_owned(),
+        Some(grow_home.path().to_owned()),
+        cfg,
+        Some(ScriptedProtocol::new(vec![])),
+    );
+    ctrl.sync_mcp_servers_background(workspace.path()).await;
+    let has_tool = |sid: &str, server: &str| {
+        let ctrl = ctrl.clone();
+        let sid = sid.to_owned();
+        let tool = format!("mcp__{server}__ping_box");
+        async move {
+            ctrl.active_session_tools_for(Some(&sid))
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == tool)
+        }
+    };
+    // Keep both tools/list responses parked until the first session has opened.
+    // The outer deadline is shorter than either transport's startup timeout.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let dir = workspace.path();
+        while !dir.join("slow.listing").exists() || !dir.join("fast.listing").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = ctrl
+            .new_session(NewSessionParams::default())
+            .await
+            .unwrap()
+            .session_id;
+        std::fs::write(dir.join("fast"), "").unwrap();
+        while !has_tool(&first, "fast").await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let next = ctrl
+            .new_session(NewSessionParams::default())
+            .await
+            .unwrap()
+            .session_id;
+        assert!(has_tool(&next, "fast").await);
+        assert_eq!(ctrl.mcp_init_progress(), (1, 2, 1));
+
+        std::fs::write(dir.join("slow"), "").unwrap();
+        while !has_tool(&first, "slow").await || !has_tool(&next, "slow").await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The old catalog belongs to the retired connection. Hold the new
+        // tools/list open until both sessions have withdrawn the stale group.
+        std::fs::remove_file(dir.join("slow")).unwrap();
+        let pool = ctrl.mcp_pool().clone();
+        let restart = tokio::spawn(async move { pool.restart_server("slow").await });
+        while has_tool(&first, "slow").await || has_tool(&next, "slow").await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(has_tool(&first, "fast").await && has_tool(&next, "fast").await);
+        std::fs::write(dir.join("slow"), "").unwrap();
+        restart.await.unwrap().unwrap();
+        while !has_tool(&first, "slow").await || !has_tool(&next, "slow").await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::write(dir.join("fast.empty"), "").unwrap();
+        while has_tool(&first, "fast").await || has_tool(&next, "fast").await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ctrl.mcp_init_progress(), (2, 2, 2));
+        assert!(has_tool(&first, "slow").await && has_tool(&next, "slow").await);
+    })
+    .await
+    .expect("a blocked MCP listing must not stall session registration or another group");
+    ctrl.shutdown().await;
 }
 
 #[tokio::test]

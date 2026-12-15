@@ -51,7 +51,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "3.0.7"
+version = "3.0.8"
 
 [workspace.dependencies]
 alacritty_terminal = "0.26.0"

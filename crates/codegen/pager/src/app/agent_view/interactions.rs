@@ -237,32 +237,6 @@ impl AgentView {
         self.replace_question_view(None)
     }
 
-    /// Forward the Welcome page's session-starting input into the composer
-    /// parked behind a newly-opened project picker, rather than into the
-    /// picker's free-form path field.
-    pub(crate) fn handle_project_picker_backing_prompt_input(
-        &mut self,
-        ev: &crossterm::event::Event,
-        registry: &crate::actions::ActionRegistry,
-        effects: &mut Vec<super::actions::Effect>,
-    ) -> Option<crate::app::root::InputOutcome> {
-        let mut question = self.take_question_view()?;
-        if !matches!(
-            &question.local_kind,
-            Some(crate::views::question_view::LocalQuestionKind::ProjectSelect { .. })
-        ) {
-            self.replace_question_view(Some(question));
-            return None;
-        }
-
-        self.prompt
-            .restore(std::mem::take(&mut question.stashed_prompt));
-        let outcome = self.handle_input(ev, registry, effects);
-        question.stashed_prompt = self.prompt.stash();
-        self.replace_question_view(Some(question));
-        Some(outcome)
-    }
-
     /// Handle key input when the permission view is active.
     ///
     /// Two modes (mirrors question view pattern):

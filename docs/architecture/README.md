@@ -14,6 +14,8 @@ cli (`grow` 组合根)
 
 1. **进程内多会话池与强类型精确路由（无内部 RPC / 无守护进程）**：
    - `cli`、`pager`、`pager-minimal` 与 `grow -p` 直接持有进程内 `Arc<grow_runtime::RuntimeController>`，不包含 `ACP` 服务或 `leader` 多进程守护进程；
+   - [首次选择项目目录](../../openspec/specs/client-surfaces/spec.md#requirement-project-selection-remains-usable-during-background-mcp-startup)时，Pager 根据当前窗口的会话绑定和加载状态决定能否发起创建。全局 MCP 连接进度只用于显示。
+   - [欢迎页首条输入](../../openspec/specs/client-surfaces/spec.md#requirement-first-input-stays-with-its-intended-session)先进入编辑框，在提交时选择目录。恢复、派生和工作树启动沿用各自的目标会话和输入队列。
    - `RuntimeController` 维护多活跃会话池（`sessions: IndexMap<String, Arc<ActiveSessionState>>` + `focused_id`），前端所有会话级命令均携带显式 `session_id` 精确路由（缺失即报错、绝不静默回退到其他会话），后台广播统一封装为 `RuntimeEventEnvelope { session_id, event }` 精准送达所属 `AgentView`；
    - 静止父会话执行 `/fork` 时原位调用 `parent_state.server.fork_session` 直接派生子会话，保留父会话句柄与易失 `SessionOverlay`，支持多视图并行切换与独立发问。
 2. **控制面优先、内容按需分页加载（Control-First, Content-Lazy）**：
