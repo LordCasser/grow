@@ -236,8 +236,9 @@ fn send_initial_configuration(
 /// Abort the main loop task and kill the child process on startup failure.
 fn abort_transport(handle: &tokio::task::JoinHandle<()>, child: &mut Option<std::process::Child>) {
     handle.abort();
-    if let Some(c) = child {
+    if let Some(mut c) = child.take() {
         let _ = c.kill();
+        let _ = c.wait();
     }
 }
 
@@ -550,7 +551,7 @@ impl LspClient {
             task.abort();
         }
         if let Some(group) = self.process_group.take() {
-            let _ = group.kill();
+            let _ = group.kill_and_disarm();
         }
         if let Some(mut child) = self.child_process.take() {
             let _ = child.kill();

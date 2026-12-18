@@ -6,14 +6,18 @@
 //! interpret these, so without this module the scrollback shows literal escape
 //! codes like `[1m[36m`.
 //!
-//! [`render_terminal_lines`] feeds the stream through a minimal, line-oriented
+//! [`render_terminal_lines`] feeds the stream through a minimal, column-addressed
 //! VTE emulator (built on the `vte` parser) and produces styled
 //! [`Line`]s plus de-escaped plain text — what a terminal would actually
-//! display. Unlike a screen/grid emulator it keeps an unbounded, fully-styled
-//! transcript that maps onto the pager's line model.
+//! display. Each row is a cell grid indexed by terminal display column, tracking
+//! extended Unicode grapheme clusters, double-width CJK/emoji spacer cells, and
+//! split-wide overwrite/erase sanitization so cursor positioning matches real
+//! VT100/xterm and Ratatui's buffer layout.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
 use vte::{Params, Parser, Perform};
 
 use crate::theme::color_support::quantize;
@@ -54,18 +58,67 @@ pub fn render_terminal_plain(raw: &str) -> String {
         .join("\n")
 }
 
-#[derive(Clone, Copy)]
-struct Cell {
-    ch: char,
-    style: Style,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GridCell {
+    /// Unwritten or erased column cell, rendered as `' '` with its background/erase style.
+    Blank(Style),
+    /// Leading cell of a 1-column or 2-column extended grapheme cluster.
+    Grapheme {
+        text: String,
+        style: Style,
+        width: u8,
+    },
+    /// Right-half placeholder cell at `col + 1` of a 2-column grapheme.
+    WideSpacer(Style),
+}
+
+impl GridCell {
+    fn style(&self) -> Style {
+        match self {
+            Self::Blank(s) | Self::WideSpacer(s) => *s,
+            Self::Grapheme { style, .. } => *style,
+        }
+    }
+}
+
+/// When column `col` is about to be overwritten or becomes an erase boundary,
+/// replace any orphaned partner half of a split 2-column grapheme with `Blank`.
+fn clear_split_wide_at(line: &mut [GridCell], col: usize) {
+    if col >= line.len() {
+        return;
+    }
+    match &line[col] {
+        GridCell::WideSpacer(_) => {
+            let s = if col > 0 {
+                let left_style = line[col - 1].style();
+                line[col - 1] = GridCell::Blank(left_style);
+                left_style
+            } else {
+                line[col].style()
+            };
+            line[col] = GridCell::Blank(s);
+        }
+        GridCell::Grapheme {
+            width: 2, style, ..
+        } => {
+            let s = *style;
+            if col + 1 < line.len() && matches!(line[col + 1], GridCell::WideSpacer(_)) {
+                line[col + 1] = GridCell::Blank(s);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct TermSink {
     base: Style,
     cur: Style,
-    rows: Vec<Vec<Cell>>,
+    rows: Vec<Vec<GridCell>>,
     row: usize,
     col: usize,
+    /// `(row, base_col)` of the most recently written base grapheme cell,
+    /// cleared whenever explicit cursor movement or line/display erase occurs.
+    last_cluster: Option<(usize, usize)>,
 }
 
 impl TermSink {
@@ -76,6 +129,7 @@ impl TermSink {
             rows: vec![Vec::new()],
             row: 0,
             col: 0,
+            last_cluster: None,
         }
     }
 
@@ -88,43 +142,142 @@ impl TermSink {
         }
     }
 
+    fn try_append_to_last_cluster(&mut self, ch: char) -> bool {
+        let Some((last_row, base_col)) = self.last_cluster else {
+            return false;
+        };
+        if last_row != self.row || last_row >= self.rows.len() {
+            return false;
+        }
+        let Some(GridCell::Grapheme {
+            text,
+            style,
+            width: old_width,
+        }) = self.rows[self.row].get(base_col)
+        else {
+            return false;
+        };
+
+        let mut candidate = String::with_capacity(text.len() + ch.len_utf8());
+        candidate.push_str(text);
+        candidate.push(ch);
+        if candidate.graphemes(true).count() != 1 {
+            return false;
+        }
+
+        let base_style = *style;
+        let old_width = *old_width;
+        let raw_w = candidate.width();
+        let mut new_width: u8 = if raw_w >= 2 { 2 } else { 1 };
+        if base_col + usize::from(new_width) > MAX_COLS {
+            new_width = 1;
+        }
+
+        let blank = GridCell::Blank(self.base);
+        let line = &mut self.rows[self.row];
+        if old_width == 1 && new_width == 2 {
+            if line.len() < base_col + 2 {
+                line.resize(base_col + 2, blank);
+            }
+            clear_split_wide_at(line, base_col + 1);
+            line[base_col] = GridCell::Grapheme {
+                text: candidate,
+                style: base_style,
+                width: 2,
+            };
+            line[base_col + 1] = GridCell::WideSpacer(base_style);
+        } else if old_width == 2 && new_width == 1 {
+            if base_col + 1 < line.len() && matches!(line[base_col + 1], GridCell::WideSpacer(_)) {
+                line[base_col + 1] = blank;
+            }
+            line[base_col] = GridCell::Grapheme {
+                text: candidate,
+                style: base_style,
+                width: 1,
+            };
+        } else {
+            line[base_col] = GridCell::Grapheme {
+                text: candidate,
+                style: base_style,
+                width: new_width,
+            };
+        }
+
+        self.col = base_col + usize::from(new_width);
+        self.last_cluster = Some((self.row, base_col));
+        true
+    }
+
     fn put(&mut self, ch: char) {
-        if self.col >= MAX_COLS {
+        if self.try_append_to_last_cluster(ch) {
             return;
         }
-        self.ensure_row();
-        let blank = Cell {
-            ch: ' ',
-            style: self.base,
-        };
-        let line = &mut self.rows[self.row];
-        if self.col >= line.len() {
-            line.resize(self.col + 1, blank);
+
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let raw_w = s.width();
+        if raw_w == 0 {
+            // Standalone zero-width / orphan combining code point with no base
+            // cell to attach to: do not clobber the current cell or advance col.
+            return;
         }
-        line[self.col] = Cell {
-            ch,
+
+        let cell_width: u8 = if raw_w >= 2 { 2 } else { 1 };
+        if self.col + usize::from(cell_width) > MAX_COLS {
+            self.last_cluster = None;
+            return;
+        }
+
+        self.ensure_row();
+        let blank = GridCell::Blank(self.base);
+        let need_len = self.col + usize::from(cell_width);
+        let line = &mut self.rows[self.row];
+        if line.len() < need_len {
+            line.resize(need_len, blank);
+        }
+
+        clear_split_wide_at(line, self.col);
+        if cell_width == 2 {
+            clear_split_wide_at(line, self.col + 1);
+        }
+
+        let base_col = self.col;
+        line[base_col] = GridCell::Grapheme {
+            text: s.to_owned(),
             style: self.cur,
+            width: cell_width,
         };
-        self.col += 1;
+        if cell_width == 2 {
+            line[base_col + 1] = GridCell::WideSpacer(self.cur);
+        }
+        self.col = base_col + usize::from(cell_width);
+        self.last_cluster = Some((self.row, base_col));
     }
 
     fn newline(&mut self) {
         self.row += 1;
         self.col = 0;
+        self.last_cluster = None;
         self.ensure_row();
     }
 
     fn erase_line(&mut self, mode: u16) {
+        self.last_cluster = None;
         self.ensure_row();
-        let blank = Cell {
-            ch: ' ',
-            style: self.base,
-        };
+        let blank = GridCell::Blank(self.base);
         let line = &mut self.rows[self.row];
         match mode {
-            0 => line.truncate(self.col.min(line.len())),
+            0 => {
+                if self.col < line.len() {
+                    clear_split_wide_at(line, self.col);
+                }
+                line.truncate(self.col.min(line.len()));
+            }
             1 => {
                 let end = (self.col + 1).min(line.len());
+                if end > 0 {
+                    clear_split_wide_at(line, end - 1);
+                }
                 line[..end].fill(blank);
             }
             2 => line.clear(),
@@ -133,11 +286,16 @@ impl TermSink {
     }
 
     fn erase_display(&mut self, mode: u16) {
+        self.last_cluster = None;
         match mode {
             0 => {
                 self.ensure_row();
-                let len = self.rows[self.row].len();
-                self.rows[self.row].truncate(self.col.min(len));
+                let line = &mut self.rows[self.row];
+                if self.col < line.len() {
+                    clear_split_wide_at(line, self.col);
+                }
+                let len = line.len();
+                line.truncate(self.col.min(len));
                 self.rows.truncate(self.row + 1);
             }
             2 | 3 => {
@@ -214,9 +372,18 @@ impl Perform for TermSink {
     fn execute(&mut self, byte: u8) {
         match byte {
             b'\n' | 0x0b | 0x0c => self.newline(),
-            b'\r' => self.col = 0,
-            b'\t' => self.col = (self.col / 8 + 1) * 8,
-            0x08 => self.col = self.col.saturating_sub(1),
+            b'\r' => {
+                self.col = 0;
+                self.last_cluster = None;
+            }
+            b'\t' => {
+                self.col = ((self.col / 8 + 1) * 8).min(MAX_COLS);
+                self.last_cluster = None;
+            }
+            0x08 => {
+                self.col = self.col.saturating_sub(1);
+                self.last_cluster = None;
+            }
             _ => {}
         }
     }
@@ -232,17 +399,28 @@ impl Perform for TermSink {
             'm' => self.apply_sgr(params),
             'K' => self.erase_line(first_param(params, 0)),
             'J' => self.erase_display(first_param(params, 0)),
-            'A' => self.row = self.row.saturating_sub(first_param(params, 1) as usize),
+            'A' => {
+                self.row = self.row.saturating_sub(first_param(params, 1) as usize);
+                self.last_cluster = None;
+            }
             'B' => {
                 let n = first_param(params, 1) as usize;
                 self.row = (self.row + n).min(self.rows.len().saturating_sub(1));
+                self.last_cluster = None;
             }
-            'C' => self.col = (self.col + first_param(params, 1) as usize).min(MAX_COLS),
-            'D' => self.col = self.col.saturating_sub(first_param(params, 1) as usize),
+            'C' => {
+                self.col = (self.col + first_param(params, 1) as usize).min(MAX_COLS);
+                self.last_cluster = None;
+            }
+            'D' => {
+                self.col = self.col.saturating_sub(first_param(params, 1) as usize);
+                self.last_cluster = None;
+            }
             'G' => {
                 self.col = (first_param(params, 1) as usize)
                     .saturating_sub(1)
-                    .min(MAX_COLS)
+                    .min(MAX_COLS);
+                self.last_cluster = None;
             }
             _ => {}
         }
@@ -328,9 +506,9 @@ fn parse_ext(sub: &[u16]) -> Option<Color> {
     }
 }
 
-fn row_to_line(cells: Vec<Cell>, base: Style) -> RenderedLine {
+fn row_to_line(cells: Vec<GridCell>, base: Style) -> RenderedLine {
     let mut end = cells.len();
-    while end > 0 && cells[end - 1].ch == ' ' && cells[end - 1].style == base {
+    while end > 0 && matches!(cells[end - 1], GridCell::Blank(s) if s == base) {
         end -= 1;
     }
     let cells = &cells[..end];
@@ -340,18 +518,38 @@ fn row_to_line(cells: Vec<Cell>, base: Style) -> RenderedLine {
             plain: String::new(),
         };
     }
-    let plain: String = cells.iter().map(|c| c.ch).collect();
+
+    let mut plain = String::new();
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut buf = String::new();
-    let mut style = cells[0].style;
-    for c in cells {
-        if c.style != style {
-            spans.push(Span::styled(std::mem::take(&mut buf), style));
-            style = c.style;
+    let mut current_style: Option<Style> = None;
+
+    for cell in cells {
+        let (piece, cell_style) = match cell {
+            GridCell::Blank(s) => (" ", *s),
+            GridCell::Grapheme { text, style, .. } => (text.as_str(), *style),
+            GridCell::WideSpacer(_) => continue,
+        };
+        plain.push_str(piece);
+        match current_style {
+            Some(s) if s != cell_style => {
+                spans.push(Span::styled(std::mem::take(&mut buf), s));
+                current_style = Some(cell_style);
+            }
+            None => {
+                current_style = Some(cell_style);
+            }
+            _ => {}
         }
-        buf.push(c.ch);
+        buf.push_str(piece);
     }
-    spans.push(Span::styled(buf, style));
+
+    if let Some(s) = current_style
+        && !buf.is_empty()
+    {
+        spans.push(Span::styled(buf, s));
+    }
+
     RenderedLine {
         line: Line::from(spans),
         plain,
@@ -457,13 +655,6 @@ mod tests {
         assert_eq!(parse_ext(&[2, 1]), None);
     }
 
-    // Cross-platform robustness. Bash/terminal output is captured via pipes
-    // (non-TTY) on macOS, Linux, and Windows alike, so the input is plain text
-    // plus line endings plus optionally forced SGR — never a ConPTY screen
-    // stream. Windows uses CRLF, and unsupported control sequences (DEC private
-    // modes, OSC, cursor save/restore, absolute positioning) must be ignored
-    // without corrupting surrounding text.
-
     #[test]
     fn windows_crlf_line_endings() {
         assert_eq!(lines("a\r\nb\r\nc\r\n"), vec!["a", "b", "c"]);
@@ -490,13 +681,6 @@ mod tests {
         assert!(rendered[0].line.spans.iter().any(|s| s.style.fg.is_some()));
     }
 
-    // Real Windows shell output samples. Each pins a distinct parser behavior
-    // exercised by a sequence these shells actually emit on the wire.
-
-    // Git Bash / GNU `grep --color=always`: the match is wrapped in a bold-red
-    // SGR with an interleaved EL (`\x1b[K`) and closed by an empty-param reset
-    // (`\x1b[m`). The EL must not truncate already-printed text, and `\x1b[m`
-    // must restore the base style for the trailing run.
     #[test]
     fn git_bash_gnu_grep_color() {
         let rendered =
@@ -512,10 +696,6 @@ mod tests {
         assert_eq!(spans[1].style, Style::default());
     }
 
-    // PowerShell 7 (`$PSStyle`): 24-bit color via the semicolon form
-    // `\x1b[38;2;R;G;Bm`, which drives the multi-group extended-color branch of
-    // `ext_color` (consume-following-groups + advance). If that advance were
-    // wrong the trailing `0` param would reset and drop the color.
     #[test]
     fn powershell_truecolor_psstyle() {
         let rendered = render_terminal_lines(
@@ -530,11 +710,93 @@ mod tests {
         assert_eq!(spans[1].style, Style::default());
     }
 
-    // Progress output (cargo/npm/pip style under cmd/PowerShell): a status line
-    // is wiped with EL mode 2 (`\x1b[2K`) regardless of cursor column, then
-    // rewritten, so the transcript collapses to the final line.
     #[test]
     fn progress_erase_entire_line_collapses() {
         assert_eq!(lines("loading 99%\x1b[2K\rdone\n"), vec!["done"]);
+    }
+
+    // ── Grapheme cell-grid alignment tests ──────────────────────────
+
+    #[test]
+    fn cjk_and_emoji_carriage_return_overwrite_aligns_by_display_columns() {
+        // "中文" occupies 4 display columns (0..2 = "中", 2..4 = "文").
+        // Overwriting 4 narrow ASCII chars after `\r` replaces the full 4 columns.
+        assert_eq!(plain("中文\rABCD"), "ABCD");
+        // Overwriting 2 narrow ASCII chars replaces only "中" (cols 0..2), preserving "文".
+        assert_eq!(plain("中文\rAB"), "AB文");
+        // Overwriting 4 narrow ASCII chars with one 2-col CJK char replaces cols 0..2.
+        assert_eq!(plain("ABCD\r中"), "中CD");
+    }
+
+    #[test]
+    fn half_cell_overwrite_blanks_orphaned_wide_partner() {
+        // Overwriting col 0 of "中文" with 1-col 'A' splits "中" -> col 0='A', col 1=' ', cols 2..4="文".
+        let out_left = plain("中文\rA");
+        assert_eq!(out_left, "A 文");
+        assert_eq!(out_left.width(), 4);
+
+        // Moving to col 1 (right half of "中") and writing 'X' blanks col 0 -> " X文".
+        let out_right = plain("中文\r\x1b[CX");
+        assert_eq!(out_right, " X文");
+        assert_eq!(out_right.width(), 4);
+
+        // Writing a 2-col char across cols 1..3 of "中文" splits BOTH "中" (col 0) and "文" (col 3);
+        // trailing default-style blank at col 3 is trimmed by row_to_line.
+        let out_straddle = plain("中文\r\x1b[C好");
+        assert_eq!(out_straddle, " 好");
+    }
+
+    #[test]
+    fn half_cell_straddle_preserves_trailing_text_columns() {
+        // "中文!" occupies cols 0..2="中", 2..4="文", 4="!".
+        // Writing 2-col "好" at cols 1..3 blanks col 0 and col 3, leaving '!' at col 4.
+        let out = plain("中文!\r\x1b[C好");
+        assert_eq!(out, " 好 !");
+        assert_eq!(out.width(), 5);
+    }
+
+    #[test]
+    fn csi_erase_line_modes_sanitize_split_wide_graphemes() {
+        // CSI 0 K at col 1 (inside "中") blanks col 0 and erases from col 1 onward.
+        assert_eq!(plain("中文\r\x1b[C\x1b[K"), "");
+        // CSI 0 K at col 3 (inside "文") keeps "中" (cols 0..2) and blanks col 2.
+        assert_eq!(plain("中文\r\x1b[3C\x1b[K"), "中");
+        // CSI 1 K at col 0 (left half of "中") erases col 0 and blanks orphaned spacer at col 1,
+        // keeping "文" anchored at col 2.
+        let mode1_left = plain("中文\r\x1b[1K");
+        assert_eq!(mode1_left, "  文");
+        assert_eq!(mode1_left.width(), 4);
+        // CSI 1 K at col 2 (left half of "文") erases cols 0..=2 and blanks col 3.
+        assert_eq!(plain("中文\r\x1b[2C\x1b[1K"), "");
+    }
+
+    #[test]
+    fn merges_combining_marks_vs16_zwj_and_flags_into_single_grapheme_cells() {
+        // Decomposed `e\u{0301}` merges into 1 cell at col 0; `\x08X` overwrites col 0.
+        assert_eq!(plain("e\u{0301}\x08X"), "X");
+        assert_eq!(plain("e\u{0301}b\r12"), "12");
+
+        // `⚠️` (U+26A0 + U+FE0F) upgrades cell width 1 -> 2, so following '!' lands at col 2,
+        // and `\rAB` overwrites the full 2-column `⚠️` cell leaving "AB!".
+        let vs16 = plain("\u{26a0}\u{fe0f}!\rAB");
+        assert_eq!(vs16, "AB!");
+        assert_eq!(vs16.width(), 3);
+
+        // ZWJ family `👨‍👩‍👧‍👦` merges all 7 code points into one 2-column cell (cols 0..2).
+        let zwj = plain("👨‍👩‍👧‍👦!\rAB");
+        assert_eq!(zwj, "AB!");
+
+        // Regional indicator flag pair `🇨🇳` + `🇺🇸` forms two distinct 2-column cells (cols 0..2, 2..4).
+        let flags = plain("🇨🇳🇺🇸\rAB");
+        assert_eq!(flags, "AB🇺🇸");
+        assert_eq!(flags.width(), 4);
+    }
+
+    #[test]
+    fn tab_after_wide_cjk_advances_from_true_display_column() {
+        // "中文" advances cursor to col 4 (not 2!), so `\t` advances 4 cols to stop 8.
+        let out = plain("中文\tX");
+        assert_eq!(out, "中文    X");
+        assert_eq!(out.width(), 9);
     }
 }

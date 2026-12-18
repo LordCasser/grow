@@ -35,6 +35,8 @@ pub struct AgentMessageBlock {
     /// Detected ` ```mermaid ` diagrams + render skeleton, populated at
     /// construction/finish (never per streaming chunk) like the media refs.
     mermaid: MermaidContent,
+    /// True when replayed from a cancelled turn's display-only `TurnPartialOutput`.
+    partial_cancelled: bool,
 }
 
 impl AgentMessageBlock {
@@ -55,6 +57,7 @@ impl AgentMessageBlock {
             hidden_image_projection_placeholder,
             image_refs,
             mermaid,
+            partial_cancelled: false,
         }
     }
 
@@ -67,7 +70,16 @@ impl AgentMessageBlock {
             hidden_image_projection_placeholder: None,
             image_refs: Vec::new(),
             mermaid: MermaidContent::default(),
+            partial_cancelled: false,
         }
+    }
+
+    pub fn mark_partial_cancelled(&mut self) {
+        self.partial_cancelled = true;
+    }
+
+    pub fn is_partial_cancelled(&self) -> bool {
+        self.partial_cancelled
     }
 
     /// Push a streaming chunk of markdown text.

@@ -3,38 +3,22 @@
 use super::common::*;
 
 /// The suggestion the mock streams for every request. Serves BOTH the prompt
-/// turn and the turn-end `grow/suggestPrompt` call (the mock's fixed mode
-/// answers every request), so after the turn the ghost text mirrors it.
-/// Multi-word so the shell-side sanitizer (`sanitize_suggestion`) accepts it.
+/// turn and the turn-end Solaris `conv.probe()` suggestion call.
 const SUGGESTION: &str = "review the staged changes";
 
 /// Bottom-bar hint that only renders while the prompt-suggestion ghost is
-/// visible (`build_hints` — `ActivePane::Prompt` arm). The ghost text itself
-/// is indistinguishable from the agent's reply in a plain-text screen dump
-/// (same string), so the hint is the observable for ghost visibility.
+/// visible (`build_hints` — `ActivePane::Prompt` arm).
 const ACCEPT_HINT: &str = "accept suggestion";
 
-/// Next-prompt autocomplete e2e: after a turn completes, the predicted next
-/// prompt renders as ghost text in the empty prompt with a bottom-bar
-/// "accept suggestion" hint; typing a non-matching char hides it; clearing
-/// the input brings it back; Tab accepts it into the prompt (hint gone, text
-/// editable — verified by extending it and observing the echo).
+/// Next-prompt autocomplete e2e: after a turn completes, `grow-runtime` runs a
+/// turn-end Solaris `conv.probe()` and renders the predicted next prompt as
+/// ghost text in the empty prompt with a bottom-bar "accept suggestion" hint;
+/// typing a non-matching char hides it; clearing the input brings it back; Tab
+/// accepts it into the prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn prompt_suggestion_ghost_tab_accepts() {
-    // The suggestion model (`grow-build-0.1`, the shell's built-in default)
-    // must be in the mock catalog: the shell catalog-guards the effective
-    // suggestion model and *skips the request entirely* when it is not
-    // sampleable (`prompt_suggest::effective_suggest_model`). Listing it exercises
-    // the real guarded path end-to-end: pager hints the model from its
-    // catalog → shell guard passes → request fires → ghost renders.
-    // `test-model` stays first so it remains the session's default model.
-    let content = ContentController::start_with_models(vec![
-        MockModel::new("test-model"),
-        MockModel::new("grow-build-0.1"),
-    ])
-    .await
-    .expect("start content");
+    let content = ContentController::start().await.expect("start content");
     content.set_response(SUGGESTION);
 
     // The sandbox baseline disables the feature for the suite; re-enable it here.
@@ -66,7 +50,7 @@ async fn prompt_suggestion_ghost_tab_accepts() {
         .wait_for_text(SUGGESTION, Duration::from_secs(30))
         .expect("agent reply on screen");
 
-    // Turn end fires the suggestion fetch; the ghost + hint follow.
+    // Turn end fires `rt.suggest_next_prompt` (`conv.probe`); the ghost + hint follow.
     harness
         .wait_for_text(ACCEPT_HINT, Duration::from_secs(20))
         .expect("prompt-suggestion ghost visible (accept hint in shortcuts bar)");
@@ -83,8 +67,7 @@ async fn prompt_suggestion_ghost_tab_accepts() {
         .expect("ghost returns once the input is empty again");
 
     // Tab accepts: the hint goes away and the suggestion is now real,
-    // editable prompt text — typing appends after it (echo proves the
-    // cursor sits at the end of the accepted text).
+    // editable prompt text.
     harness.inject_keys(b"\t").expect("tab accepts suggestion");
     wait_for_text_gone(&mut harness, ACCEPT_HINT, Duration::from_secs(5))
         .expect("hint gone after accept");

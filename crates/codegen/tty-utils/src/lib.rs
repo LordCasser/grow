@@ -372,19 +372,38 @@ impl ProcessGroupId {
 ///   to `killpg(pgid, signal)`.
 /// - Windows: holds a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 ///
-/// **Drop semantics differ by platform.** On Windows, drop terminates every
-/// process in the job. On Unix, drop is a no-op — call [`kill`](Self::kill)
-/// or [`terminate`](Self::terminate) explicitly.
-pub struct ProcessGroup {
-    /// `None` until a child is enrolled via [`Self::attach_pid`]; then `Some`
-    /// holds a killpg-safe id. The pid is set once at attach and never
-    /// auto-cleared — PID-reuse safety comes from the *owner* dropping this
-    /// group (its `Arc`) at reap, after which nothing can `kill` it, not from
-    /// this field resetting itself.
-    #[cfg(unix)]
-    leader: Option<ProcessGroupId>,
-    #[cfg(windows)]
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnixGroupState {
+    Unattached,
+    Active(ProcessGroupId),
+    Disarmed,
+}
+
+#[cfg(windows)]
+struct WindowsJobState {
     job: windows::Win32::Foundation::HANDLE,
+    disarmed: bool,
+}
+
+#[cfg(all(unix, test))]
+type SignalObserver = std::sync::Arc<dyn Fn(ProcessGroupId, i32) + Send + Sync>;
+
+/// **Drop semantics differ by platform.** On Windows, drop closes the Job Object
+/// (which carries `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). On Unix, drop is a no-op —
+/// call [`kill_and_disarm`](Self::kill_and_disarm), [`kill`](Self::kill), or
+/// [`disarm`](Self::disarm) explicitly before reaping the leader PID.
+pub struct ProcessGroup {
+    /// Synchronizes every group signal (`hangup` / `terminate` / `kill`) with
+    /// owner pre-reap [`Self::disarm`], closing the TOCTOU race where a
+    /// [`ProcessScope`] thread upgrades a `Weak<ProcessGroup>` right before the
+    /// owner reaps the leader PID.
+    #[cfg(unix)]
+    state: std::sync::Mutex<UnixGroupState>,
+    #[cfg(all(unix, test))]
+    signal_observer: std::sync::Mutex<Option<SignalObserver>>,
+    #[cfg(windows)]
+    state: std::sync::Mutex<WindowsJobState>,
     /// Set for a shell that owns a terminal, whose job-control children only
     /// die if the shell is asked to hang up first.
     hangup_first: bool,
@@ -400,7 +419,9 @@ impl ProcessGroup {
         #[cfg(unix)]
         {
             Ok(Self {
-                leader: None,
+                state: std::sync::Mutex::new(UnixGroupState::Unattached),
+                #[cfg(test)]
+                signal_observer: std::sync::Mutex::new(None),
                 hangup_first: false,
             })
         }
@@ -435,7 +456,10 @@ impl ProcessGroup {
             }
 
             Ok(Self {
-                job,
+                state: std::sync::Mutex::new(WindowsJobState {
+                    job,
+                    disarmed: false,
+                }),
                 hangup_first: false,
             })
         }
@@ -523,7 +547,12 @@ impl ProcessGroup {
     pub fn attach_pid(&mut self, pid: u32) -> io::Result<()> {
         #[cfg(unix)]
         {
-            self.leader = Some(ProcessGroupId::new(pid)?);
+            let validated = ProcessGroupId::new(pid)?;
+            let mut guard = self.lock_unix();
+            if matches!(*guard, UnixGroupState::Disarmed) {
+                return Err(io::Error::other("ProcessGroup already disarmed"));
+            }
+            *guard = UnixGroupState::Active(validated);
             Ok(())
         }
         #[cfg(windows)]
@@ -534,15 +563,77 @@ impl ProcessGroup {
                 OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
             };
 
+            let guard = self.lock_windows();
+            if guard.disarmed {
+                return Err(io::Error::other("ProcessGroup already disarmed"));
+            }
             let process_handle =
                 unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }
                     .map_err(|e| io::Error::other(format!("OpenProcess({pid}): {e}")))?;
 
-            let assign_result = unsafe { AssignProcessToJobObject(self.job, process_handle) };
+            let assign_result = unsafe { AssignProcessToJobObject(guard.job, process_handle) };
             let _ = unsafe { CloseHandle(process_handle) };
 
             assign_result
                 .map_err(|e| io::Error::other(format!("AssignProcessToJobObject({pid}): {e}")))
+        }
+    }
+
+    /// Permanently disarm this handle before reaping the group leader (`wait` / `try_wait`).
+    ///
+    /// Acquires the same internal mutex held across `killpg` / `TerminateJobObject`,
+    /// guaranteeing that any concurrent [`ProcessScope`] supervisor that already
+    /// upgraded a `Weak<ProcessGroup>` either finishes its signal syscall strictly
+    /// before `disarm()` returns (while the leader PID is still un-reaped) or
+    /// observes `Disarmed` afterwards and emits zero OS signals.
+    pub fn disarm(&self) {
+        #[cfg(unix)]
+        {
+            *self.lock_unix() = UnixGroupState::Disarmed;
+        }
+        #[cfg(windows)]
+        {
+            self.lock_windows().disarmed = true;
+        }
+    }
+
+    /// Atomically send `SIGKILL` (or terminate the Windows Job Object) if still
+    /// active and transition to `Disarmed` within a single lock acquisition.
+    pub fn kill_and_disarm(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let mut guard = self.lock_unix();
+            let res = match *guard {
+                UnixGroupState::Active(leader) => {
+                    self.dispatch_killpg_locked(leader, nix::sys::signal::Signal::SIGKILL)
+                }
+                UnixGroupState::Unattached | UnixGroupState::Disarmed => Ok(()),
+            };
+            *guard = UnixGroupState::Disarmed;
+            res
+        }
+        #[cfg(windows)]
+        {
+            let mut guard = self.lock_windows();
+            let res = if guard.disarmed {
+                Ok(())
+            } else {
+                Self::terminate_job_handle(guard.job, 1)
+            };
+            guard.disarmed = true;
+            res
+        }
+    }
+
+    /// Whether [`Self::disarm`] or [`Self::kill_and_disarm`] has permanently retired this handle.
+    pub fn is_disarmed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(*self.lock_unix(), UnixGroupState::Disarmed)
+        }
+        #[cfg(windows)]
+        {
+            self.lock_windows().disarmed
         }
     }
 
@@ -574,9 +665,25 @@ impl ProcessGroup {
     pub fn hangup(&self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            self.killpg_unix(nix::sys::signal::Signal::SIGHUP)?;
+            let mut guard = self.lock_unix();
+            let UnixGroupState::Active(leader) = *guard else {
+                return Ok(());
+            };
+            if let Err(err) = self.dispatch_killpg_locked(leader, nix::sys::signal::Signal::SIGHUP)
+            {
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    *guard = UnixGroupState::Disarmed;
+                }
+                return Err(err);
+            }
             // A stopped shell cannot forward the hangup until it resumes.
-            self.killpg_unix(nix::sys::signal::Signal::SIGCONT)
+            let res = self.dispatch_killpg_locked(leader, nix::sys::signal::Signal::SIGCONT);
+            if let Err(ref err) = res
+                && err.raw_os_error() == Some(libc::ESRCH)
+            {
+                *guard = UnixGroupState::Disarmed;
+            }
+            res
         }
         #[cfg(windows)]
         {
@@ -595,22 +702,78 @@ impl ProcessGroup {
         self.hangup_first = true;
     }
 
+    #[cfg(all(unix, test))]
+    pub(crate) fn set_signal_observer(&self, obs: SignalObserver) {
+        *self
+            .signal_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(obs);
+    }
+
     #[cfg(unix)]
-    fn killpg_unix(&self, signal: nix::sys::signal::Signal) -> io::Result<()> {
-        // `leader` is `None` until a child is enrolled, and a `ProcessGroupId`
-        // is killpg-safe by construction (never 0/1/own-group), so this can only
-        // ever signal a real, foreign group.
-        let Some(leader) = self.leader else {
-            return Ok(());
-        };
+    fn lock_unix(&self) -> std::sync::MutexGuard<'_, UnixGroupState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(windows)]
+    fn lock_windows(&self) -> std::sync::MutexGuard<'_, WindowsJobState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(unix)]
+    fn dispatch_killpg_locked(
+        &self,
+        leader: ProcessGroupId,
+        signal: nix::sys::signal::Signal,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(obs) = self
+            .signal_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            obs(leader, signal as i32);
+        }
         nix::sys::signal::killpg(nix::unistd::Pid::from_raw(leader.get() as i32), signal)
             .map_err(|e| io::Error::from_raw_os_error(e as i32))
     }
 
+    #[cfg(unix)]
+    fn killpg_unix(&self, signal: nix::sys::signal::Signal) -> io::Result<()> {
+        let mut guard = self.lock_unix();
+        let UnixGroupState::Active(leader) = *guard else {
+            return Ok(());
+        };
+        let res = self.dispatch_killpg_locked(leader, signal);
+        if let Err(ref err) = res
+            && err.raw_os_error() == Some(libc::ESRCH)
+        {
+            *guard = UnixGroupState::Disarmed;
+        }
+        res
+    }
+
     #[cfg(windows)]
     fn terminate_job(&self, exit_code: u32) -> io::Result<()> {
+        let guard = self.lock_windows();
+        if guard.disarmed {
+            return Ok(());
+        }
+        Self::terminate_job_handle(guard.job, exit_code)
+    }
+
+    #[cfg(windows)]
+    fn terminate_job_handle(
+        job: windows::Win32::Foundation::HANDLE,
+        exit_code: u32,
+    ) -> io::Result<()> {
         use windows::Win32::System::JobObjects::TerminateJobObject;
-        unsafe { TerminateJobObject(self.job, exit_code) }
+        unsafe { TerminateJobObject(job, exit_code) }
             .map_err(|e| io::Error::other(format!("TerminateJobObject: {e}")))
     }
 }
@@ -618,7 +781,39 @@ impl ProcessGroup {
 #[cfg(windows)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.job) };
+        let guard = self.lock_windows();
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(guard.job) };
+    }
+}
+
+/// Probe whether direct child `pid` has entered a waitable exited state without
+/// consuming its kernel zombie entry (`waitid(..., WEXITED | WNOHANG | WNOWAIT)`).
+///
+/// Leaving the zombie un-reaped keeps `pid` (and its process-group ID) pinned in
+/// the kernel PID table until the owner finishes group cleanup and [`ProcessGroup::disarm`]
+/// and finally calls `wait()` / `try_wait()` to consume the exit status.
+#[cfg(unix)]
+pub fn peek_child_exited_nowait(pid: u32) -> io::Result<bool> {
+    // SAFETY: `waitid` initializes `info` on return; zeroed `si_pid` distinguishes
+    // `WNOHANG`'s no-event outcome (`0`) from an exited child (`!= 0`).
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
     }
 }
 
@@ -1393,5 +1588,38 @@ mod tests {
         let foreign = if own == 2 { 3 } else { 2 };
         let id = ProcessGroupId::new(foreign).expect("foreign pgid should be accepted");
         assert_eq!(id.get(), foreign);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peek_child_exited_nowait_keeps_zombie_unreaped_until_wait() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 42"]);
+        detach_std_command(&mut cmd);
+        #[allow(clippy::disallowed_methods)]
+        let mut child = cmd.spawn().expect("spawn short-lived child");
+        let pid = child.id();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if peek_child_exited_nowait(pid).expect("peek_child_exited_nowait") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not enter exited state within 5s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Calling `peek_child_exited_nowait` a second time MUST still observe the
+        // zombie (`Ok(true)`) rather than `ECHILD`, proving `WNOWAIT` kept the PID pinned.
+        assert!(
+            peek_child_exited_nowait(pid).expect("second peek must still see un-reaped zombie"),
+            "WNOWAIT must not consume the child's zombie entry"
+        );
+
+        let status = child.wait().expect("wait consumes zombie cleanly");
+        assert_eq!(status.code(), Some(42));
     }
 }

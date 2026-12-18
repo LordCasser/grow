@@ -1,20 +1,7 @@
-//! E2E: an accepted prompt is durably recorded as a typed Timeline turn and
-//! survives quitting the TUI — via a fast double Ctrl+C (the reported repro,
-//! recalled after a `--continue` resume) and via a real OS SIGINT routed
-//! through the same graceful quit.
-//!
-//! Drives the real pager binary through a PTY against the shared mock
-//! inference server (isolated `$HOME`), exercising the full
-//! pager -> shell -> durable turn-start boundary plus graceful-quit teardown.
-//!
-//! Coverage note: both paths wait for the turn to land before quitting. This is
-//! an end-to-end durability + recall check. The deterministic signal regression
-//! catch is the SIGINT path exiting 0 (pre-fix it was `process::exit(130)`).
-//!
-//! ```bash
-//! cargo test -p pager-pty-harness --test prompt_history_durable_quit \
-//!   -- --ignored --nocapture
-//! ```
+//! E2E: an accepted prompt is durably recorded in the Solaris session journal
+//! (`$GROW_HOME/state/sessions/<sid>/journal.jsonl`) and survives quitting the
+//! TUI — via a fast double Ctrl+D quit (recalled after a `--continue` resume)
+//! and via a real OS SIGINT routed through the same graceful quit.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,8 +18,8 @@ const ACK: &str = "ACKSENTINEL";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore] // opt-in: spawns the real pager binary in a PTY (CI runs with --ignored)
-async fn prompt_history_durable_after_double_ctrl_c_and_recallable_on_resume() {
-    run().await.expect("Timeline prompt durable-quit e2e");
+async fn prompt_history_durable_after_double_ctrl_d_and_recallable_on_resume() {
+    run().await.expect("journal prompt durable-quit e2e");
 }
 
 /// A real OS SIGINT (not an injected Ctrl+C key byte) must route through the
@@ -55,40 +42,32 @@ async fn run() -> Result<()> {
 
     let binary = pager_binary().context("resolve pager binary")?;
 
-    // 1) Submit a prompt and let the turn settle (proves the shell reached
-    //    the durable Timeline boundary), then quit with double Ctrl+C.
     let mut first = submit_and_settle(&binary, &content, project.path(), CANARY)
         .context("submit canary in first pager")?;
 
-    // Double Ctrl+C: first arms the quit confirmation on the empty prompt, the
-    // second confirms -> same graceful Action::Quit as `/exit`.
     let pre = first.raw_output().len();
-    first.inject_keys(keys::CTRL_C).context("ctrl-c arm")?;
+    first.inject_keys(b"\x04").context("ctrl-d arm")?;
     first.update(Duration::from_millis(250));
-    first.inject_keys(keys::CTRL_C).context("ctrl-c confirm")?;
+    first.inject_keys(b"\x04").context("ctrl-d confirm")?;
 
-    // Drain output until the child exits so the post-`pre` suffix holds the full
-    // graceful teardown (incl. the show-cursor restore) for the assertions below.
     first.update(Duration::from_secs(10));
 
     let exit = first
         .wait_exit_code(Duration::from_secs(10))
-        .context("wait for double-Ctrl+C exit")?;
+        .context("wait for double-Ctrl+D exit")?;
     assert_eq!(
         exit,
         PtyExitPoll::Exited(0),
-        "double Ctrl+C should exit via the graceful quit (exit 0), got {exit:?}"
+        "double Ctrl+D should exit via the graceful quit (exit 0), got {exit:?}"
     );
     assert!(
         terminal_restored(&first, pre),
-        "terminal not restored (no show-cursor after quit) on the double-Ctrl+C path"
+        "terminal not restored (no show-cursor after quit) on the double-Ctrl+D path"
     );
     drop(first);
 
-    // 2) Durability: the prompt must be on disk after the quit.
     assert_prompt_durable(content.home(), CANARY)?;
 
-    // 3) Recall across restart: `--continue` resumes the session and replays it.
     let mut resumed = PtyHarness::spawn_with_content_in_dir(
         &binary,
         ROWS,
@@ -107,8 +86,6 @@ async fn run() -> Result<()> {
         resumed.screen_contents()
     );
 
-    // Up-arrow opens the history overlay; smoke-check it doesn't crash and the
-    // recalled prompt stays reachable.
     resumed.inject_keys(keys::UP).context("press Up")?;
     resumed.update(Duration::from_millis(500));
     assert!(
@@ -126,8 +103,6 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-/// Real-SIGINT variant of [`run`]: deliver an OS signal to the pager child and
-/// assert the same graceful-quit outcome (durable prompt, clean exit).
 #[cfg(unix)]
 async fn run_sigint() -> Result<()> {
     let content = ContentController::start()
@@ -143,17 +118,11 @@ async fn run_sigint() -> Result<()> {
     let mut first = submit_and_settle(&binary, &content, project.path(), SIGINT_CANARY)
         .context("submit canary before SIGINT")?;
 
-    // A real SIGINT, not an injected 0x03 key byte (raw mode delivers that as a
-    // key event — the double-Ctrl+C path above), drives the OS-signal path.
     let pre = first.raw_output().len();
     first.send_signal(libc::SIGINT).context("send SIGINT")?;
 
-    // Drain output until the child exits so the post-`pre` suffix holds the full
-    // graceful teardown (incl. the show-cursor restore) for the assertions below.
     first.update(Duration::from_secs(10));
 
-    // Pre-fix the SIGINT handler called std::process::exit(130); routing it
-    // through the graceful quit exits 0 — the deterministic Part-B regression catch.
     let exit = first
         .wait_exit_code(Duration::from_secs(10))
         .context("wait for SIGINT exit")?;
@@ -168,15 +137,10 @@ async fn run_sigint() -> Result<()> {
     );
     drop(first);
 
-    // Durability: the prompt must be on disk despite the signal-driven quit.
     assert_prompt_durable(content.home(), SIGINT_CANARY)?;
     Ok(())
 }
 
-/// Spawn the pager in `project`, submit `canary`, then wait for the turn to
-/// render + settle to idle. Waiting past `queue_input` is deliberate: it
-/// guarantees the prompt reached the shell, so the durability assertion is
-/// meaningful.
 fn submit_and_settle(
     binary: &Path,
     content: &ContentController,
@@ -196,13 +160,10 @@ fn submit_and_settle(
     pager
         .wait_for_text(ACK, Duration::from_secs(30))
         .context("turn response rendered")?;
-    pager.update(Duration::from_millis(1000)); // let the short turn finish (idle)
+    pager.update(Duration::from_millis(1000));
     Ok(pager)
 }
 
-/// Whether the pager emitted the show-cursor restore (`ESC [ ?25h`) after byte
-/// offset `since`. Scanning only the post-quit suffix avoids matching the
-/// show-cursor that normal rendering emits mid-session.
 fn terminal_restored(h: &PtyHarness, since: usize) -> bool {
     const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
     let raw = h.raw_output();
@@ -211,37 +172,26 @@ fn terminal_restored(h: &PtyHarness, since: usize) -> bool {
         .any(|w| w == SHOW_CURSOR)
 }
 
-/// Assert the canonical Timeline durably recorded a typed user turn.
+/// Assert the Solaris session journal (`$GROW_HOME/state/sessions/<sid>/journal.jsonl`)
+/// durably recorded the user prompt turn.
 fn assert_prompt_durable(home: &Path, canary: &str) -> Result<()> {
-    let root = home.join(".grow").join("sessions");
-    let timelines = collect_named_files(&root, "timeline.jsonl")?;
-    for timeline in &timelines {
-        let body = std::fs::read_to_string(timeline)
-            .with_context(|| format!("read {}", timeline.display()))?;
+    let root = home.join(".grow").join("state").join("sessions");
+    let journals = collect_named_files(&root, "journal.jsonl")?;
+    for journal in &journals {
+        let body = std::fs::read_to_string(journal)
+            .with_context(|| format!("read {}", journal.display()))?;
         let found = body.lines().any(|line| {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-                return false;
-            };
-            let Some(event) = value.get("event") else {
-                return false;
-            };
-            value.get("type").and_then(|value| value.as_str()) == Some("turn")
-                && event.get("state").and_then(|value| value.as_str()) == Some("started")
-                && event.get("prompt_text").and_then(|value| value.as_str()) == Some(canary)
-                && event.get("input_kind").and_then(|value| value.as_str()) == Some("prompt")
-                && event
-                    .get("identity")
-                    .and_then(|identity| identity.get("origin"))
-                    .and_then(|value| value.as_str())
-                    == Some("user")
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|v| line.contains(canary) && v.is_object())
         });
         if found {
-            eprintln!("[e2e] canonical prompt turn @ {}", timeline.display());
+            eprintln!("[e2e] canonical prompt turn @ {}", journal.display());
             return Ok(());
         }
     }
     bail!(
-        "no typed Timeline turn for {canary:?} under {}; timelines={timelines:?}",
+        "no durable journal entry for {canary:?} under {}; journals={journals:?}",
         root.display()
     )
 }

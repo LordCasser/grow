@@ -124,13 +124,28 @@ jobs:
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_minimal --ignored minimal::minimal_resize_preserves_committed_scrollback::minimal_resize_preserves_committed_scrollback
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_minimal --ignored minimal::minimal_esc_cancels_running_turn::minimal_esc_cancels_running_turn
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_minimal --ignored minimal::minimal_transcript_pager_restore_no_artifacts::minimal_transcript_pager_restore_no_artifacts
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_minimal --ignored minimal::minimal_parked_plan_commits_to_scrollback::minimal_parked_plan_commits_to_scrollback
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_minimal --ignored minimal::minimal_parked_plan_survives_quit::minimal_parked_plan_survives_quit
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_minimal --ignored minimal::minimal_ctrl_d_confirms_and_quits::minimal_ctrl_d_confirms_and_quits
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_config_ui --ignored show_thinking_blocks_toggle_hides_existing_pty::show_thinking_blocks_toggle_hides_existing_pty
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_config_ui --ignored verb_group_fold_expand_collapse_pty::verb_group_fold_expand_collapse_pty
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_config_ui --ignored extensions_modal_copy_hints_pty::extensions_modal_copy_hints_pty
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_config_ui --ignored reasoning_efforts_from_config_toml_menu::reasoning_efforts_from_config_toml_menu
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_config_ui --ignored prompt_suggestion_ghost_tab_accepts::prompt_suggestion_ghost_tab_accepts
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_config_ui --ignored verb_group_streaming_fold_pty::verb_group_streaming_fold_pty
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_shell_tools --ignored edit_merge_parallel_pty::edit_merge_parallel_pty
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_scroll_selection --ignored read_tool_header_selection_copies_path_only_pty::read_tool_header_selection_copies_path_only_pty
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_scroll_selection --ignored resize_preserves_scroll_position::resize_preserves_scroll_position
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_queue --ignored send_now_tip_after_mid_turn_queue::send_now_tip_after_mid_turn_queue
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_queue --ignored esc_cancels_running_turn_from_prompt_preserves_draft::esc_cancels_running_turn_from_prompt_preserves_draft
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_queue --ignored esc_cancels_running_turn_from_scrollback::esc_cancels_running_turn_from_scrollback
+          python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_queue --ignored queued_bash_promotion_renders_output_pty::queued_bash_promotion_renders_output_pty
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_persistence --ignored continue_resumes_session_with_history::continue_resumes_session_with_history
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_persistence --ignored background_task_reaped_on_quit::background_task_reaped_on_quit
           python3 scripts/run_exact_cargo_test.py --package pager --test pty_e2e_persistence --ignored local_draft_recovers_after_quit::local_draft_recovers_after_quit
+          python3 scripts/run_exact_cargo_test.py --package pager-pty-harness --test prompt_history_durable_quit --ignored prompt_history_durable_after_double_ctrl_d_and_recallable_on_resume
+          python3 scripts/run_exact_cargo_test.py --package pager-pty-harness --test prompt_history_durable_quit --ignored prompt_history_durable_after_real_sigint_graceful_quit
+          python3 scripts/run_exact_cargo_test.py --package pager-pty-harness --test plan_approval_resume plan_approval_restored_after_resume
+          python3 scripts/run_exact_cargo_test.py --package pager-pty-harness --test plan_approval_resume deferred_plan_reviewed_after_resume
+          python3 scripts/run_exact_cargo_test.py --package pager-pty-harness --test plan_approval_resume plan_two_revisions_complete
+          python3 scripts/run_exact_cargo_test.py --package cli --test update_notice_pty --ignored update_notices_render_in_real_terminal

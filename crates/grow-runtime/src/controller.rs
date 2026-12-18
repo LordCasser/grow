@@ -1,4 +1,4 @@
-//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.3.0.
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.5.0.
 //!
 //! Manages:
 //! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes
@@ -21,7 +21,7 @@
 //! - Host-owned `DraftQueue` (with edit-hold) + `Goal` cross-safe-point idle continuation;
 //! - `WatchStream` live projection (with automatic `slow-observer` reconnect) + HITL `InteractionChannel`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -38,15 +38,18 @@ use solaris_agent::{
     AgentServer, AgentServerOptions, ArtifactSource, ArtifactSourceKind, BindingFallbackContext,
     BindingFallbackDecision, BindingFallbackPolicy, BindingFallbackReason, CompactOptions,
     CompactionOptions, CompletionPolicy, ContentPart, ContextOptions, CreateSessionOptions,
-    DelegationOptions, DirectiveOptions, EffortOverride, ForkSessionOptions,
-    HumanInteractionOptions, InheritSkillsMode, MessageSummariesOptions, MessageSummary,
-    MessageSummaryPage, MessagesPage, MessagesPageOptions, OverrideScope, PostToInboxOptions,
-    ProfileDefinition, ProfileOptions, Protocol, ResolveSpawnFn, RetentionPolicy, Session,
-    SessionInspector, SessionOverridesPatch, SessionSummary, SessionToolEntry, SettleCandidate,
-    SettleDecision, SettlePolicyFn, SpawnResolution, SpawnResolveContext, TaskBoardConfig,
+    DefaultModelErrorDecision, DelegationOptions, DirectiveOptions, EffortOverride,
+    ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, MessageSummariesOptions,
+    MessageSummary, MessageSummaryPage, MessagesPage, MessagesPageOptions, ModelErrorContext,
+    ModelErrorDecision, ModelErrorPolicy, ModelErrorPurpose, ModelErrorSnapshot, OverrideScope,
+    PartialOutputBlock, PostToInboxOptions, ProfileDefinition, ProfileOptions, Protocol,
+    ResolveSpawnFn, RetentionPolicy, Session, SessionInspector, SessionOverridesPatch,
+    SessionSummary, SessionToolEntry, SettleCandidate, SettleDecision, SettlePolicyFn,
+    SpawnResolution, SpawnResolveContext, TaskBoardConfig, ToolDiscoveryMode,
     ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolOverrideState, ToolPoolConfig,
-    ToolSchedulingOptions, ToolStatus, TurnSettleContext, UpdateMetadataOptions,
-    UpdateSurfacePatch, WatchOptions, create_agent_server, define_profile,
+    ToolSchedulingOptions, ToolStatus, TurnPartialOutput, TurnSettleContext,
+    UpdateMetadataOptions, UpdateSurfacePatch, WatchOptions, WatchServerOptions,
+    create_agent_server, define_profile,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -58,8 +61,8 @@ use tools::implementations::grow_build::task::types::{
 };
 use tools::implementations::grow_build::todo::{TodoItem, TodoPriority, TodoStatus};
 use tools::implementations::grow_build::update_goal::{
-    GoalCommand, GoalMutationAuthority, GoalMutationAuthorityResource, GoalRuntimeHandle,
-    GoalUpdateStatus, GoalView,
+    GET_GOAL_TOOL_NAME, GoalCommand, GoalMutationAuthority, GoalMutationAuthorityResource,
+    GoalRuntimeHandle, GoalUpdateStatus, GoalView,
 };
 use tools::implementations::skills::skill::{
     SkillRef, SubstitutionContext, build_skill_block, build_skill_information, format_skill_name,
@@ -74,9 +77,10 @@ use crate::config::{
 };
 use crate::events::{
     HistoryMeta, HistoryPage, HistoryPageQuery, InteractionPrompt, InteractionResolution,
-    RewindPointInfo, RuntimeEvent, RuntimeEventEnvelope, RuntimeEventSender, SafePointEntry,
-    SessionRuntimeSnapshot, SubagentEntry, TimelineCatalogEntry, ToolCallLifecycle,
-    ToolCallSchedule, TranscriptMessage, TranscriptToolCall,
+    PlanApprovalOutcome, PlanDecisionReceipt, RewindPointInfo, RuntimeEvent, RuntimeEventEnvelope,
+    RuntimeEventSender, SafePointEntry, SessionRuntimeSnapshot, SubagentEntry,
+    TimelineCatalogEntry, ToolCallLifecycle, ToolCallSchedule, TranscriptMessage,
+    TranscriptToolCall,
 };
 use crate::goal::{
     ContinuationDecision, GOAL_CRITIC_TIMEOUT, GoalCriticVerdict, GoalState, GoalStatus,
@@ -105,14 +109,15 @@ use crate::sideband::{
 };
 use crate::storage::{
     GrowSessionMeta, SessionListEntry, StorageError, clamp_utf8_bytes,
-    delete_session_via_server, grow_storage_options, list_sessions_in,
-    map_runtime_storage_error, open_maintenance_server, read_session_meta_in, rename_session_in,
-    search_sessions_in, session_files_dir_in, session_volume_dir_in, sessions_root_in,
-    usable_title_str,
+    contains_ascii_case_insensitive, delete_session_via_server, grow_storage_options,
+    list_sessions_via_server, map_runtime_storage_error, open_maintenance_server,
+    read_session_meta_in, rename_session_in, search_sessions_from_entries, session_files_dir_in,
+    session_volume_dir_in, sessions_root_in, usable_title_str,
 };
 use crate::tools::{
-    LiveToolGateState, RetainedPlanState, build_initial_mcp_tool_groups,
-    build_mcp_tool_group_update, build_session_toolset, spawn_tool_notification_pump,
+    CachedModelErrorDiag, LiveToolGateState, PendingPlanReview, RetainedPlanState,
+    build_initial_mcp_tool_groups, build_mcp_tool_group_update, build_session_toolset,
+    spawn_tool_notification_pump,
 };
 use crate::trajectory::{TrajectoryServerHandle, start_trajectory_server};
 use crate::types::{
@@ -340,6 +345,8 @@ struct ActiveSessionState {
     behavior: Arc<RwLock<BehaviorId>>,
     behavior_availability_revision: Arc<AtomicU64>,
     plan_approved: RwLock<bool>,
+    /// Turn whose cancellation is a synthetic end of turn for a deferred Plan decision.
+    deferred_turn_id: parking_lot::Mutex<Option<String>>,
     current_model: RwLock<String>,
     current_effort: RwLock<Option<ReasoningEffort>>,
     active_agent: RwLock<AgentDefinition>,
@@ -424,9 +431,13 @@ pub struct RuntimeController {
     protocol_override: Option<Arc<dyn Protocol>>,
     event_tx: RuntimeEventSender,
     pool: AsyncMutex<SessionPoolState>,
+    maintenance_server: parking_lot::Mutex<Option<Arc<AgentServer>>>,
     reconcile_lock: AsyncMutex<()>,
     bg_cancel: CancellationToken,
     bg_started: AtomicBool,
+    /// When true, shutdown releases host resources without closing live Solaris
+    /// sessions so pending HITL waiters survive graceful pager suspension.
+    preserve_sessions_on_shutdown: AtomicBool,
 }
 
 impl RuntimeController {
@@ -452,12 +463,24 @@ impl RuntimeController {
             protocol_override,
             event_tx,
             pool: AsyncMutex::new(SessionPoolState::default()),
+            maintenance_server: parking_lot::Mutex::new(None),
             reconcile_lock: AsyncMutex::new(()),
             bg_cancel: CancellationToken::new(),
             bg_started: AtomicBool::new(false),
+            preserve_sessions_on_shutdown: AtomicBool::new(false),
         });
         ctrl.ensure_background_services();
         ctrl
+    }
+
+    fn get_or_init_maintenance_server(&self) -> Result<Arc<AgentServer>, StorageError> {
+        let mut guard = self.maintenance_server.lock();
+        if let Some(ref srv) = *guard {
+            return Ok(Arc::clone(srv));
+        }
+        let srv = Arc::new(open_maintenance_server(&self.grow_home)?);
+        *guard = Some(Arc::clone(&srv));
+        Ok(srv)
     }
 
     /// Idempotently spawn background MCP pool reconciliation and config/extension file watching
@@ -1320,13 +1343,16 @@ impl RuntimeController {
             )
             .await
             .map_err(|e| anyhow::anyhow!("set_tool_override failed ({}): {e}", e.code))?;
-        let _ = state
-            .session
-            .set_overrides(
-                SessionOverridesPatch::new().with_tool(tool_name, ToolOverrideState::Inherit),
-                OverrideScope::Memory,
-            )
-            .await;
+        // The Goal lifecycle owns its memory override independently of user settings.
+        if tool_name != GET_GOAL_TOOL_NAME {
+            let _ = state
+                .session
+                .set_overrides(
+                    SessionOverridesPatch::new().with_tool(tool_name, ToolOverrideState::Inherit),
+                    OverrideScope::Memory,
+                )
+                .await;
+        }
         state.overlay.write().set_core_tool(tool_name, override_state);
         Ok(view)
     }
@@ -1779,16 +1805,19 @@ impl RuntimeController {
             let _ = self.event_tx.send(RuntimeEvent::McpServersUpdated(mcp_info));
         }
 
-        // 4. Models / Retry / Skills / Agents -> atomic `AgentServer::update_surface` across all open sessions.
-        let needs_surface_update = changed_domains.iter().any(|d| {
-            matches!(
-                d,
-                ConfigDomain::Models
-                    | ConfigDomain::Retry
-                    | ConfigDomain::Skills
-                    | ConfigDomain::Agents
-            )
-        });
+        // 4. Models / Retry / Skills / Agents / MCP empty<->non-empty transition ->
+        //    atomic `AgentServer::update_surface` across all open sessions.
+        let mcp_presence_crossed = prev_cfg.mcp_servers.is_empty() != next_cfg.mcp_servers.is_empty();
+        let needs_surface_update = mcp_presence_crossed
+            || changed_domains.iter().any(|d| {
+                matches!(
+                    d,
+                    ConfigDomain::Models
+                        | ConfigDomain::Retry
+                        | ConfigDomain::Skills
+                        | ConfigDomain::Agents
+                )
+            });
         if needs_surface_update {
             let models_changed = changed_domains.contains(&ConfigDomain::Models);
             let skills_changed = changed_domains.contains(&ConfigDomain::Skills);
@@ -2220,18 +2249,12 @@ impl RuntimeController {
             // the child with its own dedicated server, gate, hooks, and overlay.
             forked_session.close().await;
         } else {
-            let maint_server = open_maintenance_server(&self.grow_home)?;
-            let fork_res = maint_server.fork_session(&parent_id, fork_opts).await;
-            match fork_res {
-                Ok(forked_session) => {
-                    forked_session.close().await;
-                    maint_server.close().await;
-                }
-                Err(err) => {
-                    maint_server.close().await;
-                    return Err(map_runtime_storage_error(&parent_id, err).into());
-                }
-            }
+            let maint_server = self.get_or_init_maintenance_server()?;
+            let forked_session = maint_server
+                .fork_session(&parent_id, fork_opts)
+                .await
+                .map_err(|err| map_runtime_storage_error(&parent_id, err))?;
+            forked_session.close().await;
         }
 
 
@@ -2241,6 +2264,10 @@ impl RuntimeController {
         // remaining `OverrideScope::Memory` entries into the forked child session.
         // Note: `OverrideScope::Session` entries (MCP servers/tools & core tools) are already
         // preserved natively inside the forked Solaris journal and rehydrated by `load_session`.
+        let inherited_memory = inherited_memory.map(|mut memory| {
+            memory.tools.remove(GET_GOAL_TOOL_NAME);
+            memory
+        });
         let has_mem_overrides = inherited_memory.as_ref().is_some_and(|m| {
             !m.tool_groups.is_empty() || !m.tools.is_empty()
         });
@@ -2930,6 +2957,192 @@ impl RuntimeController {
         resolution: InteractionResolution,
     ) -> anyhow::Result<()> {
         let state = self.session_state(session_id).await?;
+        if let InteractionResolution::PlanApproval {
+            outcome,
+            feedback,
+            submission_id,
+            decision_id,
+        } = resolution
+        {
+            // Runtime-owned retained-plan review has no Solaris interaction record.
+            let pending_review = state
+                .gate
+                .pending_plan_review
+                .lock()
+                .as_ref()
+                .filter(|review| review.interaction_id == interaction_id)
+                .cloned();
+            if let Some(review) = pending_review {
+                state.gate.pending_plan_review.lock().take();
+                if let Some(sub) = submission_id
+                    && sub != review.submission_id
+                {
+                    anyhow::bail!(
+                        "stale Plan review decision: expected submission {}, got {sub}",
+                        review.submission_id
+                    );
+                }
+                let decision_id = decision_id
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| format!("plan-review-{}", review.submission_id));
+                let receipt = apply_plan_decision(
+                    &state,
+                    outcome,
+                    feedback,
+                    review.submission_id,
+                    decision_id,
+                )?;
+                if outcome == PlanApprovalOutcome::Approved {
+                    *state.plan_approved.write() = true;
+                    let _ = self
+                        .apply_behavior_transition(&state, BehaviorId::Normal, true, true)
+                        .await;
+                }
+                let _ = self.event_tx.send_for(
+                    &state.session_id,
+                    RuntimeEvent::InteractionSettled {
+                        interaction_id: interaction_id.to_owned(),
+                        status: "resolved".to_owned(),
+                    },
+                );
+                let _ = self.event_tx.send_for(
+                    &state.session_id,
+                    RuntimeEvent::PlanDecisionAccepted {
+                        session_id: state.session_id.clone(),
+                        receipt,
+                    },
+                );
+                publish_behavior_availability(&state, &self.event_tx);
+                if outcome == PlanApprovalOutcome::Approved {
+                    let _ = flush_pending_controls_if_idle(&state, &self.event_tx).await;
+                    let mut opts = DirectiveOptions::new();
+                    opts.conversation_id = Some("main".to_owned());
+                    let _ = state
+                        .session
+                        .directive(
+                            "followUp",
+                            vec![json!({
+                                "type": "message",
+                                "content": [{"type": "text", "text": "Implement the approved plan."}],
+                            })],
+                            opts,
+                        )
+                        .await;
+                }
+                return Ok(());
+            }
+
+            let current = state
+                .gate
+                .retained_plan
+                .read()
+                .as_ref()
+                .map(|plan| (plan.submission_id, plan.decision_id.clone()))
+                .ok_or_else(|| anyhow::anyhow!("No retained plan for interaction"))?;
+            if let Some(sub) = submission_id
+                && sub != current.0
+            {
+                anyhow::bail!(
+                    "stale Plan decision: expected submission {}, got {sub}",
+                    current.0
+                );
+            }
+            let decision_id = decision_id
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| format!("plan-decision-{}", current.0));
+            let receipt = apply_plan_decision(
+                &state,
+                outcome,
+                feedback.clone(),
+                current.0,
+                decision_id.clone(),
+            )?;
+            let payload = match outcome {
+                PlanApprovalOutcome::Approved => json!({
+                    "approved": true,
+                    "plan_outcome": "approved",
+                    "submission_id": current.0,
+                    "decision_id": decision_id,
+                    "feedback": feedback,
+                }),
+                PlanApprovalOutcome::Cancelled => json!({
+                    "approved": false,
+                    "reason": feedback.clone().unwrap_or_else(|| "Revise plan".to_owned()),
+                    "plan_outcome": "cancelled",
+                    "submission_id": current.0,
+                    "decision_id": decision_id,
+                    "feedback": feedback,
+                }),
+                PlanApprovalOutcome::Abandoned => json!({
+                    "approved": false,
+                    "reason": "Plan abandoned",
+                    "plan_outcome": "abandoned",
+                    "submission_id": current.0,
+                    "decision_id": decision_id,
+                    "feedback": feedback,
+                }),
+                PlanApprovalOutcome::Deferred => json!({
+                    "approved": false,
+                    "reason": "Plan deferred",
+                    "plan_outcome": "deferred",
+                    "submission_id": current.0,
+                    "decision_id": decision_id,
+                    "feedback": feedback,
+                }),
+            };
+            if outcome == PlanApprovalOutcome::Approved {
+                *state.plan_approved.write() = true;
+                // Unlock write tools immediately on the active turn via Solaris `steer`
+                // directive while transitioning out of read-only Plan gating.
+                let _ = self
+                    .apply_behavior_transition(&state, BehaviorId::Normal, true, true)
+                    .await;
+            }
+            state
+                .session
+                .interactions()
+                .resolve(interaction_id, payload)
+                .await
+                .map_err(|e| anyhow::anyhow!("resolve interaction failed: {e}"))?;
+            if outcome == PlanApprovalOutcome::Deferred {
+                // A deferred live approval ends the current turn without resampling the
+                // implementation step. The candidate stays retained and unapproved.
+                let deferred_turn = state
+                    .session
+                    .turns(Some("main"))
+                    .ok()
+                    .and_then(|turns| {
+                        turns
+                            .into_iter()
+                            .rev()
+                            .find(|turn| turn["status"].as_str() == Some("running"))
+                            .and_then(|turn| turn["turnId"].as_str().map(str::to_owned))
+                    });
+                *state.deferred_turn_id.lock() = deferred_turn;
+                let mut opts = DirectiveOptions::new();
+                opts.conversation_id = Some("main".to_owned());
+                opts.cascade_children = false;
+                opts.cancel_running_tools = true;
+                opts.request_id = Some(format!("plan-defer-{interaction_id}"));
+                if state
+                    .session
+                    .directive("cancel", Vec::new(), opts)
+                    .await
+                    .is_err()
+                {
+                    state.deferred_turn_id.lock().take();
+                }
+            }
+            let _ = self.event_tx.send_for(
+                &state.session_id,
+                RuntimeEvent::PlanDecisionAccepted {
+                    session_id: state.session_id.clone(),
+                    receipt,
+                },
+            );
+            publish_behavior_availability(&state, &self.event_tx);
+            return Ok(());
+        }
         let interaction_is_main = state
             .session
             .interactions()
@@ -2982,23 +3195,7 @@ impl RuntimeController {
                 }
             }
             InteractionResolution::AskUser { answer } => json!({ "answer": answer }),
-            InteractionResolution::PlanApproval { approved, feedback } => {
-                if let Some(ref mut retained) = *state.gate.retained_plan.write() {
-                    retained.approved = Some(approved);
-                    retained.feedback = feedback.clone();
-                }
-                if approved {
-                    *state.plan_approved.write() = true;
-                    // Unlock write tools immediately on the active turn via Solaris `steer`
-                    // directive while transitioning out of read-only Plan gating.
-                    let _ = self
-                        .apply_behavior_transition(&state, BehaviorId::Normal, true, true)
-                        .await;
-                    json!({ "approved": true })
-                } else {
-                    json!({ "approved": false, "reason": feedback.unwrap_or_else(|| "Revise plan".into()) })
-                }
-            }
+            InteractionResolution::PlanApproval { .. } => unreachable!("handled above"),
         };
         state
             .session
@@ -3334,15 +3531,65 @@ impl RuntimeController {
         Ok(url)
     }
 
+    /// Async zero-spawn session enumeration reusing an open or cached maintenance `AgentServer`.
+    pub async fn list_sessions_async(
+        &self,
+        filter_cwd: Option<&Path>,
+    ) -> Result<Vec<SessionListEntry>, StorageError> {
+        let root = sessions_root_in(&self.grow_home);
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let server = self.shared_readonly_server().await?;
+        list_sessions_via_server(&server, &self.grow_home, filter_cwd).await
+    }
+
+    /// Async session search reusing an open/cached `AgentServer` and offloading journal scans
+    /// to the blocking thread pool.
+    pub async fn search_sessions_async(
+        &self,
+        query: &str,
+    ) -> Result<Vec<SessionListEntry>, StorageError> {
+        let all = self.list_sessions_async(None).await?;
+        let q = query.to_owned();
+        if q.trim().is_empty() {
+            return Ok(all);
+        }
+        tokio::task::spawn_blocking(move || search_sessions_from_entries(all, &q))
+            .await
+            .map_err(|_| StorageError::Backend("search_sessions worker panicked".to_owned()))
+    }
+
     pub fn list_sessions(
         &self,
         filter_cwd: Option<&Path>,
     ) -> Result<Vec<SessionListEntry>, StorageError> {
-        list_sessions_in(&self.grow_home, filter_cwd)
+        let root = sessions_root_in(&self.grow_home);
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let server = self.get_or_init_maintenance_server()?;
+        let home = self.grow_home.clone();
+        let filter = filter_cwd.map(Path::to_path_buf);
+        if tokio::runtime::Handle::try_current().is_err() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            return rt.block_on(list_sessions_via_server(&server, &home, filter.as_deref()));
+        }
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(list_sessions_via_server(&server, &home, filter.as_deref()))
+        })
+        .join()
+        .map_err(|_| StorageError::Backend("list_sessions worker panicked".to_owned()))?
     }
 
     pub fn search_sessions(&self, query: &str) -> Result<Vec<SessionListEntry>, StorageError> {
-        search_sessions_in(&self.grow_home, query)
+        let all = self.list_sessions(None)?;
+        Ok(search_sessions_from_entries(all, query))
     }
 
     /// Lock-free session metadata lookup via Solaris `inspect_session`.
@@ -3440,13 +3687,11 @@ impl RuntimeController {
             }
             guard.sessions.values().next().map(|s| Arc::clone(&s.server))
         };
-        if let Some(server) = other_server {
-            return delete_session_via_server(&server, &self.grow_home, session_id).await;
-        }
-        let server = open_maintenance_server(&self.grow_home)?;
-        let res = delete_session_via_server(&server, &self.grow_home, session_id).await;
-        server.close().await;
-        res
+        let server = match other_server {
+            Some(s) => s,
+            None => self.get_or_init_maintenance_server()?,
+        };
+        delete_session_via_server(&server, &self.grow_home, session_id).await
     }
 
     pub async fn active_session_id(&self) -> Option<String> {
@@ -3950,7 +4195,7 @@ impl RuntimeController {
         if is_active_goal {
             state.gate.reset_goal_progress_baseline();
         }
-        *state.goal.write() = goal.clone();
+        replace_session_goal(&state.session, &state.goal, goal.clone()).await;
         let meta_snapshot = {
             let mut meta = state.meta.write();
             meta.goal_state = goal.clone();
@@ -4016,6 +4261,70 @@ impl RuntimeController {
         let state = self.resolve_optional_session(session_id).await?;
         let val = state.gate.retained_plan.read().clone();
         val
+    }
+
+    /// Re-open approval for a retained (deferred) Plan candidate without creating a
+    /// new submission or changing the frozen artifact identity.
+    pub async fn review_retained_plan_for(
+        &self,
+        session_id: Option<&str>,
+        submission_id: u64,
+        request_decision_id: &str,
+    ) -> anyhow::Result<()> {
+        let state = self.session_state(session_id).await?;
+        let plan = state
+            .gate
+            .retained_plan
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No retained plan in active session"))?;
+        anyhow::ensure!(
+            plan.submission_id == submission_id,
+            "stale retained Plan review: expected submission {}, got {submission_id}",
+            plan.submission_id
+        );
+        anyhow::ensure!(
+            plan.approved != Some(true),
+            "retained Plan submission {} is already approved",
+            plan.submission_id
+        );
+        let existing = {
+            let guard = state.gate.pending_plan_review.lock();
+            guard.as_ref().and_then(|review| {
+                (review.submission_id == submission_id
+                    && review.request_decision_id == request_decision_id)
+                    .then(|| review.clone())
+            })
+        };
+        let review = if let Some(existing) = existing {
+            existing
+        } else {
+            let review = PendingPlanReview {
+                interaction_id: format!("plan-review-{}", uuid::Uuid::now_v7()),
+                request_decision_id: request_decision_id.to_owned(),
+                submission_id: plan.submission_id,
+                artifact_revision: plan.artifact_revision,
+                artifact_hash: plan.artifact_hash.clone(),
+                tool_call_id: plan.call_ref.clone(),
+                plan_content: plan.plan_content.clone(),
+            };
+            *state.gate.pending_plan_review.lock() = Some(review.clone());
+            review
+        };
+        let _ = self.event_tx.send_for(
+            &state.session_id,
+            RuntimeEvent::InteractionRequested(InteractionPrompt::PlanApproval {
+                interaction_id: review.interaction_id.clone(),
+                conversation_id: "main".to_owned(),
+                tool_call_id: review.tool_call_id.clone(),
+                plan_markdown: review.plan_content.clone(),
+                is_amendment: false,
+                submission_id: review.submission_id,
+                artifact_revision: review.artifact_revision,
+                artifact_hash: review.artifact_hash.clone(),
+            }),
+        );
+        Ok(())
     }
 
     /// Delete a scheduled `/loop` task via the active session's `SchedulerActor`.
@@ -4420,7 +4729,7 @@ impl RuntimeController {
             .map_err(|e| anyhow::anyhow!("when_idle failed: {e}"))
     }
 
-    async fn readonly_server(&self) -> anyhow::Result<(Arc<AgentServer>, bool)> {
+    async fn shared_readonly_server(&self) -> Result<Arc<AgentServer>, StorageError> {
         let existing = {
             let guard = self.pool.lock().await;
             guard
@@ -4431,39 +4740,35 @@ impl RuntimeController {
                 .map(|s| Arc::clone(&s.server))
         };
         if let Some(server) = existing {
-            return Ok((server, false));
+            return Ok(server);
         }
-        let srv = open_maintenance_server(&self.grow_home)
-            .map_err(|e| anyhow::anyhow!("open readonly server failed: {e}"))?;
-        Ok((Arc::new(srv), true))
+        self.get_or_init_maintenance_server()
     }
 
     /// Open a 100% lock-free, point-in-time read-only [`SessionInspector`] over any persisted
     /// session in `$GROW_HOME/sessions/` (works even while another process holds the write lock).
     pub async fn inspect_session(&self, session_id: &str) -> anyhow::Result<SessionInspector> {
-        let (server, owned) = self.readonly_server().await?;
-        let res = server
+        let server = self
+            .shared_readonly_server()
+            .await
+            .map_err(|e| anyhow::anyhow!("open readonly server failed: {e}"))?;
+        server
             .inspect_session(session_id)
             .await
-            .map_err(|e| anyhow::anyhow!("inspect_session({session_id}) failed ({}): {e}", e.code));
-        if owned {
-            server.close().await;
-        }
-        res
+            .map_err(|e| anyhow::anyhow!("inspect_session({session_id}) failed ({}): {e}", e.code))
     }
 
     /// Enumerate all persisted sessions in `$GROW_HOME/sessions/` via Solaris `v0.10.0`
     /// fault-tolerant O(1) `list_session_summaries()` (zero write locks, zero disk mutation).
     pub async fn list_session_summaries(&self) -> anyhow::Result<Vec<SessionSummary>> {
-        let (server, owned) = self.readonly_server().await?;
-        let res = server
+        let server = self
+            .shared_readonly_server()
+            .await
+            .map_err(|e| anyhow::anyhow!("open readonly server failed: {e}"))?;
+        server
             .list_session_summaries()
             .await
-            .map_err(|e| anyhow::anyhow!("list_session_summaries failed ({}): {e}", e.code));
-        if owned {
-            server.close().await;
-        }
-        res
+            .map_err(|e| anyhow::anyhow!("list_session_summaries failed ({}): {e}", e.code))
     }
 
     /// Read a paginated transcript slice for `session_id` + `conversation_id` (`"main"` or child
@@ -4485,7 +4790,14 @@ impl RuntimeController {
             let sid = session_id.to_owned();
             let cid = conversation_id.to_owned();
             return tokio::task::spawn_blocking(move || {
-                read_messages_page_indexed(&*state.session, &sid, &cid, query, max_bytes)
+                read_messages_page_indexed(
+                    &*state.session,
+                    &sid,
+                    &cid,
+                    query,
+                    max_bytes,
+                    Some(&state.gate),
+                )
             })
             .await?;
         }
@@ -4493,7 +4805,7 @@ impl RuntimeController {
         let sid = session_id.to_owned();
         let cid = conversation_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            let res = read_messages_page_indexed(&inspector, &sid, &cid, query, max_bytes);
+            let res = read_messages_page_indexed(&inspector, &sid, &cid, query, max_bytes, None);
             inspector.close();
             res
         })
@@ -4563,14 +4875,16 @@ impl RuntimeController {
         if let Some(state) = live_state {
             let cid = conversation_id.to_owned();
             return tokio::task::spawn_blocking(move || {
-                read_all_messages_indexed(&*state.session, &cid)
+                read_all_messages_with_last_model_indexed(&*state.session, &cid, Some(&state.gate))
+                    .map(|(messages, _)| messages)
             })
             .await?;
         }
         let inspector = self.inspect_session(session_id).await?;
         let cid = conversation_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            let res = read_all_messages_indexed(&inspector, &cid);
+            let res = read_all_messages_with_last_model_indexed(&inspector, &cid, None)
+                .map(|(messages, _)| messages);
             inspector.close();
             res
         })
@@ -4625,6 +4939,14 @@ impl RuntimeController {
         }
     }
 
+    /// Mark this process's exit as a graceful pager suspension: pending
+    /// interactions and running turns stay durable instead of being cancelled
+    /// by a session close, so `--continue` can recover the waiter.
+    pub async fn prepare_suspend_for_exit(&self) {
+        self.preserve_sessions_on_shutdown
+            .store(true, Ordering::Release);
+    }
+
     pub async fn shutdown(&self) {
         self.bg_cancel.cancel();
         let all_states: Vec<Arc<ActiveSessionState>> = {
@@ -4632,8 +4954,34 @@ impl RuntimeController {
             guard.focused_id = None;
             guard.sessions.drain(..).map(|(_, s)| s).collect()
         };
-        for state in all_states {
-            self.teardown_session_state(state, "shutdown").await;
+        if self
+            .preserve_sessions_on_shutdown
+            .load(Ordering::Acquire)
+        {
+            for state in all_states {
+                state.scheduler_bridge_cancel.cancel();
+                if let Some(handle) = state.watch_task.lock().take() {
+                    handle.abort();
+                }
+                state.interaction_task.abort();
+                state.notif_task.abort();
+                state.goal_task.abort();
+                state.scheduler_bridge_task.abort();
+                if let Some(mut srv) = state.trajectory_server.lock().await.take() {
+                    srv.stop();
+                }
+                // Deliberately do NOT call session.close()/server.close(): their
+                // cancellation path would settle pending HITL interactions and
+                // active turns before the next process can recover them.
+            }
+        } else {
+            for state in all_states {
+                self.teardown_session_state(state, "shutdown").await;
+            }
+        }
+        let maint = self.maintenance_server.lock().take();
+        if let Some(srv) = maint {
+            srv.close().await;
         }
         self.mcp_pool.shutdown_all().await;
     }
@@ -4942,7 +5290,14 @@ impl RuntimeController {
         let mut srv_opts = AgentServerOptions::new(sessions_root, profiles, providers)
             .with_storage(grow_storage_options())
             .with_skills(skill_defs)
-            .with_binding_fallback(build_binding_fallback_policy(Arc::clone(&self.config)));
+            .with_watch(
+                WatchServerOptions::new()
+                    .with_max_queue_items(GROW_WATCH_MAX_QUEUE_ITEMS)
+                    .with_max_queue_bytes(GROW_WATCH_MAX_QUEUE_BYTES)
+                    .with_coalesce_deltas(true),
+            )
+            .with_binding_fallback(build_binding_fallback_policy(Arc::clone(&self.config)))
+            .with_model_error_policy(build_model_error_policy(Arc::clone(&gate)));
         srv_opts.registered_tools = built_tools.registered_tools;
         srv_opts.tool_groups = initial_mcp_tool_groups;
         srv_opts.resolve_credential = Some(cred_resolver);
@@ -4962,7 +5317,7 @@ impl RuntimeController {
                 .create_session(create_opts)
                 .await
                 .map_err(|e| map_runtime_storage_error(&session_id, e))?;
-
+            sync_goal_read_availability(&s, &goal).await?;
 
             let mut init_directives = Vec::new();
             if selected_model != profile_default_model {
@@ -5048,6 +5403,7 @@ impl RuntimeController {
                 .open_session(&session_id)
                 .await
                 .map_err(|e| map_runtime_storage_error(&session_id, e))?;
+            sync_goal_read_availability(&s, &goal).await?;
             // Recover interrupted active turns first so conversations settle to idle/paused
             // before native Solaris v0.20.0 `BindingFallbackPolicy::Custom` rebinding runs.
             let _ = s.recover().await;
@@ -5092,6 +5448,15 @@ impl RuntimeController {
 
         gate.bind_session(&session);
         gate.bind_steer_context(&draft_queue, session_event_tx.clone());
+        if let Some(retained) = reconstruct_retained_plan_state(&session) {
+            *gate.retained_plan.write() = Some(retained);
+        }
+        let initial_plan_approved = gate
+            .retained_plan
+            .read()
+            .as_ref()
+            .and_then(|plan| plan.approved)
+            .unwrap_or(false);
         // Rehydrate persisted branch-scoped `OverrideScope::Session` overrides (MCP servers,
         // MCP tools, and core built-in tools) so `sync_mcp_servers_background` below immediately
         // connects any disk-disabled MCP server explicitly enabled in this session.
@@ -5233,7 +5598,8 @@ impl RuntimeController {
             goal: Arc::clone(&goal),
             behavior: shared_behavior,
             behavior_availability_revision,
-            plan_approved: RwLock::new(false),
+            plan_approved: RwLock::new(initial_plan_approved),
+            deferred_turn_id: parking_lot::Mutex::new(None),
             current_model: RwLock::new(selected_model),
             current_effort: RwLock::new(effective_effort),
             active_agent: RwLock::new(selected_agent),
@@ -5922,6 +6288,117 @@ fn build_binding_fallback_policy(config: Arc<RwLock<RuntimeConfig>>) -> BindingF
     })
 }
 
+const GROW_WATCH_MAX_QUEUE_ITEMS: usize = 4096;
+const GROW_WATCH_MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+const VENDOR_CONTEXT_OVERFLOW_PATTERNS: [&[u8]; 10] = [
+    b"context_length_exceeded",
+    b"maximum context length",
+    b"prompt is too long",
+    b"input is too long",
+    b"context window exceeded",
+    b"exceeds the model's maximum context",
+    b"input tokens exceed",
+    b"maximum context",
+    b"reduce the length of the messages",
+    b"context_overflow",
+];
+
+const VENDOR_HARD_AUTH_OR_QUOTA_PATTERNS: [&[u8]; 4] = [
+    b"insufficient_quota",
+    b"billing_hard_limit_reached",
+    b"invalid_api_key",
+    b"account_deactivated",
+];
+
+fn is_vendor_context_overflow(err: &ModelErrorSnapshot) -> bool {
+    if err.code == "context-overflow" {
+        return true;
+    }
+    let status_eligible = matches!(err.http_status(), Some(400 | 413) | None)
+        && matches!(err.code.as_str(), "invalid-request" | "model-error" | "invalid-stream");
+    if !status_eligible {
+        return false;
+    }
+    let matches_any = |text: &str| {
+        let bytes = text.as_bytes();
+        VENDOR_CONTEXT_OVERFLOW_PATTERNS
+            .iter()
+            .any(|pat| contains_ascii_case_insensitive(bytes, pat))
+    };
+    err.upstream_code().is_some_and(matches_any)
+        || err.upstream_message().is_some_and(matches_any)
+        || err
+            .raw
+            .as_ref()
+            .and_then(|r| r.body.as_deref())
+            .is_some_and(matches_any)
+}
+
+fn is_non_recoverable_auth_or_quota_error(err: &ModelErrorSnapshot) -> bool {
+    if err.code == "model-auth" || matches!(err.http_status(), Some(401 | 403)) {
+        return true;
+    }
+    let matches_any = |text: &str| {
+        let bytes = text.as_bytes();
+        VENDOR_HARD_AUTH_OR_QUOTA_PATTERNS
+            .iter()
+            .any(|pat| contains_ascii_case_insensitive(bytes, pat))
+    };
+    err.upstream_code().is_some_and(matches_any)
+        || err.upstream_message().is_some_and(matches_any)
+}
+
+/// Build Grow's native Solaris v1.4.0 lock-free [`ModelErrorPolicy`]:
+/// 1. Captures bounded in-memory `UpstreamRawError` (`request_id`, `http_status`) onto `gate`
+///    so terminal `turn_failed` and `attempt_retry` events surface upstream request trace IDs.
+/// 2. Promotes recoverable vendor-specific HTTP 400/413 context-length errors on `turn` sampling
+///    to `ModelErrorDecision::CompactAndRetry` before any deltas have streamed.
+/// 3. Fails fast (`ModelErrorDecision::Fail`) on permanent auth/quota rejections.
+fn build_model_error_policy(gate: Arc<LiveToolGateState>) -> ModelErrorPolicy {
+    ModelErrorPolicy::custom(move |ctx: &ModelErrorContext| {
+        if let Some(ref raw) = ctx.error.raw {
+            let turn_scope = (ctx.purpose == ModelErrorPurpose::Turn)
+                .then_some(ctx.turn_id.as_deref())
+                .flatten();
+            gate.record_model_error_diag(
+                &ctx.conversation_id,
+                turn_scope,
+                &ctx.request_ref,
+                CachedModelErrorDiag {
+                    request_id: raw.request_id.clone(),
+                    http_status: raw.http_status,
+                },
+            );
+        }
+        if ctx.purpose == ModelErrorPurpose::Turn
+            && ctx.compaction_available
+            && !ctx.overflow_compacted
+            && !ctx.had_delta
+            && !matches!(ctx.default_decision, DefaultModelErrorDecision::CompactAndRetry)
+            && is_vendor_context_overflow(&ctx.error)
+        {
+            return ModelErrorDecision::CompactAndRetry;
+        }
+        if is_non_recoverable_auth_or_quota_error(&ctx.error) {
+            return ModelErrorDecision::Fail;
+        }
+        ModelErrorDecision::Default
+    })
+}
+
+fn append_request_id_diagnostic(mut msg: String, diag: Option<CachedModelErrorDiag>) -> String {
+    if let Some(req_id) = diag
+        .and_then(|d| d.request_id)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        && !msg.contains(&req_id)
+    {
+        msg.push_str(&format!(" [request_id: {req_id}]"));
+    }
+    msg
+}
+
 /// Returns `true` if any non-closed conversation in `session` holds a missing model or an
 /// unsupported non-empty reasoning effort against `live_models`.
 fn has_stale_open_binding(
@@ -6213,6 +6690,15 @@ fn build_runtime_profiles(
 
     let model_retry = cfg.model_retry.to_solaris_options();
     let stream_idle_timeout_ms = cfg.stream_idle_timeout_ms;
+    // Lock `search_tools` + `<deferred_tools>` from Turn 1 whenever any MCP server is declared
+    // in config (even if disk-disabled and enabled per-session via `/mcp`) so background MCP
+    // readiness and `--resume` session overrides never invalidate the Prompt KV Cache or drift
+    // `implementationHash` across `/mcp` toggles.
+    let mcp_discovery_mode = if !cfg.mcp_servers.is_empty() {
+        ToolDiscoveryMode::Always
+    } else {
+        ToolDiscoveryMode::Auto
+    };
     let mut profiles = Vec::with_capacity(1 + subagent_specs.len());
     let mut allowed_subagent_profile_ids = Vec::with_capacity(subagent_specs.len());
 
@@ -6257,7 +6743,10 @@ fn build_runtime_profiles(
                     t == "*" || t.starts_with("mcp") || t.starts_with("MCP")
                 }));
         if allows_dynamic_mcp {
-            opts.tool_pool = Some(ToolPoolConfig::dynamic(vec!["mcp:*".to_owned()]));
+            opts.tool_pool = Some(
+                ToolPoolConfig::dynamic(vec!["mcp:*".to_owned()])
+                    .with_discovery(mcp_discovery_mode),
+            );
         }
         if !sub_serial.is_empty() {
             opts.tool_scheduling = Some(ToolSchedulingOptions {
@@ -6315,7 +6804,9 @@ fn build_runtime_profiles(
     root_opts.instruction_presets = primary_presets;
     root_opts.models.allowed = Some(allowed_models);
     root_opts.tools = all_tools.to_vec();
-    root_opts.tool_pool = Some(ToolPoolConfig::dynamic(vec!["mcp:*".to_owned()]));
+    root_opts.tool_pool = Some(
+        ToolPoolConfig::dynamic(vec!["mcp:*".to_owned()]).with_discovery(mcp_discovery_mode),
+    );
     root_opts.knowledge = skills_knowledge;
     if let Some(max_turns) = max_turns_override {
         root_opts.limits.max_turn_steps = Some(u64::from(max_turns));
@@ -6617,22 +7108,39 @@ fn classify_tool_call_lifecycle(
     }
 }
 
-fn extract_tool_error_text(ev: &Value) -> Option<String> {
+fn tool_error_code(ev: &Value) -> Option<&str> {
+    ev.get("errorCode")
+        .or_else(|| ev.pointer("/error/code"))
+        .and_then(Value::as_str)
+}
+
+// A timeout or cancellation can supersede a tool's own result. Fill only a
+// matching code-only failure, keeping any concrete SDK explanation intact.
+fn host_tool_message<'a>(ev: &Value, error: &'a solaris_agent::Error) -> Option<&'a Value> {
+    if tool_error_code(ev)? != error.code
+        || ev
+            .pointer("/error/message")
+            .is_some_and(|msg| msg != &error.code)
+    {
+        return None;
+    }
+    error.details.as_ref()?.get("message")
+}
+
+fn extract_tool_error_text(
+    ev: &Value,
+    host_error: Option<&solaris_agent::Error>,
+) -> Option<String> {
     let base = ev
         .pointer("/error/details/message")
+        .or_else(|| host_tool_message(ev, host_error?))
         .or_else(|| ev.pointer("/error/message"))
         .or_else(|| ev.pointer("/error/details/reason"))
         .or_else(|| ev.pointer("/error/details/error"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            ev.get("errorCode")
-                .or_else(|| ev.pointer("/error/code"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| tool_error_code(ev).map(str::trim).filter(|s| !s.is_empty()));
     let uncertain = ev
         .get("effectUncertain")
         .and_then(Value::as_bool)
@@ -6910,6 +7418,260 @@ fn has_pending_main_interaction(session: &Session) -> bool {
         .list_pending(Some("main"))
         .ok()
         .is_some_and(|items| !items.is_empty())
+}
+
+fn interaction_metadata<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
+    let payload_key = format!("/payload/metadata/{key}");
+    let meta_key = format!("/metadata/{key}");
+    item.pointer(&payload_key)
+        .or_else(|| item.pointer(&meta_key))
+        .or_else(|| item.get(key))
+}
+
+fn parse_plan_control_args(arguments: &Value) -> Option<Value> {
+    match arguments {
+        Value::String(raw) => serde_json::from_str(raw).ok(),
+        Value::Object(_) => Some(arguments.clone()),
+        _ => None,
+    }
+}
+
+fn reconstruct_retained_plan_state(session: &Session) -> Option<RetainedPlanState> {
+    let messages = session.messages(Some("main")).ok()?;
+    let mut tool_results: HashMap<String, bool> = HashMap::new();
+    for msg in &messages {
+        if msg["role"].as_str() == Some("tool")
+            && let Some(cr) = msg["callRef"].as_str()
+        {
+            tool_results.insert(
+                cr.to_owned(),
+                msg["isError"].as_bool().unwrap_or(false),
+            );
+        }
+    }
+    let mut retained: Option<RetainedPlanState> = None;
+    for msg in &messages {
+        let Some(tcs) = msg["toolCalls"].as_array() else {
+            continue;
+        };
+        for tc in tcs {
+            if tc["name"].as_str() != Some("plan_control") {
+                continue;
+            }
+            let Some(args) = parse_plan_control_args(&tc["arguments"]) else {
+                continue;
+            };
+            let action = args["action"].as_str().unwrap_or_default();
+            let call_ref = tc["callRef"]
+                .as_str()
+                .or_else(|| tc["id"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            match action {
+                "submit" | "amend" => {
+                    let plan_md = args["plan"].as_str().unwrap_or_default();
+                    if plan_md.trim().is_empty() {
+                        continue;
+                    }
+                    let next_sub = retained.as_ref().map_or(1, |p| p.submission_id + 1);
+                    let next_rev = retained
+                        .as_ref()
+                        .map_or(1, |p| p.artifact_revision + 1);
+                    let hash = blake3::hash(plan_md.as_bytes()).to_hex().to_string();
+                    retained = Some(RetainedPlanState {
+                        submission_id: next_sub,
+                        decision_id: format!("plan-dec-{next_sub}"),
+                        artifact_revision: next_rev,
+                        artifact_hash: hash,
+                        call_ref,
+                        plan_content: plan_md.to_owned(),
+                        completion_report: None,
+                        approved: None,
+                        feedback: None,
+                        accepted_decision: None,
+                    });
+                }
+                "complete" => {
+                    if let Some(ref mut plan) = retained {
+                        let report = args["report"].as_str().unwrap_or_default();
+                        if !report.is_empty()
+                            && !tool_results.get(&call_ref).copied().unwrap_or(true)
+                        {
+                            plan.completion_report = Some(report.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let interactions = session
+        .interactions()
+        .list_all(Some("main"))
+        .unwrap_or_default();
+
+    if retained.is_none()
+        && let Some(item) = interactions.iter().find(|item| {
+            item["status"].as_str() == Some("pending")
+                && interaction_metadata(item, "kind").and_then(Value::as_str)
+                    == Some("plan_approval")
+        })
+    {
+        let plan_md = interaction_metadata(item, "planMarkdown")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !plan_md.trim().is_empty() {
+            let submission_id = interaction_metadata(item, "submissionId")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let artifact_revision = interaction_metadata(item, "artifactRevision")
+                .and_then(Value::as_u64)
+                .unwrap_or(submission_id);
+            let artifact_hash = interaction_metadata(item, "artifactHash")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| blake3::hash(plan_md.as_bytes()).to_hex().to_string());
+            retained = Some(RetainedPlanState {
+                submission_id,
+                decision_id: format!("plan-dec-{submission_id}"),
+                artifact_revision,
+                artifact_hash,
+                call_ref: item
+                    .get("callRef")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                plan_content: plan_md,
+                completion_report: None,
+                approved: None,
+                feedback: None,
+                accepted_decision: None,
+            });
+        }
+    }
+
+    if let Some(ref mut plan) = retained {
+        for item in &interactions {
+            if item["status"].as_str() != Some("resolved") {
+                continue;
+            }
+            let resolution = &item["resolution"];
+            let meta_sub = interaction_metadata(item, "submissionId").and_then(Value::as_u64);
+            let resolved_sub = resolution.get("submission_id").and_then(Value::as_u64);
+            let submission_id = resolved_sub.or(meta_sub).unwrap_or(0);
+            if submission_id != plan.submission_id {
+                continue;
+            }
+            let call_ref = item["callRef"].as_str().unwrap_or_default();
+            if resolved_sub.is_none()
+                && !call_ref.is_empty()
+                && !plan.call_ref.is_empty()
+                && call_ref != plan.call_ref
+            {
+                continue;
+            }
+            let outcome = resolution
+                .get("plan_outcome")
+                .and_then(Value::as_str)
+                .and_then(|value| match value {
+                    "approved" => Some(PlanApprovalOutcome::Approved),
+                    "cancelled" => Some(PlanApprovalOutcome::Cancelled),
+                    "abandoned" => Some(PlanApprovalOutcome::Abandoned),
+                    "deferred" => Some(PlanApprovalOutcome::Deferred),
+                    _ => None,
+                })
+                .or_else(|| {
+                    resolution
+                        .get("approved")
+                        .and_then(Value::as_bool)
+                        .map(|approved| {
+                            if approved {
+                                PlanApprovalOutcome::Approved
+                            } else {
+                                PlanApprovalOutcome::Cancelled
+                            }
+                        })
+                });
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            let decision_id = resolution
+                .get("decision_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    interaction_metadata(item, "decisionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| plan.decision_id.clone());
+            let feedback = resolution
+                .get("feedback")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    (outcome == PlanApprovalOutcome::Cancelled)
+                        .then(|| {
+                            resolution
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .flatten()
+                });
+            let receipt = PlanDecisionReceipt {
+                submission_id,
+                decision_id: decision_id.clone(),
+                action: outcome.action().to_owned(),
+                feedback: feedback.clone(),
+            };
+            plan.decision_id = decision_id;
+            plan.feedback = feedback;
+            plan.accepted_decision = Some(receipt);
+            plan.approved = match outcome {
+                PlanApprovalOutcome::Approved => Some(true),
+                PlanApprovalOutcome::Deferred => None,
+                PlanApprovalOutcome::Cancelled | PlanApprovalOutcome::Abandoned => Some(false),
+            };
+        }
+    }
+    retained
+}
+
+fn apply_plan_decision(
+    state: &ActiveSessionState,
+    outcome: PlanApprovalOutcome,
+    feedback: Option<String>,
+    submission_id: u64,
+    decision_id: String,
+) -> anyhow::Result<PlanDecisionReceipt> {
+    let mut slot = state.gate.retained_plan.write();
+    let plan = slot
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("No retained plan for decision"))?;
+    anyhow::ensure!(
+        plan.submission_id == submission_id,
+        "stale Plan decision: expected submission {}, got {submission_id}",
+        plan.submission_id
+    );
+    let receipt = PlanDecisionReceipt {
+        submission_id,
+        decision_id: decision_id.clone(),
+        action: outcome.action().to_owned(),
+        feedback: feedback.clone(),
+    };
+    plan.approved = match outcome {
+        PlanApprovalOutcome::Approved => Some(true),
+        PlanApprovalOutcome::Deferred => None,
+        PlanApprovalOutcome::Cancelled | PlanApprovalOutcome::Abandoned => Some(false),
+    };
+    plan.feedback = feedback;
+    plan.decision_id = decision_id;
+    plan.accepted_decision = Some(receipt.clone());
+    Ok(receipt)
 }
 
 fn has_pending_plan_approval(session: &Session) -> bool {
@@ -7294,6 +8056,42 @@ async fn flush_pending_controls_if_idle(
     Ok(())
 }
 
+// Child tool pools are fixed at spawn. A session override also reaches existing
+// children, and Inherit restores the user's own restrictions when a Goal appears.
+async fn sync_goal_read_availability(
+    session: &Session,
+    goal: &RwLock<Option<GoalState>>,
+) -> solaris_agent::Result<()> {
+    let availability = if goal.read().is_some() {
+        ToolOverrideState::Inherit
+    } else {
+        ToolOverrideState::Disabled
+    };
+    session
+        .set_overrides(
+            SessionOverridesPatch::new().with_tool(GET_GOAL_TOOL_NAME, availability),
+            OverrideScope::Memory,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn replace_session_goal(
+    session: &Session,
+    goal: &RwLock<Option<GoalState>>,
+    next: Option<GoalState>,
+) {
+    let changed = {
+        let mut current = goal.write();
+        let changed = current.is_some() != next.is_some();
+        *current = next;
+        changed
+    };
+    if changed && let Err(err) = sync_goal_read_availability(session, goal).await {
+        tracing::warn!(error = %err, "failed to update get_goal availability");
+    }
+}
+
 /// When the session is in `BehaviorId::Goal` with no unfinished Goal (`None` or `Completed`),
 /// immediately bootstrap an `Active` `GoalState` from the user's non-empty prompt text before
 /// model inference begins so the top `[:: Goal: Active]` bar, `/goal status`, and `get_goal`
@@ -7330,7 +8128,7 @@ async fn maybe_bootstrap_goal_from_user_prompt(
     let baseline_usage = read_goal_usage_totals(&state.session);
     let next = GoalState::new_with_baseline_usage(objective.to_owned(), None, baseline_usage);
     state.gate.reset_goal_progress_baseline();
-    *state.goal.write() = Some(next.clone());
+    replace_session_goal(&state.session, &state.goal, Some(next.clone())).await;
     let meta_snapshot = {
         let mut meta = state.meta.write();
         meta.goal_state = Some(next.clone());
@@ -7556,6 +8354,7 @@ async fn publish_live_usage_and_goal(
     event_tx: &RuntimeEventSender,
     force: bool,
     persist_goal: bool,
+    refresh_main_context: bool,
 ) {
     let usage = read_prompt_usage(session, None, None);
     let totals = GoalUsageTotals::from_prompt_usage_model(&usage.totals);
@@ -7593,14 +8392,16 @@ async fn publish_live_usage_and_goal(
             let _ = event_tx.send(RuntimeEvent::GoalUpdated(Some(goal_snap)));
         }
     }
-    let ctx = read_context_info(session);
-    let prev_ctx = gate
-        .last_published_context_tokens
-        .load(Ordering::Acquire);
-    if force || ctx.used != prev_ctx {
-        gate.last_published_context_tokens
-            .store(ctx.used, Ordering::Release);
-        let _ = event_tx.send(RuntimeEvent::ContextUpdated(ctx));
+    if force || refresh_main_context {
+        let ctx = read_context_info(session);
+        let prev_ctx = gate
+            .last_published_context_tokens
+            .load(Ordering::Acquire);
+        if force || ctx.used != prev_ctx {
+            gate.last_published_context_tokens
+                .store(ctx.used, Ordering::Release);
+            let _ = event_tx.send(RuntimeEvent::ContextUpdated(ctx));
+        }
     }
 }
 
@@ -7769,10 +8570,18 @@ async fn project_watch_event(
                 .unwrap_or("transport")
                 .to_owned();
             let had_delta = ev.get("hadDelta").and_then(Value::as_bool).unwrap_or(false);
+            let cached_diag = gate.get_request_error_diag(&cid, &request_ref);
             let detail = ev
                 .get("details")
                 .and_then(Value::as_object)
-                .and_then(format_runtime_error_details);
+                .and_then(format_runtime_error_details)
+                .map(|d| append_request_id_diagnostic(d, cached_diag.clone()))
+                .or_else(|| {
+                    cached_diag
+                        .and_then(|d| d.request_id)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|id| format!("request_id: {}", id.trim()))
+                });
             let turn_id = (!tid.is_empty()).then_some(tid);
             let _ = event_tx.send(RuntimeEvent::AttemptRetry {
                 conversation_id: cid,
@@ -7798,16 +8607,19 @@ async fn project_watch_event(
                 event_tx,
                 false,
                 false,
+                cid == "main",
             )
             .await;
         }
         "turn_started" => {
+            gate.clear_turn_error_diag(&cid, &tid);
             let _ = event_tx.send(RuntimeEvent::TurnStarted {
                 conversation_id: cid,
                 turn_id: tid,
             });
         }
         "turn_completed" => {
+            gate.clear_turn_error_diag(&cid, &tid);
             if cid == "main" {
                 recap_gate.record_main_turn_completed(chrono::Utc::now().timestamp_millis());
             }
@@ -7819,6 +8631,7 @@ async fn project_watch_event(
                 event_tx,
                 cid == "main",
                 true,
+                cid == "main",
             )
             .await;
             let usage = read_prompt_usage(session, Some(&cid), Some(&tid));
@@ -7836,7 +8649,24 @@ async fn project_watch_event(
                 .and_then(Value::as_str)
                 .unwrap_or("turn-failed")
                 .to_owned();
-            let msg = format_turn_failed_watch_message(ev, &code);
+            // Strictly scope `turn_failed` diagnostics to `(cid, tid)` so recovered errors from
+            // earlier turns or non-turn `probe`/`compaction` runs never pollute unrelated failures.
+            let raw_diag = if matches!(
+                code.as_str(),
+                "turn-step-limit"
+                    | "turn-model-limit"
+                    | "turn-tool-limit"
+                    | "turn-duration-exceeded"
+            ) {
+                gate.clear_turn_error_diag(&cid, &tid);
+                None
+            } else {
+                gate.take_turn_error_diag(&cid, &tid)
+            };
+            let msg = append_request_id_diagnostic(
+                format_turn_failed_watch_message(ev, &code),
+                raw_diag,
+            );
             if cid == "main" {
                 let paused_goal = {
                     let mut g = goal_state.write();
@@ -7869,6 +8699,7 @@ async fn project_watch_event(
                 event_tx,
                 false,
                 true,
+                cid == "main",
             )
             .await;
             let _ = event_tx.send(RuntimeEvent::TurnFailed {
@@ -7879,6 +8710,17 @@ async fn project_watch_event(
             });
         }
         "turn_cancelled" => {
+            let deferred_turn_end = cid == "main"
+                && state_weak.upgrade().is_some_and(|state| {
+                    let mut slot = state.deferred_turn_id.lock();
+                    if slot.as_deref() == Some(tid.as_str()) {
+                        slot.take();
+                        true
+                    } else {
+                        false
+                    }
+                });
+            gate.clear_turn_error_diag(&cid, &tid);
             publish_live_usage_and_goal(
                 session,
                 state_weak,
@@ -7887,12 +8729,23 @@ async fn project_watch_event(
                 event_tx,
                 false,
                 true,
+                cid == "main",
             )
             .await;
-            let _ = event_tx.send(RuntimeEvent::TurnCancelled {
-                conversation_id: cid,
-                turn_id: tid,
-            });
+            if deferred_turn_end {
+                let usage = read_prompt_usage(session, Some(&cid), Some(&tid));
+                let _ = event_tx.send(RuntimeEvent::TurnCompleted {
+                    conversation_id: cid,
+                    turn_id: tid,
+                    usage,
+                    structured_output: None,
+                });
+            } else {
+                let _ = event_tx.send(RuntimeEvent::TurnCancelled {
+                    conversation_id: cid,
+                    turn_id: tid,
+                });
+            }
         }
         "tool" => {
             let call_ref = ev
@@ -7927,6 +8780,7 @@ async fn project_watch_event(
             };
             let is_error = matches!(status, ToolCallLifecycle::Failed)
                 || ev.get("error").is_some_and(|e| !e.is_null());
+            let cached_io = gate.get_call_io(&call_ref);
             let output_text = tool_val
                 .as_ref()
                 .and_then(|v| {
@@ -7937,8 +8791,11 @@ async fn project_watch_event(
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 })
-                .or_else(|| is_error.then(|| extract_tool_error_text(ev)).flatten());
-            let cached_io = gate.get_call_io(&call_ref);
+                .or_else(|| {
+                    is_error
+                        .then(|| extract_tool_error_text(ev, cached_io.error.as_ref()))
+                        .flatten()
+                });
             let mut raw_input = cached_io
                 .raw_input
                 .or_else(|| extract_tool_call_input(ev))
@@ -8085,6 +8942,7 @@ async fn project_watch_event(
                     goal_state,
                     gate,
                     event_tx,
+                    true,
                     true,
                     true,
                 )
@@ -8339,24 +9197,43 @@ fn spawn_interaction_driver(
                         .and_then(Value::as_str)
                         == Some("plan_approval");
                     if is_plan_approval {
-                        let plan_markdown = item
-                            .pointer("/payload/metadata/planMarkdown")
-                            .or_else(|| item.pointer("/metadata/planMarkdown"))
+                        let plan_markdown = interaction_metadata(&item, "planMarkdown")
                             .or_else(|| item.pointer("/payload/arguments/plan"))
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
-                        let is_amendment = item
-                            .pointer("/payload/metadata/isAmendment")
-                            .or_else(|| item.pointer("/metadata/isAmendment"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        let is_amendment =
+                            interaction_metadata(&item, "isAmendment").and_then(Value::as_bool).unwrap_or(false);
+                        let tool_call_id = item
+                            .get("callRef")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(iid)
+                            .to_owned();
+                        let submission_id = interaction_metadata(&item, "submissionId")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1);
+                        let artifact_revision = interaction_metadata(&item, "artifactRevision")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(submission_id);
+                        let artifact_hash = interaction_metadata(&item, "artifactHash")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                blake3::hash(plan_markdown.as_bytes())
+                                    .to_hex()
+                                    .to_string()
+                            });
                         let _ = event_tx.send(RuntimeEvent::InteractionRequested(
                             InteractionPrompt::PlanApproval {
                                 interaction_id: iid.to_owned(),
                                 conversation_id: cid,
+                                tool_call_id,
                                 plan_markdown,
                                 is_amendment,
+                                submission_id,
+                                artifact_revision,
+                                artifact_hash,
                             },
                         ));
                         publish_availability();
@@ -8534,7 +9411,7 @@ fn spawn_goal_command_driver(
                         budget,
                         baseline_usage,
                     );
-                    *goal_state.write() = Some(next.clone());
+                    replace_session_goal(&session, &goal_state, Some(next.clone())).await;
                     let (target_behavior, switched_behavior) = {
                         let mut b = behavior.write();
                         if *b == BehaviorId::Orchestrator {
@@ -9055,40 +9932,38 @@ fn extract_delegation_assigned_prompt(msg: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Convert only the selected positions inside `raw_msgs` into [`TranscriptMessage`]s, pairing
-/// `role == "tool"` results strictly for `callId`s referenced within the selected page.
+fn transcript_tool_result(
+    message: &Value,
+    gate: Option<&LiveToolGateState>,
+) -> (Option<String>, bool) {
+    let mut content = extract_message_text(message).unwrap_or_default();
+    let failed = message["isError"].as_bool().unwrap_or(false);
+    if failed
+        && let Some(gate) = gate
+        && let Some(call_ref) = message["callRef"].as_str()
+        && let Some(error) = gate.get_call_io(call_ref).error
+        && let Ok(mut receipt) = serde_json::from_str::<Value>(&content)
+        && let Some(reason) = host_tool_message(&receipt, &error)
+    {
+        receipt["error"]["message"] = reason.clone();
+        content = receipt.to_string();
+    }
+    (Some(content), failed)
+}
+
+/// Pair only the selected calls by Solaris callRef. Providers can reuse a
+/// callId across steps, including a failed call and its successful retry.
 fn convert_raw_positions_to_transcript(
     raw_msgs: &[Value],
     positions: &[usize],
     conversation_id: &str,
+    gate: Option<&LiveToolGateState>,
 ) -> Vec<TranscriptMessage> {
-    let mut needed_call_ids: HashSet<&str> = HashSet::new();
-    for &pos in positions {
-        if let Some(arr) = raw_msgs[pos].get("toolCalls").and_then(Value::as_array) {
-            for tc in arr {
-                if let Some(cid) = tc.get("id").and_then(Value::as_str)
-                    && !cid.is_empty()
-                {
-                    needed_call_ids.insert(cid);
-                }
-            }
-        }
-    }
-
-    let mut tool_results: std::collections::HashMap<&str, (String, bool)> =
-        std::collections::HashMap::with_capacity(needed_call_ids.len());
-    if !needed_call_ids.is_empty() {
-        for m in raw_msgs {
-            if m["role"].as_str() == Some("tool")
-                && let Some(cid) = m["callId"].as_str()
-                && needed_call_ids.contains(cid)
-            {
-                let content = extract_message_text(m).unwrap_or_default();
-                let is_err = m["isError"].as_bool().unwrap_or(false);
-                tool_results.insert(cid, (content, is_err));
-            }
-        }
-    }
+    let tool_results: std::collections::HashMap<_, _> = raw_msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| Some((m["callRef"].as_str()?, m)))
+        .collect();
 
     positions
         .iter()
@@ -9121,11 +9996,11 @@ fn convert_raw_positions_to_transcript(
                     arr.iter()
                         .map(|tc| {
                             let call_id = tc["id"].as_str().unwrap_or_default().to_owned();
-                            let (res_txt, is_err) = tool_results
-                                .get(call_id.as_str())
-                                .cloned()
-                                .map(|(t, e)| (Some(t), e))
-                                .unwrap_or((None, false));
+                            let (res_txt, is_err) = tc["callRef"]
+                                .as_str()
+                                .and_then(|key| tool_results.get(key))
+                                .map(|m| transcript_tool_result(m, gate))
+                                .unwrap_or_default();
                             TranscriptToolCall {
                                 call_id,
                                 name: tc["name"].as_str().unwrap_or_default().to_owned(),
@@ -9170,6 +10045,7 @@ pub(crate) trait IndexedHistoryReader {
         call_refs: &[&str],
         options: ToolFactsByRefsOptions,
     ) -> solaris_agent::Result<ToolFactsByRefsResult>;
+    fn turns(&self, conversation_id: &str) -> solaris_agent::Result<Vec<Value>>;
 }
 
 impl IndexedHistoryReader for Session {
@@ -9199,6 +10075,10 @@ impl IndexedHistoryReader for Session {
     ) -> solaris_agent::Result<ToolFactsByRefsResult> {
         Session::tool_facts_by_refs(self, call_refs, options)
     }
+
+    fn turns(&self, conversation_id: &str) -> solaris_agent::Result<Vec<Value>> {
+        Session::turns(self, Some(conversation_id))
+    }
 }
 
 impl IndexedHistoryReader for SessionInspector {
@@ -9227,6 +10107,131 @@ impl IndexedHistoryReader for SessionInspector {
         options: ToolFactsByRefsOptions,
     ) -> solaris_agent::Result<ToolFactsByRefsResult> {
         SessionInspector::tool_facts_by_refs(self, call_refs, options)
+    }
+
+    fn turns(&self, conversation_id: &str) -> solaris_agent::Result<Vec<Value>> {
+        SessionInspector::turns(self, Some(conversation_id), None)
+    }
+}
+
+/// Extract display-only `TurnPartialOutput` messages from Solaris v1.5.0 cancelled turns,
+/// preserving ordered `PartialOutputBlock` segments (`Reasoning` / `Text`) and their physical
+/// `afterMessageIndex` anchor without ever writing synthetic `StoredMessage` records.
+fn collect_cancelled_partial_outputs<R: IndexedHistoryReader>(
+    reader: &R,
+    conversation_id: &str,
+) -> Vec<(Option<u64>, Vec<TranscriptMessage>)> {
+    let turns = match reader.turns(conversation_id) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for turn in turns {
+        if turn.get("status").and_then(Value::as_str) != Some("cancelled") {
+            continue;
+        }
+        let Some(po_val) = turn.get("partialOutput").filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(po) = TurnPartialOutput::from_json(po_val) else {
+            continue;
+        };
+        let created_at = turn
+            .get("completedAt")
+            .or_else(|| turn.get("updatedAt"))
+            .or_else(|| turn.get("createdAt"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let anchor_idx = po.after_message_index.unwrap_or(0);
+        let mut rendered_msgs = Vec::new();
+        let mut pending_reasoning = String::new();
+        let mut pending_text = String::new();
+        let flush_segment = |msgs: &mut Vec<TranscriptMessage>,
+                             reasoning_buf: &mut String,
+                             text_buf: &mut String| {
+            if reasoning_buf.is_empty() && text_buf.is_empty() {
+                return;
+            }
+            let reasoning = (!reasoning_buf.is_empty()).then(|| std::mem::take(reasoning_buf));
+            let text = std::mem::take(text_buf);
+            msgs.push(TranscriptMessage {
+                index: anchor_idx,
+                role: "assistant".to_owned(),
+                text,
+                reasoning,
+                images_count: 0,
+                tool_calls: Vec::new(),
+                synthetic: true,
+                created_at: created_at.clone(),
+            });
+        };
+        for block in &po.blocks {
+            match block {
+                PartialOutputBlock::Reasoning { text } => {
+                    if !pending_text.is_empty() {
+                        flush_segment(&mut rendered_msgs, &mut pending_reasoning, &mut pending_text);
+                    }
+                    pending_reasoning.push_str(text);
+                }
+                PartialOutputBlock::Text { text } => {
+                    pending_text.push_str(text);
+                }
+            }
+        }
+        flush_segment(&mut rendered_msgs, &mut pending_reasoning, &mut pending_text);
+        if po.truncated
+            && let Some(last_seg) = rendered_msgs.last_mut()
+        {
+            const TRUNCATED_SUFFIX: &str = "\n\n… [partial output truncated]";
+            if !last_seg.text.is_empty() {
+                last_seg.text.push_str(TRUNCATED_SUFFIX);
+            } else if let Some(ref mut r) = last_seg.reasoning {
+                r.push_str(TRUNCATED_SUFFIX);
+            }
+        }
+        if !rendered_msgs.is_empty() {
+            out.push((po.after_message_index, rendered_msgs));
+        }
+    }
+    out
+}
+
+/// Interleave display-only cancelled-turn partial outputs into a hydrated transcript window
+/// `[window_lo, window_hi_exclusive)` using `afterMessageIndex` causal anchors.
+fn interleave_cancelled_partials(
+    messages: &mut Vec<TranscriptMessage>,
+    partials: &[(Option<u64>, Vec<TranscriptMessage>)],
+    window_lo: Option<u64>,
+    window_hi_exclusive: Option<u64>,
+    includes_conv_start: bool,
+) {
+    if partials.is_empty() {
+        return;
+    }
+    let mut leading_insert_pos = 0usize;
+    for (anchor, items) in partials {
+        match anchor {
+            None => {
+                if !includes_conv_start {
+                    continue;
+                }
+                for item in items {
+                    messages.insert(leading_insert_pos, item.clone());
+                    leading_insert_pos += 1;
+                }
+            }
+            Some(after_idx) => {
+                let in_lo = window_lo.is_none_or(|lo| *after_idx >= lo);
+                let in_hi = window_hi_exclusive.is_none_or(|hi| *after_idx < hi);
+                if !in_lo || !in_hi {
+                    continue;
+                }
+                let pos = messages.partition_point(|m| m.index <= *after_idx);
+                for (offset, item) in items.iter().enumerate() {
+                    messages.insert(pos + offset, item.clone());
+                }
+            }
+        }
     }
 }
 
@@ -9393,6 +10398,7 @@ fn read_messages_page_indexed<R: IndexedHistoryReader>(
     conversation_id: &str,
     query: HistoryPageQuery,
     max_bytes: Option<usize>,
+    gate: Option<&LiveToolGateState>,
 ) -> anyhow::Result<HistoryPage> {
     let roles: &[&str] = if conversation_id == "main" {
         &NON_TOOL_ROLES
@@ -9403,17 +10409,74 @@ fn read_messages_page_indexed<R: IndexedHistoryReader>(
     if conversation_id != "main" {
         non_tool.retain(|s| s.role != "event" || s.event.as_deref() == Some("delegation_assigned"));
     }
+    let partials = collect_cancelled_partial_outputs(reader, conversation_id);
+    let partial_count: usize = partials.iter().map(|(_, items)| items.len()).sum();
     let total_messages = non_tool.len();
     if total_messages == 0 {
+        let only_partials: Vec<TranscriptMessage> = partials
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .collect();
+        let total_p = only_partials.len();
+        if total_p == 0 {
+            return Ok(HistoryPage {
+                session_id: session_id.to_owned(),
+                conversation_id: conversation_id.to_owned(),
+                messages: Vec::new(),
+                total_messages: 0,
+                oldest_index: None,
+                newest_index: None,
+                has_older: false,
+                has_newer: false,
+            });
+        }
+        let (mut p_start, mut p_end, p_anchor) = match query {
+            HistoryPageQuery::Latest { limit } => {
+                let take = limit.max(1).min(total_p);
+                (total_p - take, total_p, None)
+            }
+            HistoryPageQuery::Before { before_index, limit } => {
+                if before_index == 0 {
+                    (0, 0, None)
+                } else {
+                    let take = limit.max(1).min(total_p);
+                    (total_p - take, total_p, None)
+                }
+            }
+            HistoryPageQuery::After { .. } => (total_p, total_p, None),
+            HistoryPageQuery::Around { after, .. } => (0, (1 + after).min(total_p), Some(0)),
+        };
+        if p_start >= p_end {
+            return Ok(HistoryPage {
+                session_id: session_id.to_owned(),
+                conversation_id: conversation_id.to_owned(),
+                messages: Vec::new(),
+                total_messages: total_p,
+                oldest_index: None,
+                newest_index: None,
+                has_older: p_start > 0,
+                has_newer: p_end < total_p,
+            });
+        }
+        let mut slice: Vec<TranscriptMessage> = only_partials[p_start..p_end].to_vec();
+        if let Some(budget) = max_bytes
+            && slice.len() > 1
+        {
+            let sizes: Vec<usize> = slice.iter().map(estimate_transcript_message_bytes).collect();
+            let (ls, le) = trim_window_for_budget(query, &sizes, budget, p_start, p_anchor);
+            p_start += ls;
+            p_end = p_start + (le - ls);
+            slice = slice.drain(ls..le).collect();
+        }
         return Ok(HistoryPage {
             session_id: session_id.to_owned(),
             conversation_id: conversation_id.to_owned(),
-            messages: Vec::new(),
-            total_messages: 0,
-            oldest_index: None,
-            newest_index: None,
-            has_older: false,
-            has_newer: false,
+            messages: slice,
+            total_messages: total_p,
+            oldest_index: Some(0),
+            newest_index: Some(0),
+            has_older: p_start > 0,
+            has_newer: p_end < total_p,
         });
     }
 
@@ -9499,31 +10562,78 @@ fn read_messages_page_indexed<R: IndexedHistoryReader>(
         })
         .map(|(pos, _)| pos)
         .collect();
-    let mut messages = convert_raw_positions_to_transcript(&raw_msgs, &positions, conversation_id);
+    let mut messages =
+        convert_raw_positions_to_transcript(&raw_msgs, &positions, conversation_id, gate);
     enrich_transcript_read_artifacts(reader, &mut messages);
 
+    // Interleave cancelled-turn partial outputs BEFORE final `max_bytes` budget trimming so
+    // multi-KiB `TurnPartialOutput` blocks are strictly bounded by `max_bytes`, while keeping
+    // `oldest_index` / `newest_index` anchored to real non-synthetic `StoredMessage` indices.
+    let pre_trim_oldest = messages.first().map(|m| m.index);
+    let includes_start = start == 0;
+    let window_lo = if includes_start {
+        Some(0)
+    } else {
+        pre_trim_oldest
+    };
+    let window_hi_exclusive = non_tool.get(end).map(|s| s.index);
+    let target_anchor_msg_idx = anchor_pos.and_then(|ap| non_tool.get(ap).map(|s| s.index));
+    interleave_cancelled_partials(
+        &mut messages,
+        &partials,
+        window_lo,
+        window_hi_exclusive,
+        includes_start,
+    );
+
+    let mut trimmed_partial_left = false;
+    let mut trimmed_partial_right = false;
     if let Some(budget) = max_bytes
         && messages.len() > 1
     {
         let sizes: Vec<usize> = messages.iter().map(estimate_transcript_message_bytes).collect();
+        let merged_anchor = target_anchor_msg_idx.and_then(|t_idx| {
+            messages
+                .iter()
+                .position(|m| !m.synthetic && m.index == t_idx)
+        });
         let (local_start, local_end) =
-            trim_window_for_budget(query, &sizes, budget, start, anchor_pos);
-        start += local_start;
-        end = start + (local_end - local_start);
+            trim_window_for_budget(query, &sizes, budget, 0, merged_anchor);
+        let dropped_real_left = messages[..local_start]
+            .iter()
+            .filter(|m| !m.synthetic)
+            .count();
+        let dropped_real_right = messages[local_end..]
+            .iter()
+            .filter(|m| !m.synthetic)
+            .count();
+        trimmed_partial_left = local_start > 0 && dropped_real_left == 0;
+        trimmed_partial_right = local_end < messages.len() && dropped_real_right == 0;
+        start += dropped_real_left;
+        end = end.saturating_sub(dropped_real_right);
         messages = messages.drain(local_start..local_end).collect();
     }
 
-    let oldest_index = messages.first().map(|m| m.index);
-    let newest_index = messages.last().map(|m| m.index);
+    let oldest_index = messages
+        .iter()
+        .find(|m| !(m.role == "assistant" && m.synthetic))
+        .or_else(|| messages.first())
+        .map(|m| m.index);
+    let newest_index = messages
+        .iter()
+        .rev()
+        .find(|m| !(m.role == "assistant" && m.synthetic))
+        .or_else(|| messages.last())
+        .map(|m| m.index);
     Ok(HistoryPage {
         session_id: session_id.to_owned(),
         conversation_id: conversation_id.to_owned(),
         messages,
-        total_messages,
+        total_messages: total_messages + partial_count,
         oldest_index,
         newest_index,
-        has_older: start > 0,
-        has_newer: end < total_messages,
+        has_older: start > 0 || trimmed_partial_left,
+        has_newer: end < total_messages || trimmed_partial_right,
     })
 }
 
@@ -9760,6 +10870,7 @@ fn read_prompt_history_indexed<R: IndexedHistoryReader>(
 pub(crate) fn read_all_messages_with_last_model_indexed<R: IndexedHistoryReader>(
     reader: &R,
     conversation_id: &str,
+    gate: Option<&LiveToolGateState>,
 ) -> anyhow::Result<(Vec<TranscriptMessage>, Option<String>)> {
     let raw_msgs = fetch_raw_index_range(reader, conversation_id, 0, None)?;
     let last_model = raw_msgs
@@ -9781,16 +10892,12 @@ pub(crate) fn read_all_messages_with_last_model_indexed<R: IndexedHistoryReader>
         })
         .map(|(idx, _)| idx)
         .collect();
-    let mut messages = convert_raw_positions_to_transcript(&raw_msgs, &positions, conversation_id);
+    let mut messages =
+        convert_raw_positions_to_transcript(&raw_msgs, &positions, conversation_id, gate);
     enrich_transcript_read_artifacts(reader, &mut messages);
+    let partials = collect_cancelled_partial_outputs(reader, conversation_id);
+    interleave_cancelled_partials(&mut messages, &partials, None, None, true);
     Ok((messages, last_model))
-}
-
-fn read_all_messages_indexed<R: IndexedHistoryReader>(
-    reader: &R,
-    conversation_id: &str,
-) -> anyhow::Result<Vec<TranscriptMessage>> {
-    read_all_messages_with_last_model_indexed(reader, conversation_id).map(|(msgs, _)| msgs)
 }
 
 fn format_prompt_display_text(parts: &[ContentPart]) -> Option<String> {
@@ -10040,9 +11147,20 @@ fn read_history_meta_indexed<R: IndexedHistoryReader>(
         Ok(p) => p,
         Err(_) => return HistoryMeta::default(),
     };
+    let partial_count: usize = collect_cancelled_partial_outputs(reader, conversation_id)
+        .iter()
+        .map(|(_, items)| items.len())
+        .sum();
     let total_messages = first.total_matching;
     if total_messages == 0 {
-        return HistoryMeta::default();
+        if partial_count == 0 {
+            return HistoryMeta::default();
+        }
+        return HistoryMeta {
+            total_messages: partial_count,
+            total_turns: 0,
+            latest_index: Some(0),
+        };
     }
     if first.next_cursor.is_none() {
         let total_turns = first
@@ -10052,7 +11170,7 @@ fn read_history_meta_indexed<R: IndexedHistoryReader>(
             .count();
         let latest_index = first.items.last().map(|s| s.index);
         return HistoryMeta {
-            total_messages,
+            total_messages: total_messages + partial_count,
             total_turns,
             latest_index,
         };
@@ -10075,7 +11193,7 @@ fn read_history_meta_indexed<R: IndexedHistoryReader>(
         .unwrap_or(0);
 
     HistoryMeta {
-        total_messages,
+        total_messages: total_messages + partial_count,
         total_turns,
         latest_index,
     }
@@ -11386,6 +12504,89 @@ context_window = 64000
     }
 
     #[tokio::test]
+    async fn goal_reads_follow_session_state_for_existing_and_new_children() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = RuntimeConfig::from_toml(
+            toml::from_str(
+                r#"
+[provider.test]
+api_backend = "chat_completions"
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+[provider.test.models.flash]
+display_name = "Flash"
+"#,
+            )
+            .unwrap(),
+            Some(ws.path()),
+        )
+        .unwrap();
+        let ctrl = RuntimeController::new(
+            ws.path().to_owned(),
+            Some(home.path().to_owned()),
+            cfg,
+            Some(ScriptedProtocol::new(vec![])),
+        );
+        let snap = ctrl.new_session(NewSessionParams::default()).await.unwrap();
+        assert!(!snap.available_tools.iter().any(|t| t == "get_goal"));
+        let sid = snap.session_id;
+        let offers = |child: &solaris_agent::ConversationHandle, name: &str| {
+            child.list_tools(None).unwrap().iter().any(|tool| {
+                tool.name == name
+                    && matches!(tool.status, ToolStatus::Active | ToolStatus::Deferred)
+            })
+        };
+        let explore = || {
+            let mut opts = solaris_agent::CreateConversationOptions::new("explore");
+            opts.parent_id = Some("main".to_owned());
+            opts
+        };
+        {
+            let st = ctrl.require_active().await.unwrap();
+            let children = st.session.conversations();
+            let child = children.create(explore()).await.unwrap();
+            assert!(!offers(&child, "get_goal"));
+            ctrl.set_tool_override_for(None, "get_goal", TriStateOverride::Enabled)
+                .await
+                .unwrap();
+            assert!(!offers(&child, "get_goal"));
+            let mut goal = GoalState::new("Review the change", None);
+            goal.status = GoalStatus::Paused;
+            ctrl.set_goal(Some(goal)).await.unwrap();
+            assert!(offers(&child, "get_goal"));
+            assert!(!offers(&child, "create_goal"));
+            assert!(!offers(&child, "update_goal"));
+            let second = children.create(explore()).await.unwrap();
+            assert!(offers(&second, "get_goal"));
+        }
+        ctrl.close_session(&sid, "test").await;
+        let restored = ctrl.load_session(&sid).await.unwrap();
+        assert!(restored.available_tools.iter().any(|t| t == "get_goal"));
+        {
+            let st = ctrl.require_active().await.unwrap();
+            let child = st.session.conversations().create(explore()).await.unwrap();
+            ctrl.set_goal(None).await.unwrap();
+            assert!(!offers(&child, "get_goal"));
+        }
+        ctrl.close_session(&sid, "test").await;
+        let restored = ctrl.load_session(&sid).await.unwrap();
+        assert!(!restored.available_tools.iter().any(|t| t == "get_goal"));
+        {
+            let st = ctrl.require_active().await.unwrap();
+            let child = st.session.conversations().create(explore()).await.unwrap();
+            ctrl.set_tool_override_for(None, "get_goal", TriStateOverride::Disabled)
+                .await
+                .unwrap();
+            ctrl.set_goal(Some(GoalState::new("New goal", None)))
+                .await
+                .unwrap();
+            assert!(!offers(&child, "get_goal"));
+        }
+        ctrl.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn behavior_guards_goal_pause_and_wakeup() {
         let tmp = tempfile::tempdir().unwrap();
         let grow_home = tmp.path().join("grow-home");
@@ -12040,6 +13241,20 @@ display_name = "Flash"
     }
 
     #[test]
+    fn transcript_preserves_failures_when_a_model_reuses_a_call_id() {
+        let messages = [
+            json!({"role":"assistant","toolCalls":[{"id":"1","callRef":"first"}]}),
+            json!({"role":"tool","callId":"1","callRef":"first","isError":true,"content":"failed"}),
+            json!({"role":"assistant","toolCalls":[{"id":"1","callRef":"second"}]}),
+            json!({"role":"tool","callId":"1","callRef":"second","content":"ok"}),
+        ];
+        let page = convert_raw_positions_to_transcript(&messages, &[0, 2], "child", None);
+        assert!(page[0].tool_calls[0].is_error);
+        assert_eq!(page[0].tool_calls[0].result_text.as_deref(), Some("failed"));
+        assert_eq!(page[1].tool_calls[0].result_text.as_deref(), Some("ok"));
+    }
+
+    #[test]
     fn extract_solaris_tool_io_parses_prepared_raw_arguments_and_receipt_json() {
         let observe_record = json!({
             "name": "conversation_observe",
@@ -12293,9 +13508,16 @@ context_window = 64000
             classify_tool_call_lifecycle(&uncertain, None),
             ToolCallLifecycle::Failed
         );
+        let host_error = solaris_agent::Error::new("tool-execution-failed", 500)
+            .with_details(json!({"message": "Late failure"}));
         assert_eq!(
-            extract_tool_error_text(&uncertain).as_deref(),
+            extract_tool_error_text(&uncertain, Some(&host_error)).as_deref(),
             Some("tool-timeout (effect uncertain)")
+        );
+        let cancelled = json!({"status": "cancelled", "errorCode": "cancelled"});
+        assert_eq!(
+            extract_tool_error_text(&cancelled, Some(&host_error)).as_deref(),
+            Some("cancelled")
         );
 
         let detailed_err = json!({
@@ -12311,7 +13533,7 @@ context_window = 64000
             }
         });
         assert_eq!(
-            extract_tool_error_text(&detailed_err).as_deref(),
+            extract_tool_error_text(&detailed_err, None).as_deref(),
             Some("No such file or directory: handoffs.md")
         );
 
@@ -13029,7 +14251,15 @@ default = "test/m1"
             let st = ctrl.session_state(Some(&sid)).await.unwrap();
             (st.goal.read().clone(), st.meta.read().goal_state.clone())
         };
-        let active_goal = state_goal.expect("prompt in Goal behavior must immediately activate GoalState");
+        let active_goal =
+            state_goal.expect("prompt in Goal behavior must immediately activate GoalState");
+        assert!(
+            ctrl.active_session_tools()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| { t.name == "get_goal" && t.status == ToolStatus::Active })
+        );
         assert_eq!(active_goal.status, GoalStatus::Active);
         assert_eq!(
             active_goal.objective,
@@ -15524,7 +16754,8 @@ max_output_tokens = 4096
 
         // 4. Full transcript export path (`read_all_messages_with_last_model_indexed`) matches.
         let (child_all, _) =
-            read_all_messages_with_last_model_indexed(&*st.session, "c_idle").unwrap();
+            read_all_messages_with_last_model_indexed(&*st.session, "c_idle", Some(&st.gate))
+                .unwrap();
         assert!(
             child_all.iter().any(|m| {
                 m.role == "user" && m.text == "Investigate schema v7 delegation"
@@ -15532,7 +16763,8 @@ max_output_tokens = 4096
             "offline export path must project child delegation_assigned prompt: {child_all:?}"
         );
         let (main_all, _) =
-            read_all_messages_with_last_model_indexed(&*st.session, "main").unwrap();
+            read_all_messages_with_last_model_indexed(&*st.session, "main", Some(&st.gate))
+                .unwrap();
         assert!(
             main_all.iter().all(|m| m.role != "event"),
             "offline export path must filter out internal runtime events on main: {main_all:?}"
@@ -16769,5 +18001,680 @@ context_window = 200000
         ctrl.shutdown().await;
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
+    }
+
+    #[tokio::test]
+    async fn cancelled_streaming_turn_replays_v1_5_partial_output_without_polluting_next_llm_request() {
+        struct CancelablePartialProtocol {
+            hold_first_turn: std::sync::atomic::AtomicBool,
+            hold_notify: Arc<tokio::sync::Notify>,
+            seen_turn_payloads: Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Protocol for CancelablePartialProtocol {
+            async fn stream(
+                &self,
+                request: Value,
+            ) -> solaris_agent::Result<solaris_agent::ModelStream> {
+                let req_str = request.to_string();
+                if req_str.contains("generating the session title") {
+                    let text = r#"{"session_title":"Partial Cancel Replay"}"#;
+                    return Ok(Box::pin(futures::stream::iter(vec![Ok(json!({
+                        "type": "result",
+                        "text": text,
+                        "stop": "stop",
+                        "usage": { "input": 1, "output": 1 }
+                    }))])));
+                }
+                if req_str.contains("Write ONE sentence recap body") {
+                    return Ok(Box::pin(futures::stream::iter(vec![Ok(json!({
+                        "type": "result",
+                        "text": "Recap body.",
+                        "stop": "stop",
+                        "usage": { "input": 1, "output": 1 }
+                    }))])));
+                }
+                self.seen_turn_payloads.lock().push(req_str);
+                if self
+                    .hold_first_turn
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    let hold = Arc::clone(&self.hold_notify);
+                    let stream = futures::stream::unfold(0u8, move |step| {
+                        let hold = Arc::clone(&hold);
+                        async move {
+                            match step {
+                                0 => Some((
+                                    Ok(json!({
+                                        "type": "delta",
+                                        "kind": "reasoning",
+                                        "text": "Planning bounded anchor..."
+                                    })),
+                                    1,
+                                )),
+                                1 => Some((
+                                    Ok(json!({
+                                        "type": "delta",
+                                        "kind": "text",
+                                        "text": "Halfway streamed before Esc"
+                                    })),
+                                    2,
+                                )),
+                                _ => {
+                                    hold.notified().await;
+                                    None
+                                }
+                            }
+                        }
+                    });
+                    return Ok(Box::pin(stream));
+                }
+
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(json!({
+                        "type": "delta",
+                        "kind": "text",
+                        "text": "Complete Turn 2 answer"
+                    })),
+                    Ok(json!({
+                        "type": "result",
+                        "text": "Complete Turn 2 answer",
+                        "stop": "stop",
+                        "usage": { "input": 12, "output": 6 }
+                    })),
+                ])))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let grow_home = tmp.path().join("grow-home");
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&grow_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            grow_home.join("config.toml"),
+            r#"
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+api_key = "sk-test"
+
+[provider.test.models.mock]
+display_name = "Mock"
+context_window = 64000
+"#,
+        )
+        .unwrap();
+
+        let seen_payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let proto = Arc::new(CancelablePartialProtocol {
+            hold_first_turn: std::sync::atomic::AtomicBool::new(true),
+            hold_notify: Arc::new(tokio::sync::Notify::new()),
+            seen_turn_payloads: Arc::clone(&seen_payloads),
+        });
+        let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+        let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+        let mut rx = ctrl.subscribe();
+        let sid = "sess-v15-partial-replay".to_owned();
+        ctrl.new_session(NewSessionParams {
+            session_id: Some(sid.clone()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        ctrl.submit_prompt(
+            vec![ContentPart::text("Explain Solaris v1.5 partialOutput")],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let mut saw_reasoning = false;
+        let mut saw_text = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && (!saw_reasoning || !saw_text) {
+            if let Ok(Ok(env)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                match env.event {
+                    RuntimeEvent::ReasoningDelta { delta, .. }
+                        if delta.contains("Planning bounded anchor") =>
+                    {
+                        saw_reasoning = true;
+                    }
+                    RuntimeEvent::TextDelta { delta, .. }
+                        if delta.contains("Halfway streamed before Esc") =>
+                    {
+                        saw_text = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_reasoning && saw_text, "expected live streaming deltas before cancel");
+
+        ctrl.cancel_turn(false).await.unwrap();
+        let mut saw_cancelled = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+                && matches!(env.event, RuntimeEvent::TurnCancelled { .. })
+            {
+                saw_cancelled = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled, "expected TurnCancelled watch event");
+
+        let page1 = ctrl
+            .read_messages_page(&sid, "main", HistoryPageQuery::Latest { limit: 20 }, None)
+            .await
+            .unwrap();
+        assert_eq!(page1.messages.len(), 2);
+        assert_eq!(page1.messages[0].role, "user");
+        assert_eq!(page1.messages[0].text, "Explain Solaris v1.5 partialOutput");
+        assert_eq!(page1.messages[1].role, "assistant");
+        assert!(page1.messages[1].synthetic);
+        assert_eq!(
+            page1.messages[1].reasoning.as_deref(),
+            Some("Planning bounded anchor...")
+        );
+        assert_eq!(page1.messages[1].text, "Halfway streamed before Esc");
+
+        // Submit Turn 2: cancelled partialOutput MUST NOT enter Turn 2's LLM projection!
+        ctrl.submit_prompt(vec![ContentPart::text("Follow-up after cancel")], false)
+            .await
+            .unwrap();
+        let mut saw_turn2_completed = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+                && matches!(env.event, RuntimeEvent::TurnCompleted { .. })
+            {
+                saw_turn2_completed = true;
+                break;
+            }
+        }
+        assert!(saw_turn2_completed, "Turn 2 must complete");
+
+        let turn2_payload = seen_payloads.lock().last().cloned().unwrap_or_default();
+        assert!(
+            !turn2_payload.contains("Halfway streamed before Esc")
+                && !turn2_payload.contains("Planning bounded anchor"),
+            "display-only TurnPartialOutput must never pollute future LLM projections"
+        );
+
+        let page2 = ctrl
+            .read_messages_page(&sid, "main", HistoryPageQuery::Latest { limit: 20 }, None)
+            .await
+            .unwrap();
+        assert_eq!(page2.messages.len(), 4);
+        assert_eq!(page2.messages[0].text, "Explain Solaris v1.5 partialOutput");
+        assert_eq!(page2.messages[1].text, "Halfway streamed before Esc");
+        assert_eq!(page2.messages[2].text, "Follow-up after cancel");
+        assert_eq!(page2.messages[3].text, "Complete Turn 2 answer");
+
+        let older_page = ctrl
+            .read_messages_page(
+                &sid,
+                "main",
+                HistoryPageQuery::Before {
+                    before_index: 1,
+                    limit: 10,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(older_page.messages.len(), 2);
+        assert_eq!(older_page.messages[0].text, "Explain Solaris v1.5 partialOutput");
+        assert_eq!(older_page.messages[1].text, "Halfway streamed before Esc");
+
+        ctrl.shutdown().await;
+
+        let offline = crate::storage::inspect_session_transcript_in(&grow_home, &sid).unwrap();
+        let main_conv = offline
+            .conversations
+            .iter()
+            .find(|c| c.conversation_id == "main")
+            .unwrap();
+        assert_eq!(main_conv.messages.len(), 4);
+        assert_eq!(main_conv.messages[1].text, "Halfway streamed before Esc");
+        assert_eq!(
+            main_conv.messages[1].reasoning.as_deref(),
+            Some("Planning bounded anchor...")
+        );
+    }
+
+    #[test]
+    fn model_error_policy_promotes_vendor_overflow_to_compact_and_surfaces_request_id() {
+        let gate = LiveToolGateState::new(
+            PermissionMode::AlwaysApprove,
+            None,
+            Default::default(),
+            None,
+        );
+        let policy = build_model_error_policy(Arc::clone(&gate));
+        let ModelErrorPolicy::Custom(ref cb) = policy else {
+            panic!("expected custom ModelErrorPolicy");
+        };
+
+        let raw = solaris_agent::UpstreamRawError {
+            http_status: Some(400),
+            content_type: Some("application/json".to_owned()),
+            retry_after: None,
+            request_id: Some("req_vendor_ctx_99".to_owned()),
+            body: Some(
+                r#"{"error":{"message":"This model's maximum context length is 128000 tokens"}}"#
+                    .to_owned(),
+            ),
+            truncated: false,
+            json: None,
+            cause: None,
+        };
+        let base_ctx = ModelErrorContext {
+            session_id: "s1".to_owned(),
+            conversation_id: "main".to_owned(),
+            turn_id: Some("t1".to_owned()),
+            profile_id: "grow".to_owned(),
+            purpose: ModelErrorPurpose::Turn,
+            request_ref: "req_ref_1".to_owned(),
+            model: "openai/gpt-5".to_owned(),
+            provider_id: "openai".to_owned(),
+            protocol: solaris_agent::ModelProtocol::ChatCompletions,
+            attempt_number: 1,
+            max_attempts: 3,
+            had_delta: false,
+            retry_on_mid_stream: false,
+            overflow_compacted: false,
+            compaction_available: true,
+            error: ModelErrorSnapshot {
+                code: "invalid-request".to_owned(),
+                message: "invalid-request".to_owned(),
+                retryable: false,
+                retry_after_ms: 0,
+                details: Some(json!({ "status": 400 })),
+                raw: Some(raw),
+            },
+            default_decision: DefaultModelErrorDecision::Fail,
+        };
+
+        assert_eq!(cb(&base_ctx), ModelErrorDecision::CompactAndRetry);
+        let retry_diag = gate.get_request_error_diag("main", "req_ref_1");
+        assert_eq!(
+            append_request_id_diagnostic("Retrying attempt".to_owned(), retry_diag),
+            "Retrying attempt [request_id: req_vendor_ctx_99]"
+        );
+        let turn_diag = gate.take_turn_error_diag("main", "t1");
+        assert_eq!(
+            append_request_id_diagnostic("Provider rejected request".to_owned(), turn_diag),
+            "Provider rejected request [request_id: req_vendor_ctx_99]"
+        );
+        // Taking turn_diag consumes `(main, t1)` so subsequent turns never inherit stale trace IDs.
+        assert!(gate.take_turn_error_diag("main", "t1").is_none());
+
+        // Sideband Probe / Compaction errors must NOT pollute turn-scoped diagnostics.
+        for non_turn_purpose in [ModelErrorPurpose::Probe, ModelErrorPurpose::Compaction] {
+            let mut sideband_ctx = base_ctx.clone();
+            sideband_ctx.purpose = non_turn_purpose;
+            sideband_ctx.turn_id = Some("t_sideband".to_owned());
+            sideband_ctx.request_ref = "req_sideband".to_owned();
+            let _ = cb(&sideband_ctx);
+            assert!(
+                gate.take_turn_error_diag("main", "t_sideband").is_none(),
+                "non-Turn purpose {non_turn_purpose:?} must never populate turn_error_diags"
+            );
+            assert!(
+                gate.get_request_error_diag("main", "req_sideband").is_some(),
+                "request-scoped retry diagnostic remains available by exact request_ref"
+            );
+        }
+
+        // Explicit turn lifecycle cleanup (`turn_started` / `turn_completed` / `turn_cancelled`)
+        // evicts `(cid, tid)` diagnostics so later turns (`t2`) stay isolated.
+        let mut t1_transient = base_ctx.clone();
+        t1_transient.request_ref = "req_t1_transient".to_owned();
+        let _ = cb(&t1_transient);
+        gate.clear_turn_error_diag("main", "t1");
+        assert!(gate.take_turn_error_diag("main", "t1").is_none());
+        assert!(gate.take_turn_error_diag("main", "t2").is_none());
+
+        let mut already_compacted = base_ctx.clone();
+        already_compacted.overflow_compacted = true;
+        assert_eq!(cb(&already_compacted), ModelErrorDecision::Default);
+
+        let mut quota_ctx = base_ctx;
+        quota_ctx.error.details = Some(json!({
+            "status": 429,
+            "upstream": { "code": "insufficient_quota", "message": "Quota exceeded" }
+        }));
+        quota_ctx.error.code = "rate-limit".to_owned();
+        quota_ctx.error.raw = None;
+        assert_eq!(cb(&quota_ctx), ModelErrorDecision::Fail);
+    }
+
+    #[tokio::test]
+    async fn enabled_mcp_locks_tool_discovery_always_for_turn_one_kv_cache_stability() {
+        struct InspectToolsProtocol {
+            seen_tool_names: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Protocol for InspectToolsProtocol {
+            async fn stream(
+                &self,
+                request: Value,
+            ) -> solaris_agent::Result<solaris_agent::ModelStream> {
+                let req_str = request.to_string();
+                if !req_str.contains("generating the session title")
+                    && !req_str.contains("Write ONE sentence recap body")
+                {
+                    let names: Vec<String> = request
+                        .pointer("/payload/tools")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| {
+                                    t.pointer("/function/name")
+                                        .or_else(|| t.get("name"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.seen_tool_names.lock().push(names);
+                }
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(json!({"type": "delta", "kind": "text", "text": "ok"})),
+                    Ok(json!({
+                        "type": "result",
+                        "text": "ok",
+                        "stop": "stop",
+                        "usage": { "input": 5, "output": 2 }
+                    })),
+                ])))
+            }
+        }
+
+        for (case_label, mcp_section, expect_search_tools) in [
+            ("no_mcp", "", false),
+            (
+                "disk_disabled_mcp",
+                "\n[mcp_servers.disabled_stdio]\nenabled = false\ncommand = \"nonexistent-mcp-binary-for-test\"\n",
+                true,
+            ),
+            (
+                "disk_enabled_mcp",
+                "\n[mcp_servers.pending_stdio]\nenabled = true\ncommand = \"nonexistent-mcp-binary-for-test\"\n",
+                true,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let grow_home = tmp.path().join("grow-home");
+            let ws = tmp.path().join("workspace");
+            std::fs::create_dir_all(&grow_home).unwrap();
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::write(
+                grow_home.join("config.toml"),
+                format!(
+                    r#"
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+api_key = "sk-test"
+
+[provider.test.models.mock]
+display_name = "Mock"
+context_window = 64000
+{mcp_section}
+"#
+                ),
+            )
+            .unwrap();
+
+            let seen_tools = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let proto = Arc::new(InspectToolsProtocol {
+                seen_tool_names: Arc::clone(&seen_tools),
+            });
+            let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+            let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+            let mut rx = ctrl.subscribe();
+            ctrl.new_session(NewSessionParams {
+                permission_mode: Some(PermissionMode::AlwaysApprove),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            ctrl.submit_prompt(vec![ContentPart::text("Turn 1 prefix probe")], false)
+                .await
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(env)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+                    && matches!(env.event, RuntimeEvent::TurnCompleted { .. })
+                {
+                    break;
+                }
+            }
+            let first_turn_tools = seen_tools.lock().first().cloned().unwrap_or_default();
+            assert_eq!(
+                first_turn_tools.iter().any(|n| n == "search_tools"),
+                expect_search_tools,
+                "case={case_label}: unexpected search_tools presence in Turn 1 tools {first_turn_tools:?}"
+            );
+            ctrl.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn cancelled_partial_output_pagination_enforces_empty_cursors_truncation_and_max_bytes_budget() {
+        struct StubHistoryReader {
+            summaries: Vec<MessageSummary>,
+            raw_messages: Vec<Value>,
+            turns: Vec<Value>,
+        }
+
+        impl IndexedHistoryReader for StubHistoryReader {
+            fn messages_page(
+                &self,
+                _options: MessagesPageOptions,
+            ) -> solaris_agent::Result<MessagesPage> {
+                Ok(MessagesPage {
+                    conversation_id: "main".to_owned(),
+                    branch_id: Some("b_main".to_owned()),
+                    commit_seq: 1,
+                    total_messages: self.raw_messages.len(),
+                    items: self.raw_messages.clone(),
+                    has_older: false,
+                    has_newer: false,
+                })
+            }
+
+            fn message_summaries(
+                &self,
+                _options: MessageSummariesOptions,
+            ) -> solaris_agent::Result<MessageSummaryPage> {
+                Ok(MessageSummaryPage {
+                    conversation_id: "main".to_owned(),
+                    branch_id: Some("b_main".to_owned()),
+                    commit_seq: 1,
+                    total_messages: self.summaries.len(),
+                    total_matching: self.summaries.len(),
+                    items: self.summaries.clone(),
+                    next_cursor: None,
+                })
+            }
+
+            fn artifact_source(
+                &self,
+                _artifact_ref: &str,
+                _branch_id: Option<&str>,
+            ) -> solaris_agent::Result<Option<ArtifactSource>> {
+                Ok(None)
+            }
+
+            fn tool_facts_by_refs(
+                &self,
+                _call_refs: &[&str],
+                _options: ToolFactsByRefsOptions,
+            ) -> solaris_agent::Result<ToolFactsByRefsResult> {
+                Ok(ToolFactsByRefsResult {
+                    items: Vec::new(),
+                    missing: Vec::new(),
+                    commit_seq: 1,
+                })
+            }
+
+            fn turns(&self, _conversation_id: &str) -> solaris_agent::Result<Vec<Value>> {
+                Ok(self.turns.clone())
+            }
+        }
+
+        // Case A: zero stored non-tool messages + 1 truncated cancelled TurnPartialOutput.
+        let empty_po = TurnPartialOutput {
+            text: "partial draft".to_owned(),
+            blocks: vec![
+                PartialOutputBlock::Reasoning {
+                    text: "thinking...".to_owned(),
+                },
+                PartialOutputBlock::Text {
+                    text: "partial draft".to_owned(),
+                },
+            ],
+            request_ref: "req_cancel_0".to_owned(),
+            attempt: 1,
+            after_message_index: None,
+            truncated: true,
+        };
+        let empty_reader = StubHistoryReader {
+            summaries: Vec::new(),
+            raw_messages: Vec::new(),
+            turns: vec![json!({
+                "turnId": "t_cancel_0",
+                "status": "cancelled",
+                "completedAt": "2026-12-17T01:00:00Z",
+                "partialOutput": empty_po.to_json(),
+            })],
+        };
+
+        let latest_only = read_messages_page_indexed(
+            &empty_reader,
+            "sess_a",
+            "main",
+            HistoryPageQuery::Latest { limit: 10 },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(latest_only.messages.len(), 1);
+        assert!(latest_only.messages[0].synthetic);
+        assert!(
+            latest_only.messages[0]
+                .text
+                .ends_with("… [partial output truncated]"),
+            "truncated TurnPartialOutput must surface explicit truncation suffix: {:?}",
+            latest_only.messages[0].text
+        );
+        assert!(!latest_only.has_older);
+        assert!(!latest_only.has_newer);
+
+        let before_zero = read_messages_page_indexed(
+            &empty_reader,
+            "sess_a",
+            "main",
+            HistoryPageQuery::Before {
+                before_index: 0,
+                limit: 10,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            before_zero.messages.is_empty() && !before_zero.has_older,
+            "Before(0) when non_tool is empty must return empty so infinite scroll never loops"
+        );
+
+        let after_zero = read_messages_page_indexed(
+            &empty_reader,
+            "sess_a",
+            "main",
+            HistoryPageQuery::After {
+                after_index: 0,
+                limit: 10,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(after_zero.messages.is_empty() && !after_zero.has_newer);
+
+        // Case B: stored messages + large 24 KiB cancelled partialOutput interleaved under 4 KiB max_bytes.
+        let mk_summary = |index: u64, role: &str| MessageSummary {
+            index,
+            role: role.to_owned(),
+            event: None,
+            turn_id: None,
+            created_at: None,
+            has_tool_calls: false,
+            tool_call_count: 0,
+            content_bytes: 120,
+            preview: "msg".to_owned(),
+            call_ref: None,
+            name: None,
+            is_error: None,
+        };
+        let large_partial = "P".repeat(24 * 1024);
+        let big_po = TurnPartialOutput {
+            text: large_partial.clone(),
+            blocks: vec![PartialOutputBlock::Text {
+                text: large_partial,
+            }],
+            request_ref: "req_cancel_big".to_owned(),
+            attempt: 1,
+            after_message_index: Some(2),
+            truncated: false,
+        };
+        let budgeted_reader = StubHistoryReader {
+            summaries: vec![
+                mk_summary(0, "user"),
+                mk_summary(1, "assistant"),
+                mk_summary(2, "user"),
+            ],
+            raw_messages: vec![
+                json!({ "index": 0, "role": "user", "content": "first user prompt" }),
+                json!({ "index": 1, "role": "assistant", "content": "first assistant reply" }),
+                json!({ "index": 2, "role": "user", "content": "second user prompt" }),
+            ],
+            turns: vec![json!({
+                "turnId": "t_cancel_big",
+                "status": "cancelled",
+                "partialOutput": big_po.to_json(),
+            })],
+        };
+
+        let budgeted_page = read_messages_page_indexed(
+            &budgeted_reader,
+            "sess_b",
+            "main",
+            HistoryPageQuery::Latest { limit: 10 },
+            Some(4096),
+            None,
+        )
+        .unwrap();
+        // Budget trim runs AFTER interleaving the 24 KiB partial output, dropping older items down to 1 item.
+        assert_eq!(budgeted_page.messages.len(), 1);
+        assert!(budgeted_page.messages[0].synthetic);
+        assert!(budgeted_page.has_older);
+        // With only the synthetic partial retained in the trimmed tail, real cursor fallback stays aligned to anchor 2.
+        assert_eq!(budgeted_page.oldest_index, Some(2));
+        assert_eq!(budgeted_page.newest_index, Some(2));
     }
 }

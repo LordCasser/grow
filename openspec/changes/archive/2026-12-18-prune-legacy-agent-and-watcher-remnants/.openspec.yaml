@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-16
+skip_specs: true
+# 纯内部零消费者历史遗留实体、未使用依赖与已退役 v2 遗留立项清理，不改变任何运行时产品行为或公开契约。

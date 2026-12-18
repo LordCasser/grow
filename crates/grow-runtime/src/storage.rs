@@ -663,8 +663,10 @@ pub async fn inspect_session_transcript_via_server(
                     continue;
                 };
                 let (messages, last_model) =
-                    crate::controller::read_all_messages_with_last_model_indexed(&inspector, &cid)
-                        .map_err(|e| StorageError::Backend(e.to_string()))?;
+                    crate::controller::read_all_messages_with_last_model_indexed(
+                        &inspector, &cid, None,
+                    )
+                    .map_err(|e| StorageError::Backend(e.to_string()))?;
                 let parent_id = c
                     .get("parentId")
                     .and_then(Value::as_str)
@@ -783,12 +785,16 @@ pub async fn list_sessions_via_server(
         .list_session_summaries()
         .await
         .map_err(|e| StorageError::Backend(format!("list_session_summaries ({}): {e}", e.code)))?;
-    let filter_str = filter_cwd.map(|p| {
-        dunce::canonicalize(p)
+    let filter_pair = filter_cwd.map(|p| {
+        let raw = p.to_string_lossy().into_owned();
+        let canon = dunce::canonicalize(p)
             .unwrap_or_else(|_| p.to_path_buf())
             .to_string_lossy()
-            .into_owned()
+            .into_owned();
+        (raw, canon)
     });
+    let mut cwd_canon_cache: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
 
     let mut entries = Vec::new();
     for summary in summaries {
@@ -803,11 +809,18 @@ pub async fn list_sessions_via_server(
         ) else {
             continue;
         };
-        if let Some(ref wanted_cwd) = filter_str {
-            let meta_cwd = dunce::canonicalize(&meta.cwd)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| meta.cwd.clone());
-            if &meta_cwd != wanted_cwd {
+        if let Some((ref wanted_raw, ref wanted_canon)) = filter_pair
+            && &meta.cwd != wanted_raw
+            && &meta.cwd != wanted_canon
+        {
+            let meta_canon = cwd_canon_cache
+                .entry(meta.cwd.clone())
+                .or_insert_with(|| {
+                    dunce::canonicalize(&meta.cwd)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| meta.cwd.clone())
+                });
+            if meta_canon != wanted_canon {
                 continue;
             }
         }
@@ -843,12 +856,42 @@ pub fn list_sessions_in(
     })
 }
 
+/// Zero-allocation ASCII case-insensitive substring search (`needle_lower` MUST already be ASCII lowercased).
+#[inline]
+pub(crate) fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let tail = &needle_lower[1..];
+    let limit = haystack.len() - n;
+    let mut i = 0;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i + 1..i + n]
+                .iter()
+                .zip(tail)
+                .all(|(h, &nl)| h.to_ascii_lowercase() == nl)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Match a `journal.jsonl` line against a lowercased search needle while stripping
 /// `session:meta` payloads and mirrored `conversation:main.metadata` objects (which are
 /// already evaluated cleanly in the metadata fast path, preventing poisoned placeholder
 /// metadata like `"title":"Untitled session"` from false-matching).
-fn journal_line_matches_non_meta(line: &str, needle: &str) -> bool {
-    if !line.to_ascii_lowercase().contains(needle) {
+fn journal_line_matches_non_meta(line: &str, needle_lower: &[u8]) -> bool {
+    if !contains_ascii_case_insensitive(line.as_bytes(), needle_lower) {
         return false;
     }
     if !line.contains("\"session:meta\"") && !line.contains("\"conversation:main\"") {
@@ -879,8 +922,113 @@ fn journal_line_matches_non_meta(line: &str, needle: &str) -> bool {
         }
     }
     serde_json::to_string(&val)
-        .map(|s| s.to_ascii_lowercase().contains(needle))
+        .map(|s| contains_ascii_case_insensitive(s.as_bytes(), needle_lower))
         .unwrap_or(false)
+}
+
+fn journal_file_matches_needle(journal: &Path, needle_lower: &[u8]) -> bool {
+    let Ok(file) = std::fs::File::open(journal) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = String::with_capacity(4096);
+    loop {
+        line_buf.clear();
+        match reader.read_line(&mut line_buf) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {
+                let line = line_buf.trim_end_matches(['\r', '\n']);
+                if !line.is_empty() && journal_line_matches_non_meta(line, needle_lower) {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/// Filter pre-enumerated `SessionListEntry` rows against `query` using zero-allocation
+/// metadata matching followed by bounded-parallel `journal.jsonl` streaming scans,
+/// preserving the input ordering (`updated_at_ms` descending).
+pub(crate) fn search_sessions_from_entries(
+    all: Vec<SessionListEntry>,
+    query: &str,
+) -> Vec<SessionListEntry> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return all;
+    }
+    let needle_bytes = needle.as_bytes();
+    let total = all.len();
+    let mut keep = vec![false; total];
+    let mut journal_candidates: Vec<(usize, PathBuf)> = Vec::new();
+
+    for (idx, entry) in all.iter().enumerate() {
+        if contains_ascii_case_insensitive(entry.meta.id.as_bytes(), needle_bytes)
+            || usable_title_str(entry.meta.title.as_deref())
+                .is_some_and(|t| contains_ascii_case_insensitive(t.as_bytes(), needle_bytes))
+            || usable_title_str(
+                entry
+                    .meta
+                    .goal_state
+                    .as_ref()
+                    .map(|g| g.objective.as_str()),
+            )
+            .is_some_and(|g| contains_ascii_case_insensitive(g.as_bytes(), needle_bytes))
+            || usable_title_str(entry.meta.last_prompt.as_deref())
+                .is_some_and(|p| contains_ascii_case_insensitive(p.as_bytes(), needle_bytes))
+        {
+            keep[idx] = true;
+            continue;
+        }
+        let journal = entry.volume_dir.join(SESSION_JOURNAL_FILENAME);
+        if journal.is_file() {
+            journal_candidates.push((idx, journal));
+        }
+    }
+
+    if journal_candidates.len() < 4 {
+        for (idx, journal) in &journal_candidates {
+            if journal_file_matches_needle(journal, needle_bytes) {
+                keep[*idx] = true;
+            }
+        }
+    } else {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let worker_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(journal_candidates.len());
+        let next_task = AtomicUsize::new(0);
+        let hits: Vec<AtomicBool> = (0..journal_candidates.len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let slot = next_task.fetch_add(1, Ordering::Relaxed);
+                        if slot >= journal_candidates.len() {
+                            break;
+                        }
+                        if journal_file_matches_needle(&journal_candidates[slot].1, needle_bytes) {
+                            hits[slot].store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        for (slot, (idx, _)) in journal_candidates.iter().enumerate() {
+            if hits[slot].load(Ordering::Relaxed) {
+                keep[*idx] = true;
+            }
+        }
+    }
+
+    all.into_iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| keep[idx].then_some(entry))
+        .collect()
 }
 
 /// Case-insensitive content search across Solaris `session:meta.metadata` and `journal.jsonl`.
@@ -889,48 +1037,7 @@ pub fn search_sessions_in(
     query: &str,
 ) -> Result<Vec<SessionListEntry>, StorageError> {
     let all = list_sessions_in(grow_home, None)?;
-    let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return Ok(all);
-    }
-
-    let mut matched = Vec::new();
-    for entry in all {
-        if entry.meta.id.to_ascii_lowercase().contains(&needle)
-            || usable_title_str(entry.meta.title.as_deref())
-                .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-            || usable_title_str(
-                entry
-                    .meta
-                    .goal_state
-                    .as_ref()
-                    .map(|g| g.objective.as_str()),
-            )
-            .is_some_and(|g| g.to_ascii_lowercase().contains(&needle))
-            || usable_title_str(entry.meta.last_prompt.as_deref())
-                .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
-        {
-            matched.push(entry);
-            continue;
-        }
-        let journal = entry.volume_dir.join(SESSION_JOURNAL_FILENAME);
-        if journal.is_file()
-            && let Ok(file) = std::fs::File::open(&journal)
-        {
-            let reader = BufReader::new(file);
-            let mut hit = false;
-            for line in reader.lines().map_while(Result::ok) {
-                if journal_line_matches_non_meta(&line, &needle) {
-                    hit = true;
-                    break;
-                }
-            }
-            if hit {
-                matched.push(entry);
-            }
-        }
-    }
-    Ok(matched)
+    Ok(search_sessions_from_entries(all, query))
 }
 
 /// Rename an offline session under Solaris per-session `.lock` via `Session::update_metadata`.
@@ -1378,5 +1485,66 @@ mod tests {
             behind_hits[0].meta.resolved_title(),
             Some("Real goal behind placeholder")
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_search_and_symlink_cwd_filter_preserve_order_and_strip_meta_noise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("grow-home");
+        let real_ws = tmp.path().join("real-workspace");
+        let other_ws = tmp.path().join("other-workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&real_ws).unwrap();
+        std::fs::create_dir_all(&other_ws).unwrap();
+
+        #[cfg(unix)]
+        let link_ws = {
+            let link = tmp.path().join("symlink-workspace");
+            std::os::unix::fs::symlink(&real_ws, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let link_ws = real_ws.clone();
+
+        let server = open_maintenance_server(&home).unwrap();
+        // Create 6 sessions (>= 4 journal candidates) to exercise parallel journal scanning
+        // and deduplicated cwd canonicalization.
+        for i in 0..6 {
+            let sid = format!("sess-par-{i}");
+            let cwd = if i % 2 == 0 { &real_ws } else { &other_ws };
+            let mut meta = GrowSessionMeta::new(&sid, cwd);
+            meta.title = Some("Untitled session".to_owned());
+            let mut opts = solaris_agent::CreateSessionOptions::new("maintenance");
+            opts.session_id = Some(sid.clone());
+            opts.metadata = Some(meta.to_metadata_value());
+            let s = server.create_session(opts).await.unwrap();
+            if i == 1 || i == 4 {
+                let mut inbox_opts = solaris_agent::PostToInboxOptions::new(
+                    "test",
+                    format!("Investigate QuAnTuM_Needle_{i} bottleneck"),
+                );
+                inbox_opts.wake = Some("never".to_owned());
+                s.post_to_inbox(inbox_opts).await.unwrap();
+            }
+            s.close().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Filtering via symlinked path matches all 3 `real_ws` sessions cleanly.
+        let filtered = list_sessions_via_server(&server, &home, Some(&link_ws))
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(filtered[0].meta.id, "sess-par-4");
+        assert_eq!(filtered[1].meta.id, "sess-par-2");
+        assert_eq!(filtered[2].meta.id, "sess-par-0");
+        server.close().await;
+
+        // Parallel journal search (>= 4 candidates) finds case-insensitive matches in descending order
+        // and never false-matches poisoned `"Untitled session"` metadata.
+        let hits = search_sessions_in(&home, "quantum_needle").unwrap();
+        let hit_ids: Vec<&str> = hits.iter().map(|e| e.meta.id.as_str()).collect();
+        assert_eq!(hit_ids, vec!["sess-par-4", "sess-par-1"]);
+        assert!(search_sessions_in(&home, "UNTITLED").unwrap().is_empty());
     }
 }

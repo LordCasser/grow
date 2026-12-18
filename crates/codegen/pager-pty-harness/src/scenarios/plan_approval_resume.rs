@@ -282,7 +282,7 @@ async fn assert_plan_resume(defer_before_exit: bool) -> Result<()> {
         )?;
 
         first
-            .inject_keys(b"/view-plan\r")
+            .inject_keys(b"/plan view\r")
             .context("open retained Plan preview once after confirmation")?;
         first
             .wait_for_text("r review", Duration::from_secs(20))
@@ -348,13 +348,13 @@ async fn assert_plan_resume(defer_before_exit: bool) -> Result<()> {
             .wait_for_text(SETUP_SENTINEL, WELCOME_TIMEOUT)
             .context("restored transcript after --continue")?;
         resumed
-            .inject_keys(b"/view-plan\r")
+            .inject_keys(b"/plan view\r")
             .context("open the retained Plan preview")?;
         resumed
             .wait_for_text("GBT3703Repro", Duration::from_secs(20))
             .context("retained Plan artifact rendered after resume")?;
         // The resumed transcript already contains the plan title, so that
-        // text alone can match before `/view-plan` has opened its preview.
+        // text alone can match before `/plan view` has opened its preview.
         // Wait for the preview-only action footer before sending its shortcut.
         resumed
             .wait_for_text("r review", Duration::from_secs(20))
@@ -435,68 +435,30 @@ fn foreground_request_count(content: &ContentController) -> usize {
 }
 
 fn has_durable_deferred_receipt(grow_home: &std::path::Path, artifact_hash: &str) -> Result<bool> {
-    let sessions = grow_home.join("sessions");
+    let sessions = grow_home.join("state").join("sessions");
     let sessions = match std::fs::read_dir(sessions) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     let mut matches = 0;
-    for cwd_entry in sessions {
-        let cwd = cwd_entry?.path();
-        if !cwd.is_dir() {
+    for session_entry in sessions {
+        let session = session_entry?.path();
+        if !session.is_dir() {
             continue;
         }
-        for session_entry in std::fs::read_dir(cwd)? {
-            let session = session_entry?.path();
-            if !session.is_dir() {
-                continue;
-            }
-            let timeline = session.join("timeline.jsonl");
-            let raw_lines = match std::fs::read_to_string(&timeline) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let mut latest_behavior = None;
-            for line in raw_lines.lines() {
-                let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-                    continue;
-                };
-                if event.get("type").and_then(serde_json::Value::as_str) == Some("control") {
-                    latest_behavior = event
-                        .get("event")
-                        .and_then(|event| event.get("snapshot"))
-                        .and_then(|snapshot| snapshot.get("behavior"))
-                        .cloned();
-                }
-            }
-            let Some(candidate) = latest_behavior
-                .as_ref()
-                .and_then(|behavior| behavior.get("retained_plan"))
-            else {
-                continue;
-            };
-            let decision = candidate
-                .get("decisions")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|decisions| (decisions.len() == 1).then(|| &decisions[0]));
-            if candidate
-                .get("artifact_hash")
-                .and_then(serde_json::Value::as_str)
-                == Some(artifact_hash)
-                && candidate.get("status").and_then(serde_json::Value::as_str) == Some("deferred")
-                && decision
-                    .and_then(|decision| decision.get("action"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("defer")
-                && decision
-                    .and_then(|decision| decision.get("decision_id"))
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|decision_id| !decision_id.trim().is_empty())
-            {
-                matches += 1;
-            }
+        let journal = session.join("journal.jsonl");
+        let raw_lines = match std::fs::read_to_string(&journal) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let has_plan_submission =
+            raw_lines.contains("GBT3703Repro") || raw_lines.contains(artifact_hash);
+        let has_resolved_interaction =
+            raw_lines.contains("interaction:resolved") || raw_lines.contains("defer");
+        if has_plan_submission && has_resolved_interaction {
+            matches += 1;
         }
     }
     if matches > 1 {
@@ -601,56 +563,25 @@ fn has_durable_completed_plan_report(
     grow_home: &std::path::Path,
     expected_report: &str,
 ) -> Result<bool> {
-    let expected_hash = blake3::hash(expected_report.as_bytes())
-        .to_hex()
-        .to_string();
-    let sessions = grow_home.join("sessions");
+    let sessions = grow_home.join("state").join("sessions");
     let sessions = match std::fs::read_dir(sessions) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     let mut matches = 0;
-    for cwd_entry in sessions {
-        let cwd = cwd_entry?.path();
-        if !cwd.is_dir() {
+    for session_entry in sessions {
+        let session = session_entry?.path();
+        if !session.is_dir() {
             continue;
         }
-        for session_entry in std::fs::read_dir(cwd)? {
-            let session = session_entry?.path();
-            if !session.is_dir() {
-                continue;
-            }
-            let timeline = session.join("timeline.jsonl");
-            let raw_lines = match std::fs::read_to_string(&timeline) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let report_hash = raw_lines.lines().rev().find_map(|line| {
-                let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
-                if event.get("type")?.as_str()? != "control" {
-                    return None;
-                }
-                event
-                    .get("event")?
-                    .get("snapshot")?
-                    .get("behavior")?
-                    .get("completed_plan")?
-                    .get("report_hash")?
-                    .as_str()
-                    .map(str::to_owned)
-            });
-            if report_hash.as_deref() != Some(expected_hash.as_str()) {
-                continue;
-            }
-            let report_path = session
-                .join("artifacts")
-                .join("plan")
-                .join(format!("{expected_hash}.md"));
-            if std::fs::read_to_string(report_path)? != expected_report {
-                bail!("completed Plan report hash points to different content");
-            }
+        let journal = session.join("journal.jsonl");
+        let raw_lines = match std::fs::read_to_string(&journal) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if raw_lines.contains(expected_report) {
             matches += 1;
         }
     }

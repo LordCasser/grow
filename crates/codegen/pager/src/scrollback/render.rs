@@ -199,8 +199,8 @@ pub(crate) struct ScrollRenderResultWithBoundaries {
 pub struct SelectedEntryArea {
     /// The area where the entry was rendered.
     pub area: Rect,
-    /// Whether the top of the entry is clipped (don't draw top border).
-    pub top_clipped: bool,
+    /// Rows scrolled off the top, including any activity summary row.
+    pub skip_rows: u16,
     /// Whether the bottom of the entry is clipped (don't draw bottom border).
     pub bottom_clipped: bool,
 }
@@ -857,7 +857,7 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
             let selection_area = entry_row_layout.selection_area();
             result.selected_area = Some(SelectedEntryArea {
                 area: selection_area,
-                top_clipped,
+                skip_rows,
                 bottom_clipped,
             });
         }
@@ -1605,7 +1605,7 @@ mod tests {
             .as_ref()
             .expect("selected visible (window)");
         assert_eq!(full_sel.area, win_sel.area);
-        assert_eq!(full_sel.top_clipped, win_sel.top_clipped);
+        assert_eq!(full_sel.skip_rows, win_sel.skip_rows);
         assert_eq!(full_sel.bottom_clipped, win_sel.bottom_clipped);
 
         assert_eq!(
@@ -2376,6 +2376,55 @@ mod tests {
     }
 
     #[test]
+    fn refolded_thinking_preview_yields_to_the_next_thought() {
+        use crate::scrollback::ScrollbackState;
+
+        crate::appearance::cache::set_group_tool_verbs(true);
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        let mut state = ScrollbackState::new();
+        let viewport = Rect::new(0, 0, 80, 20);
+        let frame = |state: &mut ScrollbackState| {
+            state.prepare_layout(viewport.width, viewport.height);
+            let (buf, _) = render_state(state, viewport, true);
+            (0..viewport.height)
+                .map(|y| buffer_row_text(&buf, y).trim_end().to_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        state.push_block(RenderBlock::read("a.rs", None));
+        let first = state.push(ScrollbackEntry::running(RenderBlock::thinking_streaming()));
+        state.push_chunk_to_thinking(first, "first line\n\nmiddle\n\nold preview");
+        state.prepare_layout(viewport.width, viewport.height);
+        state.set_selected(Some(1));
+        state.expand_selected();
+        state.collapse_selected();
+        let live = frame(&mut state);
+        assert!(live.contains("old preview"), "{live}");
+        assert!(!live.contains("first line"), "{live}");
+
+        state.finish_running(first);
+        state.push_block(RenderBlock::read("b.rs", None));
+        let next = state.push(ScrollbackEntry::running(RenderBlock::thinking_streaming()));
+        state.push_chunk_to_thinking(next, "current preview");
+        let folded = frame(&mut state);
+        assert!(folded.contains("Reading 2 files"), "{folded}");
+        assert!(folded.contains("Thinking…"), "{folded}");
+        assert!(folded.contains("current preview"), "{folded}");
+        assert!(!folded.contains("Thought"), "{folded}");
+        assert!(!folded.contains("old preview"), "{folded}");
+
+        state.set_selected(Some(0));
+        assert!(state.toggle_group_expansion());
+        let opened = frame(&mut state);
+        assert!(opened.contains("Thought for "), "{opened}");
+        assert!(!opened.contains("old preview"), "{opened}");
+        state.set_selected(Some(1));
+        state.expand_selected();
+        assert!(frame(&mut state).contains("first line"));
+    }
+
+    #[test]
     fn leading_thought_keeps_activity_header_when_thinking_is_hidden() {
         use crate::scrollback::ScrollbackState;
 
@@ -2488,7 +2537,7 @@ mod tests {
 
         assert!(result.selected_area.is_some());
         let selected = result.selected_area.unwrap();
-        assert!(!selected.top_clipped);
+        assert_eq!(selected.skip_rows, 0);
         assert!(!selected.bottom_clipped);
     }
 
@@ -2500,7 +2549,7 @@ mod tests {
 
         assert!(result.selected_area.is_some());
         let selected = result.selected_area.unwrap();
-        assert!(selected.top_clipped);
+        assert_eq!(selected.skip_rows, 1);
         assert!(!selected.bottom_clipped);
     }
 

@@ -15,7 +15,8 @@
 | [configuration-rules](specs/configuration-rules/spec.md) | 个人配置、项目配置与 Agent 规则发现。 |
 | [model-sampling](specs/model-sampling/spec.md) | Provider 无关采样、流转换与请求管理。 |
 | [extension-runtime](specs/extension-runtime/spec.md) | MCP 与 Hooks 的运行时边界。 |
-| [local-coordination](specs/local-coordination/spec.md) | 本机 peer 会话间的询问协议。 |
+| [local-coordination](specs/local-coordination/spec.md) | 同会话内基于 Solaris Conversation 树的主子对话协调、工作树隔离与提示词边界。 |
+| [solaris-runtime-host](specs/solaris-runtime-host/spec.md) | `grow-runtime` 宿主对 Solaris SDK 的集成契约：中断回放、模型错误策略与 MCP/事件队列边界。 |
 | [client-surfaces](specs/client-surfaces/spec.md) | CLI、终端交互、headless 和本地存储入口。 |
 | [sandbox-boundary](specs/sandbox-boundary/spec.md) | 操作系统级隔离与平台能力边界。 |
 | [development-workflow](specs/development-workflow/spec.md) | 本次迁移正式采用的项目开发契约；这是新增治理要求，不是对迁移前代码行为的描述。 |

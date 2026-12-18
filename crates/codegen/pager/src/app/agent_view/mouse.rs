@@ -832,9 +832,9 @@ impl AgentView {
                                 // double-clicks word-select above — the copy /
                                 // selection paths stay untouched.
                                 if !header_row_click
-                                    && let Some((_, click_idx, click_count)) = &self.last_click
-                                    && *click_count >= 2
-                                    && *click_idx == idx
+                                    && let Some(click) = self.last_click
+                                    && click.click_count >= 2
+                                    && click.entry_idx == idx
                                     && let Some((source, tool_call_id)) =
                                         self.advisory_card_query_target_at(idx)
                                 {
@@ -858,12 +858,12 @@ impl AgentView {
                                 }
                                 return InputOutcome::Changed;
                             }
-                        } else if let Some((last_time, last_idx, last_count)) = self.last_click
-                            && now.duration_since(last_time).as_millis() < MULTI_CLICK_TIMEOUT_MS
-                            && last_count >= 2
+                        } else if let Some(last) = self.last_click
+                            && now.duration_since(last.time).as_millis() < MULTI_CLICK_TIMEOUT_MS
+                            && last.click_count >= 2
                         {
                             let (last_click, show_word_select_tip) =
-                                self.handle_scrollback_click(now, last_idx, false, None);
+                                self.handle_scrollback_click(now, last.entry_idx, false, None);
                             self.last_click = last_click;
                             if show_word_select_tip {
                                 return InputOutcome::Action(Action::ShowWordSelectTip);

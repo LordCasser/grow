@@ -108,19 +108,10 @@ impl ScrollbackState {
             Some(i) => i + 1,
         };
 
-        // Find next selectable entry (skip hidden entries with height=0)
-        for idx in start..range.end {
-            if self.is_entry_hidden(idx) {
-                continue;
-            }
-            if let Some(entry) = self.entries.get_index(idx).map(|(_, v)| v)
-                && entry.block.is_selectable()
-            {
-                self.selected = Some(idx);
-                self.sync_current_turn();
-                self.ensure_selected_visible(NavDirection::Down);
-                return;
-            }
+        if let Some(idx) = self.find_first_selectable_in_range(start..range.end) {
+            self.set_selected(Some(idx));
+            self.ensure_selected_visible(NavDirection::Down);
+            return;
         }
 
         // No selectable entry found after current — we're at the last entry.
@@ -152,21 +143,10 @@ impl ScrollbackState {
             Some(i) => i - 1,
         };
 
-        // Find previous selectable entry (iterate backwards, skip hidden entries)
-        for idx in (range.start..=start).rev() {
-            if self.is_entry_hidden(idx) {
-                continue;
-            }
-            if let Some(entry) = self.entries.get_index(idx).map(|(_, v)| v)
-                && entry.block.is_selectable()
-            {
-                self.selected = Some(idx);
-                self.sync_current_turn();
-                self.ensure_selected_visible(NavDirection::Up);
-                return;
-            }
+        if let Some(idx) = self.find_last_selectable_in_range(range.start..start + 1) {
+            self.set_selected(Some(idx));
+            self.ensure_selected_visible(NavDirection::Up);
         }
-        // No selectable entry found before current - stay where we are
     }
 
     /// Clear selection.
@@ -193,46 +173,31 @@ impl ScrollbackState {
         }
     }
 
-    /// Find the first selectable entry in a range.
-    pub(super) fn find_first_selectable_in_range(&self, range: Range<usize>) -> Option<usize> {
-        for idx in range {
-            if let Some(entry) = self.entries.get_index(idx).map(|(_, v)| v)
-                && entry.block.is_selectable()
-            {
-                return Some(idx);
-            }
-        }
-        None
+    fn selectable(&self, idx: usize) -> bool {
+        !self.is_entry_hidden(idx) && self.entry(idx).is_some_and(|e| e.block.is_selectable())
     }
 
-    /// Find the last selectable entry in a range.
-    pub(super) fn find_last_selectable_in_range(&self, range: Range<usize>) -> Option<usize> {
-        for idx in range.rev() {
-            if let Some(entry) = self.entries.get_index(idx).map(|(_, v)| v)
-                && entry.block.is_selectable()
-            {
-                return Some(idx);
-            }
-        }
-        None
+    pub(super) fn find_first_selectable_in_range(&self, mut range: Range<usize>) -> Option<usize> {
+        range.find(|&idx| self.selectable(idx))
     }
 
-    /// Collapse selected entry (no-op if already at minimum fold mode or not foldable).
-    ///
-    /// Uses the block's `collapse_mode` to determine the target mode, which may be
-    /// `Truncated` for running blocks (e.g., execute) instead of `Collapsed`.
+    pub(super) fn find_last_selectable_in_range(&self, mut range: Range<usize>) -> Option<usize> {
+        range.rfind(|&idx| self.selectable(idx))
+    }
+
+    /// Collapse the visible member first, then its group. A running
+    /// thought reaches its minimum at the short preview.
     pub fn collapse_selected(&mut self) {
-        if let Some(i) = self.selected
-            && let Some((_, entry)) = self.entries.get_index(i)
-            && entry.is_foldable()
+        let Some(i) = self.selected else { return };
+        let Some(entry) = self.entry(i) else { return };
+        let target = entry.block.collapse_mode(entry.is_running);
+        if entry.is_foldable()
+            && display_rank(entry.display_mode) > display_rank(target)
+            && !self.entry_content_hidden_by_group(i)
         {
-            let target_mode = entry.block.collapse_mode(entry.is_running);
-            if entry.display_mode != target_mode {
-                self.fold_selected_impl(|entry| {
-                    let target = entry.block.collapse_mode(entry.is_running);
-                    entry.set_display_mode(target);
-                });
-            }
+            self.fold_selected_impl(|entry| entry.set_display_mode(target));
+        } else {
+            self.collapse_group_if_expanded();
         }
     }
 
@@ -296,6 +261,7 @@ impl ScrollbackState {
         }
 
         self.rebuild_with_fold_anchor(i, grew, anchor);
+        self.fixup_hidden_selection();
         // Anything newly revealed further out is measured by the next prepare_layout.
         self.bump_generation();
     }
@@ -581,24 +547,18 @@ impl ScrollbackState {
         }
     }
 
-    /// Whether the selected entry is any kind of group header.
-    ///
-    /// Returns true for both expand headers ("N more", content replaced)
-    /// and collapse headers ("▾ N tool calls", standalone header entry).
-    /// An EXPANDED verb-group header is deliberately excluded: its slot also
-    /// hosts member 0's own row, so the selected entry acts as that member
-    /// (fold/Enter/raw operate on the block); group re-collapse stays on
-    /// Left / the header-row mouse path.
+    /// An expanded activity delegates keyboard actions to its first member
+    /// only when that member has a visible row below the summary.
+    fn selected_group_header(&self, header_click: bool) -> Option<&EntryLayoutInfo> {
+        let info = self.layout_cache.as_ref()?.entries.get(self.selected?)?;
+        if !header_click && info.group_collapse_header && info.has_group_content() {
+            return None;
+        }
+        info.is_group_header().then_some(info)
+    }
+
     pub fn is_selected_group_header(&self) -> bool {
-        let Some(sel) = self.selected else {
-            return false;
-        };
-        self.layout_cache
-            .as_ref()
-            .and_then(|c| c.entries.get(sel))
-            .is_some_and(|e| {
-                e.is_group_header() && !(e.verb_group_header && e.group_collapse_header)
-            })
+        self.selected_group_header(false).is_some()
     }
 
     /// "expand" / "collapse" when the selected entry is a group header, else
@@ -606,19 +566,12 @@ impl ScrollbackState {
     /// entry stays `DisplayMode::Collapsed` (expansion lives in
     /// `expanded_groups`), which would mislabel it "expand".
     pub fn selected_group_header_fold_label(&self) -> Option<&'static str> {
-        let sel = self.selected?;
-        let info = self.layout_cache.as_ref()?.entries.get(sel)?;
-        if info.verb_group_header && info.group_collapse_header {
-            // Expanded verb slot: the selection acts as member 0, so the
-            // footer advertises the member's own fold, not the group's.
-            None
-        } else if info.group_collapse_header {
-            Some("collapse")
-        } else if info.group_header_count > 0 {
-            Some("expand")
+        let info = self.selected_group_header(false)?;
+        Some(if info.group_collapse_header {
+            "collapse"
         } else {
-            None
-        }
+            "expand"
+        })
     }
 
     /// Toggle expansion of the group whose header is the currently selected entry.
@@ -642,19 +595,10 @@ impl ScrollbackState {
         let Some(sel) = self.selected else {
             return false;
         };
-        let Some(info) = self.layout_cache.as_ref().and_then(|c| c.entries.get(sel)) else {
+        let Some(info) = self.selected_group_header(header_click) else {
             return false;
         };
         let is_verb_header = info.verb_group_header;
-        if !info.is_group_header() {
-            return false;
-        }
-        // Expanded verb slot: don't re-toggle — fall through so Expand /
-        // ToggleFold / Enter act on member 0's own block. Collapse stays on
-        // Left (`collapse_group_if_expanded`) and the header-row mouse path.
-        if is_verb_header && info.group_collapse_header && !header_click {
-            return false;
-        }
         let Some((&id, _)) = self.entries.get_index(sel) else {
             return false;
         };
@@ -1618,6 +1562,44 @@ mod tests {
     }
 
     #[test]
+    fn activity_selection_follows_visible_rows_after_jump_and_refold() {
+        let mut state = verb_state();
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        push_reads(&mut state, 1);
+        push_thought(&mut state, "details");
+        state.prepare_layout(80, 12);
+        state.goto_bottom();
+        state.prepare_layout(80, 12);
+        assert_eq!(state.selected(), Some(0), "only the summary is visible");
+
+        assert!(state.toggle_group_expansion());
+        state.select_next();
+        state.expand_selected();
+        assert!(state.collapse_group_if_expanded());
+        assert_eq!(state.selected(), Some(1), "explicit body stays visible");
+        state.collapse_selected();
+        state.prepare_layout(80, 12);
+        assert_eq!(state.selected(), Some(0), "body folded into the summary");
+    }
+
+    #[test]
+    fn hiding_selected_thinking_skips_invisible_rows() {
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        let mut state = ScrollbackState::new();
+        push_thought(&mut state, "only thought");
+        state.prepare_layout(80, 12);
+        state.set_selected(Some(0));
+        crate::appearance::cache::set_show_thinking_blocks(false);
+        state.invalidate_heights();
+        state.prepare_layout(80, 12);
+        assert_eq!(state.selected(), None);
+        state.push_block(RenderBlock::agent_message("answer"));
+        state.prepare_layout(80, 12);
+        state.goto_top();
+        assert_eq!(state.selected(), Some(1));
+    }
+
+    #[test]
     fn verb_group_hidden_thinking_is_transparent() {
         let mut state = verb_state();
         push_reads(&mut state, 1);
@@ -1767,6 +1749,17 @@ mod tests {
         assert_eq!(gap(&state, 1), 0);
         assert_eq!(gap(&state, 2), 1, "boundary blank before agent text");
         crate::appearance::cache::set_show_thinking_blocks(false);
+        state.invalidate_heights();
+        state.prepare_layout(80, 40);
+        assert_eq!(state.get_cached_virtual_y().unwrap()[3], 2);
+        state.set_selected(Some(0));
+        assert!(state.toggle_group_expansion());
+        state.prepare_layout(80, 40);
+        let rows = state.get_cached_virtual_y().unwrap();
+        assert_eq!(
+            rows[3],
+            rows[1] + usize::from(cached_height_at(&state, 1)) + 1
+        );
     }
 
     #[test]

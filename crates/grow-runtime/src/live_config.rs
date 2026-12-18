@@ -731,7 +731,7 @@ fn metadata_entry(path: PathBuf, is_dir: bool, meta: &std::fs::Metadata) -> Meta
     }
 }
 
-fn hash_bounded_dirs(roots: &[PathBuf], max_depth: usize) -> blake3::Hash {
+pub(crate) fn hash_bounded_dirs(roots: &[PathBuf], max_depth: usize) -> blake3::Hash {
     let mut entries: Vec<MetadataEntry> = Vec::new();
     for root in roots {
         if let Ok(meta) = std::fs::metadata(root)

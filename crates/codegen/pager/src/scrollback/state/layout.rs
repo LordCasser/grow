@@ -169,35 +169,17 @@ impl ScrollbackState {
             .is_some_and(|e| e.height == 0)
     }
 
-    /// If the current selection is on a hidden entry (height=0), move it to
-    /// the nearest visible entry. Prefers the group header (the first entry
-    /// of the truncated run, which has height=1) since it's the expand affordance.
+    /// Move off hidden rows within this view, preferring the preceding
+    /// selectable row (normally the group summary).
     pub(super) fn fixup_hidden_selection(&mut self) {
         let Some(sel) = self.selected else { return };
         if !self.is_entry_hidden(sel) {
             return;
         }
-        // Walk backward to find the group header (group_header_count > 0)
-        for idx in (0..sel).rev() {
-            if let Some(ref cache) = self.layout_cache
-                && let Some(info) = cache.entries.get(idx)
-                && info.height > 0
-            {
-                self.selected = Some(idx);
-                return;
-            }
-        }
-        // Fallback: walk forward
-        let n = self.entries.len();
-        for idx in (sel + 1)..n {
-            if let Some(ref cache) = self.layout_cache
-                && let Some(info) = cache.entries.get(idx)
-                && info.height > 0
-            {
-                self.selected = Some(idx);
-                return;
-            }
-        }
+        let range = self.visible_entry_range();
+        self.selected = self
+            .find_last_selectable_in_range(range.start..sel)
+            .or_else(|| self.find_first_selectable_in_range(sel + 1..range.end));
     }
 
     /// Get all cached entry layout info (height + gap_after per entry).
@@ -528,7 +510,9 @@ impl ScrollbackState {
         let renderer = EntryRenderer::new(entry, &theme)
             .with_appearance_ref(&self.appearance)
             .with_cwd(self.cwd());
-        let rows = u16::try_from(rows_into_entry).unwrap_or(u16::MAX);
+        // EntryRenderer maps only native rows, excluding the group summary.
+        let body_row = rows_into_entry - usize::from(layout.has_group_content());
+        let rows = u16::try_from(body_row).unwrap_or(u16::MAX);
         let logical_line = renderer.logical_line_of_rendered_row(area_width, rows);
         let line_start = renderer.rendered_row_of_logical_line(area_width, logical_line);
         let sub_rows = rows as i64 - line_start as i64;
@@ -544,6 +528,13 @@ impl ScrollbackState {
     /// layout cache and `total_height` are rebuilt at the new width, before
     /// `settle` re-pins.
     pub(super) fn restore_scroll_anchor(&mut self, anchor: ScrollAnchor) {
+        // An estimated height can end before the anchored line. Measure
+        // that one entry before choosing the first visible entry.
+        if anchor.line.is_some()
+            && let Some(idx) = self.index_of_id(anchor.entry_id)
+        {
+            self.measure_span_and_rebuild(idx, idx, self.last_width);
+        }
         if let Some(offset) = self.scroll_anchor_offset(anchor) {
             self.scroll_offset = offset.min(self.max_scroll_offset());
         }
@@ -605,7 +596,8 @@ impl ScrollbackState {
         let new_rows_into_entry =
             (new_line_start as i64 + sub_rows).clamp(0, line_last_row as i64) as usize;
 
-        Some((entry_y + new_rows_into_entry).saturating_sub(base_y))
+        let summary_rows = usize::from(cache.entries[entry_idx].has_group_content());
+        Some((entry_y + summary_rows + new_rows_into_entry).saturating_sub(base_y))
     }
 
     /// Index range `[start, end]` of entries to measure exactly for the current
@@ -3247,6 +3239,35 @@ mod tests {
             0,
             "anchor stays at the viewport top across the {from_width}->{to_width} resize"
         );
+    }
+
+    #[test]
+    fn resize_keeps_the_last_thinking_line_at_the_top() {
+        let _theme = pin_theme();
+        crate::appearance::cache::set_group_tool_verbs(true);
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        for grouped in [false, true] {
+            let mut state = ScrollbackState::new();
+            state.push(
+                ScrollbackEntry::new(RenderBlock::thinking("anchor"))
+                    .with_display_mode(DisplayMode::Expanded),
+            );
+            if grouped {
+                state.push_block(RenderBlock::read("a.rs", None));
+            }
+            for _ in 0..12 {
+                state.push_block(RenderBlock::agent_message("after"));
+            }
+            state.set_scroll_offset(0);
+            state.prepare_layout(80, 8);
+            let body = usize::from(state.get_cached_entry_height(0).unwrap()) - 1;
+            state.set_scroll_offset(body);
+            state.prepare_layout(80, 8);
+            assert_eq!(entry_at_top(&state), 0);
+            state.prepare_layout(79, 8);
+            assert_eq!(entry_at_top(&state), 0, "grouped={grouped}");
+            assert_eq!(state.scroll_offset(), body, "grouped={grouped}");
+        }
     }
 
     #[test]

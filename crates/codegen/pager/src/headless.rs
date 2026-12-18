@@ -593,15 +593,25 @@ fn interaction_resolution_for_headless(
                 answer: json!({}),
             },
         ),
-        InteractionPrompt::PlanApproval { interaction_id, .. } => {
+        InteractionPrompt::PlanApproval {
+            interaction_id,
+            submission_id,
+            ..
+        } => {
             let approved = permission_mode == PermissionMode::AlwaysApprove;
             (
                 interaction_id.as_str(),
                 InteractionResolution::PlanApproval {
-                    approved,
+                    outcome: if approved {
+                        grow_runtime::PlanApprovalOutcome::Approved
+                    } else {
+                        grow_runtime::PlanApprovalOutcome::Cancelled
+                    },
                     feedback: (!approved).then(|| {
                         "Plan approval unavailable in non-interactive headless mode".to_owned()
                     }),
+                    submission_id: Some(*submission_id),
+                    decision_id: None,
                 },
             )
         }

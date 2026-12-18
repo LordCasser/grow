@@ -313,6 +313,53 @@ fn make_test_jpeg(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
+fn hidden_leading_thought_leaves_enter_on_the_activity_summary() {
+    let mut app = test_app_with_agent();
+    crate::appearance::cache::set_group_tool_verbs(true);
+    crate::appearance::cache::set_show_thinking_blocks(false);
+    let id = AgentId(0);
+    let state = &mut app.agents.get_mut(&id).unwrap().scrollback;
+    state.push_block(RenderBlock::thinking("hidden"));
+    state.push_block(RenderBlock::read("a.rs", None));
+    state.prepare_layout(80, 12);
+    state.set_selected(Some(0));
+    dispatch(Action::OpenBlockViewer, &mut app);
+    let state = &app.agents[&id].scrollback;
+    assert!(state.group_spans()[0].expanded);
+    let label = state.selected_group_header_fold_label();
+    dispatch(Action::OpenBlockViewer, &mut app);
+    assert!(app.agents[&id].block_viewer.is_none());
+    assert_eq!(label, Some("collapse"));
+    assert!(!app.agents[&id].scrollback.group_spans()[0].expanded);
+}
+
+#[test]
+fn collapse_from_live_thinking_preview_closes_the_activity() {
+    let mut app = test_app_with_agent();
+    crate::appearance::cache::set_group_tool_verbs(true);
+    crate::appearance::cache::set_show_thinking_blocks(true);
+    let id = AgentId(0);
+    let state = &mut app.agents.get_mut(&id).unwrap().scrollback;
+    state.push_block(RenderBlock::read("a.rs", None));
+    let thought = state.push_block(RenderBlock::thinking_streaming());
+    state.set_last_running(true);
+    state.push_chunk_to_thinking(thought, "working");
+    state.prepare_layout(80, 12);
+    state.set_selected(Some(0));
+    dispatch(Action::Expand, &mut app);
+    dispatch(Action::SelectNext, &mut app);
+    dispatch(Action::Expand, &mut app);
+    dispatch(Action::Collapse, &mut app);
+    let state = &app.agents[&id].scrollback;
+    assert!(state.group_spans()[0].expanded);
+    assert_eq!(state.selected(), Some(1));
+    dispatch(Action::Collapse, &mut app);
+    let state = &app.agents[&id].scrollback;
+    assert!(!state.group_spans()[0].expanded);
+    assert!(state.get_cached_entry_height(1).unwrap() > 1);
+}
+
+#[test]
 fn open_block_viewer_on_group_header_toggles_group() {
     // The dense fallback retains its independent synthetic collapse header.
     crate::appearance::cache::set_group_tool_verbs(false);

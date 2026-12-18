@@ -1,89 +1,12 @@
 //! Agent definition types — parsed from `.grow/agents/*.md` files.
 use crate::error::AgentBuildError;
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use strum::{AsRefStr, Display, EnumIter, EnumString, IntoStaticStr};
 use tools::implementations::grow_build;
 use tools::implementations::grow_build_concise;
 use tools::registry::types::{ToolConfig, ToolServerConfig};
-/// Process-global registry of externally-provided toolset presets.
-///
-/// # Visibility
-/// Each preset is registered as either **public** or **internal**:
-/// - **Public** presets are product presets: they are enumerated by
-///   [`preset_names`] / [`all_toolset_presets`] (so they appear in the
-///   workspace manifest, preset sets, etc.) *and* resolvable via
-///   [`toolset_for_preset`].
-/// - **Internal** presets are resolved by name at runtime by the shell's Agent
-///   spawn path via [`toolset_for_preset`], but are deliberately
-///   NOT enumerated, so a harness-internal preset never leaks into public
-///   preset enumeration.
-///
-/// # Ordering contract
-/// [`register_toolset_preset`] / [`register_internal_toolset_preset`] MUST run
-/// before the first preset resolution in the process. Presets registered later
-/// are still visible to subsequent `toolset_for_preset` / `preset_names` /
-/// `all_toolset_presets` calls, but any config resolved before registration
-/// will not see them.
-/// A toolset preset builder: a function producing a [`ToolServerConfig`].
-pub type ToolsetPresetBuilder = fn() -> ToolServerConfig;
-/// Whether a registered preset is enumerated publicly or resolved by name only.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PresetVisibility {
-    /// A product preset: enumerated by `preset_names()` / `all_toolset_presets()`.
-    Public,
-    /// A harness-internal preset: resolvable by name but never enumerated.
-    Internal,
-}
-static TOOLSET_PRESETS: OnceLock<Mutex<HashMap<String, (ToolsetPresetBuilder, PresetVisibility)>>> =
-    OnceLock::new();
-fn toolset_preset_registry()
--> &'static Mutex<HashMap<String, (ToolsetPresetBuilder, PresetVisibility)>> {
-    TOOLSET_PRESETS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-/// Register an out-of-tree **public** (product) toolset preset by name. Public
-/// presets are enumerated by [`preset_names`] / [`all_toolset_presets`] and
-/// resolvable via [`toolset_for_preset`]. See [`TOOLSET_PRESETS`].
-pub fn register_toolset_preset(name: &str, builder: ToolsetPresetBuilder) {
-    toolset_preset_registry()
-        .lock()
-        .expect("toolset preset registry poisoned")
-        .insert(name.to_string(), (builder, PresetVisibility::Public));
-}
-/// Register an out-of-tree **internal** toolset preset by name. Internal presets
-/// are resolvable via [`toolset_for_preset`] (the shell's Agent spawn path
-/// resolves them by name) but are deliberately NOT enumerated by
-/// [`preset_names`] / [`all_toolset_presets`], so they never leak into public
-/// preset enumeration (manifest generation, product preset sets, …). See
-/// [`TOOLSET_PRESETS`].
-pub fn register_internal_toolset_preset(name: &str, builder: ToolsetPresetBuilder) {
-    toolset_preset_registry()
-        .lock()
-        .expect("toolset preset registry poisoned")
-        .insert(name.to_string(), (builder, PresetVisibility::Internal));
-}
-/// Look up an externally-registered toolset preset by (already-normalized) name.
-/// Resolves BOTH public and internal presets.
-fn registered_toolset_preset(name: &str) -> Option<ToolServerConfig> {
-    toolset_preset_registry()
-        .lock()
-        .expect("toolset preset registry poisoned")
-        .get(name)
-        .map(|(f, _)| f())
-}
-/// Names of externally-registered **public** presets only (internal presets are
-/// intentionally excluded from enumeration).
-fn registered_public_toolset_preset_names() -> Vec<String> {
-    toolset_preset_registry()
-        .lock()
-        .expect("toolset preset registry poisoned")
-        .iter()
-        .filter(|(_, (_, visibility))| *visibility == PresetVisibility::Public)
-        .map(|(name, _)| name.clone())
-        .collect()
-}
 /// Bash tool with clearer model-facing names:
 /// `run_terminal_cmd` → `run_terminal_command`, `is_background` → `background`.
 fn bash_tool_config() -> ToolConfig {
@@ -125,56 +48,31 @@ fn grow_computer_toolset() -> ToolServerConfig {
     ];
     ToolServerConfig { tools }
 }
-/// Every named toolset preset, as `(normalized_name, config)` pairs.
-///
-/// Single source of truth: [`toolset_for_preset`] resolves through this
-/// table, and the preset-coverage tests iterate it, so a new preset is
-/// automatically covered the moment it becomes resolvable.
-/// Native (in-crate) toolset presets.
-fn native_toolset_presets() -> Vec<(&'static str, ToolServerConfig)> {
-    vec![
-        // Runtime-only tools (Plan protocol, AskUser, web, memory, LSP, write
-        // fallback) are injected later by AgentBuilder. Keeping the preset at
-        // the declared base prevents toolPreset resolution from duplicating
-        // those fixed runtime additions.
-        ("grow-build", default_grow_build_toolset()),
-        ("grow-build-concise", grow_build_concise_toolset()),
-        ("explore", explore_toolset()),
-        ("grow-computer", grow_computer_toolset()),
-    ]
-}
-/// Every named **public** toolset preset (native + externally registered public
-/// presets), as `(name, config)` pairs. Harness-internal registered presets are
-/// intentionally excluded — resolve them by name via [`toolset_for_preset`].
-fn all_toolset_presets() -> Vec<(String, ToolServerConfig)> {
-    let mut out: Vec<(String, ToolServerConfig)> = native_toolset_presets()
-        .into_iter()
-        .map(|(name, cfg)| (name.to_string(), cfg))
-        .collect();
-    for name in registered_public_toolset_preset_names() {
-        if !out.iter().any(|(n, _)| *n == name)
-            && let Some(cfg) = registered_toolset_preset(&name)
-        {
-            out.push((name, cfg));
-        }
-    }
-    out
-}
-/// Names of every named toolset preset (native first, then registered).
+const NATIVE_TOOLSET_PRESET_NAMES: &[&str] = &[
+    "grow-build",
+    "grow-build-concise",
+    "explore",
+    "grow-computer",
+];
+
+/// Names of every named built-in toolset preset.
 pub fn preset_names() -> Vec<String> {
-    all_toolset_presets()
-        .into_iter()
-        .map(|(name, _)| name)
+    NATIVE_TOOLSET_PRESET_NAMES
+        .iter()
+        .map(|&name| name.to_owned())
         .collect()
 }
+
 /// Resolve a named toolset preset to its [`ToolServerConfig`], or `None` if unknown.
 pub fn toolset_for_preset(preset: &str) -> Option<ToolServerConfig> {
     let normalized = preset.trim().to_ascii_lowercase().replace([' ', '_'], "-");
-    native_toolset_presets()
-        .into_iter()
-        .find(|(name, _)| *name == normalized)
-        .map(|(_, toolset)| toolset)
-        .or_else(|| registered_toolset_preset(&normalized))
+    match normalized.as_str() {
+        "grow-build" => Some(default_grow_build_toolset()),
+        "grow-build-concise" => Some(grow_build_concise_toolset()),
+        "explore" => Some(explore_toolset()),
+        "grow-computer" => Some(grow_computer_toolset()),
+        _ => None,
+    }
 }
 fn default_grow_build_toolset() -> ToolServerConfig {
     let tools = vec![
@@ -573,22 +471,7 @@ pub struct RecoveryPolicy {
     pub base_delay_ms: u64,
     pub max_delay_ms: u64,
 }
-/// Per-tool execution config.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolExecConfig {
-    /// Retry config for this tool. None = no retry (execute once).
-    #[serde(default)]
-    pub retry: Option<ToolRetryConfig>,
-}
-/// Retry configuration for a single tool.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolRetryConfig {
-    pub max_retries: u32,
-    pub base_delay_ms: u64,
-    pub max_delay_ms: u64,
-}
+
 /// How the Markdown body interacts with the base prompt template.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

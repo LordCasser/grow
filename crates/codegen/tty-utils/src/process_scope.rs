@@ -211,12 +211,14 @@ impl ProcessScope {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Number of still-live enrolled groups: weaks whose owning `Arc` has not
-    /// yet been dropped. This is exactly the set `kill_all` would `killpg`, so a
-    /// spawn-site owner that has reaped its child (and dropped its `Arc`) is no
-    /// longer counted — letting callers assert PID-reuse safety.
+    /// Number of still-live enrolled groups: weaks whose owning `Arc` is still
+    /// alive and has not been [`ProcessGroup::disarm`]ed.
     pub fn live_count(&self) -> usize {
-        self.lock().iter().filter(|w| w.strong_count() > 0).count()
+        self.lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|g| !g.is_disarmed())
+            .count()
     }
 }
 
@@ -247,26 +249,42 @@ impl Drop for ScopeInner {
     }
 }
 
-/// Hang up the groups that asked for it, one shared grace, then kill.
+/// Hang up the active groups that asked for it, wait up to one shared grace
+/// (aborting sleep early if every group disarms in the meantime), then kill.
 ///
-/// A failed signal means the group already exited (ESRCH), which is benign and
-/// not actionable at this layer.
+/// Synchronization with owner leader-reap is enforced inside [`ProcessGroup`]:
+/// even if `Weak::upgrade` succeeds right before an owner reaps its child,
+/// [`ProcessGroup::disarm`] serializes against `hangup()` / `kill()` under the
+/// group's internal mutex so zero OS signals are sent after `disarm()` returns.
 fn reap_groups(enrolled: &[Weak<ProcessGroup>]) {
     let mut hung_up = false;
     for group in enrolled.iter().filter_map(Weak::upgrade) {
-        if group.wants_hangup() {
+        if !group.is_disarmed() && group.wants_hangup() {
             let _ = group.hangup();
-            hung_up = true;
+            if !group.is_disarmed() {
+                hung_up = true;
+            }
         }
     }
     if hung_up {
-        std::thread::sleep(HANGUP_GRACE);
+        let deadline = std::time::Instant::now() + HANGUP_GRACE;
+        let slice = std::time::Duration::from_millis(10);
+        while std::time::Instant::now() < deadline {
+            let any_active = enrolled
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|g| !g.is_disarmed());
+            if !any_active {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            std::thread::sleep(remaining.min(slice));
+        }
     }
-    // Upgrade again rather than holding the `Arc`s across the grace: an owner
-    // that reaped its child meanwhile has dropped its group, and its pgid may
-    // already belong to someone else.
     for group in enrolled.iter().filter_map(Weak::upgrade) {
-        let _ = group.kill();
+        if !group.is_disarmed() {
+            let _ = group.kill();
+        }
     }
 }
 
@@ -389,5 +407,119 @@ mod tests {
             died(&mut child).await,
             "a child registered after kill_all must be killed immediately"
         );
+    }
+
+    /// Deterministic fault-injection proof for the cross-thread `Weak::upgrade`
+    /// vs owner leader-reap TOCTOU window:
+    /// 1. Supervisor upgrades `Weak<ProcessGroup> -> Arc<ProcessGroup>` while the
+    ///    owner still holds its `Arc`, then pauses before calling `kill()`.
+    /// 2. Owner terminates+disarms the group, drops its `Arc`, and calls `wait()`
+    ///    to reap the leader PID.
+    /// 3. Supervisor resumes with its already-upgraded `Arc<ProcessGroup>` and
+    ///    calls `kill()` / `terminate()` / `hangup()` — MUST emit zero OS signals.
+    #[tokio::test]
+    async fn upgraded_supervisor_arc_emits_zero_signals_after_owner_disarm_and_reap() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let scope = ProcessScope::new();
+        let (mut child, owner_group) = scope.spawn(sleeper()).unwrap();
+        let signal_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_obs = Arc::clone(&signal_calls);
+        owner_group.set_signal_observer(Arc::new(move |_pgid, _sig| {
+            calls_for_obs.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Simulate `reap_groups` having already extracted and upgraded the `Weak`!
+        let weak_from_scope = {
+            let guard = scope.lock();
+            guard[0].clone()
+        };
+        let upgraded_done = Arc::new(Barrier::new(2));
+        let owner_reaped = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&upgraded_done);
+        let b2 = Arc::clone(&owner_reaped);
+
+        let sup_thread = std::thread::spawn(move || {
+            let upgraded = weak_from_scope
+                .upgrade()
+                .expect("supervisor upgrades Weak before owner drops");
+            b1.wait();
+            // Wait until owner has disarmed AND reaped the leader PID.
+            b2.wait();
+            let _ = upgraded.hangup();
+            let _ = upgraded.terminate();
+            let _ = upgraded.kill();
+        });
+
+        // Wait until supervisor holds a strong `Arc<ProcessGroup>`.
+        upgraded_done.wait();
+
+        // Owner kills + disarms (1 signal), drops its `Arc`, and reaps the leader PID.
+        owner_group.kill_and_disarm().expect("owner kill_and_disarm");
+        assert_eq!(signal_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(scope.live_count(), 0);
+        drop(owner_group);
+        assert!(died(&mut child).await, "owner reaps leader PID");
+
+        // Release supervisor thread to run against the now-reaped PID.
+        owner_reaped.wait();
+        sup_thread.join().expect("supervisor thread finishes");
+
+        assert_eq!(
+            signal_calls.load(Ordering::SeqCst),
+            1,
+            "supervisor holding an already-upgraded Arc MUST emit zero killpg syscalls after owner disarm"
+        );
+    }
+
+    /// Reverse race direction: if supervisor is actively inside `kill()` holding
+    /// the `ProcessGroup` lock, owner `disarm()` MUST block until `killpg` returns
+    /// so the owner cannot call `wait()` (releasing the PID) mid-`killpg`.
+    #[tokio::test]
+    async fn owner_disarm_waits_for_in_flight_supervisor_signal_before_reap() {
+        use std::sync::Barrier;
+
+        let scope = ProcessScope::new();
+        let (mut child, owner_group) = scope.spawn(sleeper()).unwrap();
+        let entered_killpg = Arc::new(Barrier::new(2));
+        let release_killpg = Arc::new(Barrier::new(2));
+        let e_clone = Arc::clone(&entered_killpg);
+        let r_clone = Arc::clone(&release_killpg);
+
+        owner_group.set_signal_observer(Arc::new(move |_pgid, _sig| {
+            e_clone.wait();
+            r_clone.wait();
+        }));
+
+        let sup_group = Arc::clone(&owner_group);
+        let sup_thread = std::thread::spawn(move || {
+            sup_group.kill().expect("in-flight supervisor kill");
+        });
+
+        // Supervisor is now mid-`kill()` holding `ProcessGroup` mutex.
+        entered_killpg.wait();
+
+        let disarm_finished = Arc::new(AtomicBool::new(false));
+        let df_clone = Arc::clone(&disarm_finished);
+        let owner_for_disarm = Arc::clone(&owner_group);
+        let disarm_thread = std::thread::spawn(move || {
+            owner_for_disarm.disarm();
+            df_clone.store(true, Ordering::SeqCst);
+        });
+
+        // Give `disarm_thread` time to contend on the mutex; it MUST NOT complete yet.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !disarm_finished.load(Ordering::SeqCst),
+            "disarm() must wait for an in-flight killpg before allowing the owner to reap"
+        );
+
+        release_killpg.wait();
+        sup_thread.join().expect("supervisor kill finishes");
+        disarm_thread.join().expect("owner disarm finishes");
+        assert!(disarm_finished.load(Ordering::SeqCst));
+        assert!(owner_group.is_disarmed());
+        assert!(died(&mut child).await);
     }
 }

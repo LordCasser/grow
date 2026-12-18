@@ -28,6 +28,7 @@
 
 #[cfg(test)]
 use crate::HyperlinkTarget;
+use crate::colors::CodeRenderThemeKey;
 use crate::open_fence_highlighter::OpenFenceHighlighter;
 #[cfg(test)]
 use crate::render_markdown_ratatui_full;
@@ -49,6 +50,19 @@ pub(crate) struct FrozenState {
     /// region are regenerated on every `rerender_tail` call — they only
     /// become stable once the line they live on becomes frozen.
     pub(crate) next_link_id: u32,
+}
+
+/// Tracks the already-emitted committed prefix of a still-open trailing fenced
+/// code block inside `self.output`, enabling O(Δlines) tail splicing without
+/// re-cloning `Line<'static>`s or re-scanning URLs across earlier fence lines.
+#[derive(Debug, Clone, Copy)]
+struct OpenFenceRenderBookmark {
+    tail_start: usize,
+    theme_key: CodeRenderThemeKey,
+    body_start_in_tail: usize,
+    body_first_output_line: usize,
+    committed_lines: usize,
+    next_link_id_after_committed: u32,
 }
 
 /// Count trailing blank lines in text.
@@ -157,6 +171,9 @@ pub struct StreamingMarkdownRenderer {
     /// pretty mode, table width, soft-break mode, or `clear()`.
     open_fence: Option<OpenFenceHighlighter>,
 
+    /// Bookmark of the committed open-fence prefix retained in `self.output`.
+    open_fence_bookmark: Option<OpenFenceRenderBookmark>,
+
     /// Streaming LaTeX delimiter normalizer. Rewrites `\(…\)` / `\[…\]` /
     /// `\begin{equation}` into the canonical `$` / `$$` forms before text is
     /// appended to `source`, so the math handlers convert them uniformly —
@@ -214,6 +231,7 @@ impl StreamingMarkdownRenderer {
             max_table_width: None,
             collapse_soft_breaks: true,
             open_fence: None,
+            open_fence_bookmark: None,
             normalizer: LatexDelimiterNormalizer::new(),
         }
     }
@@ -228,6 +246,7 @@ impl StreamingMarkdownRenderer {
         self.output.clear();
         // Theme/style change alters colors, so any cached highlight is stale.
         self.open_fence = None;
+        self.open_fence_bookmark = None;
     }
 
     /// Set the maximum width for rendered tables.
@@ -242,6 +261,7 @@ impl StreamingMarkdownRenderer {
             self.frozen = FrozenState::default();
             self.output.clear();
             self.open_fence = None;
+            self.open_fence_bookmark = None;
         }
     }
 
@@ -256,6 +276,7 @@ impl StreamingMarkdownRenderer {
             self.frozen = FrozenState::default();
             self.output.clear();
             self.open_fence = None;
+            self.open_fence_bookmark = None;
         }
     }
 
@@ -308,21 +329,6 @@ impl StreamingMarkdownRenderer {
 
     /// Internal: render the unfrozen tail and update frozen state.
     fn rerender_tail(&mut self, syntect: Option<&Syntect>) {
-        // Truncate output to frozen state (discard stale tail)
-        self.output.lines.truncate(self.frozen.lines_len);
-        self.output.line_source_map.truncate(self.frozen.lines_len);
-        // Discard stale tail hyperlinks (keep frozen ones)
-        self.output
-            .hyperlinks
-            .retain(|h| h.line_index < self.frozen.lines_len);
-        // Discard stale tail code-block spans (keep frozen ones — those whose
-        // body lies entirely within the frozen prefix). A still-open fence in
-        // the tail has no span at all, so spans become stable only once frozen.
-        self.output
-            .code_blocks
-            .retain(|cb| cb.output_line_range.end <= self.frozen.lines_len);
-
-        // Render the tail (unfrozen portion) using reusable buffers.
         // When the frozen source ends without a trailing newline (e.g., a
         // thematic break `---` at the end of a chunk) but the tail starts
         // with `\n`, that newline is the block-terminating newline consumed
@@ -335,46 +341,146 @@ impl StreamingMarkdownRenderer {
             tail_start += 1;
         }
         let tail = &self.source[tail_start..];
+        let frozen_lines = self.frozen.lines_len;
+        let theme_key = CodeRenderThemeKey::current(self.style.code_background);
+
+        let active_bookmark = self.open_fence_bookmark.filter(|bm| {
+            syntect.is_some()
+                && bm.tail_start == tail_start
+                && bm.theme_key == theme_key
+                && bm.committed_lines > 0
+                && bm.body_first_output_line >= frozen_lines
+                && bm.body_first_output_line + bm.committed_lines <= self.output.lines.len()
+        });
+
         // Lazily create the incremental open-fence cache once syntect is present.
         // It rebuilds itself on fence/offset change, so a stale cache from a
         // previous tail (e.g. after a checkpoint advanced) is self-correcting.
         let open_fence = match syntect {
-            Some(syn) => Some(
-                self.open_fence
-                    .get_or_insert_with(|| OpenFenceHighlighter::new(syn)),
-            ),
+            Some(syn) => {
+                let cache = self
+                    .open_fence
+                    .get_or_insert_with(|| OpenFenceHighlighter::new(syn));
+                cache.set_skip_committed_hint(
+                    active_bookmark.map(|bm| (bm.body_start_in_tail, bm.committed_lines)),
+                );
+                Some(cache)
+            }
             None => None,
         };
-        let (tail_output, checkpoint, tail_next_link_id) = render_markdown_ratatui_with_link_id(
-            tail,
-            self.style,
-            self.pretty,
-            &mut self.buffers,
-            syntect,
-            self.max_table_width,
-            self.frozen.next_link_id,
-            self.collapse_soft_breaks,
-            open_fence,
-        );
+        let (tail_output, checkpoint, tail_next_link_id, splice_info) =
+            render_markdown_ratatui_with_link_id(
+                tail,
+                self.style,
+                self.pretty,
+                &mut self.buffers,
+                syntect,
+                self.max_table_width,
+                self.frozen.next_link_id,
+                self.collapse_soft_breaks,
+                open_fence,
+            );
 
-        // Append tail to output
+        if let (Some(bm), None, Some(splice)) = (active_bookmark, checkpoint, splice_info.as_ref())
+            && splice.skipped_committed_lines == bm.committed_lines
+            && frozen_lines + splice.body_first_tail_line == bm.body_first_output_line
+        {
+            // O(Δlines) open-fence tail splice: keep frozen lines, pre-fence
+            // tail lines, and the already-emitted committed fence prefix in
+            // place without cloning their Line<'static>s or re-scanning URLs.
+            let keep_until = bm.body_first_output_line + bm.committed_lines;
+            self.output.lines.truncate(keep_until);
+            self.output.line_source_map.truncate(keep_until);
+            self.output
+                .hyperlinks
+                .retain(|h| h.line_index < keep_until);
+            self.output
+                .code_blocks
+                .retain(|cb| cb.output_line_range.end <= frozen_lines);
+            debug_assert!(tail_output
+                .hyperlinks
+                .iter()
+                .all(|h| h.line_index + frozen_lines < bm.body_first_output_line));
+
+            self.output
+                .lines
+                .extend(tail_output.lines.into_iter().skip(splice.body_first_tail_line));
+            self.output.line_source_map.extend(
+                tail_output
+                    .line_source_map
+                    .into_iter()
+                    .skip(splice.body_first_tail_line),
+            );
+            self.output
+                .code_blocks
+                .extend(tail_output.code_blocks.into_iter().map(|mut cb| {
+                    cb.output_line_range.start += frozen_lines;
+                    cb.output_line_range.end += frozen_lines;
+                    cb.source_byte_range.start += tail_start;
+                    cb.source_byte_range.end += tail_start;
+                    cb
+                }));
+
+            let delta_committed = splice.total_committed_lines - bm.committed_lines;
+            debug_assert_eq!(splice.pre_scanned_committed_urls.len(), delta_committed);
+            let (new_committed_links, next_id_after_committed) =
+                crate::url_scan::emit_precomputed_plain_urls(
+                    &splice.pre_scanned_committed_urls,
+                    keep_until,
+                    &self.output.hyperlinks,
+                    bm.next_link_id_after_committed,
+                );
+            let added_committed = !new_committed_links.is_empty();
+            self.output.hyperlinks.extend(new_committed_links);
+
+            let tentative_start = keep_until + delta_committed;
+            let (tentative_links, _) = crate::url_scan::detect_plain_urls_with_offset(
+                &self.output.lines[tentative_start..],
+                tentative_start,
+                &self.output.hyperlinks,
+                next_id_after_committed,
+            );
+            let added_tentative = !tentative_links.is_empty();
+            self.output.hyperlinks.extend(tentative_links);
+
+            if added_committed || added_tentative {
+                self.output
+                    .hyperlinks
+                    .sort_by_key(|h| (h.line_index, h.column_range.start));
+            }
+
+            self.open_fence_bookmark = Some(OpenFenceRenderBookmark {
+                tail_start,
+                theme_key,
+                body_start_in_tail: splice.body_start_in_tail,
+                body_first_output_line: bm.body_first_output_line,
+                committed_lines: splice.total_committed_lines,
+                next_link_id_after_committed: next_id_after_committed,
+            });
+            return;
+        }
+
+        // Full tail replacement path (initial tail render, fence closure,
+        // non-append fallback, or checkpoint advance).
+        self.output.lines.truncate(frozen_lines);
+        self.output.line_source_map.truncate(frozen_lines);
+        self.output
+            .hyperlinks
+            .retain(|h| h.line_index < frozen_lines);
+        self.output
+            .code_blocks
+            .retain(|cb| cb.output_line_range.end <= frozen_lines);
+
         self.output.lines.extend(tail_output.lines);
         self.output
             .line_source_map
             .extend(tail_output.line_source_map);
-
-        // Offset tail hyperlink line indices by frozen line count and append
-        let frozen_lines = self.frozen.lines_len;
         self.output
             .hyperlinks
             .extend(tail_output.hyperlinks.into_iter().map(|mut h| {
                 h.line_index += frozen_lines;
                 h
             }));
-
-        // Append tail code-block spans, rebasing their tail-relative ranges to
-        // document coordinates (output lines by frozen line count, source bytes
-        // by the tail's start offset) — mirroring the hyperlink offsetting.
         self.output
             .code_blocks
             .extend(tail_output.code_blocks.into_iter().map(|mut cb| {
@@ -385,43 +491,69 @@ impl StreamingMarkdownRenderer {
                 cb
             }));
 
-        // Detect plain URLs (e.g. the `(url)` suffix in pretty-mode
-        // markdown links, bare URLs in prose).  We run this here — not
-        // only in `finish()` — for two reasons:
-        //   (a) Non-streaming callers (e.g. `AgentMessageBlock::new(text)`
-        //       during session replay) never call `finish()`, so without
-        //       running url_scan here their URLs would never become
-        //       HyperlinkTargets at all.
-        //   (b) State resets (`set_max_table_width`, `set_pretty`,
-        //       `set_style`) rebuild the output from scratch via a
-        //       subsequent `render()`; URL hyperlinks added by an earlier
-        //       `finish()` would otherwise be silently dropped here.
-        //
-        // We scan only the newly-rendered tail (`frozen_lines..end`); URLs
-        // already on frozen lines were kept by the `retain` filter above
-        // and the offset-aware scan emits document-absolute line indices.
-        // `detect_plain_urls_with_offset` dedups against existing
-        // hyperlinks per line, so it is idempotent.
-        let tail_lines = &self.output.lines[frozen_lines..];
-        let (extra_links, post_scan_next_id) = crate::url_scan::detect_plain_urls_with_offset(
-            tail_lines,
-            frozen_lines,
-            &self.output.hyperlinks,
-            tail_next_link_id,
-        );
-        self.output.hyperlinks.extend(extra_links);
+        let post_scan_next_id = match (checkpoint, splice_info) {
+            (None, Some(splice)) if splice.skipped_committed_lines == 0 && syntect.is_some() => {
+                let body_first_output_line = frozen_lines + splice.body_first_tail_line;
+                let committed_end = body_first_output_line + splice.total_committed_lines;
+                let (pre_links, id_at_fence_start) = crate::url_scan::detect_plain_urls_with_offset(
+                    &self.output.lines[frozen_lines..body_first_output_line],
+                    frozen_lines,
+                    &self.output.hyperlinks,
+                    tail_next_link_id,
+                );
+                self.output.hyperlinks.extend(pre_links);
 
-        // Sort hyperlinks by (line_index, column_range.start) so downstream
-        // consumers (`map_hyperlinks_to_overlay`, link map builders) see a
-        // well-ordered list — matching the invariant `finish()` enforces.
+                debug_assert_eq!(
+                    splice.pre_scanned_committed_urls.len(),
+                    splice.total_committed_lines
+                );
+                let (committed_links, next_id_after_committed) =
+                    crate::url_scan::emit_precomputed_plain_urls(
+                        &splice.pre_scanned_committed_urls,
+                        body_first_output_line,
+                        &self.output.hyperlinks,
+                        id_at_fence_start,
+                    );
+                self.output.hyperlinks.extend(committed_links);
+
+                let (tentative_links, post_id) = crate::url_scan::detect_plain_urls_with_offset(
+                    &self.output.lines[committed_end..],
+                    committed_end,
+                    &self.output.hyperlinks,
+                    next_id_after_committed,
+                );
+                self.output.hyperlinks.extend(tentative_links);
+
+                self.open_fence_bookmark = (splice.total_committed_lines > 0).then_some(
+                    OpenFenceRenderBookmark {
+                        tail_start,
+                        theme_key,
+                        body_start_in_tail: splice.body_start_in_tail,
+                        body_first_output_line,
+                        committed_lines: splice.total_committed_lines,
+                        next_link_id_after_committed: next_id_after_committed,
+                    },
+                );
+                post_id
+            }
+            _ => {
+                self.open_fence_bookmark = None;
+                let tail_lines = &self.output.lines[frozen_lines..];
+                let (extra_links, post_id) = crate::url_scan::detect_plain_urls_with_offset(
+                    tail_lines,
+                    frozen_lines,
+                    &self.output.hyperlinks,
+                    tail_next_link_id,
+                );
+                self.output.hyperlinks.extend(extra_links);
+                post_id
+            }
+        };
+
         self.output
             .hyperlinks
             .sort_by_key(|h| (h.line_index, h.column_range.start));
 
-        // If checkpoint found, update frozen state.
-        // The checkpoint's source_bytes is relative to the tail we rendered,
-        // so add tail_start (which may be > frozen.source_bytes if we skipped
-        // a leading newline).
         if let Some(cp) = checkpoint {
             self.frozen = FrozenState {
                 lines_len: self.frozen.lines_len + cp.output_lines,
@@ -466,6 +598,7 @@ impl StreamingMarkdownRenderer {
         self.frozen = FrozenState::default();
         self.max_table_width = None;
         self.open_fence = None;
+        self.open_fence_bookmark = None;
         self.normalizer.reset();
     }
 
@@ -479,6 +612,7 @@ impl StreamingMarkdownRenderer {
             self.frozen = FrozenState::default();
             self.output.clear();
             self.open_fence = None;
+            self.open_fence_bookmark = None;
         }
     }
 
@@ -503,6 +637,7 @@ impl StreamingMarkdownRenderer {
         let flushed = self.normalizer.finish();
         self.source.push_str(&flushed);
         self.open_fence = None;
+        self.open_fence_bookmark = None;
     }
 
     /// Finalize streaming with a full re-render.
@@ -526,7 +661,7 @@ impl StreamingMarkdownRenderer {
 
         // Do a full re-render of the entire source, preserving max_table_width.
         let mut buffers = MarkdownBuffers::new();
-        let (full_output, _, full_next_link_id) = render_markdown_ratatui_with_link_id(
+        let (full_output, _, full_next_link_id, _) = render_markdown_ratatui_with_link_id(
             &self.source,
             self.style,
             self.pretty,
@@ -571,6 +706,7 @@ impl StreamingMarkdownRenderer {
         // + closed-fence memo) instead of retaining them for the lifetime of
         // the rendered block. Lazily rebuilt if rendering ever resumes.
         self.open_fence = None;
+        self.open_fence_bookmark = None;
 
         self.output.as_view()
     }
@@ -2913,5 +3049,125 @@ The frozen lines are **never re-rendered**, making streaming O(N) instead of O(N
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
         assert_eq!(view_lines, full_lines);
+    }
+
+    /// Per-step oracle equivalence: across multi-language fenced code blocks
+    /// (Rust, YAML, Python, Bash, Mermaid) containing bare URLs, CJK/Emoji,
+    /// precedes-without-blank-line links, and fence-closing transitions,
+    /// EVERY intermediate `push_and_render` view (`lines` + `hyperlinks`)
+    /// must equal a fresh one-shot full render of `renderer.source()`.
+    #[test]
+    fn open_fence_splice_matches_fresh_full_render_at_every_step() {
+        let syntect = crate::syntax::test_syntect();
+        let mut style = test_style::STYLE;
+        style.code_language = anstyle::Style::new().dimmed();
+
+        let documents = [
+            concat!(
+                "See [guide](https://docs.example.test/intro) before code:\n",
+                "```rust\n",
+                "/// Endpoint: https://api.example.test/v1/health\n",
+                "pub fn check( endpoint: &str ) -> bool {\n",
+                "    let fallback = \"https://backup.example.test/status?x=1&y=2\";\n",
+                "    println!(\"检查节点 日本語 🚀: {endpoint} / {fallback}\");\n",
+                "    !endpoint.is_empty()\n",
+                "}\n",
+                "```\n\n",
+                "After fence: https://done.example.test/ok\n",
+            ),
+            concat!(
+                "```python\n",
+                "URLS = [\n",
+                "    'https://one.example.test/a',\n",
+                "    'https://two.example.test/b', # trailing comment\n",
+                "]\n",
+                "for u in URLS:\n",
+                "    print(f'fetching {u}')\n",
+                "```\n",
+            ),
+            concat!(
+                "```mermaid\n",
+                "flowchart TD\n",
+                "  A[Open] --> B[Closed]\n",
+                "```\n",
+            ),
+        ];
+
+        for doc in documents {
+            for pretty in [true, false] {
+                for chunk_size in [1usize, 3, 7, 19, 41] {
+                    let mut renderer = StreamingMarkdownRenderer::new(style, pretty);
+                    for chunk in split_into_chunks(doc, chunk_size) {
+                        renderer.push_and_render(chunk, Some(syntect));
+                        // Oracle: compare against a fresh one-shot renderer on the
+                        // exact normalized source accumulated so far.
+                        let mut oracle = StreamingMarkdownRenderer::new(style, pretty);
+                        oracle.push_normalized(renderer.source());
+                        oracle.render(Some(syntect));
+                        assert_eq!(
+                            renderer.view().lines,
+                            oracle.view().lines,
+                            "lines mismatch (pretty={pretty}, chunk={chunk_size}) at source={:?}",
+                            renderer.source()
+                        );
+                        if renderer.frozen_bytes() == 0 {
+                            assert_eq!(
+                                renderer.view().line_source_map,
+                                oracle.view().line_source_map,
+                                "line_source_map mismatch before freeze (pretty={pretty}, chunk={chunk_size})"
+                            );
+                        }
+                        assert_eq!(
+                            renderer.view().hyperlinks,
+                            oracle.view().hyperlinks,
+                            "hyperlinks mismatch (pretty={pretty}, chunk={chunk_size}) at source={:?}",
+                            renderer.source()
+                        );
+                    }
+                    let finished = renderer.finish(Some(syntect));
+                    let (full_out, _) =
+                        render_markdown_ratatui_full(doc, style, pretty, Some(syntect));
+                    assert_eq!(finished.lines, full_out.lines.as_slice());
+                    assert_eq!(finished.line_source_map, full_out.line_source_map.as_slice());
+                    assert_eq!(finished.code_blocks, full_out.code_blocks.as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_fence_splice_handles_style_and_pretty_switches_with_urls() {
+        let syntect = crate::syntax::test_syntect();
+        let mut dark_style = test_style::STYLE;
+        dark_style.code_background =
+            anstyle::Style::new().bg_color(Some(anstyle::Color::Rgb(anstyle::RgbColor(20, 24, 36))));
+        let mut light_style = test_style::STYLE;
+        light_style.code_background = anstyle::Style::new()
+            .bg_color(Some(anstyle::Color::Rgb(anstyle::RgbColor(240, 242, 248))));
+
+        let part1 = "```yaml\nendpoint: https://alpha.example.test/v1\nretries: 3\n";
+        let part2 = "backup: https://beta.example.test/v2\ntimeout_ms: 1500\n";
+
+        let mut renderer = StreamingMarkdownRenderer::new(dark_style, true);
+        renderer.push_and_render(part1, Some(syntect));
+        assert!(renderer.open_fence_bookmark.is_some());
+
+        // Switch theme mid-open-fence, then continue streaming.
+        renderer.set_style(light_style);
+        assert!(renderer.open_fence_bookmark.is_none());
+        renderer.push_and_render(part2, Some(syntect));
+
+        let full_src = format!("{part1}{part2}");
+        let mut oracle = StreamingMarkdownRenderer::new(light_style, true);
+        oracle.push_and_render(&full_src, Some(syntect));
+        assert_eq!(renderer.view().lines, oracle.view().lines);
+        assert_eq!(renderer.view().hyperlinks, oracle.view().hyperlinks);
+
+        // Back-to-back render() on a spliced open fence must stay idempotent.
+        let links_before = renderer.view().hyperlinks.to_vec();
+        let lines_before = renderer.view().lines.to_vec();
+        renderer.render(Some(syntect));
+        assert_eq!(renderer.view().lines, lines_before.as_slice());
+        assert_eq!(renderer.view().hyperlinks, links_before.as_slice());
     }
 }

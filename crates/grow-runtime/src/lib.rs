@@ -1,6 +1,6 @@
 //! `grow-runtime` — Thin local coding host orchestration layer for Grow v3.
 //!
-//! Owns host-level local coding capabilities around `solaris-agent` `v1.3.0`:
+//! Owns host-level local coding capabilities around `solaris-agent` `v1.5.0`:
 //! - A session-wide filtered watch with lossless delta coalescing and snapshot recovery;
 //! - Declarative `PerSessionDir` storage with session-scoped locks (`StorageLockScope::Session`)
 //!   at `$GROW_HOME/sessions/<id>/{journal.jsonl, artifacts/, index/, .lock, grow-session.json, file-baselines/}`,
@@ -42,9 +42,10 @@ pub use controller::{
 };
 pub use events::{
     DEFAULT_HISTORY_PAGE_LIMIT, DEFAULT_HISTORY_PAGE_MAX_BYTES, HistoryMeta, HistoryPage,
-    HistoryPageQuery, InteractionPrompt, InteractionResolution, MonitorTaskEntry, RuntimeEvent,
-    RuntimeEventEnvelope, RuntimeEventSender, SafePointEntry, SessionRuntimeSnapshot,
-    SubagentEntry, TimelineCatalogEntry, ToolCallLifecycle, ToolCallSchedule, TranscriptMessage,
+    HistoryPageQuery, InteractionPrompt, InteractionResolution, MonitorTaskEntry,
+    PlanApprovalOutcome, PlanDecisionReceipt, RuntimeEvent, RuntimeEventEnvelope,
+    RuntimeEventSender, SafePointEntry, SessionRuntimeSnapshot, SubagentEntry,
+    TimelineCatalogEntry, ToolCallLifecycle, ToolCallSchedule, TranscriptMessage,
     TranscriptToolCall,
 };
 pub use goal::{GoalState, GoalStatus, GoalUsageTotals};

@@ -1241,9 +1241,12 @@ fn advisory_reply_delivery_failed(app: &mut AppView, text: &str, reason: &str) -
 
 /// Enqueue a bash command and try to drain immediately.
 ///
-/// Bash commands go through the same enqueue/drain pipeline as normal prompts,
-/// just with `QueueEntryKind::BashCommand`. No scrollback block is pushed here;
-/// the execute block from the shell IS the visual entry.
+/// Bash commands go through the same local FIFO queue as normal prompts, with
+/// `QueueEntryKind::BashCommand`. While a model turn is running the row waits
+/// locally until the foreground turn reaches its terminal; when the agent is
+/// idle the drain emits `Effect::SendBashCommand` immediately. No scrollback
+/// block is pushed here; the execute block from the local runtime IS the visual
+/// entry. Bash commands are never sent to the model or the Solaris server queue.
 pub(super) fn dispatch_send_bash_command(app: &mut AppView, command: String) -> Vec<Effect> {
     if app.reconnect_pending {
         app.show_toast("Reconnecting, please wait...");
@@ -1276,54 +1279,6 @@ pub(super) fn dispatch_send_bash_command(app: &mut AppView, command: String) -> 
     agent.session.prompt_history.insert(0, history_key);
     if agent.session.prompt_history.len() > 200 {
         agent.session.prompt_history.truncate(200);
-    }
-
-    // ── Server-authoritative immediate send for bash while running ──
-    // A bash command typed while a turn is RUNNING is sent to the agent
-    // immediately (it's already a `session/prompt` with bash meta) and echoed
-    // into the shared queue with `kind="bash"`. On `running_prompt_id`
-    // adoption the turn-start shim sets `bash_turn` (no user block). The IDLE
-    // case is unchanged: enqueue locally + drain instantly.
-    let bash_immediate = immediate_server_send_eligible(agent);
-    tracing::debug!(
-        target: "qtrace",
-        pid = std::process::id(),
-        event = "send_route_bash",
-        immediate = bash_immediate,
-        is_turn_running = agent.session.state.is_turn_running(),
-        shared_queue_len = agent.session.shared_queue.len(),
-        pending_len = agent.session.pending_prompts.len(),
-        current_prompt_id = agent.session.current_prompt_id.as_deref().unwrap_or(""),
-        session = agent.session.session_id.as_ref().map(|s| s.0.as_ref()).unwrap_or(""),
-        text = %command.chars().take(48).collect::<String>(),
-        "bash command send routing decision",
-    );
-    if bash_immediate {
-        let session_id = agent
-            .session
-            .session_id
-            .clone()
-            .expect("session_id is_some checked");
-        let agent_id = agent.session.id;
-        let prompt_id = uuid::Uuid::new_v4().to_string();
-        // Self-originated (see the plain immediate-send path): keep this turn's
-        // deltas ours in the ACP gate once it becomes the running turn.
-        agent.note_self_originated_prompt(&prompt_id);
-        agent.prompt.set_text("");
-
-        let sid_str = session_id.0.to_string();
-        push_server_queue_echo(app, agent_id, &sid_str, &prompt_id, &command, "bash");
-        crate::unified_log::info(
-            "prompt.send_server_authoritative",
-            Some(&sid_str),
-            Some(serde_json::json!({ "kind": "bash", "len": command.len() })),
-        );
-        return vec![Effect::SendBashCommand {
-            agent_id,
-            session_id,
-            command,
-            prompt_id,
-        }];
     }
 
     agent.session.enqueue_bash_command(command.clone());
@@ -1562,6 +1517,7 @@ pub(super) fn handle_prompt_response(
     let crate::app::agent_view::turn_completion::TerminalOutcome {
         apply,
         notification,
+        suggestion_eligible,
     } = outcome;
     // The pid gate above guarantees the finalizer wins on this rail; an
     // Ignored outcome is defensive and must not fall through to the handoff.
@@ -1621,28 +1577,11 @@ pub(super) fn handle_prompt_response(
     // (the stale one was wiped by the finalizer) — but only after a clean,
     // non-bash agent turn that leaves the session idle with an empty prompt
     // and no queued work, local or server-side (a draft in progress or a
-    // draining queue means the user is already mid-thought). Placed after
-    // `maybe_drain_queue` so `is_idle` reflects a locally-drained next
-    // turn.
-    if crate::views::prompt_suggestion::resolve_enabled()
-        && result.is_ok()
-        && !was_cancelling
-        && !was_bash_turn
-        && let Some(agent) = app.agents.get_mut(&agent_id)
-        && agent.prompt.text().is_empty()
-        && agent.session.pending_prompts.is_empty()
-        && agent.session.shared_queue.is_empty()
-        && agent.session.state.is_idle()
-        && let Some(session_id) = agent.session.session_id.as_ref().map(|s| s.0.to_string())
-    {
-        let generation = agent.prompt.prompt_suggestion.begin_fetch();
-        let model = crate::views::prompt_suggestion::resolve_model(&agent.session.models);
-        effects.push(Effect::FetchPromptSuggestion {
-            agent_id,
-            generation,
-            model,
-            session_id: Some(session_id),
-        });
+    // draining queue means the user is already mid-thought). The shared
+    // helper is also called by the durable terminal rail so whichever rail
+    // wins the first-wins finalizer schedules the fetch exactly once.
+    if let Some(effect) = app.maybe_prompt_suggestion_effect(agent_id, suggestion_eligible) {
+        effects.push(effect);
     }
 
     note_peek_page_flip(app, agent_id, page_flip_entry);

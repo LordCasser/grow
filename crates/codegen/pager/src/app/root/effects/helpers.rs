@@ -383,6 +383,7 @@ pub(super) fn session_list_entry_to_roster(
 
 /// Map CWD session entries to picker entries first, falling back to global entries only
 /// when zero titled picker entries remain in the current directory.
+#[cfg(test)]
 pub(super) fn map_picker_entries_with_cwd_fallback(
     cwd_entries: &[SessionListEntry],
     load_all: impl FnOnce() -> Result<Vec<SessionListEntry>, String>,
@@ -396,6 +397,31 @@ pub(super) fn map_picker_entries_with_cwd_fallback(
         return Ok((cwd_mapped, super::actions::ListScope::Cwd));
     }
     let all_entries = load_all()?;
+    let mapped = all_entries
+        .iter()
+        .filter_map(session_list_entry_to_picker_entry)
+        .take(30)
+        .collect();
+    Ok((mapped, super::actions::ListScope::All))
+}
+
+pub(super) async fn map_picker_entries_with_cwd_fallback_async<F, Fut>(
+    cwd_entries: &[SessionListEntry],
+    load_all: F,
+) -> Result<(Vec<crate::app::root::SessionPickerEntry>, super::actions::ListScope), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<SessionListEntry>, String>>,
+{
+    let cwd_mapped: Vec<_> = cwd_entries
+        .iter()
+        .filter_map(session_list_entry_to_picker_entry)
+        .take(30)
+        .collect();
+    if !cwd_mapped.is_empty() {
+        return Ok((cwd_mapped, super::actions::ListScope::Cwd));
+    }
+    let all_entries = load_all().await?;
     let mapped = all_entries
         .iter()
         .filter_map(session_list_entry_to_picker_entry)

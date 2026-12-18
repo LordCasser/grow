@@ -1166,6 +1166,7 @@ pub fn approve_then_rebuild_plan_approval_for_test(v: &mut AgentView) {
         artifact_hash: old.artifact_hash.clone(),
     };
     let mut rebuilt = PlanApprovalViewState::new(request, old.stashed_prompt, tx);
+    rebuilt.interaction_id = old.interaction_id;
     rebuilt.focus = old.focus;
     rebuilt.comments = old.comments;
     rebuilt.next_comment_id = old.next_comment_id;

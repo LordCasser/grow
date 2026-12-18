@@ -3601,8 +3601,8 @@ fn tool_call_to_block(tc: &event_model::ToolCall, session_cwd: Option<&Path>) ->
                 } else if tool_lifecycle(tc) == Some("backgrounded") {
                     block = block.with_description("Backgrounded");
                 }
+                let text = content_text(tc);
                 if !success {
-                    let text = content_text(tc);
                     if tool_lifecycle(tc) == Some("cancelled") {
                         if !text.is_empty() {
                             block = block.with_output(text);
@@ -3611,6 +3611,14 @@ fn tool_call_to_block(tc: &event_model::ToolCall, session_cwd: Option<&Path>) ->
                     } else {
                         block = block.with_error(extract_tool_failure_message(tc, "Command failed"));
                     }
+                } else if matches!(tc.status, event_model::ToolCallStatus::Completed)
+                    && !text.is_empty()
+                {
+                    // A completed execute call whose output arrived as ACP
+                    // content (e.g. Grow's local `! <cmd>` projection, which
+                    // carries `output_text` as a plain string rather than a
+                    // structured ToolOutput::Bash) must still render its output.
+                    block = block.with_output(text);
                 }
                 RenderBlock::ToolCall(ToolCallBlock::Execute(block))
             }
@@ -5792,6 +5800,47 @@ mod tests {
             other => panic!("Expected Execute block, got {:?}", other),
         }
     }
+    /// A completed execute call with plain-string output (local user bash
+    /// projection) renders its ACP content instead of dropping it.
+    #[test]
+    fn completed_execute_renders_plain_content_output() {
+        let mut sb = ScrollbackState::new();
+        let mut tracker = StreamUpdateTracker::new();
+        let id = "call_local_bash";
+        tracker.handle_update(
+            event_model::SessionUpdate::ToolCall(
+                event_model::ToolCall::new(id, "bash")
+                    .kind(event_model::ToolKind::Execute)
+                    .status(event_model::ToolCallStatus::Pending)
+                    .content(vec![])
+                    .raw_input(Some(serde_json::json!({ "command": "printf hi" }))),
+            ),
+            &meta(),
+            &mut sb,
+        );
+        tracker.handle_update(
+            event_model::SessionUpdate::ToolCallUpdate(
+                event_model::ToolCallUpdate::new(
+                    id,
+                    event_model::ToolCallUpdateFields::new()
+                        .status(Some(event_model::ToolCallStatus::Completed))
+                        .raw_input(Some(serde_json::json!({ "command": "printf hi" })))
+                        .content(Some(vec![event_model::ToolCallContent::from("hi\n")]))
+                        .raw_output(Some(serde_json::Value::String("hi\n".into()))),
+                ),
+            ),
+            &meta(),
+            &mut sb,
+        );
+        match &sb.get(0).unwrap().block {
+            RenderBlock::ToolCall(ToolCallBlock::Execute(exec)) => {
+                assert_eq!(exec.output.as_deref(), Some("hi\n"));
+                assert!(exec.error.is_none());
+            }
+            other => panic!("Expected Execute block, got {other:?}"),
+        }
+    }
+
     /// Streaming execute: failed command shows error.
     #[test]
     fn streaming_execute_failure() {
@@ -9996,6 +10045,16 @@ mod tests {
         };
 
         let cases: Vec<(&str, event_model::ToolCall, &str)> = vec![
+            (
+                "get_goal",
+                event_model::ToolCall::new("goal-1", "get_goal")
+                    .kind(event_model::ToolKind::Other)
+                    .status(event_model::ToolCallStatus::Failed)
+                    .content(vec![event_model::ToolCallContent::from(
+                        "No active Goal in this session.",
+                    )]),
+                "No active Goal in this session.",
+            ),
             (
                 "read (FileNotFound)",
                 event_model::ToolCall::new("r-1", "read_file")

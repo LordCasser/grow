@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-17
+skip_specs: true
+# 固定测试的剪贴板输入并验证既有异步提交逻辑，不改产品行为。

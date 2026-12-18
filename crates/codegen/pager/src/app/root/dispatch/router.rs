@@ -100,7 +100,6 @@ use crate::app::actions::{Action, Effect};
 use crate::app::agent_view::ActivePane;
 use crate::app::root::{ActiveView, AppView};
 use crate::scrollback::state::ScrollbackState;
-use crate::scrollback::types::DisplayMode;
 use crate::views::session_picker::CONTENT_EXPAND_OFFSET;
 /// Dispatch an action: mutate state, return effects to execute.
 ///
@@ -482,15 +481,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::PageUp => navigate_history(app, false, true, |s| s.page_up()),
         Action::PageDown => navigate_history(app, true, true, |s| s.page_down()),
         Action::Collapse => {
-            with_scrollback(app, |s| {
-                let at_minimum = s
-                    .selected()
-                    .and_then(|i| s.entry(i))
-                    .is_some_and(|e| e.display_mode == DisplayMode::Collapsed);
-                if !at_minimum || !s.collapse_group_if_expanded() {
-                    s.collapse_selected();
-                }
-            });
+            with_scrollback(app, ScrollbackState::collapse_selected);
             vec![]
         }
         Action::Expand => {

@@ -755,3 +755,68 @@ fn capture_in_fails_closed_on_corrupted_or_unsupported_solaris_v1_journals() {
         "unexpected error: {future_err:#}"
     );
 }
+
+#[test]
+fn replayed_cancelled_partial_assistant_emits_cancelled_notice_and_is_excluded_from_copy() {
+    let messages = vec![
+        TranscriptMessage {
+            index: 0,
+            role: "user".into(),
+            text: "complete first turn".into(),
+            reasoning: None,
+            images_count: 0,
+            tool_calls: Vec::new(),
+            synthetic: false,
+            created_at: Some("2026-12-17T00:00:00Z".into()),
+        },
+        TranscriptMessage {
+            index: 1,
+            role: "assistant".into(),
+            text: "committed completed answer".into(),
+            reasoning: None,
+            images_count: 0,
+            tool_calls: Vec::new(),
+            synthetic: false,
+            created_at: Some("2026-12-17T00:00:01Z".into()),
+        },
+        TranscriptMessage {
+            index: 2,
+            role: "user".into(),
+            text: "interrupted second turn".into(),
+            reasoning: None,
+            images_count: 0,
+            tool_calls: Vec::new(),
+            synthetic: false,
+            created_at: Some("2026-12-17T00:00:02Z".into()),
+        },
+        TranscriptMessage {
+            index: 2,
+            role: "assistant".into(),
+            text: "half-streamed partial draft\n\n… [partial output truncated]".into(),
+            reasoning: Some("interrupted reasoning".into()),
+            images_count: 0,
+            tool_calls: Vec::new(),
+            synthetic: true,
+            created_at: Some("2026-12-17T00:00:03Z".into()),
+        },
+    ];
+
+    let projected = TranscriptProjection::from_messages(&messages);
+    let rendered = markdown(&projected);
+    assert!(rendered.contains("half-streamed partial draft"));
+    assert!(
+        rendered.contains("Turn cancelled"),
+        "replayed synthetic partial assistant message must project 'Turn cancelled' notice: {rendered}"
+    );
+
+    // `/copy` (`assistant_message_text`) must select only committed assistant replies,
+    // never cancelled partial output fragments.
+    assert_eq!(
+        assistant_message_text(&projected.scrollback, 1),
+        Ok("committed completed answer".into())
+    );
+    assert_eq!(
+        assistant_message_text(&projected.scrollback, 2),
+        Err("Only 1 assistant message available to copy".into())
+    );
+}

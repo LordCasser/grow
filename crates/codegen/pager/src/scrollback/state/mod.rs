@@ -859,6 +859,7 @@ impl ScrollbackState {
             entry.invalidate_cache();
         }
         self.rebuild_layout();
+        self.fixup_hidden_selection();
         // rebuild_layout already remeasured; leave Case 2 empty so follow
         // mode is not re-run as if heights were still streaming-dirty.
         self.dirty_heights.clear();
@@ -2080,7 +2081,8 @@ impl ScrollbackState {
             // For thinking blocks, use the sticky `thinking_display_mode`
             // so Ctrl+E is respected across the session — except an
             // already-Expanded thinking block keeps its mode. Entries the
-            // user manually folded (pinned) keep their mode.
+            // user manually folded (pinned) keep their fold choice.
+            let is_thinking = entry.block.is_thinking();
             if entry.display_mode_pinned
                 && (respect_manual_folds
                     || (group_activities
@@ -2089,7 +2091,11 @@ impl ScrollbackState {
                             verb_group::RunStep::Break
                         )))
             {
-                let would_be_mode = if matches!(entry.block, RenderBlock::Thinking(_)) {
+                // Truncated is the running form of a folded thought.
+                if is_thinking && entry.display_mode == DisplayMode::Truncated {
+                    entry.display_mode = entry.block.collapse_mode(false);
+                }
+                let would_be_mode = if is_thinking {
                     (entry.display_mode != DisplayMode::Expanded).then_some(thinking_mode)
                 } else {
                     entry.block.finished_display_mode()
@@ -2101,7 +2107,7 @@ impl ScrollbackState {
                         "scrollback.finish.pin_suppressed_override"
                     );
                 }
-            } else if matches!(entry.block, RenderBlock::Thinking(_)) {
+            } else if is_thinking {
                 if entry.display_mode != DisplayMode::Expanded {
                     entry.display_mode = thinking_mode;
                 }

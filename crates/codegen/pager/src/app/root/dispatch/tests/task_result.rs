@@ -10,6 +10,115 @@ use crate::app::root::dispatch::ctx::find_agent_view_by_session_id;
 use crate::app::root::dispatch::session::load::dispatch_load_session;
 
 #[test]
+fn bash_command_mid_turn_queues_locally_until_terminal_drain() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.start_turn(&mut agent.scrollback);
+        agent.session.current_prompt_id = Some("p1".into());
+        agent.session.turn_started_at = Some(Instant::now());
+    }
+
+    let effects = dispatch(Action::SendBashCommand("printf hi".into()), &mut app);
+    assert!(
+        effects.is_empty(),
+        "mid-turn bash must wait in the local queue, got {effects:?}"
+    );
+    let agent = &app.agents[&id];
+    assert_eq!(agent.session.pending_prompts.len(), 1);
+    assert_eq!(
+        agent.session.pending_prompts.front().unwrap().kind,
+        crate::app::session::QueueEntryKind::BashCommand
+    );
+    assert!(
+        agent.session.shared_queue.is_empty(),
+        "local bash must not synthesize a server queue echo"
+    );
+
+    let outcome = app
+        .agents
+        .get_mut(&id)
+        .unwrap()
+        .finalize_turn_from_durable_terminal("p1", Some("end_turn"), None);
+    assert!(matches!(
+        outcome.apply,
+        crate::app::agent_view::turn_completion::TerminalApply::ViewerFinalized
+    ));
+    app.pending_effects.clear();
+    app.apply_terminal_outcome(outcome, id, true);
+    assert!(
+        app.pending_effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SendBashCommand { command, .. } if command == "printf hi"
+        )),
+        "terminal drain must promote the queued bash row: {:?}",
+        app.pending_effects
+    );
+    assert_eq!(app.agents[&id].session.pending_prompts.len(), 0);
+}
+
+#[test]
+fn durable_terminal_outcome_schedules_prompt_suggestion_once() {
+    crate::appearance::cache::set_prompt_suggestions(true);
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.start_turn(&mut agent.scrollback);
+        agent.session.current_prompt_id = Some("p1".into());
+        agent.session.turn_started_at = Some(Instant::now());
+    }
+    let outcome = app
+        .agents
+        .get_mut(&id)
+        .unwrap()
+        .finalize_turn_from_durable_terminal("p1", Some("end_turn"), None);
+    assert!(matches!(
+        outcome.apply,
+        crate::app::agent_view::turn_completion::TerminalApply::ViewerFinalized
+    ));
+    assert!(outcome.suggestion_eligible);
+
+    app.pending_effects.clear();
+    app.apply_terminal_outcome(outcome, id, true);
+    let fetches: Vec<_> = app
+        .pending_effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::FetchPromptSuggestion {
+                agent_id,
+                generation,
+                ..
+            } => Some((*agent_id, *generation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fetches.len(),
+        1,
+        "durable terminal win must schedule exactly one suggestion fetch: {:?}",
+        app.pending_effects
+    );
+    assert_eq!(fetches[0].0, id);
+
+    let duplicate = app
+        .agents
+        .get_mut(&id)
+        .unwrap()
+        .finalize_turn_from_durable_terminal("p1", Some("end_turn"), None);
+    assert!(!duplicate.suggestion_eligible);
+    app.pending_effects.clear();
+    app.apply_terminal_outcome(duplicate, id, true);
+    assert!(
+        !app.pending_effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::FetchPromptSuggestion { .. })),
+        "duplicate terminal must not schedule another suggestion fetch"
+    );
+}
+
+#[test]
 fn plan_details_load_full_artifact_without_cached_body_and_preserve_todos() {
     use tools::implementations::grow_build::plan_control::PlanArtifactQueryResponse;
     use tools::implementations::grow_build::todo::{TodoItem, TodoPriority, TodoStatus};

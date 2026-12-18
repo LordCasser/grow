@@ -78,13 +78,25 @@ pub(crate) static CURSOR_STYLE_FORCED: AtomicBool = AtomicBool::new(false);
 
 static MINIMAL_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    static MINIMAL_MODE_ACTIVE_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn minimal_mode_active() -> bool {
+    #[cfg(test)]
+    if let Some(value) = MINIMAL_MODE_ACTIVE_TEST.with(std::cell::Cell::get) {
+        return value;
+    }
     MINIMAL_MODE_ACTIVE.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
 pub(crate) fn set_minimal_mode_active_for_test(on: bool) {
-    MINIMAL_MODE_ACTIVE.store(on, Ordering::Release);
+    // Unit tests run in parallel threads; keep this override scoped to the
+    // calling test thread so unrelated tests never observe a temporary mode.
+    MINIMAL_MODE_ACTIVE_TEST.with(|slot| slot.set(Some(on)));
 }
 
 pub(crate) fn esc_cancels_turn(is_minimal: bool, vim_mode: bool) -> bool {

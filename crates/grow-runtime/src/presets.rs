@@ -402,15 +402,93 @@ pub fn solaris_skill_id(skill: &SkillInfo) -> String {
 /// frontmatter stripping, bounded single-pass static token expansion (`${SKILL_DIR}`,
 /// `${GROW_PLUGIN_ROOT}`, `${GROW_PLUGIN_DATA}`), and internal Markdown link resolution,
 /// and prepends `Base directory for this skill:` at byte 0 for filesystem-backed skills.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SkillBodyCacheKey {
+    path: String,
+    len: u64,
+    modified_ns: Option<u128>,
+    dev: u64,
+    ino: u64,
+    dir_tree_hash: Option<[u8; 32]>,
+    plugin_root: Option<String>,
+    plugin_data: Option<String>,
+}
+
+const MAX_CACHED_SKILL_BODIES: usize = 512;
+
+fn load_cached_skill_body_for_catalog(skill: &SkillInfo) -> Result<String, String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock};
+    use std::time::UNIX_EPOCH;
+    use tools::implementations::skills::skill::{
+        load_skill_body_for_catalog_sync, skill_base_dir,
+    };
+
+    static SKILL_BODY_CACHE: LazyLock<
+        parking_lot::Mutex<HashMap<SkillBodyCacheKey, Arc<str>>>,
+    > = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+    // Strictly preserve preloaded in-memory `skill.body` snapshots before consulting disk state.
+    if let Some(body) = skill.body.as_ref() {
+        return Ok(body.clone());
+    }
+
+    if !skill.path.is_empty()
+        && !skill.path.contains("://")
+        && let Ok(meta) = std::fs::metadata(&skill.path)
+        && meta.is_file()
+    {
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0u64, 0u64);
+
+        // Include bounded companion-file metadata tree digest (`depth <= 3`, zero file reads) so
+        // creating, renaming, or deleting sibling scripts/docs referenced by relative Markdown
+        // links invalidates `SKILL_BODY_CACHE` immediately even when `SKILL.md` itself is untouched.
+        let dir_tree_hash = skill_base_dir(skill)
+            .map(|dir| *crate::live_config::hash_bounded_dirs(&[dir], 3).as_bytes());
+
+        let key = SkillBodyCacheKey {
+            path: skill.path.clone(),
+            len: meta.len(),
+            modified_ns,
+            dev,
+            ino,
+            dir_tree_hash,
+            plugin_root: skill.plugin_root.clone(),
+            plugin_data: skill.plugin_data.clone(),
+        };
+        if let Some(hit) = SKILL_BODY_CACHE.lock().get(&key).cloned() {
+            return Ok(hit.to_string());
+        }
+        let loaded = load_skill_body_for_catalog_sync(skill)?;
+        let mut cache = SKILL_BODY_CACHE.lock();
+        if cache.len() >= MAX_CACHED_SKILL_BODIES {
+            cache.clear();
+        }
+        cache.insert(key, Arc::from(loaded.as_str()));
+        return Ok(loaded);
+    }
+
+    load_skill_body_for_catalog_sync(skill)
+}
+
 pub fn build_skills_surface(
     skills: &[SkillInfo],
 ) -> (
     Vec<solaris_agent::SkillDefinition>,
     Option<solaris_agent::KnowledgeOptions>,
 ) {
-    use tools::implementations::skills::skill::{
-        load_skill_body_for_catalog_sync, skill_base_dir,
-    };
+    use tools::implementations::skills::skill::skill_base_dir;
 
     if skills.is_empty() {
         return (Vec::new(), None);
@@ -435,7 +513,7 @@ pub fn build_skills_surface(
             skill.description.trim().to_owned()
         };
 
-        let loaded_body = match load_skill_body_for_catalog_sync(skill) {
+        let loaded_body = match load_cached_skill_body_for_catalog(skill) {
             Ok(body) => body,
             Err(error) => {
                 tracing::warn!(
@@ -1719,6 +1797,122 @@ mod tests {
         assert!(
             rendered.contains("ROLE_SENTINEL_KEEP_ALIVE"),
             "agent role body must still render cleanly when preloaded skills contain template delimiters"
+        );
+    }
+
+    #[test]
+    fn build_skills_surface_caches_by_file_metadata_and_invalidates_on_edit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let skill_dir = tmp.path().join("perf-skill");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_path,
+            "---\nname: perf-skill\ndescription: cached skill\n---\nInitial cached body v1.\n",
+        )
+        .expect("write v1");
+
+        let info = SkillInfo {
+            name: "perf-skill".to_owned(),
+            description: "cached skill".to_owned(),
+            path: skill_path.to_string_lossy().into_owned(),
+            enabled: true,
+            user_invocable: true,
+            ..Default::default()
+        };
+
+        let (defs1, _) = build_skills_surface(std::slice::from_ref(&info));
+        assert_eq!(defs1.len(), 1);
+        assert!(defs1[0].body.contains("Initial cached body v1."));
+
+        // Second call with unchanged file hits metadata cache and returns identical body.
+        let (defs2, _) = build_skills_surface(std::slice::from_ref(&info));
+        assert_eq!(defs1[0].body, defs2[0].body);
+
+        // Atomic replacement (different length & inode) invalidates cache immediately.
+        let replacement = skill_dir.join("SKILL.md.next");
+        std::fs::write(
+            &replacement,
+            "---\nname: perf-skill\ndescription: cached skill\n---\nUpdated invalidated body v2 with extra text!\n",
+        )
+        .expect("write v2");
+        std::fs::rename(&replacement, &skill_path).expect("atomic rename");
+
+        let (defs3, _) = build_skills_surface(std::slice::from_ref(&info));
+        assert_eq!(defs3.len(), 1);
+        assert!(
+            defs3[0]
+                .body
+                .contains("Updated invalidated body v2 with extra text!"),
+            "atomic skill replacement must invalidate metadata cache: {}",
+            defs3[0].body
+        );
+    }
+
+    #[test]
+    fn build_skills_surface_honors_preloaded_body_and_invalidates_on_companion_file_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path()).expect("canonicalize");
+        let skill_dir = root.join("companion-skill");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_path,
+            "---\nname: companion-skill\ndescription: companion link test\n---\nConsult [Guide](references/guide.md) before editing.\n",
+        )
+        .expect("write skill");
+
+        // 1. Preloaded `skill.body = Some(...)` must take strict precedence over disk `SKILL.md`.
+        let mut preloaded = SkillInfo {
+            name: "companion-skill".to_owned(),
+            description: "companion link test".to_owned(),
+            path: skill_path.to_string_lossy().into_owned(),
+            body: Some("PRELOADED_SNAPSHOT_OVERRIDE".to_owned()),
+            enabled: true,
+            user_invocable: true,
+            ..Default::default()
+        };
+        let (pre_defs, _) = build_skills_surface(std::slice::from_ref(&preloaded));
+        assert!(
+            pre_defs[0].body.contains("PRELOADED_SNAPSHOT_OVERRIDE")
+                && !pre_defs[0].body.contains("Consult [Guide]"),
+            "preloaded skill.body must win over disk cache: {}",
+            pre_defs[0].body
+        );
+
+        // 2. Disk-backed load before `references/guide.md` exists keeps relative link intact.
+        preloaded.body = None;
+        let (defs_before, _) = build_skills_surface(std::slice::from_ref(&preloaded));
+        assert!(
+            defs_before[0].body.contains("[Guide](references/guide.md)"),
+            "missing companion file must stay relative initially: {}",
+            defs_before[0].body
+        );
+
+        // 3. Creating sibling `references/guide.md` WITHOUT touching `SKILL.md` must change
+        //    `dir_tree_hash`, invalidate `SKILL_BODY_CACHE`, and resolve the absolute path!
+        let refs_dir = skill_dir.join("references");
+        std::fs::create_dir_all(&refs_dir).expect("mkdir references");
+        let guide_path = refs_dir.join("guide.md");
+        std::fs::write(&guide_path, "# Companion Guide\n").expect("write guide");
+
+        let (defs_with_companion, _) = build_skills_surface(std::slice::from_ref(&preloaded));
+        let expected_abs_link = format!("[Guide]({})", guide_path.display());
+        assert!(
+            defs_with_companion[0].body.contains(&expected_abs_link),
+            "adding companion file must invalidate SKILL_BODY_CACHE without touching SKILL.md: {}",
+            defs_with_companion[0].body
+        );
+
+        // 4. Removing `references/guide.md` WITHOUT touching `SKILL.md` also invalidates cache.
+        std::fs::remove_file(&guide_path).expect("remove guide");
+        let (defs_after_remove, _) = build_skills_surface(std::slice::from_ref(&preloaded));
+        assert!(
+            defs_after_remove[0]
+                .body
+                .contains("[Guide](references/guide.md)"),
+            "removing companion file must invalidate SKILL_BODY_CACHE: {}",
+            defs_after_remove[0].body
         );
     }
 }

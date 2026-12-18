@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-17
+skip_specs: true
+# 纯内部存储查询复用、零分配并行会话检索、技能文件指纹缓存与内置工具 Schema 模板缓存优化，保持对外 API 签名与返回结果严格一致。

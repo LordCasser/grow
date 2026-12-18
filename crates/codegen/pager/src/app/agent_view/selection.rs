@@ -884,16 +884,14 @@ impl AgentView {
         idx: usize,
         header_row_click: bool,
         permission_member: Option<usize>,
-    ) -> (Option<(Instant, usize, u8)>, bool) {
-        let permission_target = permission_member.map(|member| (idx, member));
-        let click_count = if let Some((last_time, last_idx, prev_count)) = self.last_click
-            && last_idx == idx
-            && now.duration_since(last_time).as_millis() < MULTI_CLICK_TIMEOUT_MS
-            && match permission_target {
-                Some(target) => self.last_permission_click_target == Some(target),
-                None => self.last_permission_click_target.is_none(),
-            } {
-            prev_count + 1
+    ) -> (Option<super::BlockClickState>, bool) {
+        let click_count = if let Some(last) = self.last_click
+            && last.entry_idx == idx
+            && last.header_row == header_row_click
+            && last.permission_member == permission_member
+            && now.duration_since(last.time).as_millis() < MULTI_CLICK_TIMEOUT_MS
+        {
+            last.click_count + 1
         } else {
             1
         };
@@ -1076,12 +1074,13 @@ impl AgentView {
             _ => {}
         }
 
-        let last_click = if click_count >= 3 {
-            None
-        } else {
-            Some((now, idx, click_count))
-        };
-        self.last_permission_click_target = last_click.and(permission_target);
+        let last_click = (click_count < 3).then_some(super::BlockClickState {
+            time: now,
+            entry_idx: idx,
+            header_row: header_row_click,
+            permission_member,
+            click_count,
+        });
         (last_click, show_word_select_tip)
     }
 
@@ -1754,6 +1753,24 @@ mod tests {
         assert!(!super::super::mouse::is_verb_group_header_row_click(
             true, 5, visible,
         ));
+    }
+
+    #[test]
+    fn activity_summary_and_first_member_do_not_share_a_double_click() {
+        let now = Instant::now();
+        for header_first in [true, false] {
+            let mut agent = agent_with_folded_running_activity();
+            let initial = agent.scrollback.entry(0).unwrap().display_mode;
+            (agent.last_click, _) = agent.handle_scrollback_click(now, 0, header_first, None);
+            (agent.last_click, _) = agent.handle_scrollback_click(
+                now + Duration::from_millis(100),
+                0,
+                !header_first,
+                None,
+            );
+            assert_eq!(agent.scrollback.entry(0).unwrap().display_mode, initial);
+            assert!(!agent.scrollback.group_spans()[0].expanded);
+        }
     }
 
     #[test]

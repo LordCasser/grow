@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use anstyle::{Effects, Reset, Style};
 use ratatui::text::{Line, Span};
-use syntect::highlighting::Style as SyntectStyle;
+use std::sync::Arc;
 
 use crate::buffers::{MarkdownBuffers, RenderEvent, RenderEventKind, unicode_display_width};
 use crate::checkpoint::Checkpoint;
@@ -20,6 +20,8 @@ use crate::output::{HyperlinkTarget, MarkdownRenderOutput};
 use crate::parse::ParsedMarkdown;
 use crate::source_map::SourceMap;
 use crate::style::{all_hidden, merge_styles};
+use crate::syntax::HighlightedLine;
+use crate::url_scan::PrecomputedPlainUrl;
 
 /// Trait for converting anstyle to ratatui style.
 trait StyleInto<T> {
@@ -90,15 +92,48 @@ fn anstyle_to_ratatui_color(color: anstyle::Color) -> ratatui::style::Color {
     }
 }
 
+/// Splice metadata emitted when `render_ratatui_streaming` renders a trailing
+/// still-open fenced code block that starts on a clean line boundary.
+#[derive(Debug)]
+pub(crate) struct OpenFenceSpliceInfo {
+    pub(crate) body_start_in_tail: usize,
+    pub(crate) body_first_tail_line: usize,
+    pub(crate) skipped_committed_lines: usize,
+    pub(crate) total_committed_lines: usize,
+    pub(crate) pre_scanned_committed_urls: Vec<Box<[PrecomputedPlainUrl]>>,
+}
+
+/// Convert a single standalone [`HighlightedLine`] into a styled ratatui [`Line`].
+pub(crate) fn render_highlighted_code_line(
+    hl_line: &HighlightedLine,
+    code_background: Style,
+) -> Line<'static> {
+    let code_bg_color = code_background.get_bg_color();
+    let code_bg_style: ratatui::style::Style = code_background.style_into();
+    let mut spans = Vec::new();
+    for (syn_style, text) in hl_line.iter() {
+        let content = text.strip_suffix('\n').unwrap_or(text);
+        if content.is_empty() {
+            continue;
+        }
+        let full_style = anstyle_syntect::to_anstyle(syn_style);
+        let with_bg = full_style.bg_color(code_bg_color);
+        let adapted = adapt_style(with_bg);
+        let ratatui_style: ratatui::style::Style = adapted.style_into();
+        spans.push(Span::styled(content.to_string(), ratatui_style));
+    }
+    Line::from(spans).style(code_bg_style)
+}
+
 /// Render raw highlighted spans to an ANSI string.
-fn render_replace_ansi(highlighted: &[Vec<(SyntectStyle, String)>]) -> String {
+fn render_replace_ansi(highlighted: &[Arc<HighlightedLine>]) -> String {
     let mut out = String::new();
     for line_spans in highlighted {
-        for (style, text) in line_spans {
+        for (style, text) in line_spans.iter() {
             if text.is_empty() {
                 continue;
             }
-            let full_style = anstyle_syntect::to_anstyle(*style);
+            let full_style = anstyle_syntect::to_anstyle(style);
             let fg_only = full_style.bg_color(None);
             let adapted = adapt_style(fg_only);
             if adapted != Style::new() {
@@ -403,11 +438,8 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
                         let repl = &self.buffers.replaces[ev.index];
                         let ansi_content = render_replace_ansi(&repl.highlighted);
 
-                        let replace_text_len: usize = repl
-                            .highlighted
-                            .iter()
-                            .flat_map(|line| line.iter().map(|(_, t)| t.len()))
-                            .sum();
+                        let replace_text_len: usize =
+                            repl.highlighted.iter().map(|line| line.len()).sum();
                         source_map.add(rendered_offset, repl.range.clone());
                         rendered_offset += replace_text_len;
 
@@ -516,6 +548,20 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
     /// If `pretty` is true, syntax markers are hidden.
     /// Returns rendered lines, line source map, and optional checkpoint.
     pub fn render_ratatui(&mut self, pretty: bool) -> (MarkdownRenderOutput, Option<Checkpoint>) {
+        let (output, checkpoint, _) = self.render_ratatui_streaming(pretty);
+        (output, checkpoint)
+    }
+
+    /// Internal streaming variant of [`render_ratatui`](Self::render_ratatui)
+    /// that also reports trailing open-fence splice metadata.
+    pub(crate) fn render_ratatui_streaming(
+        &mut self,
+        pretty: bool,
+    ) -> (
+        MarkdownRenderOutput,
+        Option<Checkpoint>,
+        Option<OpenFenceSpliceInfo>,
+    ) {
         // Build render events
         let render_events = self.build_render_events();
 
@@ -538,6 +584,7 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
 
         let checkpoint_info = self.last_checkpoint;
         let mut checkpoint_output_lines: Option<usize> = None;
+        let mut open_fence_splice: Option<OpenFenceSpliceInfo> = None;
 
         // Style already adapted - no need to call adapt_style again
         let code_bg_style: ratatui::style::Style = self.ms.code_background.style_into();
@@ -781,7 +828,7 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
                         replace = None;
                     } else if !ev.is_end && replace.is_none() && table_replace.is_none() {
                         replace = Some(ev.index);
-                        let repl = &self.buffers.replaces[ev.index];
+                        let repl = &mut self.buffers.replaces[ev.index];
 
                         // Update source line to code start
                         if repl.range.start > last_line_count_pos {
@@ -793,53 +840,111 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
                         }
                         let code_start_source_line = current_source_line;
 
-                        for (line_idx, line_spans) in repl.highlighted.iter().enumerate() {
-                            current_source_line = code_start_source_line + line_idx;
+                        let can_use_open_fence_cache = repl.open_fence_committed_lines.is_some()
+                            && repl.range.end == self.text.len()
+                            && self.buffers.current_spans.is_empty();
 
-                            for (syn_style, text) in line_spans {
-                                let full_style = anstyle_syntect::to_anstyle(*syn_style);
-                                let with_bg =
-                                    full_style.bg_color(self.ms.code_background.get_bg_color());
-                                // This is the only legitimate inline adapt_style call
-                                // for dynamically created syntect+background combo
-                                let adapted = adapt_style(with_bg);
-                                let ratatui_style: ratatui::style::Style = adapted.style_into();
+                        if can_use_open_fence_cache {
+                            let total_committed = repl
+                                .open_fence_committed_lines
+                                .expect("checked is_some above");
+                            let body_first_tail_line = lines.len();
+                            let pre_rendered = std::mem::take(&mut repl.pre_rendered_committed);
+                            let pre_rendered_len = pre_rendered.len();
+                            let mut pre_scanned_committed_urls =
+                                Vec::with_capacity(pre_rendered_len);
 
-                                for (idx, segment) in text.split('\n').enumerate() {
-                                    if idx > 0 {
-                                        line_source_map.push(current_source_line);
-                                        let line = Line::from(std::mem::take(
-                                            &mut self.buffers.current_spans,
-                                        ))
-                                        .style(code_bg_style);
-                                        lines.push(line);
-                                        current_source_line += 1;
-                                        cur_col_in_line = 0;
-                                    }
-                                    if !segment.is_empty() {
-                                        self.buffers
-                                            .current_spans
-                                            .push(Span::styled(segment.to_string(), ratatui_style));
-                                        cur_col_in_line += unicode_display_width(segment);
+                            for (offset, cached) in pre_rendered.into_iter().enumerate() {
+                                let line_idx = repl.skipped_committed_lines + offset;
+                                line_source_map.push(code_start_source_line + line_idx);
+                                lines.push(cached.line);
+                                pre_scanned_committed_urls.push(cached.plain_urls);
+                            }
+                            for (offset, hl_line) in
+                                repl.highlighted[pre_rendered_len..].iter().enumerate()
+                            {
+                                let line_idx =
+                                    repl.skipped_committed_lines + pre_rendered_len + offset;
+                                line_source_map.push(code_start_source_line + line_idx);
+                                lines.push(render_highlighted_code_line(
+                                    hl_line,
+                                    self.ms.code_background,
+                                ));
+                            }
+                            cur_col_in_line = 0;
+
+                            open_fence_splice = Some(OpenFenceSpliceInfo {
+                                body_start_in_tail: repl.range.start,
+                                body_first_tail_line,
+                                skipped_committed_lines: repl.skipped_committed_lines,
+                                total_committed_lines: total_committed,
+                                pre_scanned_committed_urls,
+                            });
+                        } else {
+                            debug_assert_eq!(repl.skipped_committed_lines, 0);
+                            for (line_idx, line_spans) in repl.highlighted.iter().enumerate() {
+                                current_source_line = code_start_source_line + line_idx;
+                                if self.buffers.current_spans.is_empty() {
+                                    line_source_map.push(current_source_line);
+                                    lines.push(render_highlighted_code_line(
+                                        line_spans,
+                                        self.ms.code_background,
+                                    ));
+                                    cur_col_in_line = 0;
+                                    continue;
+                                }
+
+                                for (syn_style, text) in line_spans.iter() {
+                                    let full_style = anstyle_syntect::to_anstyle(syn_style);
+                                    let with_bg =
+                                        full_style.bg_color(self.ms.code_background.get_bg_color());
+                                    let adapted = adapt_style(with_bg);
+                                    let ratatui_style: ratatui::style::Style = adapted.style_into();
+
+                                    for (idx, segment) in text.split('\n').enumerate() {
+                                        if idx > 0 {
+                                            line_source_map.push(current_source_line);
+                                            let line = Line::from(std::mem::take(
+                                                &mut self.buffers.current_spans,
+                                            ))
+                                            .style(code_bg_style);
+                                            lines.push(line);
+                                            current_source_line += 1;
+                                            cur_col_in_line = 0;
+                                        }
+                                        if !segment.is_empty() {
+                                            self.buffers.current_spans.push(Span::styled(
+                                                segment.to_string(),
+                                                ratatui_style,
+                                            ));
+                                            cur_col_in_line += unicode_display_width(segment);
+                                        }
                                     }
                                 }
-                            }
 
-                            if !self.buffers.current_spans.is_empty() {
-                                line_source_map.push(current_source_line);
-                                let line =
-                                    Line::from(std::mem::take(&mut self.buffers.current_spans))
-                                        .style(code_bg_style);
-                                lines.push(line);
-                                cur_col_in_line = 0;
+                                if !self.buffers.current_spans.is_empty() {
+                                    line_source_map.push(current_source_line);
+                                    let line = Line::from(std::mem::take(
+                                        &mut self.buffers.current_spans,
+                                    ))
+                                    .style(code_bg_style);
+                                    lines.push(line);
+                                    cur_col_in_line = 0;
+                                }
                             }
                         }
 
-                        last_pos = repl.range.end;
-                        let newlines_in_code =
-                            count_newlines_in_range(repl.range.start, repl.range.end, self.text);
+                        let repl_range = repl.range.clone();
+                        let newlines_in_code = repl.open_fence_committed_lines.unwrap_or_else(|| {
+                            count_newlines_in_range(repl_range.start, repl_range.end, self.text)
+                        });
+                        debug_assert_eq!(
+                            newlines_in_code,
+                            count_newlines_in_range(repl_range.start, repl_range.end, self.text)
+                        );
+                        last_pos = repl_range.end;
                         current_source_line = code_start_source_line + newlines_in_code;
-                        last_line_count_pos = repl.range.end;
+                        last_line_count_pos = repl_range.end;
 
                         if checkpoint_output_lines.is_none()
                             && let Some((_, cp_byte)) = checkpoint_info
@@ -1146,6 +1251,7 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
                 code_blocks,
             },
             checkpoint,
+            open_fence_splice,
         )
     }
 }

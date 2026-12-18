@@ -649,6 +649,10 @@ fn viewer_finalize_runs_full_teardown_once() {
 
     let outcome = agent.finalize_turn_from_durable_terminal("p1", Some("end_turn"), None);
     assert!(matches!(outcome.apply, TerminalApply::ViewerFinalized));
+    assert!(
+        !outcome.suggestion_eligible,
+        "bash turns must not schedule prompt suggestions"
+    );
 
     assert!(agent.permission_queue.is_empty(), "permissions drained");
     assert!(
@@ -686,10 +690,30 @@ fn viewer_finalize_runs_full_teardown_once() {
     // The duplicate/stale terminal must not repeat any of the teardown.
     let duplicate = agent.finalize_turn_from_durable_terminal("p1", Some("end_turn"), None);
     assert!(matches!(duplicate.apply, TerminalApply::Ignored));
+    assert!(!duplicate.suggestion_eligible);
     assert_eq!(agent.session.finalized_prompt.as_deref(), Some("p1"));
     assert!(agent.permission_queue.is_empty());
     assert!(agent.plan_approval_view.is_none());
     assert!(!agent.bash_turn);
+}
+
+#[test]
+fn terminal_outcome_suggestion_eligibility_excludes_cancel_error_and_bash() {
+    let mut cancelled = running_viewer("p1");
+    let outcome = cancelled.finalize_turn_from_durable_terminal("p1", Some("cancelled"), None);
+    assert!(matches!(outcome.apply, TerminalApply::ViewerFinalized));
+    assert!(!outcome.suggestion_eligible);
+
+    let mut failed = running_viewer("p2");
+    let outcome = failed.finalize_turn_from_durable_terminal("p2", Some("error"), Some("boom"));
+    assert!(matches!(outcome.apply, TerminalApply::ViewerFinalized));
+    assert!(!outcome.suggestion_eligible);
+
+    let mut bash = running_viewer("p3");
+    bash.bash_turn = true;
+    let outcome = bash.finalize_turn_from_durable_terminal("p3", Some("end_turn"), None);
+    assert!(matches!(outcome.apply, TerminalApply::ViewerFinalized));
+    assert!(!outcome.suggestion_eligible);
 }
 
 // ── Late PromptResponse merge (durable rail won first) ─────────────

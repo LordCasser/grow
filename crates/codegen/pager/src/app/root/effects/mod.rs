@@ -348,18 +348,21 @@ pub(crate) fn execute(
             agent_id,
             session_id,
             binding_epoch,
-            submission_id: _,
-            decision_id: _,
+            submission_id,
+            decision_id,
         } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
-                let result = match rt.retained_plan_state_for(Some(session_id.0.as_ref())).await {
-                    Some(plan) => Ok(match plan.approved {
-                        Some(true) => "approved".to_owned(),
-                        Some(false) => "rejected".to_owned(),
-                        None => "pending".to_owned(),
-                    }),
-                    None => Err("No retained plan in active session".to_owned()),
+                let result = match rt
+                    .review_retained_plan_for(
+                        Some(session_id.0.as_ref()),
+                        submission_id,
+                        &decision_id,
+                    )
+                    .await
+                {
+                    Ok(()) => Ok("accepted".to_owned()),
+                    Err(error) => Err(error.to_string()),
                 };
                 TaskResult::RetainedPlanReviewed {
                     agent_id,
@@ -380,20 +383,20 @@ pub(crate) fn execute(
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
                 let result = match rt.retained_plan_state_for(Some(session_id.0.as_ref())).await {
-                    Some(plan) => {
-                        let status = match plan.approved {
-                            Some(true) => "approved",
-                            Some(false) => "rejected",
-                            None => "pending",
-                        };
-                        Ok(serde_json::json!({
-                            "status": status,
-                            "submissionId": plan.submission_id,
-                            "decisionId": plan.decision_id,
-                            "feedback": plan.feedback,
-                        }))
-                    }
-                    None => Ok(serde_json::json!({ "status": "none" })),
+                    Some(plan) => match plan.accepted_decision.as_ref() {
+                        Some(accepted)
+                            if accepted.submission_id == submission_id
+                                && accepted.decision_id == decision_id =>
+                        {
+                            let receipt = serde_json::to_value(accepted).unwrap_or_default();
+                            Ok(serde_json::json!({
+                                "status": "accepted",
+                                "receipt": receipt,
+                            }))
+                        }
+                        _ => Ok(serde_json::json!({ "status": "unconfirmed" })),
+                    },
+                    None => Ok(serde_json::json!({ "status": "unconfirmed" })),
                 };
                 TaskResult::PlanApprovalDecisionStatusResolved {
                     agent_id,
@@ -470,7 +473,7 @@ pub(crate) fn execute(
         Effect::SuspendForExit { exit_id } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
-                rt.close_active_session("suspend_for_exit").await;
+                rt.prepare_suspend_for_exit().await;
                 TaskResult::ExitSuspensionResolved {
                     exit_id,
                     result: Ok(()),
@@ -981,12 +984,11 @@ pub(crate) fn execute(
         } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
-                let query_for_blocking = query.clone();
-                let res = tokio::task::spawn_blocking(move || -> Result<(Vec<_>, ListScope), String> {
-                    if let Some(ref q) = query_for_blocking
+                let res: Result<(Vec<_>, ListScope), String> = async {
+                    if let Some(ref q) = query
                         && !q.trim().is_empty()
                     {
-                        let entries = rt.search_sessions(q).map_err(|e| e.to_string())?;
+                        let entries = rt.search_sessions_async(q).await.map_err(|e| e.to_string())?;
                         let mapped = entries
                             .iter()
                             .filter_map(session_list_entry_to_picker_entry)
@@ -995,27 +997,24 @@ pub(crate) fn execute(
                         return Ok((mapped, ListScope::All));
                     }
                     let cwd_entries = rt
-                        .list_sessions(Some(&cwd))
+                        .list_sessions_async(Some(&cwd))
+                        .await
                         .map_err(|e| e.to_string())?;
-                    map_picker_entries_with_cwd_fallback(&cwd_entries, || {
-                        rt.list_sessions(None).map_err(|e| e.to_string())
+                    helpers::map_picker_entries_with_cwd_fallback_async(&cwd_entries, || async {
+                        rt.list_sessions_async(None).await.map_err(|e| e.to_string())
                     })
-                })
+                    .await
+                }
                 .await;
                 match res {
-                    Ok(Ok((sessions, scope))) => TaskResult::SessionListLoaded {
+                    Ok((sessions, scope)) => TaskResult::SessionListLoaded {
                         sessions,
                         scope,
                         seq,
                         query,
                     },
-                    Ok(Err(e)) => TaskResult::SessionListFailed {
-                        error: sanitize_user_error(&e),
-                        seq,
-                        query,
-                    },
                     Err(e) => TaskResult::SessionListFailed {
-                        error: sanitize_user_error(&e.to_string()),
+                        error: sanitize_user_error(&e),
                         seq,
                         query,
                     },
@@ -1033,16 +1032,9 @@ pub(crate) fn execute(
         Effect::FetchRoster => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
-                let res = tokio::task::spawn_blocking(move || {
-                    rt.list_sessions(None)
-                        .map(|entries| entries.iter().map(session_list_entry_to_roster).collect())
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-                match res {
-                    Ok(Ok(sessions)) => TaskResult::RosterLoaded { sessions },
-                    Ok(Err(e)) => TaskResult::RosterFailed {
-                        error: sanitize_user_error(&e),
+                match rt.list_sessions_async(None).await {
+                    Ok(entries) => TaskResult::RosterLoaded {
+                        sessions: entries.iter().map(session_list_entry_to_roster).collect(),
                     },
                     Err(e) => TaskResult::RosterFailed {
                         error: sanitize_user_error(&e.to_string()),
@@ -1055,19 +1047,17 @@ pub(crate) fn execute(
             let rt = Arc::clone(runtime);
             let cwd = cwd.to_path_buf();
             tasks.spawn(async move {
-                let sessions = tokio::task::spawn_blocking(move || {
-                    let cwd_entries = rt.list_sessions(Some(&cwd)).ok().unwrap_or_default();
-                    let (picked, _) = map_picker_entries_with_cwd_fallback(&cwd_entries, || {
-                        Ok(rt.list_sessions(None).ok().unwrap_or_default())
-                    })
-                    .unwrap_or_else(|_| (Vec::new(), ListScope::All));
-                    picked
-                        .iter()
-                        .map(session_picker_entry_to_roster)
-                        .collect::<Vec<_>>()
-                })
+                let cwd_entries = rt.list_sessions_async(Some(&cwd)).await.unwrap_or_default();
+                let (picked, _) = helpers::map_picker_entries_with_cwd_fallback_async(
+                    &cwd_entries,
+                    || async { Ok(rt.list_sessions_async(None).await.unwrap_or_default()) },
+                )
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|_| (Vec::new(), ListScope::All));
+                let sessions = picked
+                    .iter()
+                    .map(session_picker_entry_to_roster)
+                    .collect::<Vec<_>>();
                 TaskResult::DashboardSessionsLoaded { sessions }
             });
         }
@@ -2856,9 +2846,8 @@ pub(crate) fn execute(
         Effect::DeepSearchSessions { query, seq } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
-                let res = tokio::task::spawn_blocking(move || rt.search_sessions(&query)).await;
-                match res {
-                    Ok(Ok(entries)) => {
+                match rt.search_sessions_async(&query).await {
+                    Ok(entries) => {
                         let results = map_deep_search_hits(entries);
                         TaskResult::DeepSearchResults {
                             results,
@@ -2866,11 +2855,6 @@ pub(crate) fn execute(
                             error: None,
                         }
                     }
-                    Ok(Err(e)) => TaskResult::DeepSearchResults {
-                        results: Vec::new(),
-                        seq,
-                        error: Some(sanitize_user_error(&e.to_string())),
-                    },
                     Err(e) => TaskResult::DeepSearchResults {
                         results: Vec::new(),
                         seq,

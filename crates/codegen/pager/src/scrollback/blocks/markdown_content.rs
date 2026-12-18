@@ -30,7 +30,12 @@ use markdown::StreamingMarkdownRenderer;
 struct RenderState {
     renderer: StreamingMarkdownRenderer,
     deferred_stream: bool,
+    stream_render_pending: bool,
     final_render_pending: bool,
+    /// Table width constraint used during the most recent `renderer.render` / `finish` pass,
+    /// allowing `evict_wrap_cache` rebuilds at the same width & theme to re-wrap existing
+    /// pre-wrap lines without re-parsing Markdown or re-running syntax highlighting.
+    rendered_table_width: Option<usize>,
     /// Cached word-wrap result keyed on `(width, generation, theme)`.
     cache_width: usize,
     cache_generation: u64,
@@ -46,14 +51,18 @@ struct RenderState {
 }
 
 impl RenderState {
-    fn ensure_final_render(&mut self) {
+    fn ensure_rendered(&mut self) {
         if self.final_render_pending {
             let mut timer = diagnostics::instrumentation::timer("pager.markdown.materialize");
             self.renderer.finish(Some(get_syntect()));
             timer.with_field("source_bytes", self.renderer.source().len() as u64);
             self.final_render_pending = false;
+            self.stream_render_pending = false;
             self.frozen_pre_wrap_count = 0;
             self.frozen_wrapped_count = 0;
+        } else if self.stream_render_pending {
+            self.renderer.render(Some(get_syntect()));
+            self.stream_render_pending = false;
         }
     }
 }
@@ -138,7 +147,9 @@ impl MarkdownContent {
             state: RefCell::new(RenderState {
                 renderer,
                 deferred_stream: false,
+                stream_render_pending: false,
                 final_render_pending: false,
+                rendered_table_width: max_table_width,
                 cache_width: 0,
                 cache_generation: 0,
                 cache_theme: theme_cache::current_kind(),
@@ -158,7 +169,9 @@ impl MarkdownContent {
             state: RefCell::new(RenderState {
                 renderer: StreamingMarkdownRenderer::new(md_style::style(), true),
                 deferred_stream: false,
+                stream_render_pending: false,
                 final_render_pending: false,
+                rendered_table_width: None,
                 cache_width: 0,
                 cache_generation: 0,
                 cache_theme: theme_cache::current_kind(),
@@ -172,15 +185,19 @@ impl MarkdownContent {
         }
     }
 
-    /// Append a streaming chunk and re-render.
+    /// Append a streaming chunk, deferring Markdown parse/syntax highlight until
+    /// the next view read or frame draw (`ensure_wrapped`) so intra-frame bursts
+    /// and hidden background subagent streams incur zero redundant renders.
     pub fn push_chunk(&mut self, chunk: &str) {
         let expanded = expand_tabs(chunk);
         let state = self.state.get_mut();
-        state.ensure_final_render();
+        if state.final_render_pending {
+            state.ensure_rendered();
+        }
         state.deferred_stream = false;
-        state
-            .renderer
-            .push_and_render(&expanded, Some(get_syntect()));
+        state.renderer.push(&expanded);
+        state.stream_render_pending = true;
+        state.rendered_table_width = None;
         self.generation += 1;
     }
 
@@ -191,22 +208,30 @@ impl MarkdownContent {
     pub fn push_chunk_deferred(&mut self, chunk: &str) {
         let expanded = expand_tabs(chunk);
         let state = self.state.get_mut();
-        state.ensure_final_render();
+        if state.final_render_pending {
+            state.ensure_rendered();
+        }
         state.deferred_stream = true;
         state.renderer.push(&expanded);
+        state.stream_render_pending = true;
+        state.rendered_table_width = None;
         self.generation += 1;
     }
 
-    /// Complete source; historical presentation is finalized on first use.
+    /// Complete source; unmaterialized presentation (replay or hidden background
+    /// subagent stream) is finalized lazily on first view access.
     pub fn finish(&mut self) {
         let state = self.state.get_mut();
         let mut timer = diagnostics::instrumentation::timer("pager.markdown.finish");
-        if state.deferred_stream {
+        if state.deferred_stream || state.stream_render_pending {
             state.renderer.finish_source();
             state.final_render_pending = true;
+            state.stream_render_pending = false;
+            state.rendered_table_width = None;
         } else {
             state.renderer.finish(Some(get_syntect()));
             state.final_render_pending = false;
+            state.stream_render_pending = false;
         }
         timer.with_field("source_bytes", state.renderer.source().len() as u64);
         // A completed view must be wrapped from its finalized output.
@@ -215,11 +240,14 @@ impl MarkdownContent {
         self.generation += 1;
     }
 
-    fn ensure_final_render(&self) {
-        // Avoid a mutable borrow when a caller already holds a completed view.
-        let pending = self.state.borrow().final_render_pending;
+    fn ensure_rendered(&self) {
+        // Avoid a mutable borrow when a caller already holds a materialized view.
+        let pending = {
+            let s = self.state.borrow();
+            s.final_render_pending || s.stream_render_pending
+        };
         if pending {
-            self.state.borrow_mut().ensure_final_render();
+            self.state.borrow_mut().ensure_rendered();
         }
     }
 
@@ -245,7 +273,7 @@ impl MarkdownContent {
     /// producing a plain-text representation of the rendered content.
     /// Useful for copy-to-clipboard in pretty mode.
     pub fn rendered_plain_text(&self) -> String {
-        self.ensure_final_render();
+        self.ensure_rendered();
         let state = self.state.borrow();
         let view = state.renderer.view();
         let mut result = String::new();
@@ -265,7 +293,7 @@ impl MarkdownContent {
     /// Each entry maps a pre-wrap rendered line to the source line it came from.
     /// Used for cursor stability when toggling raw/pretty mode.
     pub fn line_source_map(&self) -> Vec<usize> {
-        self.ensure_final_render();
+        self.ensure_rendered();
         self.state.borrow().renderer.view().line_source_map.to_vec()
     }
 
@@ -275,13 +303,13 @@ impl MarkdownContent {
     /// These are styled `Line<'static>` objects at their natural width,
     /// suitable for feeding into a ListPane which handles its own wrapping.
     pub fn pre_wrap_lines(&self) -> Vec<Line<'static>> {
-        self.ensure_final_render();
+        self.ensure_rendered();
         self.state.borrow().renderer.view().lines.to_vec()
     }
 
     /// Access the pre-wrap hyperlink targets via a closure, avoiding allocation.
     pub fn with_hyperlinks<R>(&self, f: impl FnOnce(&[markdown::HyperlinkTarget]) -> R) -> R {
-        self.ensure_final_render();
+        self.ensure_rendered();
         let state = self.state.borrow();
         f(state.renderer.view().hyperlinks)
     }
@@ -290,7 +318,7 @@ impl MarkdownContent {
         &self,
         f: impl FnOnce(&[Line<'static>], &[markdown::HyperlinkTarget]) -> R,
     ) -> R {
-        self.ensure_final_render();
+        self.ensure_rendered();
         let state = self.state.borrow();
         let view = state.renderer.view();
         f(view.lines, view.hyperlinks)
@@ -303,7 +331,7 @@ impl MarkdownContent {
     /// detection skeleton with the diagram source lives in
     /// [`mermaid_content`](Self::mermaid_content).
     pub fn mermaid_block_ranges(&self) -> Vec<std::ops::Range<usize>> {
-        self.ensure_final_render();
+        self.ensure_rendered();
         let state = self.state.borrow();
         super::mermaid_content::mermaid_block_ranges(&state.renderer.view())
     }
@@ -331,7 +359,7 @@ impl MarkdownContent {
                 return super::mermaid_content::MermaidContent::default();
             }
         }
-        self.ensure_final_render();
+        self.ensure_rendered();
         let state = self.state.borrow();
         super::mermaid_content::MermaidContent::from_view(&state.renderer.view())
     }
@@ -374,8 +402,10 @@ impl MarkdownContent {
             self.current_raw = raw;
             let state = self.state.get_mut();
             state.renderer.set_pretty(!raw);
-            if !state.final_render_pending {
+            if !state.final_render_pending && !state.stream_render_pending {
                 state.renderer.render(Some(get_syntect()));
+            } else {
+                state.rendered_table_width = None;
             }
             // set_pretty resets renderer frozen state
             state.frozen_pre_wrap_count = 0;
@@ -400,6 +430,7 @@ impl MarkdownContent {
             state.renderer.set_style(md_style::style());
             state.cache_theme = current_theme;
             state.cache_generation = u64::MAX; // force cache miss
+            state.rendered_table_width = None;
             // set_style resets renderer frozen state, so our tracking is stale
             state.frozen_pre_wrap_count = 0;
             state.frozen_wrapped_count = 0;
@@ -420,12 +451,16 @@ impl MarkdownContent {
             state.frozen_wrapped_count = 0;
         }
 
-        // Update table width and re-render (only re-renders tail internally).
-        state.renderer.set_max_table_width(Some(width));
-        if state.final_render_pending {
-            state.ensure_final_render();
-        } else {
+        // Update table width and re-render only when content is pending or table width/theme changed;
+        // `evict_wrap_cache()` rebuilds at the same width & theme reuse `renderer.view().lines` directly.
+        if state.final_render_pending || state.stream_render_pending {
+            state.renderer.set_max_table_width(Some(width));
+            state.ensure_rendered();
+            state.rendered_table_width = Some(width);
+        } else if state.rendered_table_width != Some(width) {
+            state.renderer.set_max_table_width(Some(width));
             state.renderer.render(Some(get_syntect()));
+            state.rendered_table_width = Some(width);
         }
 
         let frozen_count = state.renderer.frozen_lines_count();
@@ -773,6 +808,95 @@ mod tests {
             frozen_count_after_first,
             state.frozen_wrapped_count,
         );
+    }
+
+    #[test]
+    fn push_chunk_defers_render_until_view_consumed_and_skips_hidden_subagents() {
+        let mut hidden = MarkdownContent::streaming();
+        for chunk in [
+            "# Heading\n\n",
+            "```rust\nfn compute(x: i32) -> i32 {\n",
+            "    x * 2 + 1\n}\n```\n\n",
+            "Trailing **bold** paragraph.",
+        ] {
+            hidden.push_chunk(chunk);
+        }
+        // Unobserved streaming chunks (e.g. hidden background subagent or multi-delta
+        // intra-frame burst) must not materialize rendered lines until demanded.
+        {
+            let st = hidden.state.borrow();
+            assert!(st.stream_render_pending);
+            assert!(st.renderer.view().lines.is_empty());
+        }
+
+        // Finishing while still unobserved keeps finalization deferred (`final_render_pending`)
+        // and avoids plain-text Mermaid scanning parse overhead.
+        hidden.finish();
+        {
+            let st = hidden.state.borrow();
+            assert!(st.final_render_pending);
+            assert!(!st.stream_render_pending);
+            assert!(st.renderer.view().lines.is_empty());
+        }
+        assert!(hidden.mermaid_content().is_empty());
+        assert!(hidden.state.borrow().final_render_pending);
+
+        // Once opened/drawn, lazy materialization produces byte- and style-identical output
+        // to a one-shot rendered document.
+        let lazy_out = hidden.output(72);
+        assert!(!hidden.state.borrow().final_render_pending);
+        let eager = MarkdownContent::new(
+            "# Heading\n\n```rust\nfn compute(x: i32) -> i32 {\n    x * 2 + 1\n}\n```\n\nTrailing **bold** paragraph.",
+        );
+        let eager_out = eager.output(72);
+        assert_eq!(lazy_out.lines.len(), eager_out.lines.len());
+        for (a, b) in lazy_out.lines.iter().zip(eager_out.lines.iter()) {
+            assert_eq!(a.content, b.content);
+        }
+    }
+
+    #[test]
+    fn evict_wrap_cache_rebuilds_same_width_without_clearing_rendered_table_width_and_reflows_on_resize() {
+        use unicode_width::UnicodeWidthStr;
+
+        let md = MarkdownContent::new("| Column A | Column B |\n|---|---|\n| alpha | beta |\n");
+        let first_48 = md.output(48);
+        assert_eq!(md.state.borrow().rendered_table_width, Some(48));
+
+        md.evict_wrap_cache();
+        {
+            let st = md.state.borrow();
+            assert!(st.cache_lines.is_empty());
+            assert_eq!(
+                st.rendered_table_width,
+                Some(48),
+                "evicting wrap cache must retain rendered_table_width so scroll-back skips renderer.render()"
+            );
+        }
+
+        let rebuilt_48 = md.output(48);
+        assert_eq!(md.state.borrow().rendered_table_width, Some(48));
+        assert_eq!(first_48.lines.len(), rebuilt_48.lines.len());
+        for (a, b) in first_48.lines.iter().zip(rebuilt_48.lines.iter()) {
+            assert_eq!(a.content, b.content);
+        }
+
+        // Changing terminal width must still trigger a full table re-render at the new width.
+        let resized_32 = md.output(32);
+        assert_eq!(md.state.borrow().rendered_table_width, Some(32));
+        for (i, line) in resized_32.lines.iter().enumerate() {
+            let text: String = line
+                .content
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect();
+            assert_eq!(
+                text.width(),
+                32,
+                "resized table line {i} must reflow to width 32, got {text:?}"
+            );
+        }
     }
 }
 

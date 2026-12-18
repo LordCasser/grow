@@ -278,6 +278,9 @@ fn project_verb_run(
     layout_cache: &mut [EntryLayoutInfo],
     show_thinking: bool,
 ) {
+    // The spacing pass skips hidden thoughts, so the boundary gap can
+    // belong to an earlier member. Keep it at the end of the group.
+    let mut boundary_gap = 0;
     for idx in span.range.clone() {
         let (_, entry) = entries.get_index(idx).unwrap();
         let cached = &mut layout_cache[idx];
@@ -289,10 +292,12 @@ fn project_verb_run(
             cached.group_header_count = members.min(u16::MAX as usize) as u16;
             cached.height = cached.height.saturating_add(1);
         }
-        if idx + 1 != span.range.end {
-            cached.gap_after = 0;
+        if !entry.is_hidden_thinking(show_thinking) {
+            boundary_gap = cached.gap_after;
         }
+        cached.gap_after = 0;
     }
+    layout_cache[span.range.end - 1].gap_after = boundary_gap;
 }
 
 /// Collapsed: the first participating entry becomes the "N more" header

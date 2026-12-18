@@ -6409,3 +6409,180 @@ Pager SHALL keep user input attached to the target session across project select
 #### Scenario: A Welcome draft outlives the need for a picker
 - **WHEN** the user begins editing on Welcome and chooses a project through the dashboard before submitting the draft
 - **THEN** submitting creates one session in the chosen directory and queues the draft for delivery.
+
+### Requirement: Thinking previews end when a refolded thought finishes
+
+Pager SHALL 在思考结束时将用户已收回的短预览转成完成态的折叠显示。用户保持展开的正文 SHALL 继续展开。
+
+#### Scenario: 收起思考后同组开始下一段
+- **WHEN** 在折叠的活动组中展开正在输出的思考，再收回到短预览，随后该思考结束并开始下一段思考
+- **THEN** 保留组摘要与新思考的预览，旧思考不占预览行，展开组仍可查看其耗时和正文。
+
+#### Scenario: 保持单项展开
+- **WHEN** 用户展开运行中的思考并保持展开直至完成
+- **THEN** 完成后仍能看到该项完整正文。
+
+### Requirement: Activity interactions follow visible rows
+
+Pager SHALL 让活动组的导航、折叠和连击与当前可见的摘要及成员一致。
+
+#### Scenario: 组首思考被设置隐藏
+- **WHEN** 已展开的活动组以隐藏的思考为首项，所选位置只有摘要
+- **THEN** 快捷键提示和 Enter 操作指向组摘要，不打开隐藏的思考正文。
+
+#### Scenario: 运行中的思考已处于短预览
+- **WHEN** 用户在已展开的组内收起思考正文，再在短预览上按左键
+- **THEN** 先收回成员正文，再收起所在组，活动预览保持可见。
+
+#### Scenario: 跳到折叠组或原选中行被隐藏
+- **WHEN** 用户跳到以折叠组结束的记录末尾、手动收回组内正文或隐藏选中的思考
+- **THEN** 选中位置落在可见的可选行，没有可选行时清除选择。
+
+#### Scenario: 快速分别点击摘要与首成员
+- **WHEN** 同一条目下的摘要与首成员各被单击一次
+- **THEN** 两次单击不触发双击，双击同一目标仍操作该目标。
+
+### Requirement: Thinking layout preserves visible content across clipping and resize
+
+Pager SHALL 保持思考正文的可读性及其与相邻记录的间距。
+
+#### Scenario: 顶部裁剪了思考标题
+- **WHEN** 选中条目的标题滚出视口，仅正文仍然可见
+- **THEN** 折叠箭头不覆盖正文。若只裁掉组摘要，仍能在可见的成员标题上显示箭头。
+
+#### Scenario: 隐藏组尾思考
+- **WHEN** 活动组末尾的思考被隐藏，后面是回答
+- **THEN** 摘要或最后一个可见成员与回答之间保留一行间距。
+
+#### Scenario: 阅读思考正文时改变终端宽度
+- **WHEN** 非跟随模式下视口顶部位于单独思考或组首思考的正文，终端宽度发生变化且下方内容充足
+- **THEN** 正文仍按原逻辑行定位，组摘要和预估高度不使其跳到相邻行或下一条记录。
+
+### Requirement: Live tool failures retain the host explanation
+
+Grow SHALL 在实时失败事件中保留同一调用的工具错误说明，即使 SDK 只返回通用错误码。
+
+#### Scenario: 本地工具执行失败
+- **WHEN** 主会话或子会话工具返回具体失败说明，Solaris 实时事件只保留通用执行错误码
+- **THEN** Pager 的工具块显示这次调用的说明，状态仍为失败，不以其他调用的输出填补。
+
+#### Scenario: 失败后再打开子会话
+- **WHEN** 打开活跃会话的历史页或完整记录，同一调用的错误说明仍在宿主的调用缓存中
+- **THEN** 该调用的通用错误说明补为对应的具体原因，保留回执错误码，缓存缺失时原样读取持久回执。不同步骤复用模型的 callId 时，按 Solaris 的 callRef 区分回执。
+
+#### Scenario: 调用取消或缺少具体说明
+- **WHEN** 运行时裁定调用取消或超时，或宿主没有对应错误说明
+- **THEN** 保留运行时给出的终态与错误信息。
+
+### Requirement: Inline ANSI segmentation and terminal output emulator preserve grapheme cell boundaries
+
+Inline ANSI line segmentation (`ratatui-inline`) and virtual terminal command output rendering (`pager-render` `TermSink`) SHALL measure display column widths and advance or wrap cursor positions strictly by extended Unicode grapheme clusters rather than individual Unicode scalar values. Inline ANSI segmentation SHALL NOT split a multi-scalar grapheme cluster (including variation-selector emoji, ZWJ sequences, regional indicator flags, skin-tone modifiers, and combining mark sequences, even when zero-width SGR escapes appear adjacent to or within the cluster) across wrapped line segments, and SHALL carry active SGR styling cleanly across wrapped segments. The virtual terminal output grid SHALL advance the cursor by 2 columns for double-width graphemes, merge trailing grapheme continuation code points (including `U+FE0F` widening a base symbol from 1 column to 2 columns) into the preceding base cell when no cursor movement intervened, and blank the orphaned partner cell whenever a cursor overwrite or `CSI K` erase splits an existing double-width cell.
+
+#### Scenario: Inline ANSI wrapping preserves variation-selector and ZWJ emoji boundaries
+- **WHEN** `split_into_line_segments` wraps an ANSI-styled line containing CJK text, `⚠️` (`U+26A0 U+FE0F`), ZWJ emoji (`👨‍👩‍👧‍👦`), and combining marks at a narrow column width
+- **THEN** each emitted segment's visible display width never exceeds the target width (except a single grapheme wider than a 1-column viewport, which stays intact), no grapheme cluster is split across segments, and SGR styling is preserved across segment breaks.
+
+#### Scenario: Combining cluster spanning an inline SGR escape stays together
+- **WHEN** `split_into_line_segments` processes a base character and its combining mark separated by an inline SGR sequence right at a wrap boundary
+- **THEN** the combined grapheme cluster wraps together as one unit without leaving an orphaned combining mark at the start of the next line, while keeping the inline SGR escape bytes intact.
+
+#### Scenario: Terminal output carriage-return and cursor movement align across wide CJK and emoji output
+- **WHEN** simulated terminal output writes double-width CJK characters or emoji followed by `\r`, `\x08`, `CSI D`, or `CSI K` to overwrite or erase a prefix of the line
+- **THEN** `TermSink` tracks the 2-column width of each wide grapheme accurately, aligns overwrites to exact terminal display columns, and replaces any half-overwritten wide grapheme partner column with a space instead of shifting trailing text or leaving ghost characters.
+
+#### Scenario: Terminal output merges multi-scalar grapheme continuations and VS16 width upgrades
+- **WHEN** simulated terminal output emits a base character followed immediately by combining marks, `U+FE0F` variation selector, or ZWJ sequence code points without intervening cursor movement
+- **THEN** `TermSink` merges the continuation code points into the base grapheme cell and upgrades cursor advancement to 2 columns when `U+FE0F` or ZWJ forms a double-width emoji cluster.
+
+### Requirement: Clean turn completion schedules next-prompt suggestion once
+
+Pager SHALL 在每个干净完成的前台轮次后仅调度一次下一提示建议获取：建议功能启用、输入框为空、本地与服务端均无排队提示且会话空闲时，由胜出的终态通道（持久化 `TurnCompleted` 或 `PromptResponse`）触发 `FetchPromptSuggestion`。取消、失败、bash 轮次、仍忙碌或已有待执行排队提示的完成 SHALL NOT 调度获取。
+
+#### Scenario: 持久化终态通道先胜
+
+- **WHEN** 持久化 `TurnCompleted` 通知先于提示 RPC 响应完成一个干净轮次，且会话保持空闲、输入框为空且无排队工作
+- **THEN** Pager 为该代理调度一次 `FetchPromptSuggestion` 效果；随后到达的 `PromptResponse` 只合并元数据，不再重复调度。
+
+#### Scenario: RPC 终态通道先胜
+
+- **WHEN** 提示 RPC 响应先于持久化通知完成一个干净轮次，且会话保持空闲、输入框为空且无排队工作
+- **THEN** Pager 为该代理调度一次 `FetchPromptSuggestion` 效果；随后到达的持久化通知被忽略，不再重复调度。
+
+#### Scenario: 不满足条件的完成
+
+- **WHEN** 轮次以取消或失败结束、为 bash 轮次、输入框已有草稿，或排队工作已启动下一轮
+- **THEN** Pager 不调度下一提示建议获取。
+
+### Requirement: Mid-turn local bash commands queue until foreground completion
+
+While a foreground model turn is active, submitting a `!` shell command SHALL enqueue it as a local bash-mode FIFO entry and SHALL NOT execute it immediately, synthesize a server queue echo, send command text to the model, or finalize the running turn. When the foreground turn reaches its terminal and no earlier queued entry remains, Pager SHALL drain the bash entry through the local runtime with user-bash presentation (`Run (user)` chrome and full output) exactly once. An idle submission SHALL drain immediately.
+
+#### Scenario: Mid-turn bash waits locally
+
+- **WHEN** 用户在模型轮次运行中提交 `! <command>`
+- **THEN** the command appears as a local bash queue row, does not run, does not enter the shared server queue, and the running turn continues to completion.
+
+#### Scenario: Terminal promotion executes and renders user bash
+
+- **WHEN** 当前前景轮次结束且队首是排队的 bash 行
+- **THEN** Pager 通过本地运行时执行该命令，以 `Run (user)` 样式展开并显示完整输出，模型不会收到命令文本，且该轮次只执行一次。
+
+#### Scenario: Idle bash drains immediately
+
+- **WHEN** 会话空闲且无其他排队项时用户提交 `! <command>`
+- **THEN** 本地队列立即排出并执行该命令，不发起模型请求。
+
+### Requirement: Minimal parked plan commits the full plan before a decision
+
+In Minimal mode, while a Plan approval is parked, Pager SHALL commit the complete plan body into native scrollback as its own block anchored above the pending `plan_control` tool row, using the tool call ref carried by the interaction to locate that anchor. The plan or revision SHALL print exactly once and SHALL remain readable in the terminal after quitting without a decision. Interaction settlement SHALL correlate by the Solaris interaction ID, separate from the tool call ref used for anchoring.
+
+#### Scenario: Parked plan is committed before approval
+
+- **WHEN** Minimal displays a parked Plan approval for `plan_control(submit)` or `amend`
+- **THEN** the complete plan body appears once in native scrollback above the decision controls before the user answers.
+
+#### Scenario: Quit while parked preserves the plan
+
+- **WHEN** the user quits Minimal without answering a parked Plan approval
+- **THEN** the complete plan remains in the terminal's native scrollback.
+
+#### Scenario: Revision prints as its own block
+
+- **WHEN** a revised plan is submitted with a new tool call ref
+- **THEN** the revision commits once as its own block without reprinting the prior plan.
+
+#### Scenario: Interaction settlement matches the interaction ID
+
+- **WHEN** the runtime settles the plan approval interaction while the view is open
+- **THEN** Pager closes the approval view by matching the interaction ID, not the tool call ref.
+
+### Requirement: Full TUI Plan approval uses authoritative preview and decision receipts
+
+When `RuntimeEvent::InteractionRequested(PlanApproval)` arrives, Pager SHALL open the canonical Plan preview in the full TUI and route approval/review shortcuts through that view. The interaction prompt SHALL carry the runtime's authoritative `submission_id`, `artifact_revision` and `artifact_hash`, and Pager SHALL preserve those identities instead of deriving a new submission from its local preview counter.
+
+Runtime Plan approval resolution SHALL preserve the typed outcome (`Approved`/`Cancelled`/`Abandoned`/`Deferred`), feedback, submission identity and decision identity. After durable interaction settlement runtime SHALL publish `RuntimeEvent::PlanDecisionAccepted` with the accepted receipt; Pager SHALL verify session/binding, submission, decision, action and feedback before clearing the confirmation view and submission comments. Status-query results SHALL report `accepted` with the matching receipt or `unconfirmed`, and SHALL NOT leave a later confirmation permanently blocked by an early query or stale `approved`/`rejected` shape.
+
+#### Scenario: Full TUI approval opens the Plan preview
+
+- **WHEN** a live `plan_control(submit)` interaction reaches the full TUI with plan content
+- **THEN** Pager opens `plan.md` in the line viewer with `s request changes`, `q abandon` and the complete plan body visible before any user decision.
+
+#### Scenario: Accepted decision releases confirmation and admits the next revision
+
+- **WHEN** the user submits approve, revise, abandon or defer and the runtime durably resolves the interaction
+- **THEN** the matching accepted receipt clears the pending confirmation and comments, and a subsequent Plan submission opens normally without being blocked by the previous decision.
+
+#### Scenario: Defer ends the live turn without resampling implementation
+
+- **WHEN** the user chooses defer on a live Plan approval
+- **THEN** Pager shows the accepted confirmation, the Plan candidate remains retained and unapproved, the live turn ends with normal completion presentation without issuing an implementation model request, and the deferred decision is durable in the session journal.
+
+#### Scenario: Retained Plan survives restart and reopens the same submission
+
+- **WHEN** a deferred Plan session is suspended and resumed in a new process, or a live approval is suspended before any decision
+- **THEN** the runtime reconstructs the retained Plan and re-emits a live approval for an undecided waiter; `/plan view` resolves the retained artifact and `r review` opens approval bound to the exact same submission/revision/hash. Approving the retained review transitions to Normal and starts exactly one implementation turn.
+
+#### Scenario: Completion projects complete Plan status
+
+- **WHEN** an approved Plan's `plan_control(complete)` tool call succeeds
+- **THEN** Pager projects `[Plan: Complete]` and retains the completion report for Plan details without replaying the plan submission.

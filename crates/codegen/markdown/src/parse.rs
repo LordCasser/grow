@@ -994,7 +994,7 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                         }
                         return;
                     }
-                    let highlighted = match parent_code_block {
+                    let replace = match parent_code_block {
                         Some(lang) => {
                             if let Some(syn) = self.syntect
                                 && let Some(cache) = self.open_fence.as_deref_mut()
@@ -1002,25 +1002,32 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                                 // Streaming tail: the cache routes between the
                                 // incremental open-block path and the
                                 // closed-fence memo.
-                                cache.highlight_block(
-                                    syn,
-                                    &lang,
-                                    range.start,
-                                    range.end >= self.text.len(),
-                                    &text,
-                                )
+                                cache
+                                    .highlight_block(
+                                        syn,
+                                        &lang,
+                                        range.start,
+                                        range.end >= self.text.len(),
+                                        &text,
+                                        self.ms.code_background,
+                                    )
+                                    .map(|hl| Replace {
+                                        highlighted: hl.highlighted,
+                                        skipped_committed_lines: hl.skipped_committed_lines,
+                                        open_fence_committed_lines: hl.open_fence_committed_lines,
+                                        pre_rendered_committed: hl.pre_rendered_committed,
+                                        range: range.clone(),
+                                    })
                             } else {
                                 // Batch render (no streaming caches attached).
                                 syntax_highlight_raw(self.syntect, &lang, &text)
+                                    .map(|highlighted| Replace::batch(highlighted, range.clone()))
                             }
                         }
                         None => None,
                     };
-                    if let Some(highlighted) = highlighted {
-                        self.buffers.replaces.push(Replace {
-                            highlighted,
-                            range: range.clone(),
-                        });
+                    if let Some(repl) = replace {
+                        self.buffers.replaces.push(repl);
                     } else {
                         self.push_highlight(Some(self.ms.code_untagged), &range);
                         self.buffers.untagged_code_ranges.push(range.clone());
@@ -1153,10 +1160,9 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                     self.push_highlight(Some(self.ms.text), &range);
                 } else if let Some(highlighted) = syntax_highlight_raw(self.syntect, "html", &html)
                 {
-                    self.buffers.replaces.push(Replace {
-                        highlighted,
-                        range: range.clone(),
-                    });
+                    self.buffers
+                        .replaces
+                        .push(Replace::batch(highlighted, range.clone()));
                 }
             }
             Event::DisplayMath(math) => {
@@ -1192,10 +1198,9 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                         let inner_range = (range.start + r.start)..(range.start + r.end);
                         if let Some(highlighted) = syntax_highlight_raw(self.syntect, "tex", &math)
                         {
-                            self.buffers.replaces.push(Replace {
-                                highlighted,
-                                range: inner_range,
-                            });
+                            self.buffers
+                                .replaces
+                                .push(Replace::batch(highlighted, inner_range));
                         } else {
                             self.push_highlight(Some(self.ms.code_untagged), &inner_range);
                         }

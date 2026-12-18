@@ -224,7 +224,9 @@ fn test_runtime_config() -> RuntimeConfig {
 async fn e2e_watch_reconnect_preserves_streamed_text_and_terminal_order() {
     let workspace = tempfile::tempdir().unwrap();
     let grow_home = tempfile::tempdir().unwrap();
-    let overflow = "x".repeat(solaris_agent::DEFAULT_WATCH_QUEUE_BYTES);
+    // Exceed Grow's configured 8 MiB watch queue byte cap (`GROW_WATCH_MAX_QUEUE_BYTES`
+    // in controller.rs) so a single over-budget frame trips `slow-observer` reconnect.
+    let overflow = "x".repeat(8 * 1024 * 1024 + 1);
     let pieces = (0..200).map(|i| format!("第{i}帧")).collect::<Vec<_>>();
     let expected = pieces.concat();
     let mut frames = Vec::new();
@@ -1097,7 +1099,7 @@ async fn e2e_subagent_spawn_metadata_and_custom_subagent_profile() {
 
     // Verify the child conversation actually received the custom `.grow/agents/audit-helper.md` system prompt!
     let reqs = proto.requests.lock().unwrap();
-    let saw_custom_child_prompt = reqs.iter().any(|req| {
+    let child_request = reqs.iter().find(|req| {
         req.pointer("/payload/messages")
             .and_then(Value::as_array)
             .into_iter()
@@ -1109,14 +1111,94 @@ async fn e2e_subagent_spawn_metadata_and_custom_subagent_profile() {
                         .is_some_and(|c| c.contains("CUSTOM_AUDIT_SUBAGENT_MARKER"))
             })
     });
+    let child_request = child_request.expect("custom subagent must receive its authored prompt");
     assert!(
-        saw_custom_child_prompt,
-        "custom .grow/agents subagent profile must receive its authored system prompt"
+        child_request["payload"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["name"] != "get_goal")
     );
 
     ctrl.shutdown().await;
 }
 
+
+#[tokio::test]
+async fn e2e_failed_goal_calls_report_their_own_execution_errors() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let proto = ScriptedProtocol::new(vec![
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [
+                {"id": "empty", "name": "create_goal",
+                 "arguments": json!({"objective": " "}).to_string()},
+                {"id": "budget", "name": "create_goal",
+                 "arguments": json!({"objective": "Demo", "token_budget": -1}).to_string()}
+            ]
+        }),
+        json!({"text": "Done", "stop": "stop"}),
+    ]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_owned(),
+        Some(home.path().to_owned()),
+        test_runtime_config(),
+        Some(proto),
+    );
+    let mut rx = ctrl.subscribe();
+    let session = ctrl.new_session(NewSessionParams::default()).await.unwrap();
+    ctrl.submit_prompt(vec![ContentPart::text("Check invalid goals")], false)
+        .await
+        .unwrap();
+    let errors = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut errors = std::collections::BTreeMap::new();
+        loop {
+            let event = rx.recv().await.unwrap().event;
+            match event {
+                RuntimeEvent::ToolCallState {
+                    call_id,
+                    status: ToolCallLifecycle::Failed,
+                    is_error: true,
+                    output_text,
+                    ..
+                } => {
+                    errors.insert(call_id, output_text.unwrap());
+                }
+                RuntimeEvent::TurnCompleted { .. } => break errors,
+                RuntimeEvent::TurnFailed { .. } => panic!("{event:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(errors["empty"], "Goal objective must not be empty.");
+    assert_eq!(errors["budget"], "Goal token_budget must be positive.");
+    let sid = &session.session_id;
+    let query = grow_runtime::HistoryPageQuery::Latest { limit: 10 };
+    let page = ctrl
+        .read_messages_page(sid, "main", query, None)
+        .await
+        .unwrap();
+    let all = ctrl.read_all_messages(sid, "main").await.unwrap();
+    for messages in [&page.messages, &all] {
+        let calls = messages
+            .iter()
+            .flat_map(|m| &m.tool_calls)
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert!(call.is_error);
+            let receipt: Value =
+                serde_json::from_str(call.result_text.as_deref().unwrap()).unwrap();
+            assert_eq!(receipt["error"]["code"], "tool-execution-failed");
+            assert_eq!(receipt["error"]["message"], errors[&call.call_id]);
+        }
+    }
+    ctrl.shutdown().await;
+}
 
 #[tokio::test]
 async fn e2e_goal_tools_drive_completion_gate_and_settle() {
@@ -1215,6 +1297,17 @@ async fn e2e_goal_tools_drive_completion_gate_and_settle() {
         "expected >=5 model calls (create, get, premature-stop bounce, update, settle); got {}",
         reqs.len()
     );
+    let offers = |step: usize, name: &str| {
+        reqs[step]["payload"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == name)
+    };
+    assert!(offers(0, "create_goal"));
+    assert!(!offers(0, "get_goal"));
+    assert!(offers(1, "get_goal"));
+    assert!(offers(4, "get_goal"));
     let step3_payload = reqs[2].to_string();
     assert!(
         step3_payload.contains("Ship verified end-to-end goal"),
@@ -1324,8 +1417,10 @@ async fn e2e_plan_control_approval_gate_unlocks_writes() {
     ctrl.resolve_interaction(
         &iid,
         InteractionResolution::PlanApproval {
-            approved: true,
+            outcome: grow_runtime::PlanApprovalOutcome::Approved,
             feedback: None,
+            submission_id: Some(pending_plan.submission_id),
+            decision_id: Some("e2e-approve".to_owned()),
         },
     )
     .await
@@ -2126,7 +2221,9 @@ startup_timeout_sec = 10
                 .count()
         };
         let initial = requests[0]["payload"]["messages"].to_string();
-        assert!(initial.contains("<deferred_tools mode=") && initial.contains(echo));
+        // With MCP servers declared, Grow locks `ToolDiscoveryMode::Always` so Turn 1 mounts
+        // constant `<deferred_tools>` guidance rather than a mutable inline catalog.
+        assert!(initial.contains("<deferred_tools>") && initial.contains("search_tools"));
         // Fuzzy hits and a rejected batch leave the schema hidden. Selecting it twice is idempotent.
         assert_eq!(
             requests.iter().map(schemas).collect::<Vec<_>>(),

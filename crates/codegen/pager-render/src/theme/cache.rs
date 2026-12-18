@@ -24,6 +24,18 @@ static LOADED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "test-support"))]
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Opt-in per-thread theme override for parallel unit tests.
+    static TEST_THREAD_THEME_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_THREAD_THEME: std::cell::Cell<Option<ThemeKind>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn thread_theme_enabled_for_test() -> bool {
+    TEST_THREAD_THEME_ENABLED.with(std::cell::Cell::get)
+}
+
 /// Whether auto-switching mode is active. Set when the config file
 /// contains `theme = "auto"`. Checked by the event loop to decide
 /// whether the `SystemAppearanceWatcher` should run.
@@ -80,6 +92,12 @@ pub fn current_kind() -> ThemeKind {
     if terminal_native_locked() {
         return ThemeKind::GrowNight;
     }
+    #[cfg(any(test, feature = "test-support"))]
+    if thread_theme_enabled_for_test() {
+        return TEST_THREAD_THEME
+            .with(std::cell::Cell::get)
+            .unwrap_or(ThemeKind::GrowNight);
+    }
     if !LOADED.load(Ordering::Acquire) {
         // Two threads racing into the seed path is harmless — the
         // disk read is idempotent and `store` is atomic. Worst case
@@ -98,6 +116,11 @@ pub fn current_kind() -> ThemeKind {
 /// by the live-preview path during the picker. Disk-write happens via
 /// `Effect::PersistSetting`, NOT here.
 pub fn set(kind: ThemeKind) {
+    #[cfg(any(test, feature = "test-support"))]
+    if thread_theme_enabled_for_test() {
+        TEST_THREAD_THEME.with(|slot| slot.set(Some(kind)));
+        return;
+    }
     CURRENT.store(kind as u8, Ordering::Relaxed);
     LOADED.store(true, Ordering::Release);
 }
@@ -299,6 +322,12 @@ fn load_auto_theme_config() -> AutoThemeConfig {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_for_test() {
+    if thread_theme_enabled_for_test() {
+        // Thread-scoped tests must not disturb the process-global theme that
+        // unrelated parallel tests are rendering against.
+        TEST_THREAD_THEME.with(|slot| slot.set(None));
+        return;
+    }
     // Tests are serialized via TEST_LOCK so the AtomicU8/AtomicBool
     // pair is safe to reset without any cross-thread coordination.
     CURRENT.store(ThemeKind::GrowNight as u8, Ordering::Relaxed);
@@ -306,6 +335,19 @@ pub fn reset_for_test() {
     AUTO_MODE.store(false, Ordering::Relaxed);
     set_terminal_native_lock(false);
     *AUTO_THEME_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Route `set` / `current_kind` through a per-thread override for tests that
+/// exercise theme changes without racing unrelated parallel tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn enable_thread_theme_for_test() {
+    TEST_THREAD_THEME_ENABLED.with(|slot| slot.set(true));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn disable_thread_theme_for_test() {
+    TEST_THREAD_THEME.with(|slot| slot.set(None));
+    TEST_THREAD_THEME_ENABLED.with(|slot| slot.set(false));
 }
 
 /// Seed `AUTO_THEME_CONFIG` with explicit defaults so `auto_theme_config()`
@@ -321,21 +363,34 @@ pub fn test_lock() -> &'static Mutex<()> {
     &TEST_LOCK
 }
 
-/// Pin a deterministic theme + color level for a test's duration so exact
-/// height / screen-position assertions are hermetic. Rendered heights are
-/// computed under the process-global `Theme::current()` (which concurrent
-/// `set_theme` tests mutate) and `Theme::current()` reads the global color
-/// level; holding the shared test lock blocks a mid-test theme change. Hold the
-/// returned guard for the whole test.
+/// Guard returned by [`pin_theme`], clearing the thread-scoped theme override
+/// on drop.
 #[cfg(any(test, feature = "test-support"))]
-pub fn pin_theme() -> std::sync::MutexGuard<'static, ()> {
-    let guard = test_lock().lock().unwrap_or_else(|e| e.into_inner());
+pub struct ThemeTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ThemeTestGuard {
+    fn drop(&mut self) {
+        disable_thread_theme_for_test();
+    }
+}
+
+/// Pin a deterministic theme + color level for a test's duration so exact
+/// height / screen-position assertions are hermetic. Uses a per-thread theme
+/// override so parallel tests rendering under the default theme never observe
+/// temporary changes. Hold the returned guard for the whole test.
+#[cfg(any(test, feature = "test-support"))]
+pub fn pin_theme() -> ThemeTestGuard {
+    let lock = test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    enable_thread_theme_for_test();
     set(ThemeKind::GrowNight);
     // Color level is a write-once `OnceLock`; tests run without a TTY so it
     // resolves to `TrueColor` anyway. Pin it explicitly (best-effort: ignore the
     // already-initialized `Err`) so the measure path that reads it stays fixed.
     let _ = super::color_support::set(super::color_support::ColorLevel::TrueColor);
-    guard
+    ThemeTestGuard { _lock: lock }
 }
 
 #[cfg(test)]

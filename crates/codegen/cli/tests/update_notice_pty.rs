@@ -71,7 +71,7 @@ async fn run_scenario(mode: &str) {
         ui.wait_for_text("Quit", READY).expect("welcome ready");
         if mode.starts_with("session") {
             ui.inject_keys(b"\r").expect("open session");
-            ui.wait_for_text("grow · Mock", READY)
+            ui.wait_for_text("test-model", READY)
                 .expect("session prompt ready");
             ui.wait_for_text_absent("Starting session", READY)
                 .expect("session startup settled");
@@ -102,9 +102,13 @@ async fn run_scenario(mode: &str) {
         std::fs::write(dir.join(format!("{mode}.html")), ui.screen_html()).expect("HTML snapshot");
         std::fs::write(dir.join(format!("{mode}.txt")), ui.full_text()).expect("text snapshot");
     }
-    ui.inject_keys(b"\x11").expect("arm quit");
-    ui.update(Duration::from_millis(200));
-    ui.inject_keys(b"\x11").expect("confirm quit");
+    ui.inject_keys(b"\x11").expect("arm/quit");
+    if matches!(
+        ui.wait_exit_code(Duration::from_millis(500)).expect("poll quit"),
+        pager_pty_harness::PtyExitPoll::Running
+    ) {
+        ui.inject_keys(b"\x11").expect("confirm quit");
+    }
     assert_eq!(
         ui.wait_for_exit_and_drain(Duration::from_secs(15), Duration::from_secs(1))
             .expect("clean Pager exit"),

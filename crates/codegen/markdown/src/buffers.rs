@@ -7,7 +7,9 @@ use std::ops::Range;
 
 use anstyle::Style as AnsiStyle;
 use ratatui::text::{Line, Span};
-use syntect::highlighting::Style as SyntectStyle;
+
+use crate::open_fence_highlighter::CachedRenderedCodeLine;
+use crate::syntax::HighlightedLines;
 
 /// A range of text with optional styling.
 #[derive(Debug, Clone)]
@@ -18,15 +20,39 @@ pub struct Highlight {
 
 /// Syntax-highlighted code block replacement.
 ///
-/// Stores the raw highlighted spans per line (intermediate representation).
-/// This allows rendering to either ANSI strings or ratatui Lines on demand.
+/// Stores compact immutable highlighted lines (`HighlightedLines`) so both
+/// ANSI and ratatui renderers can consume them without per-token string
+/// re-allocation, plus optional incremental open-fence metadata for tail
+/// splicing in [`crate::StreamingMarkdownRenderer`].
 #[derive(Debug, Clone)]
 pub struct Replace {
-    /// Raw highlighted spans per line: Vec<(style, text)>.
-    /// Each inner Vec represents one line of the code block.
-    pub highlighted: Vec<Vec<(SyntectStyle, String)>>,
+    /// Highlighted lines starting after `skipped_committed_lines`.
+    pub highlighted: HighlightedLines,
+    /// Number of already-emitted committed lines omitted from the front of
+    /// `highlighted` during an incremental open-fence tail splice (`0` on
+    /// batch or closed-fence renders).
+    pub(crate) skipped_committed_lines: usize,
+    /// Total committed (newline-terminated) line count when this `Replace`
+    /// belongs to the trailing still-open fenced code block; `None` otherwise.
+    pub(crate) open_fence_committed_lines: Option<usize>,
+    /// Pre-adapted `(Line<'static>, Box<[PrecomputedPlainUrl]>)` for the
+    /// committed lines at the front of `highlighted`.
+    pub(crate) pre_rendered_committed: Vec<CachedRenderedCodeLine>,
     /// Source byte range this replaces.
     pub range: Range<usize>,
+}
+
+impl Replace {
+    /// Construct a standard (non-spliced) replacement from highlighted lines.
+    pub fn batch(highlighted: HighlightedLines, range: Range<usize>) -> Self {
+        Self {
+            highlighted,
+            skipped_committed_lines: 0,
+            open_fence_committed_lines: None,
+            pre_rendered_committed: Vec::new(),
+            range,
+        }
+    }
 }
 
 /// Internal representation of a hyperlink target discovered during parsing.

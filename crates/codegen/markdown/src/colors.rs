@@ -174,6 +174,26 @@ pub fn get_color_level() -> ColorLevel {
     detect_color_level().min(color_level_cap())
 }
 
+/// Snapshot of every color/theme knob that affects converting a
+/// [`crate::syntax::HighlightedLine`] into a rendered `ratatui::text::Line`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CodeRenderThemeKey {
+    pub(crate) code_bg: Option<Color>,
+    pub(crate) color_level: ColorLevel,
+    pub(crate) polarity_safe: bool,
+}
+
+impl CodeRenderThemeKey {
+    #[inline]
+    pub(crate) fn current(code_background: anstyle::Style) -> Self {
+        Self {
+            code_bg: code_background.get_bg_color(),
+            color_level: get_color_level(),
+            polarity_safe: polarity_safe_syntax(),
+        }
+    }
+}
+
 /// Override the color level (useful for testing or user preference).
 ///
 /// Returns `Err` if the color level was already set.

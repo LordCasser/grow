@@ -2610,7 +2610,7 @@ mod tests {
 
     /// Pins GrowNight via the shared test-lock guard; hold it for the whole
     /// test so a concurrent theme flip can't skew the compared highlighter walks.
-    fn pin_grownight_syntect() -> std::sync::MutexGuard<'static, ()> {
+    fn pin_grownight_syntect() -> crate::theme::cache::ThemeTestGuard {
         let guard = crate::theme::cache::pin_theme();
         assert!(
             !Theme::grownight().diff_uses_line_fg(),

@@ -49,18 +49,43 @@ pub struct RetainedPlanState {
     pub decision_id: String,
     pub artifact_revision: u64,
     pub artifact_hash: String,
+    /// Solaris `callRef` of the originating `plan_control(submit|amend)` call.
+    pub call_ref: String,
     pub plan_content: String,
     pub completion_report: Option<String>,
     pub approved: Option<bool>,
     pub feedback: Option<String>,
+    pub accepted_decision: Option<crate::events::PlanDecisionReceipt>,
+}
+
+/// Runtime-owned review approval for a retained (deferred) Plan candidate.
+/// It shares the retained artifact identity without creating a new submission.
+#[derive(Debug, Clone)]
+pub struct PendingPlanReview {
+    pub interaction_id: String,
+    pub request_decision_id: String,
+    pub submission_id: u64,
+    pub artifact_revision: u64,
+    pub artifact_hash: String,
+    pub tool_call_id: String,
+    pub plan_content: String,
 }
 
 const MAX_CACHED_TOOL_CALL_IO: usize = 128;
+const MAX_CACHED_MODEL_ERROR_DIAGS: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 pub struct CachedToolCallIo {
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
+    pub error: Option<solaris_agent::Error>,
+}
+
+/// Bounded in-memory upstream wire diagnostic captured via Solaris v1.4.0 `ModelErrorPolicy`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CachedModelErrorDiag {
+    pub request_id: Option<String>,
+    pub http_status: Option<u16>,
 }
 
 pub const AUTO_CLASSIFIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -80,9 +105,12 @@ pub struct LiveToolGateState {
     pub progress_sinks: RwLock<HashMap<String, ProgressCallback>>,
     pub call_conversations: RwLock<HashMap<String, String>>,
     pub call_io_cache: Mutex<indexmap::IndexMap<String, CachedToolCallIo>>,
+    pub model_error_diags: Mutex<indexmap::IndexMap<(String, String), CachedModelErrorDiag>>,
+    pub turn_error_diags: Mutex<indexmap::IndexMap<(String, String), CachedModelErrorDiag>>,
     pub background_tasks: RwLock<HashMap<String, MonitorTaskEntry>>,
     pub scheduled_tasks: RwLock<HashMap<String, ScheduledTask>>,
     pub retained_plan: RwLock<Option<RetainedPlanState>>,
+    pub pending_plan_review: parking_lot::Mutex<Option<PendingPlanReview>>,
     pub root_tool_activity_seq: std::sync::atomic::AtomicU64,
     pub last_seen_goal_activity_seq: std::sync::atomic::AtomicU64,
     pub goal_verify_completion: std::sync::atomic::AtomicBool,
@@ -117,9 +145,12 @@ impl LiveToolGateState {
             progress_sinks: RwLock::new(HashMap::new()),
             call_conversations: RwLock::new(HashMap::new()),
             call_io_cache: Mutex::new(indexmap::IndexMap::new()),
+            model_error_diags: Mutex::new(indexmap::IndexMap::new()),
+            turn_error_diags: Mutex::new(indexmap::IndexMap::new()),
             background_tasks: RwLock::new(HashMap::new()),
             scheduled_tasks: RwLock::new(HashMap::new()),
             retained_plan: RwLock::new(None),
+            pending_plan_review: parking_lot::Mutex::new(None),
             root_tool_activity_seq: std::sync::atomic::AtomicU64::new(0),
             last_seen_goal_activity_seq: std::sync::atomic::AtomicU64::new(0),
             goal_verify_completion: std::sync::atomic::AtomicBool::new(false),
@@ -145,7 +176,7 @@ impl LiveToolGateState {
         self.child_title_claimed.lock().insert(cid.to_owned())
     }
 
-    pub fn record_call_input(&self, call_ref: &str, raw_input: Value) {
+    fn update_call_io(&self, call_ref: &str, update: impl FnOnce(&mut CachedToolCallIo)) {
         if call_ref.is_empty() {
             return;
         }
@@ -153,21 +184,32 @@ impl LiveToolGateState {
         if !cache.contains_key(call_ref) && cache.len() >= MAX_CACHED_TOOL_CALL_IO {
             cache.shift_remove_index(0);
         }
-        cache.entry(call_ref.to_owned()).or_default().raw_input = Some(raw_input);
+        update(cache.entry(call_ref.to_owned()).or_default());
+    }
+
+    pub fn record_call_input(&self, call_ref: &str, raw_input: Value) {
+        self.update_call_io(call_ref, |io| io.raw_input = Some(raw_input));
     }
 
     pub fn record_call_output(&self, call_ref: &str, raw_output: Option<Value>) {
-        if call_ref.is_empty() {
-            return;
+        if raw_output.is_some() {
+            self.update_call_io(call_ref, |io| io.raw_output = raw_output);
         }
-        let Some(output) = raw_output else {
-            return;
-        };
-        let mut cache = self.call_io_cache.lock();
-        if !cache.contains_key(call_ref) && cache.len() >= MAX_CACHED_TOOL_CALL_IO {
-            cache.shift_remove_index(0);
-        }
-        cache.entry(call_ref.to_owned()).or_default().raw_output = Some(output);
+    }
+
+    // Solaris 1.3 projects a registered tool's error via Display (code only).
+    // Retain the host details for the matching watch event before returning Err.
+    fn track_execution(
+        self: &Arc<Self>,
+        call_ref: String,
+        execution: impl Future<Output = solaris_agent::Result<Value>> + Send + 'static,
+    ) -> solaris_agent::BoxFuture<solaris_agent::Result<Value>> {
+        let gate = Arc::clone(self);
+        Box::pin(async move {
+            execution.await.inspect_err(|err| {
+                gate.update_call_io(&call_ref, |io| io.error = Some(err.clone()));
+            })
+        })
     }
 
     pub fn get_call_io(&self, call_ref: &str) -> CachedToolCallIo {
@@ -176,6 +218,76 @@ impl LiveToolGateState {
             .get(call_ref)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Record bounded upstream wire diagnostics strictly scoped by `(conversation_id, request_ref)`
+    /// and, ONLY when `turn_id` is supplied (`ModelErrorPurpose::Turn`), by `(conversation_id, turn_id)`
+    /// so non-turn probes/compactions and prior recovered turns can never leak stale `request_id`s.
+    pub fn record_model_error_diag(
+        &self,
+        conversation_id: &str,
+        turn_id: Option<&str>,
+        request_ref: &str,
+        diag: CachedModelErrorDiag,
+    ) {
+        if diag.request_id.is_none() && diag.http_status.is_none() {
+            return;
+        }
+        if !conversation_id.is_empty()
+            && let Some(tid) = turn_id.filter(|s| !s.is_empty())
+        {
+            let tkey = (conversation_id.to_owned(), tid.to_owned());
+            let mut tmap = self.turn_error_diags.lock();
+            if !tmap.contains_key(&tkey) && tmap.len() >= MAX_CACHED_MODEL_ERROR_DIAGS {
+                tmap.shift_remove_index(0);
+            }
+            tmap.insert(tkey, diag.clone());
+        }
+        if request_ref.is_empty() {
+            return;
+        }
+        let key = (conversation_id.to_owned(), request_ref.to_owned());
+        let mut map = self.model_error_diags.lock();
+        if !map.contains_key(&key) && map.len() >= MAX_CACHED_MODEL_ERROR_DIAGS {
+            map.shift_remove_index(0);
+        }
+        map.insert(key, diag);
+    }
+
+    pub fn get_request_error_diag(
+        &self,
+        conversation_id: &str,
+        request_ref: &str,
+    ) -> Option<CachedModelErrorDiag> {
+        if conversation_id.is_empty() || request_ref.is_empty() {
+            return None;
+        }
+        self.model_error_diags
+            .lock()
+            .get(&(conversation_id.to_owned(), request_ref.to_owned()))
+            .cloned()
+    }
+
+    pub fn take_turn_error_diag(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+    ) -> Option<CachedModelErrorDiag> {
+        if conversation_id.is_empty() || turn_id.is_empty() {
+            return None;
+        }
+        self.turn_error_diags
+            .lock()
+            .shift_remove(&(conversation_id.to_owned(), turn_id.to_owned()))
+    }
+
+    pub fn clear_turn_error_diag(&self, conversation_id: &str, turn_id: &str) {
+        if conversation_id.is_empty() || turn_id.is_empty() {
+            return;
+        }
+        self.turn_error_diags
+            .lock()
+            .shift_remove(&(conversation_id.to_owned(), turn_id.to_owned()));
     }
 
     pub fn bind_session(&self, session: &Arc<Session>) {
@@ -546,8 +658,7 @@ pub fn build_initial_mcp_tool_groups(
 }
 
 /// Recursively rewrite JSON Schema Draft-6/7 `"const": X` keywords into universal `"enum": [X]`
-/// so tagged-enum `oneOf` tool schemas validate accurately under Solaris's
-/// schema validator and across all LLM providers.
+/// in-place with zero locking and zero tree cloning.
 fn normalize_schema_const_to_enum(schema: &mut Value) {
     match schema {
         Value::Object(map) => {
@@ -605,7 +716,7 @@ fn wrap_native_tool(
         let gate = Arc::clone(&exec_gate);
         let base_cwd = exec_cwd.clone();
 
-        Box::pin(async move {
+        exec_gate.track_execution(ctx.call_ref.clone(), async move {
             let started = Instant::now();
             if ctx.conversation_id == "main" {
                 gate.note_root_activity();
@@ -734,7 +845,7 @@ fn wrap_native_tool(
                 gate.mark_step_boundary_drained(&ctx.call_ref);
             }
             outcome
-        }) as solaris_agent::BoxFuture<solaris_agent::Result<Value>>
+        })
     });
 
     let approval_name = name.clone();
@@ -809,7 +920,7 @@ fn wrap_mcp_tool(
         let hooks = Arc::clone(&exec_hooks);
         let gate = Arc::clone(&exec_gate);
         let root_cwd = exec_root_cwd.clone();
-        Box::pin(async move {
+        exec_gate.track_execution(ctx.call_ref.clone(), async move {
             let started = Instant::now();
             gate.record_call_input(&ctx.call_ref, args.clone());
             if ctx.conversation_id == "main" {
@@ -887,7 +998,7 @@ fn wrap_mcp_tool(
                 gate.mark_step_boundary_drained(&ctx.call_ref);
             }
             outcome
-        }) as solaris_agent::BoxFuture<solaris_agent::Result<Value>>
+        })
     });
 
     let approval_name = qualified.clone();
@@ -1071,7 +1182,7 @@ async fn evaluate_dynamic_approval(
                     .to_owned();
                 let is_amendment = action == "amend";
                 let hash = blake3::hash(plan_md.as_bytes()).to_hex().to_string();
-                let (submission_id, decision_id) = {
+                let (submission_id, artifact_revision, decision_id) = {
                     let mut slot = gate.retained_plan.write();
                     let next_sub = slot.as_ref().map_or(1, |prev| prev.submission_id + 1);
                     let next_rev = slot.as_ref().map_or(1, |prev| prev.artifact_revision + 1);
@@ -1080,13 +1191,15 @@ async fn evaluate_dynamic_approval(
                         submission_id: next_sub,
                         decision_id: dec_id.clone(),
                         artifact_revision: next_rev,
-                        artifact_hash: hash,
+                        artifact_hash: hash.clone(),
+                        call_ref: eval_ctx.call_ref.clone(),
                         plan_content: plan_md.clone(),
                         completion_report: None,
                         approved: None,
                         feedback: None,
+                        accepted_decision: None,
                     });
-                    (next_sub, dec_id)
+                    (next_sub, next_rev, dec_id)
                 };
                 return ApprovalDecision::RequireApproval {
                     summary: Some(if is_amendment {
@@ -1099,6 +1212,8 @@ async fn evaluate_dynamic_approval(
                         "planMarkdown": plan_md,
                         "isAmendment": is_amendment,
                         "submissionId": submission_id,
+                        "artifactRevision": artifact_revision,
+                        "artifactHash": hash,
                         "decisionId": decision_id,
                     })),
                 };
@@ -1317,10 +1432,11 @@ fn build_worktree_land_tool(
         "additionalProperties": false
     });
 
+    let exec_gate = gate;
     let execute = Arc::new(move |args: Value, ctx: ToolContext| {
         let base_cwd = base_cwd.clone();
-        let gate = Arc::clone(&gate);
-        Box::pin(async move {
+        let gate = Arc::clone(&exec_gate);
+        exec_gate.track_execution(ctx.call_ref.clone(), async move {
             if ctx.conversation_id == "main" {
                 gate.note_root_activity();
             }
@@ -1431,7 +1547,7 @@ fn build_worktree_land_tool(
                 other => Err(solaris_agent::Error::new("invalid-arguments", 400)
                     .with_details(json!({"message": format!("unsupported worktree_land action '{other}'")})))
             }
-        }) as solaris_agent::BoxFuture<solaris_agent::Result<Value>>
+        })
     });
 
     let mut opts = ToolOptions::new(name, description, parameters, execute);
@@ -2099,5 +2215,35 @@ mod tests {
 
         let abs = scope_tool_args_to_cwd("list_dir", json!({"target_directory": "/tmp/other"}), &root, &wt);
         assert_eq!(abs["target_directory"], json!("/tmp/other"));
+    }
+
+    #[test]
+    fn normalize_schema_const_to_enum_mutates_nested_schemas_in_place() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "const": "apply" },
+                "nested": {
+                    "anyOf": [
+                        { "const": 1 },
+                        { "enum": [1, 2], "const": 1 }
+                    ]
+                }
+            }
+        });
+        normalize_schema_const_to_enum(&mut schema);
+        assert_eq!(
+            schema["properties"]["action"],
+            json!({ "type": "string", "enum": ["apply"] })
+        );
+        assert_eq!(
+            schema["properties"]["nested"]["anyOf"][0],
+            json!({ "enum": [1] })
+        );
+        // Existing `enum` is preserved when `const` is removed.
+        assert_eq!(
+            schema["properties"]["nested"]["anyOf"][1],
+            json!({ "enum": [1, 2] })
+        );
     }
 }

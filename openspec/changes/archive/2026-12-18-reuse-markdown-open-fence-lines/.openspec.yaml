@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-16
+skip_specs: true
+# 纯内部流式代码块增量表示与缓存优化，保持对外 Markdown 解析与渲染输出逐行逐样式等价，不改变任何产品行为契约。

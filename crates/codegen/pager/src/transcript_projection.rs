@@ -44,6 +44,7 @@ pub(crate) fn assistant_message_text(
     for index in (0..scrollback.len()).rev() {
         if let Some(entry) = scrollback.entry(index)
             && let RenderBlock::AgentMessage(message) = &entry.block
+            && !message.is_partial_cancelled()
         {
             available += 1;
             if available == n {
@@ -94,7 +95,6 @@ pub enum ProjectedUpdate {
         token_budget: Option<u64>,
         status_message: Option<String>,
     },
-    #[cfg(test)]
     TurnCompleted {
         prompt_id: String,
         stop_reason: String,
@@ -1052,7 +1052,7 @@ fn build_events_from_messages(
     let mut prompt_seq = 0u64;
     let mut active_prompt_id = "turn-0".to_owned();
 
-    for msg in messages {
+    for (msg_pos, msg) in messages.iter().enumerate() {
         let ts_ms = parse_rfc3339_ms(msg.created_at.as_deref());
         let make_notif = |update: event_model::SessionUpdate, prompt_id: &str| -> TranscriptEvent {
             let mut m = event_model::Meta::new();
@@ -1191,6 +1191,29 @@ fn build_events_from_messages(
                             event_model::SessionUpdate::ToolCallUpdate(update),
                             &active_prompt_id,
                         ));
+                    }
+                }
+                if msg.synthetic {
+                    let next_continues_same_cancelled = messages
+                        .get(msg_pos + 1)
+                        .is_some_and(|next| {
+                            next.role == "assistant"
+                                && next.synthetic
+                                && next.index == msg.index
+                                && next.created_at == msg.created_at
+                        });
+                    if !next_continues_same_cancelled {
+                        let finished_prompt = active_prompt_id.clone();
+                        events.push(TranscriptEvent {
+                            update: ProjectedUpdate::TurnCompleted {
+                                prompt_id: finished_prompt,
+                                stop_reason: "cancelled".to_owned(),
+                                agent_result: None,
+                            },
+                            timestamp_ms: ts_ms,
+                        });
+                        prompt_seq += 1;
+                        active_prompt_id = format!("turn-{prompt_seq}");
                     }
                 }
             }
@@ -1572,7 +1595,6 @@ impl TranscriptProjection {
                     }
                 }
             }
-            #[cfg(test)]
             ProjectedUpdate::TurnCompleted {
                 prompt_id,
                 stop_reason,
@@ -1586,6 +1608,18 @@ impl TranscriptProjection {
                     .as_ref()
                     .is_none_or(|current| current == &prompt_id)
                 {
+                    if matches!(stop_reason.as_str(), "cancelled" | "interrupted") {
+                        for idx in (0..self.scrollback.len()).rev() {
+                            match self.scrollback.entry_mut(idx).map(|e| &mut e.block) {
+                                Some(RenderBlock::AgentMessage(m)) => {
+                                    m.mark_partial_cancelled();
+                                    break;
+                                }
+                                Some(RenderBlock::UserPrompt(_)) => break,
+                                _ => {}
+                            }
+                        }
+                    }
                     self.surfaces.turn_active = false;
                     self.tracker.finish_transcript_turn(&mut self.scrollback);
                     self.scrollback.seal_subagent_permission_group();

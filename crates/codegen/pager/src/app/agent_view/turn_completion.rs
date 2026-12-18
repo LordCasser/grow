@@ -119,6 +119,9 @@ pub(in crate::app) struct TerminalOutcome {
     /// from the signal BEFORE `finish_turn` clears the flags it depends on
     /// (`model_failure_reported`, `bash_turn`).
     pub notification: Option<(NotificationEventKind, String)>,
+    /// Whether the winning terminal represents a clean, non-bash turn whose
+    /// completion may schedule the next-prompt suggestion fetch.
+    pub suggestion_eligible: bool,
 }
 
 impl TerminalOutcome {
@@ -126,6 +129,7 @@ impl TerminalOutcome {
         Self {
             apply: TerminalApply::Ignored,
             notification: None,
+            suggestion_eligible: false,
         }
     }
 }
@@ -294,6 +298,7 @@ impl AgentView {
         TerminalOutcome {
             apply: TerminalApply::ViewerFinalized,
             notification,
+            suggestion_eligible: meta.pr_ok && !meta.was_cancelling && !meta.bash_turn,
         }
     }
 }

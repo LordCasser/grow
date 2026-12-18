@@ -130,7 +130,110 @@ fn parse_line_citation_fence_info(info: &str) -> Option<(&str, &str, &str)> {
     Some((start, end, path))
 }
 
-/// Syntax highlight code, returning raw styled segments per line.
+/// Compact, immutable syntax-highlighted source line.
+///
+/// Stores the line's source text once (`Box<str>`) together with contiguous
+/// `(SyntectStyle, start, end)` byte ranges into `text`. Wrapping in `Arc`
+/// allows streaming passes and closed-fence memos to share committed lines
+/// without per-token `String` allocations or deep copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightedLine {
+    text: Box<str>,
+    spans: Box<[(syntect::highlighting::Style, u32, u32)]>,
+}
+
+impl HighlightedLine {
+    /// Construct a [`HighlightedLine`] from a single `LinesWithEndings` slice
+    /// and its contiguous `syntect` token slices.
+    pub(crate) fn from_segments<'a>(
+        line: &str,
+        segments: impl IntoIterator<Item = (syntect::highlighting::Style, &'a str)>,
+    ) -> Self {
+        debug_assert!(
+            !line.strip_suffix('\n').unwrap_or(line).contains('\n'),
+            "HighlightedLine must represent at most one newline-terminated line"
+        );
+        let mut offset = 0usize;
+        let mut spans = Vec::new();
+        for (style, piece) in segments {
+            let end = offset + piece.len();
+            debug_assert_eq!(&line[offset..end], piece);
+            spans.push((style, offset as u32, end as u32));
+            offset = end;
+        }
+        debug_assert_eq!(offset, line.len());
+        Self {
+            text: line.into(),
+            spans: spans.into_boxed_slice(),
+        }
+    }
+
+    /// Full source slice for this line (including trailing `\n` when committed).
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Source slice without a trailing `\n` (matching the rendered `Line` text).
+    #[inline]
+    pub fn text_without_newline(&self) -> &str {
+        self.text.strip_suffix('\n').unwrap_or(&self.text)
+    }
+
+    /// Byte length of this line (including trailing `\n` when present).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    /// Whether this line has zero bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Iterate `(SyntectStyle, &str)` segments in source order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (syntect::highlighting::Style, &str)> + '_ {
+        self.spans
+            .iter()
+            .map(move |&(style, start, end)| (style, &self.text[start as usize..end as usize]))
+    }
+}
+
+/// Sequence of highlighted lines backed either by an `Arc` slice (`O(1)`
+/// closed-fence memo hits) or an owned vector of `Arc<HighlightedLine>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HighlightedLines {
+    Shared(std::sync::Arc<[std::sync::Arc<HighlightedLine>]>),
+    Owned(Vec<std::sync::Arc<HighlightedLine>>),
+}
+
+impl std::ops::Deref for HighlightedLines {
+    type Target = [std::sync::Arc<HighlightedLine>];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(slice) => slice,
+            Self::Owned(vec) => vec,
+        }
+    }
+}
+
+impl From<Vec<std::sync::Arc<HighlightedLine>>> for HighlightedLines {
+    fn from(lines: Vec<std::sync::Arc<HighlightedLine>>) -> Self {
+        Self::Owned(lines)
+    }
+}
+
+impl From<std::sync::Arc<[std::sync::Arc<HighlightedLine>]>> for HighlightedLines {
+    fn from(lines: std::sync::Arc<[std::sync::Arc<HighlightedLine>]>) -> Self {
+        Self::Shared(lines)
+    }
+}
+
+/// Syntax highlight code, returning compact immutable lines.
 ///
 /// `fence_info` is the fenced code block *info* string (language tag or
 /// `lineStart:lineEnd:path` citation form); see
@@ -141,7 +244,8 @@ pub(crate) fn syntax_highlight_raw(
     syntect: Option<&Syntect>,
     fence_info: &str,
     text: &str,
-) -> Option<Vec<Vec<(syntect::highlighting::Style, String)>>> {
+) -> Option<HighlightedLines> {
+    use std::sync::Arc;
     use syntect::util::LinesWithEndings;
 
     let syn = syntect?;
@@ -149,14 +253,9 @@ pub(crate) fn syntax_highlight_raw(
     let mut lines = Vec::new();
     for line in LinesWithEndings::from(text) {
         let highlighted = hl.highlight_line(line, &syn.syntax_set).ok()?;
-        lines.push(
-            highlighted
-                .into_iter()
-                .map(|(s, t)| (s, t.to_string()))
-                .collect(),
-        );
+        lines.push(Arc::new(HighlightedLine::from_segments(line, highlighted)));
     }
-    Some(lines)
+    Some(HighlightedLines::Owned(lines))
 }
 
 /// Get a shared Syntect instance for tests.

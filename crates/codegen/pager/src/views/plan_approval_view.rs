@@ -32,7 +32,11 @@ pub struct PendingPlanApprovalDecision {
 
 pub struct PlanApprovalViewState {
     pub source_session_id: String,
+    /// Solaris `callRef` of the pending `plan_control` tool call; anchors the
+    /// minimal plan block and identifies its committed revision.
     pub tool_call_id: String,
+    /// Solaris interaction ID used to correlate `InteractionSettled`.
+    pub interaction_id: String,
     pub plan_content: String,
     pub submission_id: u64,
     pub artifact_revision: u64,
@@ -63,6 +67,7 @@ impl PlanApprovalViewState {
         Self {
             source_session_id: request.session_id.clone(),
             tool_call_id: request.tool_call_id,
+            interaction_id: String::new(),
             plan_content: request.plan_content,
             submission_id: request.submission_id,
             artifact_revision: request.artifact_revision,

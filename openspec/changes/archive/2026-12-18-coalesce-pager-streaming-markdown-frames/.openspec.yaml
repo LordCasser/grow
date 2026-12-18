@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-17
+skip_specs: true
+# 纯内部 TUI 流式 Markdown 帧级延迟物化与后台子代理增量合并优化，保持终端最终渲染文本、样式、折行与链接结果逐行等价，不改变任何用户可见功能契约。

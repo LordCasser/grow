@@ -732,6 +732,22 @@ impl AgentView {
             self.cancel_line_viewer();
             return InputOutcome::Changed;
         }
+        // Preview `s` focuses the feedback editor just like the line-viewer
+        // path, so Minimal's no-viewer approval strip keeps the documented
+        // `s` / Tab revise shortcut parity.
+        if !is_commenting
+            && self
+                .plan_approval_view
+                .as_ref()
+                .is_some_and(|p| p.focus == PlanApprovalFocus::Preview)
+            && key.code == KeyCode::Char('s')
+            && key.modifiers.is_empty()
+        {
+            if let Some(ref mut pav) = self.plan_approval_view {
+                pav.focus = PlanApprovalFocus::Prompt;
+            }
+            return InputOutcome::Changed;
+        }
         if !is_commenting
             && key.code == KeyCode::Char('a')
             && key.modifiers.is_empty()

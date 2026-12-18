@@ -1917,6 +1917,21 @@ fn welcome_draft_after_dashboard_directory_choice_starts_one_session() {
 
 #[test]
 fn welcome_typing_and_paste_stay_in_composer_until_submission() {
+    check_welcome_paste(
+        crate::clipboard::ClipboardProbeHook::no_raster(Some("ello")),
+        false,
+    );
+}
+
+#[test]
+fn welcome_submission_waits_for_paste_probe() {
+    check_welcome_paste(
+        crate::clipboard::ClipboardProbeHook::snapshot_unavailable(),
+        true,
+    );
+}
+
+fn check_welcome_paste(hook: crate::clipboard::ClipboardProbeHook, deferred: bool) {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     let mut app = project_picker_app();
@@ -1931,19 +1946,40 @@ fn welcome_typing_and_paste_stay_in_composer_until_submission() {
             .iter()
             .any(|e| matches!(e, Effect::CreateSession { .. }))
     );
-    for event in [
-        first,
-        key(KeyCode::Char('2')),
-        key(KeyCode::Backspace),
-        Event::Paste("ello".into()),
-    ] {
+    for event in [first, key(KeyCode::Char('2')), key(KeyCode::Backspace)] {
         app.handle_input(&event);
     }
+    crate::clipboard::set_clipboard_probe_hook(hook);
+    app.handle_input(&Event::Paste("ello".into()));
+    crate::clipboard::clear_clipboard_probe_hook();
     let agent = &app.agents[&AgentId(0)];
     assert_eq!(agent.prompt.text(), "hello");
     assert!(agent.question_view.is_none());
-    dispatch(Action::SendPrompt("hello".into()), &mut app);
+    assert_eq!(agent.paste_probe_in_flight, usize::from(deferred));
+    let effects = dispatch(Action::SendPrompt("hello".into()), &mut app);
+    if deferred {
+        assert!(effects.is_empty());
+        assert!(app.agents[&AgentId(0)].question_view.is_none());
+        let ctx = app
+            .pending_effects
+            .drain(..)
+            .find_map(|effect| match effect {
+                Effect::ProbeClipboardAttachment { ctx, .. } => Some(ctx),
+                _ => None,
+            })
+            .expect("deferred paste must schedule an attachment probe");
+        dispatch(
+            Action::TaskComplete(TaskResult::ClipboardAttachmentProbed {
+                ctx,
+                image: crate::app::actions::ProbedAttachment::NoRaster,
+                file_urls: None,
+            }),
+            &mut app,
+        );
+    }
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    assert_eq!(agent.paste_probe_in_flight, 0);
+    assert_eq!(agent.session.queue_len(), 0);
     assert_eq!(
         agent.question_view.as_ref().unwrap().stashed_prompt.text,
         "hello"

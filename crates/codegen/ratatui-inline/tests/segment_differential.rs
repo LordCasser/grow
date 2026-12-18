@@ -1,32 +1,117 @@
 //! Differential test: the anstyle-parse-based `split_into_line_segments`
-//! against a reference copy of the previous termwiz-based implementation.
+//! against a `termwiz`-parsed reference splitter using extended Unicode
+//! grapheme cluster widths.
 //!
 //! Production code uses `anstyle-parse` for ANSI line splitting. This test
-//! embeds the prior termwiz-based splitter as a reference and asserts
-//! identical observable output so the rewrite cannot drift. `termwiz` is a
-//! dev-dependency only (powers this test; not linked into shipped binaries).
+//! embeds a `termwiz`-based reference splitter with the same extended grapheme
+//! cluster width contract and asserts identical observable output so the two
+//! parsers cannot drift. `termwiz` is a dev-dependency only (not linked into
+//! shipped binaries).
 //!
 //! Inputs are restricted to what the production splitter actually sees:
-//! complete escape sequences (the old implementation `debug_assert`ed on
-//! trailing incomplete ones) and no raw C1 controls encoded as UTF-8 (termwiz
-//! maps e.g. U+0085 to a control action while VTE prints it; that corner was
-//! unspecified before and is not exercised by terminal output we render).
+//! complete escape sequences (the `termwiz` reference asserts on trailing
+//! incomplete ones) and no raw C1 controls encoded as UTF-8.
 
 use ratatui_inline::split_into_line_segments;
 
-// ─── Reference: the previous termwiz-based implementation, verbatim ────────
+// ─── Reference: termwiz ANSI parser + extended grapheme cluster widths ──────
 
 struct RefSegment<'a> {
     content: &'a str,
     ends_with_crlf: bool,
 }
 
+struct RefPrintedChar {
+    plain_offset: usize,
+    input_start: usize,
+    char_end: usize,
+    extent_end: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_ref_run<'a>(
+    input: &'a str,
+    term_width: usize,
+    run_plain: &mut String,
+    run_chars: &mut Vec<RefPrintedChar>,
+    segments: &mut Vec<RefSegment<'a>>,
+    segment_start: &mut usize,
+    segment_end: &mut usize,
+    visual_width: &mut usize,
+    has_visual: &mut bool,
+) {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    use unicode_width::UnicodeWidthStr as _;
+
+    if run_plain.is_empty() {
+        return;
+    }
+
+    let mut ci = 0_usize;
+    for (g_plain_start, grapheme) in run_plain.grapheme_indices(true) {
+        let g_plain_end = g_plain_start + grapheme.len();
+        assert_eq!(run_chars[ci].plain_offset, g_plain_start);
+        let first_ci = ci;
+        while ci + 1 < run_chars.len() && run_chars[ci + 1].plain_offset < g_plain_end {
+            ci += 1;
+        }
+        let last_ci = ci;
+        ci += 1;
+
+        let g_input_start = run_chars[first_ci].input_start;
+        let g_char_end = run_chars[last_ci].char_end;
+        let g_extent_end = run_chars[last_ci].extent_end;
+
+        *segment_end = g_input_start;
+
+        let g_width = grapheme.width();
+        let new_width = *visual_width + g_width;
+        if new_width > term_width && *has_visual {
+            segments.push(RefSegment {
+                content: &input[*segment_start..*segment_end],
+                ends_with_crlf: false,
+            });
+            *segment_start = *segment_end;
+
+            if g_width > term_width {
+                segments.push(RefSegment {
+                    content: &input[*segment_start..g_char_end],
+                    ends_with_crlf: false,
+                });
+                *segment_start = g_char_end;
+                *segment_end = g_extent_end;
+                *visual_width = 0;
+                *has_visual = false;
+            } else {
+                *segment_end = g_extent_end;
+                *visual_width = g_width;
+                *has_visual = true;
+            }
+        } else {
+            *segment_end = g_extent_end;
+            *visual_width = new_width;
+            *has_visual = true;
+        }
+    }
+
+    run_plain.clear();
+    run_chars.clear();
+}
+
+fn is_plain_sgr_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x1b[")
+        && bytes.ends_with(b"m")
+        && bytes[2..bytes.len() - 1]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b';' | b':'))
+}
+
 fn reference_split<'a>(input: &'a str, term_width: usize) -> Vec<RefSegment<'a>> {
     use termwiz::escape::{Action, ControlCode, parser::Parser};
-    use unicode_width::UnicodeWidthChar as _;
 
     let mut parser = Parser::new();
     let mut remaining_bytes = input.as_bytes();
+    let mut byte_cursor = 0_usize;
 
     let mut segments = Vec::<RefSegment>::new();
     let mut segment_start = 0_usize;
@@ -35,57 +120,85 @@ fn reference_split<'a>(input: &'a str, term_width: usize) -> Vec<RefSegment<'a>>
     let mut has_visual = false;
     let mut prev_is_cr = false;
 
-    macro_rules! push_segment {
-        ($end:expr, $crlf:expr) => {
-            #[allow(unused_assignments)]
-            {
-                segments.push(RefSegment {
-                    content: &input[segment_start..$end],
-                    ends_with_crlf: $crlf,
-                });
-                visual_width = 0;
-                has_visual = false;
-            }
-        };
-    }
+    let mut run_plain = String::new();
+    let mut run_chars = Vec::<RefPrintedChar>::new();
 
     while let Some((ansi_action, consumed)) = parser.parse_first(remaining_bytes) {
+        let action_start = byte_cursor;
+        let action_end = byte_cursor + consumed;
         remaining_bytes = &remaining_bytes[consumed..];
+        byte_cursor = action_end;
         let mut is_cr = false;
 
         match ansi_action {
             Action::Control(ControlCode::LineFeed) => {
-                push_segment!(segment_end - usize::from(prev_is_cr), true);
-                segment_end += consumed;
+                flush_ref_run(
+                    input,
+                    term_width,
+                    &mut run_plain,
+                    &mut run_chars,
+                    &mut segments,
+                    &mut segment_start,
+                    &mut segment_end,
+                    &mut visual_width,
+                    &mut has_visual,
+                );
+                segments.push(RefSegment {
+                    content: &input[segment_start..segment_end - usize::from(prev_is_cr)],
+                    ends_with_crlf: true,
+                });
+                visual_width = 0;
+                has_visual = false;
+                segment_end = action_end;
                 segment_start = segment_end;
             }
             Action::Control(ControlCode::CarriageReturn) => {
-                segment_end += consumed;
+                flush_ref_run(
+                    input,
+                    term_width,
+                    &mut run_plain,
+                    &mut run_chars,
+                    &mut segments,
+                    &mut segment_start,
+                    &mut segment_end,
+                    &mut visual_width,
+                    &mut has_visual,
+                );
+                segment_end = action_end;
                 visual_width = 0;
                 is_cr = true;
             }
             Action::Print(ch) => {
-                let char_width = ch.width().unwrap_or(0);
-                let new_width = visual_width + char_width;
-                if new_width > term_width && has_visual {
-                    push_segment!(segment_end, false);
-                    segment_start = segment_end;
-                    segment_end += consumed;
-                    visual_width = char_width;
-                    has_visual = true;
-                    if char_width > term_width {
-                        push_segment!(segment_end, false);
-                        segment_start = segment_end;
-                    }
-                } else {
-                    segment_end += consumed;
-                    visual_width = new_width;
-                    has_visual = true;
-                }
+                let plain_offset = run_plain.len();
+                run_plain.push(ch);
+                run_chars.push(RefPrintedChar {
+                    plain_offset,
+                    input_start: action_start,
+                    char_end: action_end,
+                    extent_end: action_end,
+                });
             }
             Action::PrintString(_) => unreachable!(),
+            _ if is_plain_sgr_bytes(&input.as_bytes()[action_start..action_end]) => {
+                if let Some(last) = run_chars.last_mut() {
+                    last.extent_end = action_end;
+                } else {
+                    segment_end = action_end;
+                }
+            }
             _ => {
-                segment_end += consumed;
+                flush_ref_run(
+                    input,
+                    term_width,
+                    &mut run_plain,
+                    &mut run_chars,
+                    &mut segments,
+                    &mut segment_start,
+                    &mut segment_end,
+                    &mut visual_width,
+                    &mut has_visual,
+                );
+                segment_end = action_end;
             }
         }
 
@@ -93,6 +206,18 @@ fn reference_split<'a>(input: &'a str, term_width: usize) -> Vec<RefSegment<'a>>
     }
 
     assert!(remaining_bytes.is_empty(), "{remaining_bytes:?}");
+
+    flush_ref_run(
+        input,
+        term_width,
+        &mut run_plain,
+        &mut run_chars,
+        &mut segments,
+        &mut segment_start,
+        &mut segment_end,
+        &mut visual_width,
+        &mut has_visual,
+    );
 
     if segment_end > segment_start {
         let input_start = input.as_ptr();
@@ -104,10 +229,16 @@ fn reference_split<'a>(input: &'a str, term_width: usize) -> Vec<RefSegment<'a>>
                 let last_offset = last_start as usize - input_start as usize;
                 last.content = &input[last_offset..];
             } else {
-                push_segment!(segment_end, false);
+                segments.push(RefSegment {
+                    content: &input[segment_start..segment_end],
+                    ends_with_crlf: false,
+                });
             }
         } else {
-            push_segment!(segment_end, false);
+            segments.push(RefSegment {
+                content: &input[segment_start..segment_end],
+                ends_with_crlf: false,
+            });
         }
     }
 
@@ -164,6 +295,10 @@ fn corpus_matches_reference() {
         "\x1b(Bcharset\x1b)0 escapes",
         "zero\u{200b}width\u{fe0f}chars",
         "combining a\u{0301}e\u{0301} accents",
+        "vs16 ⚠️ warning ✅ check",
+        "zwj 👨‍👩‍👧‍👦 family 👩🏽‍💻 coder",
+        "flags 🇨🇳🇺🇸🇯🇵 sequence",
+        "cross-sgr e\x1b[31m\u{0301} and \u{26a0}\x1b[33m\u{fe0f}\x1b[0m end",
     ];
     for input in corpus {
         assert_same(input, WIDTHS);
@@ -192,8 +327,14 @@ fn randomized_ansi_soup_matches_reference() {
         "\r",
         "\r\n",
         "😊",
+        "⚠️",
+        "👨‍👩‍👧‍👦",
+        "🇨🇳",
+        "👍🏽",
         "你好",
         "é",
+        "\u{0301}",
+        "\u{fe0f}",
         "\u{200b}",
         "\x1b[31m",
         "\x1b[0m",

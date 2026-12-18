@@ -1864,8 +1864,9 @@ impl AppView {
             }
             return InputOutcome::Unchanged;
         }
+        let mut cleared_pending_action = false;
         if key_event.is_some_and(|key| key!('c', CONTROL).matches(key)) {
-            self.pending_action = None;
+            cleared_pending_action = self.pending_action.take().is_some();
             let agent_id = match self.active_view {
                 ActiveView::Agent(id) => Some(id),
                 ActiveView::AgentDashboard => {
@@ -2218,6 +2219,11 @@ impl AppView {
             && let Some(action_id) = self.registry.lookup(key, When::Always)
         {
             return self.handle_global_action(action_id, key);
+        }
+        if cleared_pending_action {
+            // Ctrl+C cleared the confirmation hint even if the agent ignored
+            // the key at idle; repaint so the stale hint leaves the screen.
+            return InputOutcome::Changed;
         }
         InputOutcome::Unchanged
     }
@@ -10067,6 +10073,26 @@ pub(crate) mod tests {
     /// When the attached agent disappears externally,
     /// the `handle_input` filter must clear `attached_agent`
     /// immediately rather than waiting for the next draw frame.
+    #[test]
+    fn minimal_ctrl_c_clearing_quit_confirmation_requests_redraw() {
+        let prev = crate::app::minimal_mode_active();
+        crate::app::set_minimal_mode_active_for_test(true);
+        let mut app = test_app_with_agent();
+        let id = super::super::session::AgentId(0);
+        app.agents.get_mut(&id).unwrap().active_pane = crate::views::agent::ActivePane::Prompt;
+        assert!(matches!(app.handle_input(&ctrl_d()), InputOutcome::Changed));
+        assert!(app.pending_action.is_some());
+        let outcome = app.handle_input(&ctrl_c());
+        crate::app::set_minimal_mode_active_for_test(prev);
+        assert!(
+            app.pending_action.is_none(),
+            "Ctrl+C must clear the armed quit confirmation"
+        );
+        assert!(
+            matches!(outcome, InputOutcome::Changed),
+            "clearing the confirmation must repaint the minimal hint, got {outcome:?}"
+        );
+    }
     #[test]
     fn minimal_ctrl_c_at_idle_never_quits() {
         let prev = crate::app::minimal_mode_active();

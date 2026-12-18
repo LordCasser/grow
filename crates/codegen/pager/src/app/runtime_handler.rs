@@ -20,7 +20,6 @@ use grow_runtime::permission::{
 };
 use grow_runtime::types::ModelId;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::stream::meta::NotificationMeta;
 use crate::stream::model_state::ModelState;
@@ -1560,16 +1559,21 @@ fn settle_interaction_on_agent(agent: &mut AgentView, interaction_id: &str) -> b
         changed = true;
     }
 
-    if agent
-        .plan_approval_view
-        .as_ref()
-        .is_some_and(|p| p.tool_call_id == interaction_id)
-    {
+    if agent.plan_approval_view.as_ref().is_some_and(|p| {
+        if p.interaction_id.is_empty() {
+            p.tool_call_id == interaction_id
+        } else {
+            p.interaction_id == interaction_id
+        }
+    }) {
         if let Some(mut pav) = agent.plan_approval_view.take() {
             pav.close_stale_waiter();
             agent.plan_next_comment_id = pav.next_comment_id;
             agent.prompt.restore(pav.stashed_prompt);
         }
+        agent.line_viewer = None;
+        agent.casual_commenting_range = None;
+        agent.casual_editing_comment_id = None;
         changed = true;
     }
 
@@ -2190,6 +2194,24 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             };
             let meta = NotificationMeta::default();
             let kind = infer_tool_kind(&tool_name);
+            let is_user_bash = conversation_id == "main" && root.bash_turn && tool_name == "bash";
+            let plan_completion_report = (conversation_id == "main"
+                && tool_name == "plan_control"
+                && matches!(status, ToolCallLifecycle::Completed)
+                && !is_error
+                && raw_input
+                    .as_ref()
+                    .and_then(|input| input.get("action"))
+                    .and_then(Value::as_str)
+                    == Some("complete"))
+            .then(|| {
+                raw_input
+                    .as_ref()
+                    .and_then(|input| input.get("report"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten();
             let mut tool_info = json!({
                 "name": tool_name,
                 "lifecycle": lifecycle_str,
@@ -2206,6 +2228,12 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 }
             }
             let mut tool_meta = event_model::Meta::new();
+            if is_user_bash {
+                // Harness-initiated `! <cmd>` tool calls carry the user-bash
+                // marker at the top level of `_meta` (the canonical tool meta
+                // nests separately under `grow/tool`).
+                tool_meta.insert("bash_mode".into(), Value::Bool(true));
+            }
             tool_meta.insert("grow/tool".into(), tool_info);
 
             let target: &mut AgentView = if conversation_id == "main" {
@@ -2292,6 +2320,14 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 &meta,
                 &mut target.scrollback,
             );
+            if let Some(report) = plan_completion_report {
+                target.session.plan_completed = true;
+                target.session.plan_mode_active = false;
+                target.session.plan_phase = None;
+                if let Some(preview) = target.plan_artifact_preview.as_mut() {
+                    preview.completion_report = Some(report);
+                }
+            }
             true
         }
 
@@ -2514,8 +2550,12 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 InteractionPrompt::PlanApproval {
                     interaction_id,
                     conversation_id: _,
+                    tool_call_id,
                     plan_markdown,
                     is_amendment,
+                    submission_id,
+                    artifact_revision,
+                    artifact_hash,
                 } => {
                     let session_id_str = root
                         .session
@@ -2523,15 +2563,6 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                         .as_ref()
                         .map(|s| s.0.to_string())
                         .unwrap_or_else(|| "main".to_owned());
-                    let submission_id = root
-                        .plan_artifact_preview
-                        .as_ref()
-                        .map(|p| p.submission_id + 1)
-                        .unwrap_or(1);
-                    let artifact_revision = submission_id;
-                    let mut hasher = Sha256::new();
-                    hasher.update(plan_markdown.as_bytes());
-                    let artifact_hash = format!("{:x}", hasher.finalize());
 
                     root.session.plan_mode_active = true;
                     root.session.plan_phase = Some(if is_amendment {
@@ -2554,14 +2585,16 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                     let stashed = root.prompt.stash();
                     let req = PlanApprovalExtRequest {
                         session_id: session_id_str,
-                        tool_call_id: interaction_id.clone(),
+                        tool_call_id,
                         plan_content: plan_markdown,
                         submission_id,
                         artifact_revision,
                         artifact_hash,
                     };
-                    root.plan_approval_view =
-                        Some(PlanApprovalViewState::new(req, stashed, response_tx));
+                    let mut approval = PlanApprovalViewState::new(req, stashed, response_tx);
+                    approval.interaction_id = interaction_id.clone();
+                    root.plan_approval_view = Some(approval);
+                    root.show_plan_preview_if_available();
 
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
@@ -2571,13 +2604,33 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                             let parsed =
                                 serde_json::from_str::<PlanApprovalExtResponse>(ext.0.get()).ok();
                             let resolution = match parsed {
-                                Some(resp) => InteractionResolution::PlanApproval {
-                                    approved: matches!(resp.outcome, PlanApprovalOutcome::Approved),
-                                    feedback: resp.feedback,
-                                },
+                                Some(resp) => {
+                                    let outcome = match resp.outcome {
+                                        PlanApprovalOutcome::Approved => {
+                                            grow_runtime::PlanApprovalOutcome::Approved
+                                        }
+                                        PlanApprovalOutcome::Cancelled => {
+                                            grow_runtime::PlanApprovalOutcome::Cancelled
+                                        }
+                                        PlanApprovalOutcome::Abandoned => {
+                                            grow_runtime::PlanApprovalOutcome::Abandoned
+                                        }
+                                        PlanApprovalOutcome::Deferred => {
+                                            grow_runtime::PlanApprovalOutcome::Deferred
+                                        }
+                                    };
+                                    InteractionResolution::PlanApproval {
+                                        outcome,
+                                        feedback: resp.feedback,
+                                        submission_id: Some(resp.submission_id),
+                                        decision_id: Some(resp.decision_id),
+                                    }
+                                }
                                 None => InteractionResolution::PlanApproval {
-                                    approved: false,
+                                    outcome: grow_runtime::PlanApprovalOutcome::Cancelled,
                                     feedback: None,
+                                    submission_id: Some(submission_id),
+                                    decision_id: None,
                                 },
                             };
                             let _ = runtime
@@ -2603,6 +2656,19 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 changed |= settle_interaction_on_agent(agent, &interaction_id);
             }
             changed
+        }
+
+        RuntimeEvent::PlanDecisionAccepted { session_id, receipt } => {
+            let Some(root_id) =
+                resolve_target_root_agent_id(app, target_sid.or(Some(session_id.as_str())))
+            else {
+                return false;
+            };
+            let Some(root) = app.agents.get_mut(&root_id) else {
+                return false;
+            };
+            let receipt = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+            root.confirm_plan_decision_receipt(&receipt)
         }
 
         RuntimeEvent::CompactionStarted {
@@ -3201,6 +3267,34 @@ mod tests {
         assert_eq!(qs.len(), 1);
         assert_eq!(qs[0].question, "Enter the target commit SHA");
         assert!(qs[0].options.is_empty());
+    }
+
+    #[test]
+    fn plan_approval_settles_by_interaction_id_and_keeps_tool_call_id_for_anchor() {
+        let mut agent = test_agent_view(Some("sess-plan"), "/tmp".into());
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut view = PlanApprovalViewState::new(
+            PlanApprovalExtRequest {
+                session_id: "sess-plan".into(),
+                tool_call_id: "call-plan-ref".into(),
+                plan_content: "# Plan".into(),
+                submission_id: 1,
+                artifact_revision: 1,
+                artifact_hash: "a".repeat(64),
+            },
+            agent.prompt.stash(),
+            tx,
+        );
+        view.interaction_id = "int-plan".into();
+        agent.plan_approval_view = Some(view);
+
+        assert!(
+            !settle_interaction_on_agent(&mut agent, "call-plan-ref"),
+            "tool call ref must not settle the interaction"
+        );
+        assert!(agent.plan_approval_view.is_some());
+        assert!(settle_interaction_on_agent(&mut agent, "int-plan"));
+        assert!(agent.plan_approval_view.is_none());
     }
 
     #[test]

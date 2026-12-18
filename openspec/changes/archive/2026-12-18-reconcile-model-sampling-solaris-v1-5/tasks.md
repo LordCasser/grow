@@ -1,0 +1,3 @@
+- [x] 1.1 更新 `model-sampling` 主规范中两处 Solaris SDK 版本引用并保持全部既有场景。
+- [x] 1.2 同步开发者文档与 `grow-runtime` 注释中的 Solaris 版本引用。
+- [x] 1.3 执行 `openspec validate --all --strict --no-interactive` 与 `openspec validate --archived --no-interactive`。

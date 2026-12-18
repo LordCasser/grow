@@ -274,9 +274,47 @@ pub enum InteractionPrompt {
     PlanApproval {
         interaction_id: String,
         conversation_id: String,
+        /// Solaris `callRef` of the `plan_control` tool call awaiting approval.
+        tool_call_id: String,
         plan_markdown: String,
         is_amendment: bool,
+        /// Authoritative retained-plan identity for this approval prompt.
+        submission_id: u64,
+        artifact_revision: u64,
+        artifact_hash: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanApprovalOutcome {
+    Approved,
+    Cancelled,
+    Abandoned,
+    Deferred,
+}
+
+/// Durable accepted Plan decision identity. Action strings match Pager's receipt
+/// contract: `approve`, `revise`, `abandon`, `defer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PlanDecisionReceipt {
+    pub submission_id: u64,
+    pub decision_id: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+}
+
+impl PlanApprovalOutcome {
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::Approved => "approve",
+            Self::Cancelled => "revise",
+            Self::Abandoned => "abandon",
+            Self::Deferred => "defer",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,8 +330,11 @@ pub enum InteractionResolution {
         answer: serde_json::Value,
     },
     PlanApproval {
-        approved: bool,
+        outcome: PlanApprovalOutcome,
         feedback: Option<String>,
+        /// Pager decision identity; omitted only by non-interactive internal callers.
+        submission_id: Option<u64>,
+        decision_id: Option<String>,
     },
 }
 
@@ -393,6 +434,11 @@ pub enum RuntimeEvent {
     InteractionSettled {
         interaction_id: String,
         status: String,
+    },
+    /// Emitted after a Plan decision was durably accepted by the runtime.
+    PlanDecisionAccepted {
+        session_id: String,
+        receipt: PlanDecisionReceipt,
     },
     CompactionStarted {
         conversation_id: String,

@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-18
+skip_specs: true
+skip_specs_reason: 仅同步发行版本和变更说明，行为变化由各自变更归档。

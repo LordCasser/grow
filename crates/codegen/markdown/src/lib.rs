@@ -145,7 +145,12 @@ pub(crate) fn render_markdown_ratatui_with_link_id(
     link_id_start: u32,
     collapse_soft_breaks: bool,
     open_fence: Option<&mut open_fence_highlighter::OpenFenceHighlighter>,
-) -> (MarkdownRenderOutput, Option<Checkpoint>, u32) {
+) -> (
+    MarkdownRenderOutput,
+    Option<Checkpoint>,
+    u32,
+    Option<render::OpenFenceSpliceInfo>,
+) {
     let mut parsed = MarkdownParser::new(text, ms, buffers, syntect)
         .max_table_width(max_table_width)
         .link_id_start(link_id_start)
@@ -155,8 +160,8 @@ pub(crate) fn render_markdown_ratatui_with_link_id(
 
     // NOTE: There can be multiple links in a tail, hence next_link_id is the return.
     let next_link_id = parsed.next_link_id;
-    let (output, checkpoint) = parsed.render_ratatui(pretty);
-    (output, checkpoint, next_link_id)
+    let (output, checkpoint, splice_info) = parsed.render_ratatui_streaming(pretty);
+    (output, checkpoint, next_link_id, splice_info)
 }
 
 /// Render markdown to an ANSI-styled string.

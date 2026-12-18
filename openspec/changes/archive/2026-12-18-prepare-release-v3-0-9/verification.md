@@ -1,0 +1,9 @@
+# 发布前复查
+
+- 核对工作区版本：`Cargo.toml` 与 21 个发布包均为 `3.0.9`，`Cargo.lock` 同步锁定 `solaris-agent = 1.5.0`，已移除未使用的 `notify` 依赖树；其余内部工具 crate 保持各自 `0.1.0`/`0.0.5` 版本。
+- 归档本轮全部行为变更（含 `2026-12-18-upgrade-solaris-v1-5-runtime-capabilities`、`2026-12-18-sync-process-group-disarm-before-reap`、`2026-12-18-align-terminal-grapheme-cell-grid`、`2026-12-18-reuse-markdown-open-fence-lines`、`2026-12-18-optimize-session-storage-and-surface-caching`、`2026-12-18-coalesce-pager-streaming-markdown-frames`、`2026-12-18-prune-legacy-agent-and-watcher-remnants`、`2026-12-18-reconcile-local-coordination-v3-spec`、`2026-12-18-reconcile-model-sampling-solaris-v1-5`、`2026-12-17-align-goal-tool-availability`、`2026-12-17-align-thinking-activity-interactions`、`2026-12-17-finish-refolded-thinking-previews`、`2026-12-17-stabilize-welcome-paste-tests`、`2026-12-18-migrate-v3-pty-regression-suites`），并同步主规范与 `changelogs/3.0.9.md`。
+- `migrate-v3-pty-regression-suites` 的新增 15 条 PTY 精确回归已纳入 `.github/workflows/core-regression.yml`（`Run selected Pager PTY regressions`）。
+- 验证结果：
+  - `cargo test --locked -p grow-runtime -- --test-threads=1` 与 `--test e2e_runtime` 通过；`pager --lib` 通过 6,656 项（忽略 7 项，含 8 线程并行压测）；`pager --test settings_e2e` 通过 236 项；`pager-minimal` 通过 107 项；`pager-render --lib` 通过 1,037 项；`cli --bin grow` 通过 2 项；`markdown`、`ratatui-inline`、`tty-utils`、`tools` 目标单元测试通过。
+  - 本机允许回环的宿主 PTY 实跑通过：`pty_e2e_config_ui` 4/4、`pty_e2e_minimal` 新增 3/3、`resize_preserves_scroll_position` 1/1、`queued_bash_promotion_renders_output_pty` 1/1、`prompt_history_durable_quit` 2/2、`plan_approval_resume` 3/3、`update_notice_pty` 1/1。
+  - `python3 -m unittest discover -s scripts/tests` 通过 43 项（1 skipped）；`python3 scripts/test_cli_smoke.py --binary target/debug/grow` 全部 7 项冒烟通过；`openspec validate --all --strict --no-interactive` 与 `openspec validate --archived --no-interactive` 全部通过。

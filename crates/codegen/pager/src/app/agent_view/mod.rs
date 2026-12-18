@@ -313,11 +313,17 @@ impl PromptInputMode {
         }
     }
 }
+/// Activity summaries and permission members share an entry with other targets.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::app) struct BlockClickState {
+    time: Instant,
+    entry_idx: usize,
+    header_row: bool,
+    permission_member: Option<usize>,
+    click_count: u8,
+}
+
 /// Multi-click state for text-level selection (word/line).
-///
-/// Unlike block-level `last_click` (which tracks by entry_idx),
-/// this tracks by (entry_idx, range_id, block_line_idx) to ensure
-/// double-click word selection only triggers when clicking the same text region.
 #[derive(Debug, Clone)]
 pub struct TextClickState {
     pub time: Instant,
@@ -734,12 +740,7 @@ pub struct AgentView {
     /// not keep the motion scheduler alive (or run per-frame CoreGraphics
     /// query) alive indefinitely — see [`Self::needs_link_modifier_poll`].
     pub last_mouse_moved_at: Option<Instant>,
-    /// Last click info for multi-click detection: (timestamp, entry_index, click_count).
-    pub last_click: Option<(Instant, usize, u8)>,
-    /// Member-level identity for an expanded permission aggregate. Block-level
-    /// click state alone would treat two different one-line members as a
-    /// double-click and briefly open/close the wrong detail modal.
-    last_permission_click_target: Option<(usize, usize)>,
+    last_click: Option<BlockClickState>,
     /// Text-level multi-click state (finer-grained than block-level `last_click`).
     /// Mutually exclusive with `last_click`: one is cleared when the other is set.
     pub last_text_click: Option<TextClickState>,

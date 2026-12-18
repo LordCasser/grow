@@ -1,25 +1,17 @@
 # Backlog
 
-这里只保留当前 Grow v3.0（Solaris Core）架构下仍然有效、已有明确边界或启动门槛的独立待办事项。已归档的 v2.6.x 历史记录与修复验证均保留在 `openspec/changes/archive/`，不再在此重复罗列。
+这里只保留当前 Grow v3.0（Solaris Core）架构下仍然有效、已有明确边界或启动门槛的独立待办事项。已归档的 v2.6.x 历史记录与修复验证均保留在 `openspec/changes/archive/`，本轮已根源解决的 Grow 侧架构与性能事项见各对应 OpenSpec change（`prune-legacy-agent-and-watcher-remnants`、`sync-process-group-disarm-before-reap`、`align-terminal-grapheme-cell-grid`、`reuse-markdown-open-fence-lines`、`reconcile-local-coordination-v3-spec`、`migrate-v3-pty-regression-suites`）。
 
 ## 进行中或已立案但尚未实施的独立提案
 
 - **MCP 多轮 elicitation**：宿主 SDK 接点仍未通过既定门槛，保留 [提案与任务](changes/add-mcp-multi-round-elicitation/tasks.md)。
 - **子会话模型池选择（`select-subagent-model-pool`）**：保留独立设计门槛，见 [提案](changes/select-subagent-model-pool/proposal.md)。
 
-## 跨版本保留的工程边界与性能债务
+## 跨版本保留的工程边界
 
 | 项目 | 独立 owner / 修复边界 | 当前证据与启动门槛 |
 | --- | --- | --- |
-| 流式中断后的历史回放 | Solaris 消息提交语义与 Pager 历史投影 | 取消时终端仍显示已输出片段，Solaris 1.3.0 日志只保留该轮提问和取消状态。若要求重开后还原未提交片段，需先确定 SDK 的持久化契约，避免另建客户端消息副本。 |
-| macOS 文件监听退役抖动 · P2 | 通用 fsnotify watcher 的 native `Drop`/join 与进程退出尾部 | 历史长会话验证中曾观察到个别轮次退出尾部等待约 4.7s，源码存在同步 join；需采集动态栈后独立定位，不借机重写通用 fsnotify backend。 |
-| MD-1 · 已测量性能债务 | `crates/codegen/markdown` 开放 fence 输出复用边界 | 见 [优化构建测量](changes/archive/2026-11-09-measure-open-fence-copy-costs/verification.md)：累计复制呈二次增长，实际增长帧中位 7.772ms、最大 8.638ms；待独立优化生产表示。 |
-| 共享布局以外的字素边界 | `ratatui-inline/src/segment.rs`（ANSI 行按 scalar 计宽）与 `pager-render/src/render/terminal_output.rs::TermSink::put`（按字符推进） | 见 [字素布局修复](changes/archive/2026-11-03-fix-tui-grapheme-layout/design.md)；出现对应 Minimal resize、带 cursor movement 的宽字符输出或跨 span 组合符号复现后独立处理。 |
-| Agent 公共实体用途核对 | `crates/codegen/agent` 中 `ToolExecConfig`/Retry 与 preset 公开接口消费者确认 | 见 [配置报告](changes/archive/2026-11-05-audit-grow-architecture-across-versions/reviews/agent-config.md)；确认无外部产品消费后再窄删除或收缩依赖。 |
-| `ProcessScope` supervisor 与 leader reap 身份同步 | `crates/codegen/tty-utils/src/process_scope.rs` 全局 `kill_all` 与终结收尾交错 | 见 [命令组审查](changes/archive/2026-11-04-finish-command-groups-before-leader-reap/review.md)；待可控 PID/PGID 复用环境验证后再定最小同步机制。 |
-| `pty_e2e_config_ui` 剩余 v2→v3 用例对齐 | `/plugins` 已移除、`reasoning_efforts` 取消自定义标签、`prompt_suggestion` mock probe、`verb_group_streaming_fold_pty` 节奏断言 | `pty_e2e_smoke` 已 29/29 全绿，`pty_e2e_config_ui` 11/15 通过；其余 4 项属 v2 功能移除或测试节奏漂移，需按 v3 契约单独清理或改写。 |
-| `pager-pty-harness` 与剩余 v2→v3 PTY 用例迁移 | `plan_approval_resume.rs` / `prompt_history_durable_quit.rs`（仍读取已删除的 v2 `sessions/<cwd>/<sid>/timeline.jsonl`）、`resize_preserves_scroll_position`、`queued_bash_promotion_renders_output_pty`、`minimal_parked_plan_commits_to_scrollback`、`minimal_parked_plan_survives_quit`、`minimal_ctrl_d_confirms_and_quits`、`crates/codegen/cli/tests/update_notice_pty.rs`（仍等待 `"grow · Mock"`） | v3 会话已迁至 Solaris `$GROW_HOME/state/sessions/<sid>/journal.jsonl`，且 minimal 模式 parked-plan / Ctrl+C 清除确认与旧 mock 标头存在 v2→v3 漂移；上述 PTY 用例需按 v3 存储与 UI 契约单独迁写，未迁写前不纳入 `core-regression` 阻断门禁。 |
-| `local-coordination` 主规范 v2 残留条文对账 | `openspec/specs/local-coordination/spec.md` 与 `docs/architecture/local-coordination.md` | 仍保留 v2 `crates/codegen/shell` 跨进程 peer IPC / ACP 协调条文与已删除的 `scripts/test_local_coordination.py` 引用；待 v3 多会话/跨会话协调边界稳定后独立清理对账。 |
+| v3 retained Plan runtime-owned review 决定的跨进程持久化 | `grow-runtime` controller retained plan / session metadata | `deferred_plan_reviewed_after_resume` 已验证 defer 持久化、重启重建与复审后单次实现；但 runtime-owned review approval 目前只写入进程内 `RetainedPlanState`，若在复审批准后、实现 turn 完成前崩溃重启，重建时仍会看到前一次 defer。后续应在既有 session metadata/Control 边界持久化该决定回执并保持旧决定幂等，不新增独立 store。 |
 
 ## 明确暂缓的方向
 

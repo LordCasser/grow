@@ -1040,17 +1040,17 @@ impl ScrollbackPane {
             // verb-group slot the selection acts as MEMBER 0, so the caret
             // sits on the member row (below the header line) pointing right;
             // the ⌄ group affordance lives on the hover pass instead.
-            if let Some(entry) = state.entry(selected_abs) {
-                let verb_expanded = state
-                    .get_cached_entry_layouts()
-                    .and_then(|l| l.get(selected_abs))
-                    .is_some_and(|i| i.has_group_content());
-                // Bottom-clip that cuts the member row off is handled by the
-                // paint fn's bounds guard (the offset row is simply skipped).
+            if let Some(entry) = state.entry(selected_abs)
+                && let Some(row) = verb_member_indicator_row(
+                    selected.area.y,
+                    all_layouts[selected_abs].has_group_content(),
+                    selected.skip_rows,
+                )
+            {
                 paint_expandable_indicator(
                     buf,
                     content_area,
-                    verb_member_indicator_row(selected.area.y, verb_expanded, selected.top_clipped),
+                    row,
                     state.appearance(),
                     entry,
                     false,
@@ -1080,7 +1080,7 @@ impl ScrollbackPane {
             if sel_range.len() <= 1 {
                 // Singleton (non-groupable, or expanded in Mode B, or lone groupable):
                 // Use the individual entry's area directly (same as before).
-                let top_clipped = selected.top_clipped
+                let top_clipped = selected.skip_rows > 0
                     || (selected.area.y == content_area.y && content_area.y == 0);
                 let bottom = selected.area.y + selected.area.height;
                 let bottom_clipped =
@@ -1177,13 +1177,12 @@ impl ScrollbackPane {
     }
 }
 
-/// Screen row the selection caret belongs on within an entry's slot. An
-/// expanded verb-group slot stacks the header line above member 0's own row
-/// and the caret is the MEMBER's affordance, so it sits one row below the
-/// slot top — unless the header is top-clipped off-screen, in which case the
-/// slot's first visible row already IS the member row.
-fn verb_member_indicator_row(slot_top: u16, verb_expanded: bool, header_clipped: bool) -> u16 {
-    slot_top + u16::from(verb_expanded && !header_clipped)
+/// A stacked member's bullet follows its summary. Once the bullet itself
+/// has scrolled out, the first visible row belongs to the body.
+fn verb_member_indicator_row(slot_top: u16, stacked: bool, skip_rows: u16) -> Option<u16> {
+    u16::from(stacked)
+        .checked_sub(skip_rows)
+        .map(|row| slot_top + row)
 }
 
 /// Replace the bullet character on `entry_y` (a screen row) with the
@@ -1265,17 +1264,51 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
 
-    // Pins the "caret offset ignores clipping" fix: the member caret
-    // sits one row below the slot top only while the header row is visible.
     #[test]
     fn verb_member_indicator_row_tracks_header_clipping() {
-        // Plain rows: caret on the slot's first row, clipped or not.
-        assert_eq!(verb_member_indicator_row(4, false, false), 4);
-        assert_eq!(verb_member_indicator_row(4, false, true), 4);
-        // Expanded verb slot with the header visible: member row is slot+1.
-        assert_eq!(verb_member_indicator_row(4, true, false), 5);
-        // Header top-clipped off-screen: the first visible row IS member 0.
-        assert_eq!(verb_member_indicator_row(4, true, true), 4);
+        assert_eq!(verb_member_indicator_row(4, false, 0), Some(4));
+        assert_eq!(verb_member_indicator_row(4, false, 1), None);
+        assert_eq!(verb_member_indicator_row(4, true, 0), Some(5));
+        assert_eq!(verb_member_indicator_row(4, true, 1), Some(4));
+        assert_eq!(verb_member_indicator_row(4, true, 2), None);
+    }
+
+    #[test]
+    fn selected_thinking_caret_never_replaces_clipped_body_text() {
+        crate::appearance::cache::set_group_tool_verbs(true);
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        let area = Rect::new(0, 0, 60, 3);
+        for grouped in [false, true] {
+            let mut state = ScrollbackState::new();
+            let thought = state.push_block(RenderBlock::thinking_streaming());
+            state.set_last_running(true);
+            state.push_chunk_to_thinking(thought, "正文开头");
+            if grouped {
+                state.push_block(RenderBlock::read("a.rs", None));
+            }
+            state.push_block(RenderBlock::agent_message("after"));
+            state.set_selected(Some(0));
+            state.set_scroll_offset(0);
+            state.prepare_layout(area.width, area.height);
+            let mut row_at = |offset| {
+                state.set_scroll_offset(offset);
+                let mut buf = Buffer::empty(area);
+                ScrollbackPane::new().active(true).render_with_scratch(
+                    area,
+                    &mut buf,
+                    &state,
+                    &mut ScratchBuffer::new(),
+                );
+                (0..area.width)
+                    .map(|x| buf[(x, 0)].symbol())
+                    .collect::<String>()
+            };
+            let header = usize::from(grouped);
+            let title = row_at(header);
+            assert!(title.contains("› Thinking"), "{title}");
+            let body = row_at(header + 2);
+            assert!(body.contains('正') && !body.contains('›'), "{body}");
+        }
     }
 
     #[test]

@@ -2152,25 +2152,17 @@ async fn scope_reaps_enrolled_language_server_child() {
 
     // Prove kill_all killed the child WHILE the client is still alive (the
     // wedged-actor case) — dropping the client first would let its own Drop
-    // killpg mask a broken kill_all. `waitid(WNOWAIT)` observes the exit
-    // without reaping (signal 0 can't: it succeeds on a zombie), so the
-    // SIGKILLed leader stays unreaped and its pgid reserved. nix only
-    // exposes waitid on Linux; macOS falls back to the weaker
-    // drop-then-reap order below (CI runs the strong branch).
-    #[cfg(target_os = "linux")]
+    // killpg mask a broken kill_all. `peek_child_exited_nowait` (`waitid` with
+    // `WNOWAIT`) observes the exit without reaping on both Linux and macOS, so
+    // the SIGKILLed leader stays unreaped and its pgid reserved across Drop.
     {
-        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
         let mut died = false;
         for _ in 0..50 {
-            use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-            match waitid(
-                Id::Pid(pid),
-                WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG,
-            ) {
-                Ok(WaitStatus::StillAlive) => {
+            match tty_utils::peek_child_exited_nowait(child.id()) {
+                Ok(false) => {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                Ok(_) => {
+                Ok(true) => {
                     died = true;
                     break;
                 }
@@ -2183,10 +2175,6 @@ async fn scope_reaps_enrolled_language_server_child() {
         );
     }
 
-    // Linux: the leader is dead but unreaped, so its pgid is still reserved —
-    // the client Drop's killpg targets the zombie's group, not a reused pgid.
-    // macOS: dropping before the reap keeps the same pgid-reservation safety,
-    // at the cost of not isolating kill_all from the Drop killpg.
     drop(client);
 
     assert!(

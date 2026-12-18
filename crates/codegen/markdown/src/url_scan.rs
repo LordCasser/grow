@@ -107,6 +107,93 @@ pub(crate) fn detect_plain_urls(
     detect_plain_urls_with_offset(lines, 0, existing, next_id)
 }
 
+/// Precomputed plain-URL match within a single rendered line (display-column
+/// range and matched destination string), independent of document line offset
+/// or link ID counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrecomputedPlainUrl {
+    pub(crate) column_range: Range<usize>,
+    pub(crate) url: Box<str>,
+}
+
+/// Scan a single line's visible text (without trailing `\n`) for plain URLs.
+pub(crate) fn scan_line_plain_urls(text: &str) -> Box<[PrecomputedPlainUrl]> {
+    let ranges = plain_url_ranges(text);
+    if ranges.is_empty() {
+        return Box::new([]);
+    }
+    ranges
+        .into_iter()
+        .map(|range| {
+            let before = &text[..range.start];
+            let matched = &text[range];
+            let col_start = unicode_display_width(before);
+            let col_end = col_start + unicode_display_width(matched);
+            PrecomputedPlainUrl {
+                column_range: col_start..col_end,
+                url: matched.into(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+fn push_deduped_line_urls(
+    candidates: &[PrecomputedPlainUrl],
+    line_index: usize,
+    existing: &[HyperlinkTarget],
+    result: &mut Vec<HyperlinkTarget>,
+    current_id: &mut u32,
+) {
+    for cand in candidates {
+        let col_start = cand.column_range.start;
+        let col_end = cand.column_range.end;
+        // Dedup: skip if any existing or already-added target overlaps
+        // on the same line. Overlap: cand.start < ex.end && ex.start < cand.end.
+        let overlaps = existing.iter().chain(result.iter()).any(|h| {
+            h.line_index == line_index
+                && col_start < h.column_range.end
+                && h.column_range.start < col_end
+        });
+        if !overlaps {
+            result.push(HyperlinkTarget {
+                line_index,
+                column_range: col_start..col_end,
+                url: cand.url.to_string(),
+                id: *current_id,
+                provenance: crate::HyperlinkProvenance::Inferred,
+            });
+            *current_id += 1;
+        }
+    }
+}
+
+/// Emit `HyperlinkTarget`s from pre-scanned per-line plain URLs starting at
+/// document line `line_index_offset`, preserving exact overlap-dedup and
+/// monotonic link ID assignment with [`detect_plain_urls_with_offset`].
+pub(crate) fn emit_precomputed_plain_urls(
+    urls_per_line: &[Box<[PrecomputedPlainUrl]>],
+    line_index_offset: usize,
+    existing: &[HyperlinkTarget],
+    next_id: u32,
+) -> (Vec<HyperlinkTarget>, u32) {
+    let mut result = Vec::new();
+    let mut current_id = next_id;
+    for (i, candidates) in urls_per_line.iter().enumerate() {
+        if candidates.is_empty() {
+            continue;
+        }
+        push_deduped_line_urls(
+            candidates,
+            line_index_offset + i,
+            existing,
+            &mut result,
+            &mut current_id,
+        );
+    }
+    (result, current_id)
+}
+
 /// Like [`detect_plain_urls`] but scans `lines` whose first element
 /// represents document line `line_index_offset` (caller passes a tail
 /// slice of `self.output.lines` and the index of its first element).
@@ -131,32 +218,15 @@ pub(crate) fn detect_plain_urls_with_offset(
             .iter()
             .map(|span| span.content.as_ref())
             .collect();
-        for range in plain_url_ranges(&text) {
-            let before = &text[..range.start];
-            let matched = &text[range];
-
-            let col_start = unicode_display_width(before);
-            let col_end = col_start + unicode_display_width(matched);
-            let url = matched.to_string();
-
-            // Dedup: skip if any existing or already-added target overlaps
-            // on the same line. Overlap: cand.start < ex.end && ex.start < cand.end.
-            let overlaps = existing.iter().chain(result.iter()).any(|h| {
-                h.line_index == line_index
-                    && col_start < h.column_range.end
-                    && h.column_range.start < col_end
-            });
-
-            if !overlaps {
-                result.push(HyperlinkTarget {
-                    line_index,
-                    column_range: col_start..col_end,
-                    url,
-                    id: current_id,
-                    provenance: crate::HyperlinkProvenance::Inferred,
-                });
-                current_id += 1;
-            }
+        let candidates = scan_line_plain_urls(&text);
+        if !candidates.is_empty() {
+            push_deduped_line_urls(
+                &candidates,
+                line_index,
+                existing,
+                &mut result,
+                &mut current_id,
+            );
         }
     }
 

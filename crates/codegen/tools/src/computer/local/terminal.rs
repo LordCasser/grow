@@ -1583,8 +1583,10 @@ impl LocalTerminalActor {
         // nothing — the Arc is released when the `ProcessState` is removed.
         #[cfg(unix)]
         for process in self.processes.values_mut() {
-            if process.process_group.is_some() && process.child.id().is_none() {
-                process.process_group = None;
+            if process.child.id().is_none()
+                && let Some(pg) = process.process_group.take()
+            {
+                pg.disarm();
             }
         }
 
@@ -2976,73 +2978,61 @@ fn send_sigterm_to_group(process: &ProcessState) {
 /// Hard-kill the process tree, plus `start_kill` on the immediate child
 /// as a fallback when group teardown is degraded.
 fn send_sigkill_to_group(process: &mut ProcessState) {
-    // Unix: skip if child already reaped (see send_sigterm_to_group).
+    // Unix: if child was already reaped, disarm without signalling a reusable PGID.
     #[cfg(unix)]
     if process.child.id().is_none() {
+        if let Some(pg) = process.process_group.take() {
+            pg.disarm();
+        }
         let _ = process.child.start_kill();
         return;
     }
     #[cfg(unix)]
     if let Some(pg) = process.process_group.take() {
-        let _ = pg.kill();
-        // Revoke the scope's weak registration before start_kill/wait can reap.
+        let _ = pg.kill_and_disarm();
         drop(pg);
     }
     #[cfg(windows)]
     if let Some(pg) = process.process_group.as_ref() {
-        let _ = pg.kill();
+        let _ = pg.kill_and_disarm();
     }
     let _ = process.child.start_kill();
 }
 
-/// Observe exit without releasing the Unix group identity, finish the group,
-/// then let Tokio reap its child. No other path may reap first and signal later.
+/// Observe exit without releasing the Unix group identity, finish and disarm
+/// the group, then let Tokio reap its child. No other path may reap first and
+/// signal later.
 fn try_wait_and_finish_group(
     process: &mut ProcessState,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     #[cfg(unix)]
     if let Some(pid) = process.child.id() {
-        use nix::libc;
-        // SAFETY: waitid initializes siginfo; a zeroed si_pid also represents
-        // WNOHANG's no-event result. WNOWAIT leaves the child owned by Tokio.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        loop {
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result == 0 {
-                break;
+        match tty_utils::peek_child_exited_nowait(pid) {
+            Ok(false) => return Ok(None),
+            Ok(true) => {
+                send_sigkill_to_group(process);
             }
-            let error = std::io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::ECHILD) => {
-                    // Another owner has already reaped it: the old PGID is unsafe.
-                    process.process_group = None;
-                    return process.child.try_wait();
+            Err(error) if error.raw_os_error() == Some(nix::libc::ECHILD) => {
+                // Another owner already reaped it: disarm so no concurrent scope
+                // handle signals the released PGID.
+                if let Some(pg) = process.process_group.take() {
+                    pg.disarm();
                 }
-                _ => {
-                    tracing::warn!(%error, pid, "cannot observe child exit; finishing owned group");
-                    send_sigkill_to_group(process);
-                    return process.child.try_wait();
-                }
+                return process.child.try_wait();
+            }
+            Err(error) => {
+                tracing::warn!(%error, pid, "cannot observe child exit; finishing owned group");
+                send_sigkill_to_group(process);
+                return process.child.try_wait();
             }
         }
-        if unsafe { info.si_pid() } == 0 {
-            return Ok(None);
-        }
-        send_sigkill_to_group(process);
-        process.process_group = None;
     }
     let status = process.child.try_wait()?;
     #[cfg(unix)]
-    if status.is_some() {
-        process.process_group = None;
+    if status.is_some()
+        && let Some(pg) = process.process_group.take()
+    {
+        pg.disarm();
     }
     #[cfg(windows)]
     if status.is_some() {
@@ -3182,8 +3172,10 @@ async fn kill_and_finalize(process: &mut ProcessState) -> KillOutcome {
     // sweep: if a D-state reap was abandoned (child.id() still Some), keep the
     // Arc so the poll loop can still reap it later.
     #[cfg(unix)]
-    if process.child.id().is_none() {
-        process.process_group = None;
+    if process.child.id().is_none()
+        && let Some(pg) = process.process_group.take()
+    {
+        pg.disarm();
     }
 
     // Abort the state dump reader so its spawn_blocking thread doesn't
@@ -4771,14 +4763,29 @@ mod tests {
                 }
             }
             let pid = std::fs::read_to_string(&pid_file).unwrap();
+            let raw_pid: i32 = pid.trim().parse().unwrap();
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let status = std::process::Command::new("/bin/ps")
+                    let exited = match std::process::Command::new("/bin/ps")
                         .args(["-p", pid.trim(), "-o", "stat="])
                         .output()
-                        .unwrap();
-                    let state = String::from_utf8_lossy(&status.stdout);
-                    if state.trim().is_empty() || state.trim().starts_with('Z') {
+                    {
+                        Ok(status) => {
+                            let state = String::from_utf8_lossy(&status.stdout);
+                            state.trim().is_empty() || state.trim().starts_with('Z')
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            // Inside macOS seatbelt sandboxes where `/bin/ps` is blocked,
+                            // the orphaned subshell worker is reparented to PID 1 and reaped
+                            // on death, so `kill(pid, 0) -> ESRCH` observes its termination.
+                            matches!(
+                                nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), None),
+                                Err(nix::errno::Errno::ESRCH)
+                            )
+                        }
+                        Err(e) => panic!("failed to probe descendant pid {raw_pid}: {e}"),
+                    };
+                    if exited {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;

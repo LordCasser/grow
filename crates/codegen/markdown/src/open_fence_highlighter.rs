@@ -3,16 +3,15 @@
 //! ([`OpenFenceHighlighter::highlight_block`]):
 //!
 //! - **Still-open trailing block** (closing ``` not arrived): persists
-//!   syntect's *resumable* per-line state ([`ParseState`]/[`HighlightState`])
-//!   across `rerender_tail` calls so each committed line is highlighted
-//!   exactly once. Without it, every push re-ran syntect over the whole
-//!   growing block — O(N²) over the stream (~35 ms/push near the end of a
-//!   ~1000-line block).
+//!   syntect's *resumable* per-line state ([`ParseState`]/[`HighlightState`]),
+//!   immutable [`HighlightedLine`]s, and theme-adapted [`CachedRenderedCodeLine`]
+//!   entries (pre-built `Line<'static>` + pre-scanned plain URLs) across
+//!   `rerender_tail` calls so each committed line is highlighted, style-adapted,
+//!   and URL-scanned once.
 //! - **Closed blocks trapped in the tail** (e.g. inside an open list, which
 //!   can never checkpoint): memoizes the batch highlight per
-//!   `(fence_info, body)` so syntect runs once per distinct fence body
-//!   instead of once per streamed chunk (~50–100 ms per re-run,
-//!   recorded 4.5 s UI freeze).
+//!   `(fence_info, body)` behind `Arc<[Arc<HighlightedLine>]>` so cache hits
+//!   are O(1) atomic refcount increments.
 //!
 //! Both paths are byte-identical to a one-shot batch render. Invalidation is
 //! wholesale: the streaming renderer drops this struct on any
@@ -22,24 +21,26 @@
 //!
 //! - **Append-only:** while a block is open the source only grows by appending,
 //!   and (because nothing freezes) the block's start offset within the tail is
-//!   stable. Both are guarded defensively here; on any mismatch the persisted
-//!   state is discarded and rebuilt from scratch.
+//!   stable. Both are guarded defensively here via contiguous `starts_with`
+//!   prefix verification; on any mismatch the persisted state is discarded and
+//!   rebuilt from scratch.
 //! - **One `Event::Text` per pass:** `TextMergeWithOffset` coalesces the block
 //!   body into a single `Event::Text`, so this is invoked once per block per
 //!   render pass and only needs to persist *across* passes.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use syntect::highlighting::{
-    HighlightIterator, HighlightState, Highlighter, Style as SyntectStyle,
-};
+use anstyle::Style as AnsiStyle;
+use ratatui::text::Line;
+use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter};
 use syntect::parsing::{ParseState, ScopeStack};
 use syntect::util::LinesWithEndings;
 
-use crate::syntax::{Syntect, syntax_highlight_raw};
-
-/// Per-line highlight output: styled `(style, text)` segments for one line.
-type HlLine = Vec<(SyntectStyle, String)>;
+use crate::colors::CodeRenderThemeKey;
+use crate::render::render_highlighted_code_line;
+use crate::syntax::{HighlightedLine, HighlightedLines, Syntect, syntax_highlight_raw};
+use crate::url_scan::{PrecomputedPlainUrl, scan_line_plain_urls};
 
 /// Byte budget for memoized closed-fence bodies; cleared wholesale on
 /// overflow. Sized in body bytes (not entries) because pulldown can split a
@@ -48,6 +49,25 @@ type HlLine = Vec<(SyntectStyle, String)>;
 /// budget the memo degrades to recomputing each pass (the pre-memo batch
 /// behavior), never to unbounded memory or wrong output.
 const CLOSED_MEMO_CAP_BYTES: usize = 256 * 1024;
+
+/// Theme-adapted `Line<'static>` and pre-scanned plain URLs for a single
+/// committed code line.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedRenderedCodeLine {
+    pub(crate) line: Line<'static>,
+    pub(crate) plain_urls: Box<[PrecomputedPlainUrl]>,
+}
+
+/// Output of [`OpenFenceHighlighter::highlight_block`], carrying both the
+/// highlighted line slice and optional incremental open-fence metadata so
+/// `ParsedMarkdown::render_ratatui_streaming` and `StreamingMarkdownRenderer`
+/// can splice only newly arrived lines in O(Δlines).
+pub(crate) struct OpenFenceBlockHighlight {
+    pub(crate) highlighted: HighlightedLines,
+    pub(crate) skipped_committed_lines: usize,
+    pub(crate) open_fence_committed_lines: Option<usize>,
+    pub(crate) pre_rendered_committed: Vec<CachedRenderedCodeLine>,
+}
 
 /// Streaming syntect caches for fenced code blocks in the unfrozen tail:
 /// incremental state for the single still-open trailing block, plus a memo
@@ -61,19 +81,27 @@ pub(crate) struct OpenFenceHighlighter {
     /// Block start offset within the tail. A change means we are looking at a
     /// different block, so the cache must be rebuilt.
     start_in_tail: usize,
-    /// Bytes highlighted up to and including the last committed `\n`.
-    committed_len: usize,
-    /// Highlighted, newline-terminated lines (one entry per committed line).
-    committed_lines: Vec<HlLine>,
+    /// Contiguous committed source text up to and including the last `\n`,
+    /// enabling O(N) vectorized `starts_with` prefix checks without walking
+    /// nested segment vectors.
+    committed_source: String,
+    /// Highlighted, newline-terminated lines (one immutable `Arc` per committed line).
+    committed_lines: Vec<Arc<HighlightedLine>>,
+    /// Theme key under which `rendered_committed` was computed.
+    rendered_theme: Option<CodeRenderThemeKey>,
+    /// Theme-adapted `Line<'static>` + plain-URL matches parallel to `committed_lines`.
+    rendered_committed: Vec<CachedRenderedCodeLine>,
+    /// One-shot hint `(expected_start_in_tail, already_emitted_committed_lines)`
+    /// supplied by `StreamingMarkdownRenderer` when `self.output.lines` already
+    /// retains the prefix of this open fence.
+    skip_committed_hint: Option<(usize, usize)>,
     /// syntect parse state AFTER the last committed (newline-terminated) line.
     parse_state: ParseState,
     /// syntect highlight state AFTER the last committed line.
     highlight_state: HighlightState,
     /// Memo for **closed** fences still in the unfrozen tail
-    /// (`fence_info -> body -> highlighted lines`). Nested maps keep the hot
-    /// lookup allocation-free; invalidation is inherited from `self` (the
-    /// streaming renderer drops this struct on any theme/style/width reset).
-    closed_memo: HashMap<String, HashMap<String, Vec<HlLine>>>,
+    /// (`fence_info -> body -> Arc<[Arc<HighlightedLine>]>`).
+    closed_memo: HashMap<String, HashMap<String, Arc<[Arc<HighlightedLine>]>>>,
     /// Total body bytes currently memoized, for the `CLOSED_MEMO_CAP_BYTES`
     /// budget check.
     closed_memo_bytes: usize,
@@ -90,14 +118,24 @@ impl OpenFenceHighlighter {
         Self {
             fence_info: String::new(),
             start_in_tail: 0,
-            committed_len: 0,
+            committed_source: String::new(),
             committed_lines: Vec::new(),
+            rendered_theme: None,
+            rendered_committed: Vec::new(),
+            skip_committed_hint: None,
             // Seeded invalid; rebuilt on first highlight (see doc above).
             parse_state: ParseState::new(syn.syntax_set.find_syntax_plain_text()),
             highlight_state: HighlightState::new(&highlighter, ScopeStack::new()),
             closed_memo: HashMap::new(),
             closed_memo_bytes: 0,
         }
+    }
+
+    /// Supply a one-shot prefix-skip hint `(expected_start_in_tail, committed_count)`
+    /// for the upcoming tail parse pass. Consumed (or discarded on mismatch)
+    /// by the next open-block [`highlight_block`](Self::highlight_block) call.
+    pub(crate) fn set_skip_committed_hint(&mut self, hint: Option<(usize, usize)>) {
+        self.skip_committed_hint = hint;
     }
 
     /// Highlight a fenced block body from the streaming tail, routing to the
@@ -111,35 +149,79 @@ impl OpenFenceHighlighter {
         start_in_tail: usize,
         body_reaches_eof: bool,
         text: &str,
-    ) -> Option<Vec<HlLine>> {
+        code_background: AnsiStyle,
+    ) -> Option<OpenFenceBlockHighlight> {
         if body_reaches_eof {
-            self.highlight(syn, fence_info, start_in_tail, text)
+            let hint = self.skip_committed_hint.take();
+            let (was_rebuilt, tentative) =
+                self.advance_open_state(syn, fence_info, start_in_tail, text)?;
+            let theme_key = CodeRenderThemeKey::current(code_background);
+            let theme_changed = self.rendered_theme != Some(theme_key);
+            if theme_changed {
+                self.rendered_theme = Some(theme_key);
+                self.rendered_committed.clear();
+            }
+            for hl in &self.committed_lines[self.rendered_committed.len()..] {
+                self.rendered_committed.push(CachedRenderedCodeLine {
+                    line: render_highlighted_code_line(hl, code_background),
+                    plain_urls: scan_line_plain_urls(hl.text_without_newline()),
+                });
+            }
+
+            let skip = match hint {
+                Some((hint_start, hint_lines))
+                    if !was_rebuilt
+                        && !theme_changed
+                        && hint_start == start_in_tail
+                        && hint_lines <= self.committed_lines.len() =>
+                {
+                    hint_lines
+                }
+                _ => 0,
+            };
+
+            let delta_committed = self.committed_lines.len() - skip;
+            let mut slice =
+                Vec::with_capacity(delta_committed + usize::from(tentative.is_some()));
+            slice.extend(self.committed_lines[skip..].iter().cloned());
+            if let Some(last) = tentative {
+                slice.push(last);
+            }
+            let pre_rendered_committed = self.rendered_committed[skip..].to_vec();
+
+            Some(OpenFenceBlockHighlight {
+                highlighted: HighlightedLines::Owned(slice),
+                skipped_committed_lines: skip,
+                open_fence_committed_lines: Some(self.committed_lines.len()),
+                pre_rendered_committed,
+            })
         } else {
-            self.highlight_closed(syn, fence_info, text)
+            let highlighted = self.highlight_closed(syn, fence_info, text)?;
+            Some(OpenFenceBlockHighlight {
+                highlighted,
+                skipped_committed_lines: 0,
+                open_fence_committed_lines: None,
+                pre_rendered_committed: Vec::new(),
+            })
         }
     }
 
     /// Batch-highlight a **closed** fence body, memoized on
-    /// `(fence_info, body)`.
-    ///
-    /// Closed fences trapped in an unfreezable tail (e.g. inside an open
-    /// list) are re-parsed by every `rerender_tail` pass; the memo makes
-    /// syntect run once per distinct body. The compute path *is*
-    /// [`syntax_highlight_raw`], so output is byte-identical by construction.
-    /// Theme stability follows [`highlight`](Self::highlight): the streaming
-    /// renderer drops this struct on any style change.
+    /// `(fence_info, body)` behind `Arc<[Arc<HighlightedLine>]>`.
     fn highlight_closed(
         &mut self,
         syn: &Syntect,
         fence_info: &str,
         text: &str,
-    ) -> Option<Vec<HlLine>> {
+    ) -> Option<HighlightedLines> {
         if let Some(hit) = self.closed_memo.get(fence_info).and_then(|m| m.get(text)) {
-            // Hit clone is the same accepted O(lines)/pass residual as the
-            // open-block return below (see TODO on `highlight`).
-            return Some(hit.clone());
+            return Some(HighlightedLines::Shared(Arc::clone(hit)));
         }
         let lines = syntax_highlight_raw(Some(syn), fence_info, text)?;
+        let shared: Arc<[Arc<HighlightedLine>]> = match lines {
+            HighlightedLines::Shared(s) => s,
+            HighlightedLines::Owned(v) => v.into(),
+        };
         if self.closed_memo_bytes.saturating_add(text.len()) > CLOSED_MEMO_CAP_BYTES {
             self.closed_memo.clear();
             self.closed_memo_bytes = 0;
@@ -148,10 +230,10 @@ impl OpenFenceHighlighter {
             .closed_memo
             .entry(fence_info.to_owned())
             .or_default()
-            .insert(text.to_owned(), lines.clone());
+            .insert(text.to_owned(), Arc::clone(&shared));
         debug_assert!(prev.is_none(), "miss-checked key cannot already exist");
         self.closed_memo_bytes += text.len();
-        Some(lines)
+        Some(HighlightedLines::Shared(shared))
     }
 
     /// Test-only view of memoized closed-fence body bytes.
@@ -160,109 +242,90 @@ impl OpenFenceHighlighter {
         self.closed_memo_bytes
     }
 
-    /// Highlight the open block body `text` (the full body so far, append-only),
-    /// reusing persisted syntect state where possible.
-    ///
-    /// Returns one styled line per source line (including the trailing partial
-    /// line if the body does not end in `\n`), matching what a batch
-    /// `HighlightLines` run would produce. Returns `None` if the fence has no
-    /// known syntax or a line fails to parse, so the caller can fall back to the
-    /// plain/untagged code path exactly like [`syntax_highlight_raw`].
-    ///
-    /// # Theme stability invariant
-    ///
-    /// The persisted state and the already-highlighted `committed_lines` bake
-    /// in the colors of the `syn.theme` seen so far, so the caller MUST pass a
-    /// [`Syntect`] whose `theme` is stable for the lifetime of a given open
-    /// block. A theme swap must go through a cache reset (the streaming renderer
-    /// does this in `set_style`); otherwise committed lines keep their old
-    /// colors while newly-committed lines use the new theme. The batch path has
-    /// no such constraint because it re-highlights from scratch every call.
-    fn highlight(
+    /// Advance persisted syntect state over any newly appended lines of `text`,
+    /// returning `(was_rebuilt, tentative_trailing_line)`.
+    fn advance_open_state(
         &mut self,
         syn: &Syntect,
         fence_info: &str,
         start_in_tail: usize,
         text: &str,
-    ) -> Option<Vec<HlLine>> {
-        // Rebuild from scratch when anything that would change the output from
-        // the very first line changes: the language (different syntax/colors),
-        // the block position (a different block), or a non-append-only edit to
-        // the body (the committed prefix no longer matches `text`).
+    ) -> Option<(bool, Option<Arc<HighlightedLine>>)> {
         let needs_rebuild = fence_info != self.fence_info
             || start_in_tail != self.start_in_tail
             || !self.committed_prefix_matches(text);
         if needs_rebuild {
-            // `syntax` is only needed to (re)seed the parser, so it is resolved
-            // here rather than on the warm path where it would be dead work.
             let syntax = syn.find_syntax_for_fence_info(fence_info)?;
             let highlighter = Highlighter::new(&syn.theme);
             fence_info.clone_into(&mut self.fence_info);
             self.start_in_tail = start_in_tail;
-            self.committed_len = 0;
+            self.committed_source.clear();
             self.committed_lines.clear();
+            self.rendered_committed.clear();
             self.parse_state = ParseState::new(syntax);
             self.highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
         }
 
-        // Nothing new since the last committed `\n`: return the cached lines
-        // without constructing a `Highlighter` at all.
-        if self.committed_len == text.len() {
-            return Some(self.committed_lines.clone());
+        if self.committed_source.len() == text.len() {
+            return Some((needs_rebuild, None));
         }
 
-        // Walk only the not-yet-committed remainder.
         let highlighter = Highlighter::new(&syn.theme);
-        let mut tentative: Option<HlLine> = None;
-        for line in LinesWithEndings::from(&text[self.committed_len..]) {
+        let mut tentative: Option<Arc<HighlightedLine>> = None;
+        for line in LinesWithEndings::from(&text[self.committed_source.len()..]) {
             if line.ends_with('\n') {
-                // A newline-terminated line is final: highlight once and
-                // permanently advance the persisted state. On a (practically
-                // unreachable) parse error, invalidate the cache so the next
-                // pass rebuilds from scratch instead of resuming from a
-                // now-inconsistent `parse_state` — matching the stateless
-                // batch fallback.
                 let ops = match self.parse_state.parse_line(line, &syn.syntax_set) {
                     Ok(ops) => ops,
                     Err(_) => {
                         self.fence_info.clear();
+                        self.committed_source.clear();
+                        self.committed_lines.clear();
+                        self.rendered_committed.clear();
                         return None;
                     }
                 };
-                let highlighted =
-                    HighlightIterator::new(&mut self.highlight_state, &ops, line, &highlighter)
-                        .map(|(s, t)| (s, t.to_string()))
-                        .collect();
-                self.committed_lines.push(highlighted);
-                self.committed_len += line.len();
+                let hl_line = Arc::new(HighlightedLine::from_segments(
+                    line,
+                    HighlightIterator::new(&mut self.highlight_state, &ops, line, &highlighter),
+                ));
+                self.committed_lines.push(hl_line);
+                self.committed_source.push_str(line);
             } else {
-                // The trailing line has no `\n` yet — it is still streaming and
-                // may be extended by the next push. Highlight it on CLONES so
-                // the committed state stays anchored at the last `\n`.
                 let mut parse_state = self.parse_state.clone();
                 let mut highlight_state = self.highlight_state.clone();
                 let ops = match parse_state.parse_line(line, &syn.syntax_set) {
                     Ok(ops) => ops,
                     Err(_) => {
                         self.fence_info.clear();
+                        self.committed_source.clear();
+                        self.committed_lines.clear();
+                        self.rendered_committed.clear();
                         return None;
                     }
                 };
-                tentative = Some(
-                    HighlightIterator::new(&mut highlight_state, &ops, line, &highlighter)
-                        .map(|(s, t)| (s, t.to_string()))
-                        .collect(),
-                );
+                tentative = Some(Arc::new(HighlightedLine::from_segments(
+                    line,
+                    HighlightIterator::new(&mut highlight_state, &ops, line, &highlighter),
+                )));
             }
         }
 
-        // TODO: this clone keeps the open-block RETURN at O(lines)/pass
-        // = O(lines^2)/stream. It only copies precomputed style spans (the
-        // expensive syntect parse/highlight CPU is already O(N) total), and the
-        // surrounding tail render + url_scan are likewise O(N)/pass, so this is
-        // tracked as an accepted residual — not a regression. Removing it needs
-        // a borrowed return threaded through `Replace` + the render pipeline.
-        let mut out = self.committed_lines.clone();
+        Some((needs_rebuild, tentative))
+    }
+
+    /// Highlight the open block body `text` (the full body so far, append-only),
+    /// reusing persisted syntect state where possible and returning all lines.
+    #[cfg(test)]
+    fn highlight(
+        &mut self,
+        syn: &Syntect,
+        fence_info: &str,
+        start_in_tail: usize,
+        text: &str,
+    ) -> Option<Vec<Arc<HighlightedLine>>> {
+        let (_, tentative) = self.advance_open_state(syn, fence_info, start_in_tail, text)?;
+        let mut out = Vec::with_capacity(self.committed_lines.len() + usize::from(tentative.is_some()));
+        out.extend(self.committed_lines.iter().cloned());
         if let Some(last) = tentative {
             out.push(last);
         }
@@ -270,24 +333,10 @@ impl OpenFenceHighlighter {
     }
 
     /// Whether the committed prefix is still a prefix of `text` (append-only
-    /// safety check). Allocation-free: walks the stored styled segments, whose
-    /// texts concatenate back to the original first `committed_len` bytes.
+    /// safety check) using a single contiguous byte-slice comparison.
+    #[inline]
     fn committed_prefix_matches(&self, text: &str) -> bool {
-        if self.committed_len > text.len() {
-            return false;
-        }
-        let bytes = text.as_bytes();
-        let mut pos = 0;
-        for line in &self.committed_lines {
-            for (_, piece) in line {
-                let end = pos + piece.len();
-                if bytes.get(pos..end) != Some(piece.as_bytes()) {
-                    return false;
-                }
-                pos = end;
-            }
-        }
-        pos == self.committed_len
+        text.as_bytes().starts_with(self.committed_source.as_bytes())
     }
 }
 
@@ -298,18 +347,17 @@ mod tests {
     use super::*;
     use crate::syntax::test_syntect;
 
-    /// Batch reference highlight, mirroring `parse::syntax_highlight_raw`.
-    fn batch(syn: &Syntect, fence: &str, text: &str) -> Vec<HlLine> {
+    /// Batch reference highlight, mirroring `syntax::syntax_highlight_raw`.
+    fn batch(syn: &Syntect, fence: &str, text: &str) -> Vec<Arc<HighlightedLine>> {
         let mut hl = syn
             .highlight_lines_for_fence_info(fence)
             .expect("syntax for fence");
         LinesWithEndings::from(text)
             .map(|line| {
-                hl.highlight_line(line, &syn.syntax_set)
-                    .expect("highlight line")
-                    .into_iter()
-                    .map(|(s, t)| (s, t.to_string()))
-                    .collect()
+                let segments = hl
+                    .highlight_line(line, &syn.syntax_set)
+                    .expect("highlight line");
+                Arc::new(HighlightedLine::from_segments(line, segments))
             })
             .collect()
     }
@@ -319,8 +367,6 @@ mod tests {
         let syn = test_syntect();
         let full = "foo: 1\nbar:\n  - a\n  - b\nbaz: true\n";
         let mut cache = OpenFenceHighlighter::new(syn);
-        // Grow one byte at a time; every prefix must equal a one-shot batch
-        // highlight of that same prefix (incremental == batch, byte-for-byte).
         for end in 1..=full.len() {
             if !full.is_char_boundary(end) {
                 continue;
@@ -331,12 +377,25 @@ mod tests {
     }
 
     #[test]
+    fn non_append_edit_rebuilds_cleanly() {
+        let syn = test_syntect();
+        let mut cache = OpenFenceHighlighter::new(syn);
+        let initial = "alpha: 1\nbeta: 2\ngamma: 3\n";
+        let first = cache.highlight(syn, "yaml", 0, initial).expect("hl");
+        assert_eq!(first, batch(syn, "yaml", initial));
+
+        // Mutating an earlier committed line invalidates the prefix check and
+        // rebuilds from scratch without retaining stale lines.
+        let replaced = "alpha: 999\nbeta: 2\n";
+        let second = cache.highlight(syn, "yaml", 0, replaced).expect("hl");
+        assert_eq!(second, batch(syn, "yaml", replaced));
+    }
+
+    #[test]
     fn fence_change_invalidates() {
         let syn = test_syntect();
         let text = "let x = 1;\nfn main() {}\n";
         let mut cache = OpenFenceHighlighter::new(syn);
-        // Prime with yaml, then re-key to rust: output must match a fresh rust
-        // batch, proving the persisted yaml state was discarded.
         let _ = cache.highlight(syn, "yaml", 0, text).expect("hl yaml");
         let got = cache.highlight(syn, "rust", 0, text).expect("hl rust");
         assert_eq!(got, batch(syn, "rust", text));
@@ -348,8 +407,6 @@ mod tests {
         let mut cache = OpenFenceHighlighter::new(syn);
         let a = "alpha: 1\nbeta: 2\n";
         let _ = cache.highlight(syn, "yaml", 0, a).expect("hl a");
-        // Same language, different block position and body: the new body must
-        // be highlighted fresh (no stale committed lines from the old block).
         let b = "gamma: 3\ndelta: 4\n";
         let got = cache.highlight(syn, "yaml", 42, b).expect("hl b");
         assert_eq!(got, batch(syn, "yaml", b));
@@ -369,20 +426,24 @@ mod tests {
     // ── highlight_closed (closed-fence memo) ─────────────────────────
 
     #[test]
-    fn closed_memo_matches_batch_and_is_idempotent() {
+    fn closed_memo_matches_batch_and_shares_arc_slice_on_hit() {
         let syn = test_syntect();
         let mut cache = OpenFenceHighlighter::new(syn);
         let body = "fn answer(x: u64) -> u64 {\n    x.wrapping_mul(42)\n}\n";
 
-        // First call computes; must equal the batch reference exactly.
         let first = cache.highlight_closed(syn, "rust", body).expect("hl");
-        assert_eq!(first, batch(syn, "rust", body));
+        assert_eq!(&*first, batch(syn, "rust", body).as_slice());
         assert_eq!(cache.closed_memo_bytes(), body.len());
 
-        // Second call is a memo hit: identical output, no new entry.
         let second = cache.highlight_closed(syn, "rust", body).expect("hl");
         assert_eq!(second, first);
         assert_eq!(cache.closed_memo_bytes(), body.len());
+        match (&first, &second) {
+            (HighlightedLines::Shared(a), HighlightedLines::Shared(b)) => {
+                assert!(Arc::ptr_eq(a, b), "memo hit must share the exact Arc slice");
+            }
+            _ => panic!("closed_memo must return HighlightedLines::Shared"),
+        }
     }
 
     #[test]
@@ -396,18 +457,15 @@ mod tests {
         let yaml_b = cache.highlight_closed(syn, "yaml", body_b).expect("hl");
         let rust_a = cache.highlight_closed(syn, "rust", body_a).expect("hl");
 
-        assert_eq!(yaml_a, batch(syn, "yaml", body_a));
-        assert_eq!(yaml_b, batch(syn, "yaml", body_b));
-        assert_eq!(rust_a, batch(syn, "rust", body_a));
+        assert_eq!(&*yaml_a, batch(syn, "yaml", body_a).as_slice());
+        assert_eq!(&*yaml_b, batch(syn, "yaml", body_b).as_slice());
+        assert_eq!(&*rust_a, batch(syn, "rust", body_a).as_slice());
     }
 
     #[test]
     fn closed_memo_does_not_disturb_open_block_state() {
         let syn = test_syntect();
         let mut cache = OpenFenceHighlighter::new(syn);
-        // Interleave closed-memo calls with open-block incremental growth
-        // (a tail with one closed fence above an open one); open-block
-        // output must stay batch-identical throughout.
         let closed = "name: pinned\n";
         let full = "a = 1\nb = 2\nc = 3\n";
         for end in 1..=full.len() {
@@ -425,20 +483,17 @@ mod tests {
     fn closed_memo_cap_overflow_keeps_output_correct() {
         let syn = test_syntect();
         let mut cache = OpenFenceHighlighter::new(syn);
-        // Bodies sized so a handful of distinct ones cross the byte budget
-        // and trigger the wholesale clear; output must stay batch-identical
-        // before, at, and after the eviction.
         let filler = "x".repeat(CLOSED_MEMO_CAP_BYTES / 4);
         for i in 0..6 {
             let body = format!("key_{i}: \"{filler}\"\n");
             let got = cache.highlight_closed(syn, "yaml", &body).expect("hl");
-            assert_eq!(got, batch(syn, "yaml", &body), "iteration {i}");
+            assert_eq!(&*got, batch(syn, "yaml", &body).as_slice(), "iteration {i}");
         }
         assert!(cache.closed_memo_bytes() <= CLOSED_MEMO_CAP_BYTES);
     }
 
-    /// Attribute a finite synthetic open fence before changing its output representation.
-    /// Times are observations, not CI thresholds or a full terminal frame budget.
+    /// Attribute a finite synthetic open fence across incremental highlighting
+    /// and full `StreamingMarkdownRenderer` end-of-fence growth frames.
     #[test]
     #[ignore = "open-fence performance measurement; run optimized with --nocapture"]
     fn measure_open_fence_parse_and_copy_costs() {
@@ -452,24 +507,27 @@ mod tests {
                 .collect();
             let mut cache = OpenFenceHighlighter::new(syn);
             let mut end = 0;
-            let mut returned_text_bytes = 0u64;
+            let mut copied_committed_text_bytes = 0u64;
+            let mut previous_arcs: Vec<Arc<HighlightedLine>> = Vec::new();
             let started = Instant::now();
             for line in LinesWithEndings::from(&source) {
                 end += line.len();
                 let output = cache.highlight(syn, "yaml", 0, &source[..end]).unwrap();
-                // Every return owns copies of all committed text. Count the
-                // logical copied bytes, not allocator capacity or RSS.
-                returned_text_bytes += end as u64;
+                // Count any committed line whose Arc identity changed (which
+                // would indicate a re-allocation/copy of an already-committed line).
+                for (prev, curr) in previous_arcs.iter().zip(output.iter()) {
+                    if !Arc::ptr_eq(prev, curr) {
+                        copied_committed_text_bytes += curr.len() as u64;
+                    }
+                }
                 assert_eq!(output.len(), cache.committed_lines.len());
-                black_box(output);
+                previous_arcs = output;
+                black_box(&previous_arcs);
             }
             let incremental_us = started.elapsed().as_micros();
+            assert_eq!(copied_committed_text_bytes, 0);
             assert_eq!(cache.committed_lines, batch(syn, "yaml", &source));
 
-            // Isolate parsing and style/text allocation using the exact syntect
-            // operations used by highlight(), but without prefix verification
-            // or cloning old output. This is a mechanism-level attribution,
-            // not a subtraction of unlike end-to-end timings.
             let highlighter = Highlighter::new(&syn.theme);
             let mut parse = ParseState::new(syn.find_syntax_for_fence_info("yaml").unwrap());
             let mut state = HighlightState::new(&highlighter, ScopeStack::new());
@@ -481,10 +539,10 @@ mod tests {
                 let ops = parse.parse_line(line, &syn.syntax_set).unwrap();
                 parse_time += started.elapsed();
                 let started = Instant::now();
-                let highlighted: HlLine =
-                    HighlightIterator::new(&mut state, &ops, line, &highlighter)
-                        .map(|(style, text)| (style, text.to_owned()))
-                        .collect();
+                let highlighted = Arc::new(HighlightedLine::from_segments(
+                    line,
+                    HighlightIterator::new(&mut state, &ops, line, &highlighter),
+                ));
                 style_time += started.elapsed();
                 reference.push(highlighted);
             }
@@ -504,8 +562,6 @@ mod tests {
             }
             let prefix_us = started.elapsed().as_micros() / u128::from(REPEATS);
 
-            // A warmed final growth frame includes the real Markdown parser,
-            // styled output conversion and URL scanning, beyond this cache.
             let last_line_start = source[..source.len() - 1].rfind('\n').unwrap() + 1;
             let (batch_output, _) = crate::render_markdown_ratatui_full(
                 &format!("```yaml\n{source}"),
@@ -532,7 +588,7 @@ mod tests {
             let growth_frame_median_us = growth_frames_us[growth_frames_us.len() / 2];
             let growth_frame_max_us = growth_frames_us.last().unwrap();
             eprintln!(
-                "MD_MEASURE lines={count} source_bytes={} returned_text_bytes={returned_text_bytes} incremental_total_us={incremental_us} parse_total_us={} style_output_total_us={} warmed_clone_us={clone_us} prefix_check_us={prefix_us} growth_frame_median_us={growth_frame_median_us} growth_frame_max_us={growth_frame_max_us}",
+                "MD_MEASURE lines={count} source_bytes={} returned_text_bytes={copied_committed_text_bytes} incremental_total_us={incremental_us} parse_total_us={} style_output_total_us={} warmed_clone_us={clone_us} prefix_check_us={prefix_us} growth_frame_median_us={growth_frame_median_us} growth_frame_max_us={growth_frame_max_us}",
                 source.len(),
                 parse_time.as_micros(),
                 style_time.as_micros(),
