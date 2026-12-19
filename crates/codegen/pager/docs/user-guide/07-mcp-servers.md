@@ -1,6 +1,6 @@
 # MCP Servers
 
-MCP (Model Context Protocol) servers extend Grow with external tool integrations. They let Grow discover and call tools from compatible MCP services. MCP multi-round Form/URL interaction is deferred in 2.4.0; ordinary tool connectivity does not imply support for that flow.
+MCP (Model Context Protocol) servers extend Grow with external tool integrations. They let Grow discover and call tools from compatible MCP services. MCP multi-round Form/URL interaction is not supported in Grow 3.x; ordinary tool connectivity does not imply support for that flow.
 
 ---
 
@@ -42,30 +42,11 @@ query normally uses `"read_write"`: it emits a request and observes a response.
 Use that narrower mask only when every exposed tool is query-only; split mixed
 query/mutation servers. Plan mode uses the same trust-domain declaration.
 
-> **Global startup-timeout override:** instead of setting `startup_timeout_sec`
-> per server, you can change the default for all servers via the `MCP_TIMEOUT`
-> environment variable (milliseconds, compatible with Claude Code) or
-> `GROW_MCP_STARTUP_TIMEOUT_SECS` (seconds). A per-server `startup_timeout_sec`
-> still takes precedence over both. Cold-start `npx`/`uvx` servers that download
-> packages on first launch often need this; the default is 30s.
->
-> **MCP tool-result size cap:** large MCP tool results are truncated
-> inline (full payload spilled under the session `mcp/` folder). Default is
-> **20_000 bytes**. Override via:
->
-> - env `GROW_MAX_MCP_OUTPUT_BYTES` or `MAX_MCP_OUTPUT_BYTES` (bytes; Grow-native
->   wins if both set; Claude-style name, but we bound by **bytes** not tokens)
-> - `config.toml` — user-level (`~/.grow/config.toml`) **or repo-level**
->   (`.grow/config.toml` anywhere on the cwd → git-root chain; the deepest
->   file wins, and the repo value applies only once the folder is trusted):
->
-> ```toml
-> [mcp]
-> max_output_bytes = 40000
-> ```
->
-> Precedence: env > repo `.grow/config.toml` > global `$GROW_HOME/config.toml` > default.
-> Repo edits apply to running sessions in that directory via config hot-reload.
+> **Disabling specific tools & large outputs:** disable individual tools on a
+> server with `disabled_tools = ["tool_name"]` inside `[mcp_servers.<name>]` or
+> under `[mcp.disabled_tools]` (`my-server = ["tool_name"]`). Oversized MCP tool
+> payloads are automatically bounded and stored as artifacts so the model can
+> inspect slices via `read_artifact`.
 
 ### HTTP/SSE Transport (Remote Server)
 

@@ -49,8 +49,8 @@ Hooks are discovered from several places (all are merged):
 |-----------|-----------------------------------|--------------|-------|
 | Global    | `~/.grow/hooks/*.json`            | Always       | Best for personal hooks |
 | Project   | `<project>/.grow/hooks/*.json`    | Requires trust | Per-repo automation |
-| Config    | `config.toml` | Always | Hooks shipped in your global or project config |
-| Plugin    | Bundled inside installed plugins  | Per-plugin   | Shared team hooks |
+| User Config    | `$GROW_HOME/config.toml` (`[hooks]`)          | Always         | Hooks declared alongside user config |
+| Project Config | `<project>/.grow/config.toml` (`[hooks]`)     | Requires trust | Hooks declared in repo config |
 
 Config-file hooks use the same schema in TOML form; see the [Hooks user guide](user-guide/10-hooks.md#hooks-in-config-files) for details.
 
@@ -65,7 +65,7 @@ Each `.json` file can define multiple hooks:
   "hooks": {
     "pre_tool_use": [
       {
-        "matcher": "Bash",
+        "matcher": "run_terminal_command",
         "hooks": [
           { "type": "command", "command": "bin/safety-check.sh", "timeout": 10 }
         ]
@@ -84,7 +84,7 @@ Each `.json` file can define multiple hooks:
 
 Key fields:
 
-- **Event name** (top-level key): `session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `stop`, `Notification`, `session_end`, etc.
+- **Event name** (top-level key): `session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `stop`, `notification`, `session_end`, etc.
 - **matcher** (optional): Regex tested against the event's match value — the tool name on tool events, and per-event values elsewhere (see the user guide's Hooks chapter). Empty = match everything.
 - **type**: `"command"` (run a script or shell one-liner) or `"http"` (POST the event to a URL).
 - **command**: Path to executable (relative to the JSON file) or inline shell command.
@@ -103,7 +103,7 @@ The full event is sent as JSON on **stdin**. Example for a `pre_tool_use` hook:
   "sessionId": "abc-123",
   "cwd": "/Users/you/project",
   "workspaceRoot": "/Users/you/project",
-  "toolName": "run_terminal_cmd",
+  "toolName": "run_terminal_command",
   "toolInput": { "command": "npm test" },
   "timestamp": "2026-04-14T12:00:00Z"
 }
@@ -132,12 +132,7 @@ Grow injects the following variables into every hook process:
 - `GROW_SESSION_ID` — the current session identifier
 - `GROW_WORKSPACE_ROOT` — absolute path to the workspace root
 
-For hooks provided by plugins, the following are also set:
-
-- `GROW_PLUGIN_ROOT` — absolute path to the plugin's installation directory
-- `GROW_PLUGIN_DATA` — absolute path to the plugin's writable data directory
-
-These runner- and plugin-injected variables always take precedence. Attempts to override the reserved runner keys via the `env` field are stripped at load time (with a warning logged). For plugin hooks, `GROW_PLUGIN_ROOT` and `GROW_PLUGIN_DATA` similarly override any user-supplied values for those keys.
+These runner-injected variables always take precedence. Attempts to override the reserved runner keys via the `env` field are stripped at load time (with a warning logged).
 
 ### Custom Environment Variables (`env` field)
 
@@ -156,10 +151,6 @@ Each handler can declare additional env vars to inject into the child process:
 
 Values must be **strings** — JSON numbers and bools currently fail to parse
 (wrap them in quotes if you need them).
-
-For plugin hooks, the plugin adapter additionally injects
-`GROW_PLUGIN_ROOT` and `GROW_PLUGIN_DATA`. These keys override any user-declared
-values for the same names (the plugin contract is non-negotiable).
 
 ### Variable Substitution
 
@@ -183,8 +174,8 @@ if the var becomes set; otherwise the runner refuses to spawn with a clear
 "required env var(s) not set" error.
 
 For HTTP hooks specifically, `url` is also re-expanded **at request time**
-(immediately before SSRF validation), so plugin-injected vars like
-`${GROW_PLUGIN_ROOT}/check` resolve against the plugin's actual path.
+(immediately before SSRF validation), so environment variables such as
+`${HOOK_ENDPOINT}/check` resolve against the active hook environment.
 
 #### Parameter-expansion modifiers
 
@@ -274,4 +265,4 @@ For the complete event list, matcher semantics, trust model, and advanced detail
 
 ---
 
-*Happy hooking!* If you build something cool, consider sharing it as a plugin.
+*Happy hooking!*

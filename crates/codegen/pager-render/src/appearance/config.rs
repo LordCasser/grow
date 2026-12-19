@@ -2538,4 +2538,26 @@ gutter_bg = true
         assert!(!template.contains("body_dim_italic"));
         assert!(!template.contains("collapsed_expand_hint"));
     }
+
+    #[test]
+    fn repository_config_example_pager_section_deserializes_cleanly() {
+        let example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
+            .join("config.example.toml");
+        let text = std::fs::read_to_string(&example_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", example_path.display()));
+        let raw: toml::Value = toml::from_str(&text)
+            .unwrap_or_else(|e| panic!("config.example.toml is invalid TOML: {e}"));
+        let pager_section = raw
+            .get("pager")
+            .cloned()
+            .expect("config.example.toml must define [pager.*]");
+        let parsed: RawAppearanceConfig = pager_section
+            .try_into()
+            .expect("config.example.toml [pager] must deserialize cleanly into RawAppearanceConfig");
+        let _ = AppearanceConfig::from(parsed);
+    }
 }

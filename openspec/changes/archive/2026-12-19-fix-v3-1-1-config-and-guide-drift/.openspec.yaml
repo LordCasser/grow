@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-19
+skip_specs: true
+skip_specs_reason: 仅清理 config.example.toml 与嵌入式用户指南及参考文档中残留的未接线 v2 配置键、错误 Hook 事件名与失效环境变量，行为契约已由 configuration-rules 与 client-surfaces 归档规范定义。

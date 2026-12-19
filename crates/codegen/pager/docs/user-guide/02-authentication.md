@@ -36,23 +36,17 @@ api_key = "secret"
 
 Prefer an environment variable so secrets are not stored in the configuration file.
 
-## Local key helper
-
-Providers may reference a local helper that reads a user-owned key. The helper prints either a bare
-key or `{ "access_token": "...", "expires_in": 3600 }` to stdout; status messages may go to
-stderr. A provider key or populated `env_key` takes precedence over the helper. Grow never accepts a
-refresh token from the helper. For cache expiry, `expires_in` takes precedence over the configured
-`token_ttl_secs`, which takes precedence over a bare JWT's `exp` claim.
-
 ## No login lifecycle
 
 Grow is BYOK-only. It does not implement OAuth, OIDC, device login, browser callbacks, credential
-refresh, or `login/logout` commands. Key rotation belongs to the environment, configuration, or
-local helper that owns the key.
+refresh, or `login/logout` commands. Key rotation belongs to the environment or configuration that
+owns the key.
 
 ## Local endpoints
 
-An endpoint that requires no authentication may omit `api_key`, `env_key`, and auth helpers.
+A loopback endpoint (`http://127.0.0.1:...`, `http://localhost:...`, or `http://[::1]:...`) that
+requires no authentication may omit both `api_key` and `env_key`. Remote non-loopback endpoints must
+configure `env_key` or `api_key`.
 
 ## MCP authentication
 

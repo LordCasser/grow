@@ -33,8 +33,8 @@ the API unless its `model` field overrides that value.
 - A session persists its last selected `provider/model`; reopening it restores that exact model.
 - The provider-qualified catalog ID is distinct from the optional provider-facing `model` wire
   name; only the catalog ID may be persisted.
-- Reasoning defaults resolve from narrowest to broadest: persisted session choice, model default,
-  supported `[models].default_reasoning_effort`, then the model's lowest offered level.
+- Session reasoning effort restores a reopened session's persisted choice, or otherwise seeds from
+  the model's declared `reasoning_efforts`.
 - Changing a model inside one session never changes the global default or another session.
 - Session persistence stores model IDs and session options, never provider secrets or endpoint
   snapshots.
@@ -114,39 +114,12 @@ Available shared options include:
 - `api_key`
 - `env_key` (a string or ordered array of environment-variable names)
 - `extra_headers`
-- `query_params`
 - `env_http_headers`
-- `auth_provider` or inline `auth`
 - `context_window`
 
-Endpoints that require no credential, such as a local Ollama-compatible server, may omit both
-`api_key` and `env_key`.
-
-### Command-backed BYOK
-
-A provider can reference a local helper that returns a user-owned API key:
-
-```toml
-[provider.example]
-api_backend = "responses"
-
-[provider.example.options]
-base_url = "https://api.example.com/v1"
-auth_provider = "example-key"
-
-[auth_provider.example-key]
-command = "/usr/local/bin/read-example-key"
-timeout_secs = 10
-token_ttl_secs = 3600
-
-[provider.example.models.model-a]
-name = "Model A"
-```
-
-The helper prints a bare key or `{ "access_token": "...", "expires_in": 3600 }`. A configured
-`api_key` or populated `env_key` takes precedence. Grow does not accept refresh tokens or own a
-provider login lifecycle. Token cache expiry resolves in this order: helper `expires_in`, configured
-`token_ttl_secs`, then a bare JWT's `exp` claim.
+Loopback endpoints (`127.0.0.1`, `localhost`, or `::1`), such as a local Ollama-compatible server,
+may omit both `api_key` and `env_key`. Remote non-loopback endpoints require `env_key` or
+`api_key`.
 
 ## Model options
 
@@ -160,14 +133,13 @@ base_url = "http://localhost:11434/v1"
 [provider.local.models.qwen3-coder]
 name = "Qwen 3 Coder"
 context_window = 131072
-temperature = 0.2
-output_limit = 8192
+max_output_tokens = 8192
 ```
 
-A model may override shared provider options when required. Common model fields include `model`,
-`name`, `description`, `api_backend`, `base_url`, `context_window`, `temperature`, `top_p`, `output_limit`,
-`reasoning_efforts`, `extra_headers`, `query_params`, and
-`env_http_headers`.
+A model may override shared provider options when required. Supported model fields include `model`,
+`name`, `api_backend`, `base_url`, `api_key`, `env_key`, `extra_headers`, `context_window`,
+`max_output_tokens` (`max_tokens` and `output_limit` are accepted as aliases), `supports_images`
+(`vision` and `input_modalities` are also recognized), and `reasoning_efforts`.
 
 ### Reasoning effort
 
@@ -178,13 +150,11 @@ and Messages uses its thinking/output-config fields.
 
 Provider APIs do not expose a common model-capability discovery mechanism. Declare the exact
 levels accepted by each configured model with `reasoning_efforts`; declaration order is also the
-`Ctrl+X E` and `/effort` picker order. A table entry can provide a display label and mark the initial session
-default:
+`Ctrl+X E` and `/effort` picker order (when omitted, Grow defaults to `["low", "medium", "high"]`):
 
 ```toml
 [models]
 default = "deepseek/deepseek-v4-pro"
-default_reasoning_effort = "max"
 
 [provider.deepseek]
 api_backend = "chat_completions"
@@ -196,25 +166,12 @@ env_key = "DEEPSEEK_API_KEY"
 [provider.deepseek.models.deepseek-v4-pro]
 name = "DeepSeek V4 Pro"
 context_window = 1048576
-reasoning_efforts = [
-  { value = "high", label = "High", default = true },
-  { value = "max", label = "Max" },
-]
-```
-
-Bare strings are accepted when labels and an explicit default are unnecessary:
-
-```toml
 reasoning_efforts = ["none", "high", "max"]
 ```
 
-`reasoning_efforts` is the complete model capability contract; there is no separate support flag or
-scalar model default. `default = true` marks the model-specific default, which overrides
-`[models].default_reasoning_effort`. When no
-model default is marked, Grow uses the global default only if the model lists it; otherwise it
-leaves reasoning effort unset for the upstream service. `Ctrl+X E`, `/effort`, and `/model` all use
-the same model-declared list. The selected value is stored with the session, so reopening a session
-restores its last effort before any configured default is considered.
+Table entries with a `value` field (`{ value = "high" }`) are also accepted and deduplicated in
+declaration order. `Ctrl+X E`, `/effort`, and `/model` all use the same model-declared list. The
+selected value is stored with the session, so reopening a session restores its last effort.
 
 ## Auxiliary model roles
 

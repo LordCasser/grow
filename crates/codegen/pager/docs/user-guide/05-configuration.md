@@ -40,18 +40,10 @@ crash_handler = true                   # local crash capture under ~/.grow/logs/
 
 [models]
 default = "example/model-a"           # provider/model used for new sessions
-
-# Optional defaults applied to every model; a provider model value always wins.
-# Leave sampling fields unset to let the upstream LLM service choose.
-# See "Custom Models" for the per-model overrides and full details.
-extra_headers = { "X-Request-Tags" = "team=example,env=prod" }
-# default_reasoning_effort = "high"
-# temperature = 0.7
-# top_p = 0.95
-# output_limit = 8192
-max_retries = 8
-inference_idle_timeout_secs = 600
-stream_tool_calls = true
+# subagent = "example/coder"          # optional default model for spawned child conversations
+# classifier = "example/guard"        # optional Auto permission mode safety classifier model
+# compaction = "example/summarizer"   # optional context compaction model
+# session_title = "example/title"     # optional session title generator model
 
 [ui]
 simple_mode = true                     # readline-style prompt editing (default); false = vim editing in the prompt
@@ -82,15 +74,6 @@ stream_idle_timeout_ms = 300000        # 0 disables stream idle timeout, or 1..=
 [recall]
 max_page_bytes = 16384                 # 2048..=65536 per-call recall_context page budget (user-only)
 spine_max_bytes = 2048                 # 0..=8192 <unit_spine> index budget (0 disables)
-
-[session]
-auto_compact_threshold_percent = 75    # auto-compact at this % of context window (default: 75)
-load_envrc = true                      # load .envrc environment variables
-permission_prompt_timeout_secs = 60    # interactive permission response deadline
-non_interactive_permission_prompt_timeout_secs = 10 # headless/CI deadline; both values must be > 0
-
-[tools]
-respect_gitignore = false              # default: false; set true to make every tool skip gitignored files
 ```
 
 #### Input mode
@@ -185,9 +168,13 @@ Each setting also has an environment-variable override, applied on first load on
 ### Tool configuration
 
 ```toml
-[toolset.bash]
-timeout_secs = 120.0                   # foreground command timeout in seconds (default: 120)
-output_byte_limit = 20000              # max captured output in bytes (default: 20000)
+[toolset]
+file_toolset = "standard"              # standard | concise | hashline
+
+[toolset.hashline]
+scheme = "chunk"                       # chunk | content_only
+hash_len = 3                           # 1..4
+chunk_size = 8
 
 [toolset.ask_user_question]
 timeout_enabled = true                 # false = wait forever for answers (default: true)
@@ -211,8 +198,7 @@ sessions.
 ### Authentication
 
 Credentials are provider-scoped. Prefer an environment variable declared by `env_key`; use
-`api_key` only when storing a secret in TOML is acceptable. A local key helper is available for
-external secret stores; Grow has no global login lifecycle. See
+`api_key` only when storing a secret in TOML is acceptable. Grow has no global login lifecycle. See
 [Authentication](02-authentication.md) for the full story.
 
 ```toml
@@ -237,23 +223,22 @@ api_backend = "responses"             # chat_completions | responses | messages
 [provider.example.options]
 base_url = "https://api.example.com/v1"
 env_key = "EXAMPLE_API_KEY"           # string or ordered array of env-var names
-query_params = { api-version = "2026-07-22" }
 env_http_headers = { "X-Tenant" = "TENANT_TOKEN" }
 
 [provider.example.models.model-a]
 name = "Model A"
 context_window = 128000                # local context management / auto-compact
+max_output_tokens = 16384              # max_tokens / output_limit also accepted as aliases
 reasoning_efforts = ["none", "high"]
 
 [provider.example.models.model-b]
 api_backend = "messages"              # overrides the provider's responses default
 ```
 
-There is no built-in model to override. `output_limit` maps to `max_tokens` for Chat Completions and
-Messages, and `max_output_tokens` for Responses. `temperature`, `top_p`, `output_limit`, and
-`reasoning_effort` are optional: when neither the request nor model configuration supplies one,
-Grow omits it and lets the BYOK service choose. See [Custom Models](11-custom-models.md) and the
-repository's [`config.example.toml`](../../../../../config.example.toml) for complete examples.
+There is no built-in model catalog to override. Configure per-model output limits via
+`max_output_tokens` (`max_tokens` and `output_limit` are accepted aliases, defaulting to `16384`)
+and declare selectable effort levels via `reasoning_efforts`. See [Custom Models](11-custom-models.md)
+and the repository's [`config.example.toml`](../../../../../config.example.toml) for complete examples.
 
 ### Auto permission classifier
 
@@ -446,10 +431,10 @@ that combines with the local value by tightening the bound, for CI and testing.
 
 ```toml
 [cli]
-minimum_version = "1.1.1"          # updater won't downgrade below this
-maximum_version = "1.9.0"          # updater won't install above this
-required_minimum_version = "1.1.1" # refuse to start below this
-required_maximum_version = "1.9.0" # refuse to start above this
+minimum_version = "3.1.0"          # updater won't downgrade below this
+maximum_version = "3.99.0"         # updater won't install above this
+required_minimum_version = "3.1.0" # refuse to start below this
+required_maximum_version = "3.99.0" # refuse to start above this
 ```
 
 - `minimum_version` (`GROW_MINIMUM_VERSION`) is a soft anti-downgrade floor. The
@@ -475,30 +460,27 @@ A complete config for enterprise use:
 ```toml
 [cli]
 auto_update = false
+required_minimum_version = "3.1.0"
 
 [models]
 default = "company/company-coder"
-output_limit = 65536
-
-[auth_provider.company]
-command = "/usr/local/bin/my-company-auth-provider"
-token_ttl_secs = 3600
 
 [provider.company]
 api_backend = "responses"
 
 [provider.company.options]
 base_url = "https://llm-proxy.acme.com/v1"
-auth_provider = "company"
+env_key = "COMPANY_LLM_TOKEN"
+env_http_headers = { "X-Tenant" = "COMPANY_TENANT_ID" }
 
 [provider.company.models.company-coder]
 name = "Company Coder"
 context_window = 128000
-output_limit = 65536
+max_output_tokens = 65536
 ```
 
-The helper may return a bare key/JWT or JSON with `access_token` and `expires_in`. Expiry precedence
-is `expires_in`, `token_ttl_secs`, then the JWT `exp` claim.
+Inject `COMPANY_LLM_TOKEN` (and any required `env_http_headers` variables) via your workstation
+secret manager or CI runner environment rather than writing credentials into `config.toml`.
 
 ---
 
@@ -616,25 +598,22 @@ Badge format examples:
 
 Common variables are listed below.
 
-### Authentication
+### Models & Credentials
 
 | Variable | Description |
 |----------|-------------|
-| `GROW_API_KEY` | Fallback API key for configured providers that do not declare their own `api_key` or `env_key` |
-
-### Endpoints
-
-| Variable | Description |
-|----------|-------------|
-| `GROW_CLI_CHAT_PROXY_BASE_URL` | Override API proxy base URL |
+| `<PROVIDER_ENV_KEY>` | Environment variable referenced by `[provider.<id>.options].env_key` (or per-model `env_key`) |
+| `GROW_MODEL` | Override `[models].default` with a `<provider>/<model>` catalog ID for new sessions |
 
 ### Features
 
 | Variable | Description |
 |----------|-------------|
-| `GROW_SUBAGENTS` | Enable (`1`) or disable (`0`) subagents |
+| `GROW_LSP` | Enable (`1`) or disable (`0`) LSP integration |
 | `GROW_WEB_FETCH` | Enable (`1`) or disable (`0`) the web_fetch tool |
 | `GROW_WEB_FETCH_ALLOW_LOCAL` | Allow `web_fetch` to explicit loopback hosts only (`localhost` / `127.0.0.0/8` / `::1`). Same as `[web_fetch] allow_local`. Default off; private/metadata stay blocked. |
+| `GROW_SUBAGENT_WORKTREE` | Enable (`1`) or disable (`0`) isolated git worktrees for writable subagents |
+| `GROW_GOAL_VERIFY_COMPLETION` | Require (`1`) or skip (`0`) completion verification for Goal mode |
 | `GROW_AGENT` | Custom agent definition path or name |
 | `GROW_SANDBOX` | Sandbox profile (off, workspace, devbox, read-only, strict; or a custom profile name) |
 
@@ -652,7 +631,6 @@ Common variables are listed below.
 | `GROW_HOME` | Override config directory (default: `~/.grow`) |
 | `GROW_ROOT` | Optional multi-user workspace root used together with `GROW_USER` |
 | `GROW_USER` | User name or relative user directory under `GROW_ROOT`; bare names resolve below `users/` |
-| `GROW_RESPECT_GITIGNORE` | Force gitignore filtering on (`1`) or off (`0`); overrides `[tools] respect_gitignore` |
 
 ## File locations
 

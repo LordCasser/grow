@@ -518,7 +518,7 @@ Key environment variables that affect headless mode:
 
 | Variable                        | Description                                                   |
 | ------------------------------- | ------------------------------------------------------------- |
-| `GROW_API_KEY`                 | Optional fallback API key when a configured provider does not declare `api_key` or `env_key` |
+| `GROW_MODEL`                   | Override the default model (`<provider>/<model>`) for new headless sessions |
 | `GROW_HOME`                    | Override config directory (default: `~/.grow`)                |
 | `GROW_LOG_FILE`                | Path to a log file (used verbatim as the path; works in headless and TUI, honors `RUST_LOG`) |
 | `RUST_LOG`                     | Log level filter (e.g. `debug`). Headless logs to stderr.     |
@@ -546,9 +546,9 @@ grow -p "Run the test suite" --permission-mode always-approve
 
 ## Authentication for Headless Environments
 
-For headless use, provide the selected model provider's `env_key`, configure `api_key`, or use a
-local key helper. `GROW_API_KEY` remains a fallback for providers that declare neither `api_key`
-nor `env_key`. See [Authentication](02-authentication.md).
+For headless use, provide the environment variable referenced by the selected provider's `env_key`
+(or configure `api_key`, or point `base_url` at an unauthenticated loopback endpoint). See
+[Authentication](02-authentication.md).
 
 ---
 

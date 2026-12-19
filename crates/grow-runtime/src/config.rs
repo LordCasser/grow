@@ -2945,6 +2945,48 @@ spine_max_bytes = 0
             raw.get("memory").is_none() && raw.get("plugins").is_none(),
             "config.example.toml must not contain retired v2 [memory] or [plugins] tables"
         );
+        assert!(
+            raw.get("cli").and_then(|c| c.get("worktree_type")).is_none(),
+            "config.example.toml must not include unwired [cli].worktree_type"
+        );
+        assert!(
+            raw.get("toolset").and_then(|t| t.get("bash")).is_none(),
+            "config.example.toml must not include unwired [toolset.bash]"
+        );
+        assert!(
+            raw.get("mcp").and_then(|m| m.get("max_output_bytes")).is_none(),
+            "config.example.toml must not include unwired [mcp].max_output_bytes"
+        );
+        assert!(
+            !text.contains("hooks.PreToolUse"),
+            "config.example.toml must use exact snake_case hooks.pre_tool_use"
+        );
+
+        let uncommented_hook_example = text.replace(
+            "# [[hooks.pre_tool_use]]\n# matcher = \"run_terminal_command|write|search_replace\"\n# hooks = [\n#   { type = \"command\", command = \"/absolute/path/to/guard.sh\", timeout = 10 },\n# ]",
+            "[[hooks.pre_tool_use]]\nmatcher = \"run_terminal_command|write|search_replace\"\nhooks = [\n  { type = \"command\", command = \"/absolute/path/to/guard.sh\", timeout = 10 },\n]",
+        );
+        assert_ne!(
+            uncommented_hook_example, text,
+            "config.example.toml must contain the commented [[hooks.pre_tool_use]] example"
+        );
+        let raw_with_hook: toml::Value = toml::from_str(&uncommented_hook_example)
+            .expect("config.example.toml with uncommented hook block must be valid TOML");
+        let hooks_table = raw_with_hook
+            .get("hooks")
+            .cloned()
+            .expect("config.example.toml must define [hooks]");
+        let parsed_hooks = hooks::config::HooksMap::from_toml_value(hooks_table)
+            .expect("uncommented [hooks] example must parse cleanly via HooksMap::from_toml_value");
+        let groups = parsed_hooks
+            .events
+            .get(&hooks::event::HookEventName::PreToolUse)
+            .expect("uncommented example must register PreToolUse hook");
+        assert_eq!(
+            groups[0].matcher.as_deref(),
+            Some("run_terminal_command|write|search_replace")
+        );
+
         let cfg = RuntimeConfig::from_toml(raw, None)
             .unwrap_or_else(|e| panic!("config.example.toml failed RuntimeConfig::from_toml: {e}"));
         assert!(cfg.default_model.is_some());

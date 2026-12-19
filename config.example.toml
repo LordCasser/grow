@@ -25,7 +25,6 @@ auto_update = false                 # 启动时是否自动检查新版本
 channel = "stable"                  # stable | alpha | enterprise
 crash_handler = true                # 仅本地捕获崩溃日志至 ~/.grow/logs/crash/；无遥测上传
 show_tips = true                    # 启动时显示本地操作提示
-worktree_type = "linked"            # linked | standalone | git
 session_picker_grouped = true       # 会话选择器按仓库分组
 
 # 以下版本边界均为 SemVer：minimum/maximum 约束更新器；required_* 约束启动。
@@ -277,14 +276,9 @@ scheme = "chunk"                    # chunk | content_only
 hash_len = 3                        # 1..4
 chunk_size = 8
 
-[toolset.bash]
-timeout_secs = 120.0
-max_timeout_secs = 36000.0
-output_byte_limit = 20000
-auto_background_on_timeout = true
-foreground_block_budget_ms = 15000
-allow_background_operator = true
-login_shell_capture = false
+[toolset.ask_user_question]
+timeout_enabled = true              # 是否开启交互问卷超时（环境变量 GROW_ASK_USER_QUESTION_TIMEOUT_ENABLED）
+timeout_secs = 1800                 # 启用超时时的等待秒数（默认 1800 / 30 分钟）
 
 [web_fetch]
 enabled = true
@@ -321,9 +315,6 @@ deny = ["Bash(rm -rf *)"]
 # MCP 服务与工具过滤
 # -----------------------------------------------------------------------------
 
-[mcp]
-max_output_bytes = 20000            # 单次 MCP 工具返回内联字节上限
-
 [mcp.disabled_tools]
 # example-server = ["dangerous_tool"]
 
@@ -351,8 +342,8 @@ disabled = ["experimental-skill"]
 disabled = []                       # 全局禁用的 hook 名称列表（仅用户级生效）
 
 # 本地生命周期 Hooks（默认注释，按需启用）：
-# [[hooks.PreToolUse]]
-# matcher = "Bash|write|search_replace"
+# [[hooks.pre_tool_use]]
+# matcher = "run_terminal_command|write|search_replace"
 # hooks = [
 #   { type = "command", command = "/absolute/path/to/guard.sh", timeout = 10 },
 # ]

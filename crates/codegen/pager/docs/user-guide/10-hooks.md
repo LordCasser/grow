@@ -88,7 +88,7 @@ Because hooks are unified under folder-trust, a `--trust` / `/hooks-trust` grant
 | `stop` | An agent turn ends on a genuine completion (not on a user interrupt). | Yes — can block the stop |
 | `stop_failure` | A turn ends because of an API error. | No |
 | `stop_cancelled` | A turn is cancelled by the user (Esc / Ctrl+C) or aborted mid-run. | No |
-| `Notification` | The agent sends a notification. | No |
+| `notification` | The agent sends a notification. | No |
 | `subagent_start` | A subagent starts. | No |
 | `subagent_stop` | A subagent's turn ends (fires once, in the subagent, with stop decision control). | Yes — can block the stop |
 | `pre_compact` | Conversation compaction is about to run. | No |
@@ -130,7 +130,7 @@ Each `.json` file can define hooks for multiple events:
 ### Key Fields
 
 - **Event name** (top-level key): any event listed in [Hook Events](#hook-events). Unrecognized event names are rejected.
-- **matcher** (optional): A regular expression that selects which invocations trigger the hook. What it tests depends on the event: the tool name on tool events (`pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `permission_denied`), the notification type on `Notification`, the subagent type on `subagent_start`/`subagent_stop` (e.g. `explore`), the start source on `session_start` (`startup`, `resume`, …), the end reason on `session_end`, the compaction trigger on `pre_compact`/`post_compact` (`manual` or `auto`), and the error type on `stop_failure` (`rate_limit`, `authentication_failed`, `invalid_request`, `server_error`, `context_window_exceeded`, or `unknown`). A matcher on `stop`, `stop_cancelled`, or `user_prompt_submit` is ignored with a warning (those events always fire). An empty or omitted matcher matches everything. The matcher tests the registered tool name; MCP tools appear under their canonical `mcp__<server>__<tool>` name (e.g. `mcp__linear__save_issue`).
+- **matcher** (optional): A regular expression that selects which invocations trigger the hook. What it tests depends on the event: the tool name on tool events (`pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `permission_denied`), the notification type on `notification`, the subagent type on `subagent_start`/`subagent_stop` (e.g. `explore`), the start source on `session_start` (`startup`, `resume`, …), the end reason on `session_end`, the compaction trigger on `pre_compact`/`post_compact` (`manual` or `auto`), and the error type on `stop_failure` (`rate_limit`, `authentication_failed`, `invalid_request`, `server_error`, `context_window_exceeded`, or `unknown`). A matcher on `stop`, `stop_cancelled`, or `user_prompt_submit` is ignored with a warning (those events always fire). An empty or omitted matcher matches everything. The matcher tests the registered tool name; MCP tools appear under their canonical `mcp__<server>__<tool>` name (e.g. `mcp__linear__save_issue`).
 - **type**: `"command"` (run a script or shell one-liner) or `"http"` (POST the event to a URL).
 - **command**: Path to executable (relative to the JSON file) or inline shell command.
 - **timeout**: Seconds before killing the hook (default: 5, or 600 for `stop`/`subagent_stop` gates). All hook failures (timeouts, crashes, malformed output, missing required env vars) are fail-open: the failure is recorded for the UI scrollback but the tool call is not blocked. Only an explicit `deny` decision returned by the hook blocks a tool call.
@@ -162,7 +162,7 @@ TOML offers two equivalent notations for the inner handlers, and both parse to t
 
 ```toml
 [[hooks.pre_tool_use]]
-matcher = "Bash|Write|Edit"
+matcher = "run_terminal_command|write|search_replace"
 [[hooks.pre_tool_use.hooks]]
 type = "command"
 command = "/opt/guard/pretooluse.sh"
@@ -260,7 +260,7 @@ For events like `session_start` or `post_tool_use`, stdout is ignored. Just exit
 
 ### Environment Variables
 
-Grow sets several environment variables on every hook process. These are useful when writing context-aware or plugin-aware hook scripts.
+Grow sets several environment variables on every hook process. These are useful when writing context-aware hook scripts.
 
 #### Runner-injected variables (always available)
 
@@ -269,22 +269,11 @@ These variables are set by the hook runner for **every** hook:
 | Variable              | Description |
 |-----------------------|-------------|
 | `GROW_HOOK_EVENT`     | The name of the event that triggered the hook (e.g. `pre_tool_use`, `session_start`, `post_tool_use`, `session_end`, `stop`, `notification`). |
-| `GROW_HOOK_NAME`      | The configured name of this specific hook (includes the plugin prefix for plugin-provided hooks). |
+| `GROW_HOOK_NAME`      | The configured name of this specific hook. |
 | `GROW_SESSION_ID`     | The unique identifier of the current Grow session. |
 | `GROW_WORKSPACE_ROOT` | Absolute path to the root of the current workspace. |
 
 These variables are **reserved**. Any values you attempt to set for them via the `env` field in your hook JSON are stripped at load time (a warning is logged), and the runner always injects the real values at spawn time.
-
-#### Plugin hook variables
-
-When a hook originates from a plugin, Grow additionally injects the following variables:
-
-| Variable             | Description |
-|----------------------|-------------|
-| `GROW_PLUGIN_ROOT`   | Absolute path to the plugin's installed directory. |
-| `GROW_PLUGIN_DATA`   | Absolute path to the plugin's writable data directory (for storing plugin state, caches, etc.). |
-
-These values are provided by the plugin system. The plugin adapter ensures the official `GROW_PLUGIN_ROOT` and `GROW_PLUGIN_DATA` values always win over any user-declared values in the hook's `env` map.
 
 #### User-defined environment variables
 
@@ -301,7 +290,7 @@ You can supply additional environment variables for an individual hook handler u
 }
 ```
 
-These variables are passed through to the hook process, but they cannot override the reserved runner or plugin variables listed above.
+These variables are passed through to the hook process, but they cannot override the reserved runner variables listed above.
 
 #### Using variables in `command` and `url` fields
 
@@ -380,7 +369,7 @@ Block dangerous shell commands:
   "hooks": {
     "pre_tool_use": [
       {
-        "matcher": "Bash",
+        "matcher": "run_terminal_command",
         "hooks": [
           { "type": "command", "command": "bin/safe-shell.sh", "timeout": 5 }
         ]

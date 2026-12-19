@@ -34,7 +34,7 @@ pub static USER_GUIDE: &[Doc] = &[
     guide!(
         "02-authentication.md",
         "Authentication",
-        "Provider API keys and command-backed BYOK"
+        "Provider API keys, environment variables, and local endpoints"
     ),
     guide!(
         "03-keyboard-shortcuts.md",
@@ -372,5 +372,38 @@ mod tests {
             USER_GUIDE[0].content,
             "Mismatched stamp must re-extract docs"
         );
+    }
+
+    #[test]
+    fn embedded_docs_exclude_retired_v2_keys_and_invalid_hook_events() {
+        const FORBIDDEN: &[&str] = &[
+            "auth_provider",
+            "GROW_API_KEY",
+            "GROW_CLI_CHAT_PROXY_BASE_URL",
+            "GROW_SUBAGENTS",
+            "GROW_RESPECT_GITIGNORE",
+            "GROW_PLUGIN_ROOT",
+            "GROW_PLUGIN_DATA",
+            "MCP_TIMEOUT",
+            "GROW_MCP_STARTUP_TIMEOUT_SECS",
+            "default_reasoning_effort",
+            "[session]",
+            "respect_gitignore",
+            "[toolset.bash]",
+            "max_output_bytes",
+            "hooks.PreToolUse",
+            "| `Notification` |",
+            "\"toolName\": \"run_terminal_cmd\"",
+        ];
+
+        for doc in all_docs() {
+            for needle in FORBIDDEN {
+                assert!(
+                    !doc.content.contains(needle),
+                    "Embedded doc {} contains retired/invalid token `{needle}`",
+                    doc.filename
+                );
+            }
+        }
     }
 }
