@@ -1044,7 +1044,7 @@ fn format_child_tool_activity(
             IntegrationSearchToolCallBlock::activity(input).to_owned()
         }
         "search_skills" => "Searching skills".to_owned(),
-        "recall_context" => "Recalling context".to_owned(),
+        "recall_context" => grow_runtime::project_recall_context(input, None).activity_label,
         "read_artifact" => "Reading artifact".to_owned(),
         "ask_user" => "Waiting for answer".to_owned(),
         "lsp" => "Running LSP".to_owned(),

@@ -480,6 +480,7 @@ impl ConfigDomainHashes {
         }));
         let retry = hash_json(serde_json::json!({
             "model_retry": cfg.model_retry,
+            "recall": cfg.recall,
             "stream_idle_timeout_ms": cfg.stream_idle_timeout_ms,
         }));
         let mcp = hash_json(serde_json::json!({

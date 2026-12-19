@@ -528,9 +528,27 @@ pub fn map_runtime_storage_error(session_id: &str, err: solaris_agent::Error) ->
         }
         "session-not-found" => StorageError::NotFound(session_id.to_owned()),
         "invalid-session-id" => StorageError::InvalidSessionId(session_id.to_owned()),
-        "session-schema-unsupported" => StorageError::Backend(format!(
-            "session-schema-unsupported: session '{session_id}' uses an unsupported storage schema version (v7 required)"
-        )),
+        "session-schema-unsupported" => {
+            let found = err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("found"))
+                .and_then(Value::as_u64);
+            let supported = err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("supported"))
+                .and_then(Value::as_u64)
+                .unwrap_or(solaris_agent::SESSION_SCHEMA_VERSION);
+            match found {
+                Some(found_ver) => StorageError::Backend(format!(
+                    "session-schema-unsupported: session '{session_id}' uses unsupported storage schema v{found_ver} (v{supported} required)"
+                )),
+                None => StorageError::Backend(format!(
+                    "session-schema-unsupported: session '{session_id}' uses an unsupported storage schema version (v{supported} required)"
+                )),
+            }
+        }
         _ => StorageError::Backend(format!("{} ({}): {}", err.code, err.status, err)),
     }
 }
@@ -1546,5 +1564,62 @@ mod tests {
         let hit_ids: Vec<&str> = hits.iter().map(|e| e.meta.id.as_str()).collect();
         assert_eq!(hit_ids, vec!["sess-par-4", "sess-par-1"]);
         assert!(search_sessions_in(&home, "UNTITLED").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn schema_v8_skips_legacy_v7_in_listings_reports_v8_diagnostic_and_survives_fork_exec_reopen() {
+        assert_eq!(solaris_agent::SESSION_SCHEMA_VERSION, 8);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("grow-home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        // 1. Seed a valid Schema v8 session via maintenance server.
+        let mut v8_meta = GrowSessionMeta::new("sess-v8", Path::new("/ws"));
+        v8_meta.title = Some("Schema v8 session".to_owned());
+        create_metadata_only_session_in(&home, &v8_meta).unwrap();
+
+        // 2. Seed a legacy Schema v7 session journal manually.
+        let v7_dir = session_volume_dir_in(&home, "sess-legacy-v7").unwrap();
+        std::fs::create_dir_all(&v7_dir).unwrap();
+        std::fs::write(
+            v7_dir.join(SESSION_JOURNAL_FILENAME),
+            "{\"version\":1,\"seq\":1,\"changes\":[{\"id\":\"session:meta\",\"value\":{\"sessionId\":\"sess-legacy-v7\",\"schemaVersion\":7,\"createdAt\":\"2026-12-18T00:00:00Z\",\"updatedAt\":\"2026-12-18T00:00:00Z\",\"rootConversationId\":\"main\",\"foregroundConversationId\":\"main\"}}]}\n",
+        )
+        .unwrap();
+
+        // Listings skip `UnsupportedSchema` (v7) cleanly and return only v8.
+        let listed = list_sessions_in(&home, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].meta.id, "sess-v8");
+
+        // Direct metadata / transcript inspection on legacy v7 reports dynamic `v7 (v8 required)`.
+        let err = read_session_meta_in(&home, "sess-legacy-v7")
+            .expect_err("legacy Schema v7 session must fail closed with schema diagnostic");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("session-schema-unsupported")
+                && msg.contains("v7")
+                && msg.contains("(v8 required)"),
+            "expected dynamic Schema v8 diagnostic, got: {msg}"
+        );
+
+        // 3. Verify Solaris v2.0.1 VolumeLock explicit unlock under concurrent child `fork/exec`.
+        let srv = open_maintenance_server(&home).unwrap();
+        for round in 0..8 {
+            let sess = srv.open_session("sess-v8").await.unwrap();
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 0.02"])
+                .spawn();
+            sess.close().await;
+            let reopened = srv
+                .open_session("sess-v8")
+                .await
+                .unwrap_or_else(|e| panic!("round {round} reopen raced with fork/exec: {e}"));
+            reopened.close().await;
+            if let Ok(mut c) = child {
+                let _ = c.wait();
+            }
+        }
+        srv.close().await;
     }
 }

@@ -54,6 +54,274 @@ pub fn skill_search_counts(receipt: &serde_json::Value) -> Option<(usize, usize)
     Some((returned, total))
 }
 
+/// Discriminated Solaris `v2.0.1` `recall_context` execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallContextMode {
+    Search,
+    Range,
+    MessageSlice,
+    Unknown,
+}
+
+/// Normalized presentation projection of a Solaris `v2.0.1` 3-mode `recall_context` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallContextProjection {
+    pub mode: RecallContextMode,
+    /// Header separator (`':'` for Search, `'·'` for Range and MessageSlice).
+    pub separator: &'static str,
+    /// Unclamped semantic subject (query text, unit range, or message/call coordinate).
+    pub subject: Option<String>,
+    /// Concise spinner / child-conversation activity description.
+    pub activity_label: String,
+    /// Status badge text while the call is in progress.
+    pub pending_status: String,
+    /// Status badge text once the call has completed cleanly.
+    pub completed_status: String,
+    /// Unescaped raw UTF-8 slice text when `mode == MessageSlice`.
+    pub slice_text: Option<String>,
+}
+
+fn format_recall_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn trimmed_json_str<'a>(val: Option<&'a serde_json::Value>, key: &str) -> Option<&'a str> {
+    val?.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Project Solaris `v2.0.1` `recall_context` `raw_input` and `raw_output` across Search, Range,
+/// and MessageSlice modes into human-readable header, activity, pagination, and slice text fields.
+pub fn project_recall_context(
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+) -> RecallContextProjection {
+    let mode = match trimmed_json_str(raw_output, "mode") {
+        Some("search") => RecallContextMode::Search,
+        Some("range") => RecallContextMode::Range,
+        Some("message_slice") => RecallContextMode::MessageSlice,
+        _ => {
+            if trimmed_json_str(raw_input, "query")
+                .or_else(|| trimmed_json_str(raw_input, "prompt"))
+                .or_else(|| trimmed_json_str(raw_input, "question"))
+                .is_some()
+            {
+                RecallContextMode::Search
+            } else if trimmed_json_str(raw_input, "startUnitId").is_some() {
+                RecallContextMode::Range
+            } else if raw_input
+                .and_then(|v| v.get("messageIndex"))
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    raw_output
+                        .and_then(|v| v.get("messageIndex"))
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .is_some()
+            {
+                RecallContextMode::MessageSlice
+            } else {
+                RecallContextMode::Unknown
+            }
+        }
+    };
+
+    match mode {
+        RecallContextMode::Search => {
+            let query = trimmed_json_str(raw_input, "query")
+                .or_else(|| trimmed_json_str(raw_output, "query"))
+                .or_else(|| trimmed_json_str(raw_input, "prompt"))
+                .or_else(|| trimmed_json_str(raw_input, "question"))
+                .map(str::to_owned);
+            let completed_status = match trimmed_json_str(raw_output, "status") {
+                Some("no_compacted_history") => "No compacted history".to_owned(),
+                _ => {
+                    let counts = raw_output.and_then(|out| {
+                        let returned = out.get("hits")?.as_array()?.len();
+                        let total = out
+                            .get("totalMatched")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|n| usize::try_from(n).ok())
+                            .unwrap_or(returned);
+                        Some((returned, total))
+                    });
+                    match counts {
+                        Some((returned, total)) if returned < total => {
+                            format!("{returned} of {total} results")
+                        }
+                        Some((1, _)) => "1 result".to_owned(),
+                        Some((returned, _)) => format!("{returned} results"),
+                        None => String::new(),
+                    }
+                }
+            };
+            RecallContextProjection {
+                mode,
+                separator: ": ",
+                subject: query,
+                activity_label: "Searching compacted context".to_owned(),
+                pending_status: "Recalling".to_owned(),
+                completed_status,
+                slice_text: None,
+            }
+        }
+        RecallContextMode::Range => {
+            let start = trimmed_json_str(raw_input, "startUnitId");
+            let end = trimmed_json_str(raw_input, "endUnitId");
+            let subject = match (start, end) {
+                (Some(s), Some(e)) if s != e => Some(format!("{s}..{e}")),
+                (Some(s), _) => Some(s.to_owned()),
+                (None, Some(e)) => Some(e.to_owned()),
+                (None, None) => None,
+            };
+            let is_full = trimmed_json_str(raw_output, "detail")
+                .or_else(|| trimmed_json_str(raw_input, "detail"))
+                == Some("full");
+            let base_status = raw_output
+                .and_then(|out| {
+                    let returned = out.get("units")?.as_array()?.len();
+                    let remaining = out
+                        .get("remainingUnits")
+                        .and_then(serde_json::Value::as_u64);
+                    let has_more = out
+                        .get("hasMore")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    Some(match remaining {
+                        Some(rem) if rem > 0 => {
+                            let total = (returned as u64).saturating_add(rem);
+                            format!("{returned} of {total} units")
+                        }
+                        _ if has_more => format!("{returned}+ units"),
+                        _ if returned == 1 => "1 unit".to_owned(),
+                        _ => format!("{returned} units"),
+                    })
+                })
+                .unwrap_or_default();
+            let completed_status = if !base_status.is_empty() && is_full {
+                format!("{base_status} · full")
+            } else {
+                base_status
+            };
+            RecallContextProjection {
+                mode,
+                separator: " · ",
+                subject,
+                activity_label: "Reading compacted units".to_owned(),
+                pending_status: "Recalling".to_owned(),
+                completed_status,
+                slice_text: None,
+            }
+        }
+        RecallContextMode::MessageSlice => {
+            let msg_idx = raw_input
+                .and_then(|v| v.get("messageIndex"))
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    raw_output
+                        .and_then(|v| v.get("messageIndex"))
+                        .and_then(serde_json::Value::as_u64)
+                });
+            let arg_call_id = trimmed_json_str(raw_input, "callId").or_else(|| {
+                (trimmed_json_str(raw_output, "role") == Some("assistant"))
+                    .then(|| trimmed_json_str(raw_output, "callId"))
+                    .flatten()
+            });
+            let subject = match (msg_idx, arg_call_id) {
+                (Some(idx), Some(cid)) => Some(format!("msg #{idx} ({cid})")),
+                (Some(idx), None) => Some(format!("msg #{idx}")),
+                (None, Some(cid)) => Some(format!("call {cid}")),
+                (None, None) => None,
+            };
+            let input_offset = raw_input
+                .and_then(|v| v.get("offset"))
+                .and_then(serde_json::Value::as_u64);
+            let pending_status = match input_offset {
+                Some(off) if off > 0 => format!("Recalling from {}", format_recall_bytes(off)),
+                _ => "Recalling".to_owned(),
+            };
+            let oversized = raw_output
+                .and_then(|v| v.get("oversized"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let slice_raw = raw_output
+                .and_then(|v| v.get("text"))
+                .and_then(serde_json::Value::as_str);
+            let completed_status = if oversized {
+                "Oversized arguments".to_owned()
+            } else if let Some(out) = raw_output {
+                let next_offset = out.get("nextOffset").and_then(serde_json::Value::as_u64);
+                let total_bytes = out.get("totalBytes").and_then(serde_json::Value::as_u64);
+                let done = out.get("done").and_then(serde_json::Value::as_bool);
+                let slice_len = slice_raw.map(|s| s.len() as u64);
+                let start = out
+                    .get("offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .or(input_offset)
+                    .unwrap_or_else(|| {
+                        next_offset
+                            .zip(slice_len)
+                            .map(|(n, len)| n.saturating_sub(len))
+                            .unwrap_or(0)
+                    });
+                match (next_offset, total_bytes, done) {
+                    (Some(next), Some(total), Some(true)) => {
+                        if start > 0 {
+                            format!(
+                                "{}–{} · done",
+                                format_recall_bytes(start),
+                                format_recall_bytes(next.min(total))
+                            )
+                        } else {
+                            format!("{} · done", format_recall_bytes(total))
+                        }
+                    }
+                    (Some(next), Some(total), _) => format!(
+                        "{}–{} / {}",
+                        format_recall_bytes(start),
+                        format_recall_bytes(next),
+                        format_recall_bytes(total)
+                    ),
+                    (Some(next), None, Some(true)) => format!("{} · done", format_recall_bytes(next)),
+                    (Some(next), None, _) => {
+                        format!("{}–{}", format_recall_bytes(start), format_recall_bytes(next))
+                    }
+                    (None, Some(total), Some(true)) => {
+                        format!("{} · done", format_recall_bytes(total))
+                    }
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let slice_text = slice_raw.filter(|s| !s.is_empty()).map(str::to_owned);
+            RecallContextProjection {
+                mode,
+                separator: " · ",
+                subject,
+                activity_label: "Reading compacted message".to_owned(),
+                pending_status,
+                completed_status,
+                slice_text,
+            }
+        }
+        RecallContextMode::Unknown => RecallContextProjection {
+            mode,
+            separator: ": ",
+            subject: None,
+            activity_label: "Recalling context".to_owned(),
+            pending_status: "Recalling".to_owned(),
+            completed_status: String::new(),
+            slice_text: None,
+        },
+    }
+}
+
 /// Async ReAct cross-step scheduling metadata projected from Solaris v0.12.0
 /// `WatchEvent(type: "tool").schedule`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -83,6 +83,51 @@ impl ModelRetryConfig {
     }
 }
 
+/// Pure local deterministic `recall_context` page and `<unit_spine>` byte budgets (`[recall]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallConfig {
+    pub max_page_bytes: usize,
+    pub spine_max_bytes: usize,
+}
+
+impl Default for RecallConfig {
+    fn default() -> Self {
+        Self {
+            max_page_bytes: solaris_agent::DEFAULT_RECALL_MAX_PAGE_BYTES,
+            spine_max_bytes: solaris_agent::DEFAULT_RECALL_SPINE_MAX_BYTES,
+        }
+    }
+}
+
+impl RecallConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(solaris_agent::MIN_RECALL_MAX_PAGE_BYTES..=solaris_agent::MAX_RECALL_MAX_PAGE_BYTES)
+            .contains(&self.max_page_bytes)
+        {
+            return Err(format!(
+                "[recall].max_page_bytes must be in {}..={} (got {})",
+                solaris_agent::MIN_RECALL_MAX_PAGE_BYTES,
+                solaris_agent::MAX_RECALL_MAX_PAGE_BYTES,
+                self.max_page_bytes
+            ));
+        }
+        if self.spine_max_bytes > solaris_agent::MAX_RECALL_SPINE_MAX_BYTES {
+            return Err(format!(
+                "[recall].spine_max_bytes must be in 0..={} (got {})",
+                solaris_agent::MAX_RECALL_SPINE_MAX_BYTES,
+                self.spine_max_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_solaris_options(self) -> solaris_agent::RecallOptions {
+        solaris_agent::RecallOptions::new()
+            .with_max_page_bytes(self.max_page_bytes)
+            .with_spine_max_bytes(self.spine_max_bytes)
+    }
+}
+
 /// Wire protocol spoken by a configured LLM provider, matching `solaris-agent` v0.5.0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ProviderProtocol {
@@ -329,6 +374,7 @@ pub struct RuntimeConfig {
     pub isolate_subagent_worktrees: bool,
     pub goal_verify_completion: bool,
     pub model_retry: ModelRetryConfig,
+    pub recall: RecallConfig,
     pub stream_idle_timeout_ms: Option<u64>,
 }
 
@@ -363,6 +409,7 @@ impl Default for RuntimeConfig {
             isolate_subagent_worktrees: false,
             goal_verify_completion: false,
             model_retry: ModelRetryConfig::default(),
+            recall: RecallConfig::default(),
             stream_idle_timeout_ms: Some(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
         }
     }
@@ -678,6 +725,7 @@ impl RuntimeConfig {
         );
 
         let (model_retry, stream_idle_timeout_ms) = parse_retry_config(&raw)?;
+        let recall = parse_recall_config(&raw)?;
 
         Ok(Self {
             raw,
@@ -708,6 +756,7 @@ impl RuntimeConfig {
             isolate_subagent_worktrees,
             goal_verify_completion,
             model_retry,
+            recall,
             stream_idle_timeout_ms,
         })
     }
@@ -1097,6 +1146,63 @@ fn parse_retry_config(raw: &toml::Value) -> Result<(ModelRetryConfig, Option<u64
     Ok((cfg, stream_idle_timeout_ms))
 }
 
+/// Strictly parse and validate optional user `[recall]` configuration.
+fn parse_recall_config(raw: &toml::Value) -> Result<RecallConfig, String> {
+    let mut cfg = RecallConfig::default();
+    let Some(recall_val) = raw.get("recall") else {
+        return Ok(cfg);
+    };
+    let Some(tbl) = recall_val.as_table() else {
+        return Err("[recall] must be a TOML table".to_owned());
+    };
+
+    const VALID_KEYS: &[&str] = &["max_page_bytes", "spine_max_bytes"];
+
+    for (key, val) in tbl {
+        match key.as_str() {
+            "max_page_bytes" => {
+                let raw_int = val.as_integer().ok_or_else(|| {
+                    format!(
+                        "[recall].max_page_bytes must be an integer in {}..={} (got {val})",
+                        solaris_agent::MIN_RECALL_MAX_PAGE_BYTES,
+                        solaris_agent::MAX_RECALL_MAX_PAGE_BYTES
+                    )
+                })?;
+                cfg.max_page_bytes = usize::try_from(raw_int).map_err(|_| {
+                    format!(
+                        "[recall].max_page_bytes must be in {}..={} (got {raw_int})",
+                        solaris_agent::MIN_RECALL_MAX_PAGE_BYTES,
+                        solaris_agent::MAX_RECALL_MAX_PAGE_BYTES
+                    )
+                })?;
+            }
+            "spine_max_bytes" => {
+                let raw_int = val.as_integer().ok_or_else(|| {
+                    format!(
+                        "[recall].spine_max_bytes must be an integer in 0..={} (got {val})",
+                        solaris_agent::MAX_RECALL_SPINE_MAX_BYTES
+                    )
+                })?;
+                cfg.spine_max_bytes = usize::try_from(raw_int).map_err(|_| {
+                    format!(
+                        "[recall].spine_max_bytes must be in 0..={} (got {raw_int})",
+                        solaris_agent::MAX_RECALL_SPINE_MAX_BYTES
+                    )
+                })?;
+            }
+            unknown => {
+                return Err(format!(
+                    "unknown key '[recall].{unknown}' (expected one of: {})",
+                    VALID_KEYS.join(", ")
+                ));
+            }
+        }
+    }
+
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 fn parse_permission_rules(raw: &toml::Value) -> PermissionRules {
     let Some(perms) = raw.get("permissions").and_then(toml::Value::as_table) else {
         return PermissionRules::default();
@@ -1124,7 +1230,7 @@ fn parse_permission_rules(raw: &toml::Value) -> PermissionRules {
 /// enforcing an explicit per-key layering policy:
 ///
 /// - User-only (ignored from project): `ui`, `pager`, `dashboard`, `folder_trust`,
-///   `hints`, `retry`, `sandbox.profile`, `sandbox.auto_allow_bash`, `hooks.disabled`,
+///   `hints`, `retry`, `recall`, `sandbox.profile`, `sandbox.auto_allow_bash`, `hooks.disabled`,
 ///   `permissions.mode`, `web_fetch.allow_local`, `web_fetch.proxy_endpoint`.
 /// - Additive-only / security-preserving:
 ///   - `provider.<id>`: when `<id>` already exists in user config, project config may add
@@ -1151,6 +1257,7 @@ pub fn merge_trusted_project_config(base: &mut toml::Value, project: &toml::Valu
         "folder_trust",
         "hints",
         "retry",
+        "recall",
     ];
     const BUILTIN_SANDBOX_PROFILES: &[&str] =
         &["workspace", "devbox", "read-only", "readonly", "strict", "off", "none"];
@@ -2739,5 +2846,62 @@ stream_idle_timeout_ms = 0
         let merged = RuntimeConfig::from_toml(user, None).unwrap();
         assert_eq!(merged.model_retry.max_attempts, 9);
         assert_eq!(merged.stream_idle_timeout_ms, Some(DEFAULT_STREAM_IDLE_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn recall_config_defaults_bounds_and_project_isolation() {
+        let empty = RuntimeConfig::from_toml(toml::from_str("").unwrap(), None).unwrap();
+        assert_eq!(empty.recall, RecallConfig::default());
+        assert_eq!(
+            empty.recall.max_page_bytes,
+            solaris_agent::DEFAULT_RECALL_MAX_PAGE_BYTES
+        );
+        assert_eq!(
+            empty.recall.spine_max_bytes,
+            solaris_agent::DEFAULT_RECALL_SPINE_MAX_BYTES
+        );
+        let solaris_opts = empty.recall.to_solaris_options();
+        assert_eq!(solaris_opts.effective_max_page_bytes(), 16_384);
+        assert_eq!(solaris_opts.effective_spine_max_bytes(), 2_048);
+
+        // Valid boundary overrides including spine_max_bytes = 0 (disable `<unit_spine>`).
+        let valid_raw: toml::Value = toml::from_str(
+            r#"
+[recall]
+max_page_bytes = 32768
+spine_max_bytes = 0
+"#,
+        )
+        .unwrap();
+        let parsed = RuntimeConfig::from_toml(valid_raw, None).unwrap();
+        assert_eq!(parsed.recall.max_page_bytes, 32_768);
+        assert_eq!(parsed.recall.spine_max_bytes, 0);
+
+        for (label, snippet) in [
+            ("non-table", r#"recall = "compact""#),
+            ("unknown-key", "[recall]\nsynthesis = true\n"),
+            ("page-below-min", "[recall]\nmax_page_bytes = 2047\n"),
+            ("page-above-max", "[recall]\nmax_page_bytes = 65537\n"),
+            ("page-negative", "[recall]\nmax_page_bytes = -1\n"),
+            ("page-float", "[recall]\nmax_page_bytes = 4096.5\n"),
+            ("spine-above-max", "[recall]\nspine_max_bytes = 8193\n"),
+            ("spine-negative", "[recall]\nspine_max_bytes = -1\n"),
+        ] {
+            let v: toml::Value = toml::from_str(snippet).unwrap();
+            assert!(
+                RuntimeConfig::from_toml(v, None).is_err(),
+                "expected invalid [recall] case '{label}' to fail closed"
+            );
+        }
+
+        // Trusted project config MUST NOT override user `[recall]`.
+        let mut user: toml::Value =
+            toml::from_str("[recall]\nmax_page_bytes = 24576\nspine_max_bytes = 4096\n").unwrap();
+        let project: toml::Value =
+            toml::from_str("[recall]\nmax_page_bytes = 2048\nspine_max_bytes = 0\n").unwrap();
+        merge_trusted_project_config(&mut user, &project);
+        let merged = RuntimeConfig::from_toml(user, None).unwrap();
+        assert_eq!(merged.recall.max_page_bytes, 24_576);
+        assert_eq!(merged.recall.spine_max_bytes, 4_096);
     }
 }

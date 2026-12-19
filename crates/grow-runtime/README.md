@@ -1,6 +1,6 @@
 # `grow-runtime`
 
-`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v1.5.0`，crates.io）之间。
+`grow-runtime` 是 Grow v3 的薄宿主编排层（Host Orchestration Layer），介于前端表示层（`cli` / `pager` / `pager-minimal`）与独立核心执行引擎 `solaris-agent`（`v2.0.1`，crates.io）之间。
 
 ## 职责边界
 
@@ -26,7 +26,7 @@
    - 保持 `Profile("grow")` 静态指纹与完整 `birth_tools` 上限，将 `/agent`、`/model`、`/effort` 与四种 `Behavior`（`Normal` / `Orchestrator` / `Plan` / `Goal`）映射为原子 Solaris `Directive`（同步切换 `instructions`、`tools`、`allowAskUser` 与 `settlePolicy`，未收窄时显式传 `tools: null` 保留动态 `mcp:*` 工具），并在跨会话恢复时自动持久化/重绑；其中 `Orchestrator` 锁定前台为内置协调角色（拒绝 `/agent` 切换）、仅保留只读探查与根会话专用 `worktree_land` 工具，并通过多对话调度任意子代理完成任务；
    - 同步为启用的子代理（内置 + 自定义 `.grow/agents/*.md` + `--agents`）合成 Solaris 子代理 `ProfileDefinition`（支持 `isolation: worktree` 与 `[subagent].isolate_worktrees`，只读子代理采用 `RetentionPolicy::Ephemeral`，写工具强制 worktree 路径逃逸围栏 `403 worktree-escape-denied`，主对话提供 `worktree_land(diff | apply | discard)` 审阅与落地）。
 4. **多协议 BYOK 路由、动态安全门与 `CompletionGate` 统合（[`config`](src/config.rs)、[`permission`](src/permission.rs)、[`auto_classifier`](src/auto_classifier.rs)、[`hooks_bridge`](src/hooks_bridge.rs)）**：
-   - 解析 `~/.grow/config.toml` 与受信任工作区 `.grow/config.toml`，映射至 Solaris 原生三协议（`chat-completions`、`openai-responses`、`anthropic-messages`）；在根与全部子代理 Profile 上统一注入用户级 `[retry]` 指数退避重试（默认 `max_attempts = 10`、`1s -> 60s` 含等幅抖动与 `Retry-After`）与 `stream_idle_timeout_ms = 300_000`（`0` 禁用），并经独立 `ConfigDomain::Retry` 仅刷新 Profile 支持热更新；
+   - 解析 `~/.grow/config.toml` 与受信任工作区 `.grow/config.toml`，映射至 Solaris 原生三协议（`chat-completions`、`openai-responses`、`anthropic-messages`）；在根与全部子代理 Profile 上统一注入用户级 `[retry]` 指数退避重试（默认 `max_attempts = 10`、`1s -> 60s` 含等幅抖动与 `Retry-After`）、`stream_idle_timeout_ms = 300_000`（`0` 禁用）与 `[recall]` 纯本地确定性召回/压缩锚点目录预算（`max_page_bytes = 16_384`、`spine_max_bytes = 2_048`），并经独立 `ConfigDomain::Retry` 仅刷新 Profile 支持热更新；
    - 通过 `ApprovalPolicy::Dynamic` 读取 `eval_ctx.conversation_metadata["cwd"]`，串联本地 `PreToolUse` Hooks、不可绕过的宿主受保护路径门控（硬拒 `trust.toml`/`bin/`/`cache/`/`logs/`/`state/`，对 `config.toml`/`AGENTS.md`/扩展目录强制 Diff 审批并对 `config.toml` 写入执行加锁语法校验与原子回滚）、`deny > allow > ask` 规则、Unified Diff 预览及 `ConversationHandle::probe()` `Auto` 安全分类器；子进程沙箱由 `sandbox::install_subprocess_policy` 统一下沉到每个 `bash`/Hook/MCP/LSP 子进程（`$GROW_HOME` 内核只读）；
    - 通过 Solaris `CompletionGate.on_before_settle` + `settle_presets["hooks" | "goal"]` 原生承接本地 `Stop` / `SubagentStop` Hooks 与轮内 `Goal` 续跑门控（支持 `SettleDecision::Continue` / `Pause`，无虚假 `Idle`；按 `ctx.bounce_count >= ctx.max_settle_bounces` 短路杜绝重复计数，结合真实 `session.usage()` 累计 token 与 `LiveToolGateState` 根工具推进计数执行预算/阻塞判定，并支持可选 `[goal].verify_completion` 12s 有界超时 fail-open 同模型单次 `ctx.probe()` 完成度审计）。
 5. **原生 Lane-1 `TaskBoard`、多会话常驻 MCP 池、子代理隔离与异步任务统合（[`tools`](src/tools.rs)、[`queue`](src/queue.rs)、[`goal`](src/goal.rs)、[`sideband`](src/sideband.rs)、[`trajectory`](src/trajectory.rs)）**：
@@ -35,7 +35,7 @@
    - 共享 `McpPool` 按池内所有已打开会话的并集维护后端连接，单会话 MCP 与核心内置工具覆盖通过 Solaris 分支级 `OverrideScope::Session` 持久化于会话日志中（跨 `--resume`/`/fork`/`/rewind` 自动回填并按需连接磁盘禁用但本会话启用的 MCP server），另提供 `update_session_limits_for` 封装 `Session::update_limits` 正整数硬上限（与 Goal 软预算解耦）；热更新与 `tools/list_changed` 自动广播刷新全部已打开会话；
    - Grow 按服务并发握手和执行 `tools/list`，把 50 ms 内的变化合并为 Solaris `update_surface` 补丁。新会话注册时从内存快照补齐打开期间到达的变化。服务返回空目录时移除该组。见[工具目录同步契约](../../openspec/specs/extension-runtime/spec.md#requirement-fresh-sessions-observe-concurrent-mcp-catalog-changes)。
    - 通过 `AgentServerOptions.resolve_spawn` 在 `conversation_spawn` 时绑定只读 `conversation_metadata`（含动态 `fast-worktree` 隔离路径）并透传至 `ToolContext`、`ApprovalEvaluationContext` 与 `TurnSettleContext`；
-   - `Monitor`、`scheduler_*`（`/loop`）与跨安全点 `Goal` 续跑通过 `Session::post_to_inbox(...)`（Schema v7 原生 `role: "event"`）唤醒主循环；
+   - `Monitor`、`scheduler_*`（`/loop`）与跨安全点 `Goal` 续跑通过 `Session::post_to_inbox(...)`（Schema v8 原生 `role: "event"`）唤醒主循环；
    - `/btw` 与 `/recap` 走 Solaris `probe()` 旁路零主历史污染；`/trajectory` 读取 `journal.jsonl` 启动本地只读 HTTP 检视服务。
 
 ## 模块导航

@@ -38,7 +38,7 @@ Grow v3 直接复用 Solaris SDK 提供的八项保留协同原语，不再包�
 
 行为契约见 [local-coordination](../../openspec/specs/local-coordination/spec.md) 与 [client-surfaces](../../openspec/specs/client-surfaces/spec.md)。
 
-`grow-runtime` 通过会话级 `WatchStream`（含因果屏障增量合并与 `slow-observer` 快照恢复）订阅 Solaris 监督树事件，并投影为 Schema v7 运行时事件供 Pager TUI 与 Minimal 模式统一渲染：
+`grow-runtime` 通过会话级 `WatchStream`（含因果屏障增量合并与 `slow-observer` 快照恢复）订阅 Solaris 监督树事件，并投影为 Schema v8 运行时事件供 Pager TUI 与 Minimal 模式统一渲染：
 
 - **子对话卡片与工具轨迹**：子对话派生、委派回合（`conversation_delegate`）、工具执行进度、模型/强度重配（`conversation_configure`）与终态结果按各自 `conversationId` 独立追踪，不污染根对话 `"main"` 的在途工具计数或前台轮次生命周期。
 - **只读咨询与收件箱通信**：`conversation_ask` 的只读快照问答与 `conversation_send` 的跨对话消息均以 Solaris `journal.jsonl` 已提交事件为唯一事实源，不依赖可丢失的 UI 投影文件参与恢复；历史会话重放直接从 `journal.jsonl` 还原完整父子协同轨迹。

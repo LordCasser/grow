@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-19
+skip_specs: true
+skip_specs_reason: 修复实时流 recall_context MessageSlice 结构化输出提取与跨平台欢迎页粘贴探测测试，并同步 v3 架构文档与 3.1.0 发行说明，不改变已归档规范契约。

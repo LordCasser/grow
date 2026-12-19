@@ -1,0 +1,4 @@
+- [x] 1. 升级 `Cargo.toml` 与 `Cargo.lock` 中的 `solaris-agent` 至 `2.0.1`，并更新 `storage.rs` 的动态 Schema v8 错误映射与单元测试。
+- [x] 2. 在 `grow-runtime` 中实现用户级 `[recall]`（`RecallConfig` -> `RecallOptions`）解析校验、项目配置隔离、`Profile` 注入与热重载支持，并补充配置与运行时测试。
+- [x] 3. 在 `grow-runtime::events` 与 `pager`（`stream/tracker.rs`、`app/runtime_handler.rs`）中适配三模式 `recall_context`（Search / Range / MessageSlice）标题、分页状态、取消终态与切片正文展示，并更新用户指南及架构说明文档。
+- [x] 4. 运行 `grow-runtime`、`pager`、`pager-minimal`、`pager-render`、`cli` 测试套件与 OpenSpec 严格校验，记录验证结果。

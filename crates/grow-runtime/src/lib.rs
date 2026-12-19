@@ -34,7 +34,7 @@ pub mod worktree;
 
 pub use config::{
     FileToolsetMode, ModelRetryConfig, PermissionMode, PermissionRules, ProviderProtocol,
-    ResolvedModelEntry, RuntimeConfig,
+    RecallConfig, ResolvedModelEntry, RuntimeConfig,
 };
 pub use controller::{
     ControlApplyOutcome, ControlWatermark, DEFAULT_ROOT_PROFILE_ID, ExplicitSkillSelection,
@@ -43,10 +43,10 @@ pub use controller::{
 pub use events::{
     DEFAULT_HISTORY_PAGE_LIMIT, DEFAULT_HISTORY_PAGE_MAX_BYTES, HistoryMeta, HistoryPage,
     HistoryPageQuery, InteractionPrompt, InteractionResolution, MonitorTaskEntry,
-    PlanApprovalOutcome, PlanDecisionReceipt, RuntimeEvent, RuntimeEventEnvelope,
-    RuntimeEventSender, SafePointEntry, SessionRuntimeSnapshot, SubagentEntry,
-    TimelineCatalogEntry, ToolCallLifecycle, ToolCallSchedule, TranscriptMessage,
-    TranscriptToolCall,
+    PlanApprovalOutcome, PlanDecisionReceipt, RecallContextMode, RecallContextProjection,
+    RuntimeEvent, RuntimeEventEnvelope, RuntimeEventSender, SafePointEntry,
+    SessionRuntimeSnapshot, SubagentEntry, TimelineCatalogEntry, ToolCallLifecycle,
+    ToolCallSchedule, TranscriptMessage, TranscriptToolCall, project_recall_context,
 };
 pub use goal::{GoalState, GoalStatus, GoalUsageTotals};
 pub use live_config::{

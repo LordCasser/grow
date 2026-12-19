@@ -6685,6 +6685,7 @@ fn build_runtime_profiles(
             max_output_tokens: None,
             effort: None,
         }),
+        recall: Some(cfg.recall.to_solaris_options()),
         ..ContextOptions::default()
     };
 
@@ -6903,14 +6904,18 @@ pub(crate) fn extract_tool_call_output(tool_val: &Value) -> Option<Value> {
             return Some(raw.clone());
         }
     }
-    if let Some(obj) = tool_val.as_object()
-        && !obj.is_empty()
-        && !obj.contains_key("rawArguments")
-        && !obj.contains_key("prepared")
-        && !obj.contains_key("receiptContent")
-        && !obj.contains_key("callRef")
-    {
-        return Some(tool_val.clone());
+    if let Some(obj) = tool_val.as_object() {
+        let is_call_envelope = obj.contains_key("rawArguments")
+            || obj.contains_key("prepared")
+            || obj.contains_key("receiptContent")
+            || (obj.contains_key("callRef")
+                && (obj.contains_key("dispatchStarted")
+                    || obj.contains_key("turnId")
+                    || obj.contains_key("requestId")
+                    || obj.contains_key("conversationId")));
+        if !obj.is_empty() && !is_call_envelope {
+            return Some(tool_val.clone());
+        }
     }
     None
 }
@@ -13288,6 +13293,65 @@ display_name = "Flash"
         let empty = json!({"name": "noop", "rawArguments": "", "receiptContent": ""});
         assert_eq!(extract_tool_call_input(&empty), None);
         assert_eq!(extract_tool_call_output(&empty), None);
+
+        let tool_fact_envelope = json!({
+            "callRef": "c1",
+            "conversationId": "main",
+            "turnId": "t1",
+            "dispatchStarted": true,
+            "status": "completed",
+        });
+        assert_eq!(extract_tool_call_output(&tool_fact_envelope), None);
+
+        let recall_tool_slice = json!({
+            "mode": "message_slice",
+            "messageIndex": 14,
+            "role": "tool",
+            "name": "bash",
+            "callId": "call_1",
+            "callRef": "cr_1",
+            "offset": 2048,
+            "nextOffset": 6144,
+            "totalBytes": 12288,
+            "done": false,
+            "text": "slice line",
+        });
+        assert_eq!(
+            extract_tool_call_output(&recall_tool_slice),
+            Some(recall_tool_slice.clone())
+        );
+        let projected_tool_slice = crate::project_recall_context(
+            Some(&json!({"messageIndex": 14, "offset": 2048})),
+            extract_tool_call_output(&recall_tool_slice).as_ref(),
+        );
+        assert_eq!(
+            projected_tool_slice.completed_status,
+            "2.0 KB–6.0 KB / 12.0 KB"
+        );
+
+        let recall_oversized_arg_slice = json!({
+            "mode": "message_slice",
+            "messageIndex": 13,
+            "role": "assistant",
+            "name": "edit",
+            "callId": "call_edit_1",
+            "callRef": "cr_edit_1",
+            "oversized": true,
+            "offset": 0,
+            "nextOffset": 0,
+            "totalBytes": 524288,
+            "done": true,
+            "text": "",
+        });
+        assert_eq!(
+            extract_tool_call_output(&recall_oversized_arg_slice),
+            Some(recall_oversized_arg_slice.clone())
+        );
+        let projected_arg_slice = crate::project_recall_context(
+            Some(&json!({"messageIndex": 13, "callId": "call_edit_1"})),
+            extract_tool_call_output(&recall_oversized_arg_slice).as_ref(),
+        );
+        assert_eq!(projected_arg_slice.completed_status, "Oversized arguments");
 
         let read_artifact_val = json!({
             "artifactRef": "p1.64188aa123456789",

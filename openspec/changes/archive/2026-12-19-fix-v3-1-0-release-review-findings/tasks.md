@@ -1,0 +1,3 @@
+- [x] 修复 `extract_tool_call_output` 保留 `recall_context` `MessageSlice` 含 `callRef` 的结构化输出，并补齐单元测试、Pager 夹具与 E2E 断言。
+- [x] 修复 `welcome_submission_waits_for_paste_probe` 为三端通用的 `Ctrl+V` 延迟探测测试，并在 macOS/Windows 下保留 bracketed paste 延迟探测测试。
+- [x] 同步 v3 架构文档、`docs/development.md` 与 `changelogs/3.1.0.md`，并完成全量回归测试、OpenSpec 严格校验与发布预检。

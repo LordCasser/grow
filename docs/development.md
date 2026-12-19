@@ -11,7 +11,7 @@
   - `crates/codegen/pager-render`：终端绘制原语、剪贴板、图片协议与语法/Mermaid 渲染。
   - `crates/codegen/markdown` 负责流式输出和历史回放共用的 Markdown 行布局。代码块的标签显示和正文行范围见[终端展示契约](../openspec/specs/client-surfaces/spec.md#requirement-visible-code-fence-labels-occupy-their-own-line)。
 - **宿主编排层**：
-  - `crates/grow-runtime`：对接 crates.io 公开包 `solaris-agent`（`v1.5.0`）的薄宿主层，通过 SDK 原生目录区分[工具搜索与准入](../openspec/specs/client-surfaces/spec.md#requirement-discovery-results-reflect-the-conversation-receipt)，使用有界、按流合并的实时事件订阅，支持 Schema v7 原生 `role: "event"`、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Provider 覆写、有界自动重试与结构化上游错误诊断透传、工具参数完整保真与按模型窗口自适应输出配额、异步后台 MCP 编排、三层配置覆盖与热更新监听（详见 [crates/grow-runtime/README.md](../crates/grow-runtime/README.md)）。
+  - `crates/grow-runtime`：对接 crates.io 公开包 `solaris-agent`（`v2.0.1`）的薄宿主层，通过 SDK 原生目录区分[工具搜索与准入](../openspec/specs/client-surfaces/spec.md#requirement-discovery-results-reflect-the-conversation-receipt)，使用有界、按流合并的实时事件订阅，支持 Schema v8 原生 `role: "event"`、三模式纯本地确定性 `recall_context` 与 `<unit_spine>` 压缩锚点索引、`usage-statistics@0.4.0`、原生 `BindingFallbackPolicy`、`conversation_delegate`/`conversation_configure`/`conversation_terminate`、单逻辑多协议 Provider 覆写、有界自动重试与结构化上游错误诊断透传、工具参数完整保真与按模型窗口自适应输出配额、异步后台 MCP 编排、三层配置覆盖与热更新监听（详见 [crates/grow-runtime/README.md](../crates/grow-runtime/README.md)）。
 - **本地能力模块**：
   - `crates/codegen/tools` / `crates/codegen/agent`：本地文件读写编辑（含 `concise` / `hashline`）、`bash`、`LSP`、`skills`、`web_fetch` 与角色提示组装。
   - `crates/codegen/mcp`：基于 `rmcp` 的非阻塞异步后台 `stdio` + `Streamable HTTP` MCP 客户端池（支持 `tools/list_changed` 动态刷新）。

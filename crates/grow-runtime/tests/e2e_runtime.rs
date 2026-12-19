@@ -3197,7 +3197,7 @@ async fn e2e_v0_10_0_warm_index_lock_free_inspect_long_prompt_and_fault_tolerant
     let inspector = ctrl_b.inspect_session("sess-v10").await.unwrap();
     let view = inspector.view().unwrap();
     assert_eq!(view.session_id, "sess-v10");
-    assert_eq!(view.schema_version, 7);
+    assert_eq!(view.schema_version, solaris_agent::SESSION_SCHEMA_VERSION);
     inspector.close();
 
     // Offline read seam on `ctrl_b` succeeds lock-free even while `ctrl_a` is open!
@@ -4127,5 +4127,282 @@ async fn pristine_withdrawal_removes_only_its_own_prompt_across_reopen_and_resen
     assert_eq!(ctrl.snapshot().await.unwrap().history.total_turns, 1);
     let messages = proto.requests.lock().unwrap()[1]["payload"]["messages"].to_string();
     assert_eq!(messages.matches("WITHDRAW_ONCE").count(), 1);
+    ctrl.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_solaris_v2_0_1_compaction_unit_spine_three_mode_recall_and_hot_reload() {
+    use grow_runtime::{
+        ConfigDomain, HistoryPageQuery, RecallConfig, RecallContextMode, ToolCallLifecycle,
+        project_recall_context,
+    };
+
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let init_toml = concat!(
+        "[models]\ndefault = \"openai/gpt-5\"\n\n",
+        "[provider.openai]\napi_backend = \"chat_completions\"\n",
+        "[provider.openai.options]\napi_key = \"sk-test\"\n",
+        "[provider.openai.models.gpt-5]\ncontext_window = 128000\nmax_output_tokens = 16384\n\n",
+        "[recall]\nmax_page_bytes = 8192\nspine_max_bytes = 2048\n"
+    );
+    std::fs::write(home.path().join("config.toml"), init_toml).unwrap();
+    let cfg = RuntimeConfig::load_in(home.path(), Some(workspace.path())).unwrap();
+    assert_eq!(
+        cfg.recall,
+        RecallConfig {
+            max_page_bytes: 8_192,
+            spine_max_bytes: 2_048,
+        }
+    );
+
+    let long_detail = format!(
+        "QUANTUM_BEACON_42 architecture decision record: {}",
+        "deterministic-recall-payload ".repeat(40)
+    );
+    let compaction_plan = serde_json::json!({
+        "spans": [
+            {
+                "action": "compact",
+                "startUnitId": "u_1",
+                "endUnitId": "u_2",
+                "summary": "Discussed beacon architecture decision.",
+                "preservedRefs": null
+            },
+            {
+                "action": "keep",
+                "startUnitId": "u_3",
+                "endUnitId": "u_4",
+                "summary": null,
+                "preservedRefs": null
+            }
+        ]
+    });
+    let proto = ScriptedProtocol::new(vec![
+        json!([{"type": "result", "text": long_detail, "stop": "stop"}]),
+        json!([{"type": "result", "text": "Ready for next phase.", "stop": "stop"}]),
+        json!([{"type": "result", "text": compaction_plan.to_string(), "stop": "stop"}]),
+        json!([{
+            "type": "result",
+            "text": "",
+            "toolCalls": [{
+                "id": "call_rc_search",
+                "name": "recall_context",
+                "arguments": "{\"query\":\"QUANTUM_BEACON_42\"}"
+            }],
+            "stop": "tools"
+        }]),
+        json!([{
+            "type": "result",
+            "text": "",
+            "toolCalls": [{
+                "id": "call_rc_range",
+                "name": "recall_context",
+                "arguments": "{\"startUnitId\":\"c_1\"}"
+            }],
+            "stop": "tools"
+        }]),
+        json!([{
+            "type": "result",
+            "text": "",
+            "toolCalls": [{
+                "id": "call_rc_slice",
+                "name": "recall_context",
+                "arguments": "{\"messageIndex\":1,\"offset\":0,\"limit\":64}"
+            }],
+            "stop": "tools"
+        }]),
+        json!([{
+            "type": "result",
+            "text": "",
+            "toolCalls": [{
+                "id": "call_rc_tool_slice",
+                "name": "recall_context",
+                "arguments": "{\"messageIndex\":6,\"offset\":0,\"limit\":64}"
+            }],
+            "stop": "tools"
+        }]),
+        json!([{"type": "result", "text": "Recalled all 3 deterministic modes cleanly.", "stop": "stop"}]),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(home.path().to_path_buf()),
+        cfg,
+        Some(proto.clone()),
+    );
+    let snap = ctrl.new_session(NewSessionParams::default()).await.unwrap();
+    let sid = snap.session_id.clone();
+    let mut rx = ctrl.subscribe();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Record the beacon architecture")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    ctrl.submit_prompt(vec![ContentPart::text("Proceed to phase two")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    // Manual `/compact` -> materializes Schema v8 `<compacted_context>` + `<unit_spine>`.
+    ctrl.compact_session(Some("Preserve architecture summary".to_owned()))
+        .await
+        .unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let req_count_before_turn3 = proto.requests.lock().unwrap().len();
+    assert_eq!(req_count_before_turn3, 3);
+    ctrl.submit_prompt(vec![ContentPart::text("Verify the recalled beacon details")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    // Exactly 5 model requests in Turn 3 (4 tool steps + 1 final answer; 0 recall synthesis requests!).
+    let all_reqs = proto.requests.lock().unwrap().clone();
+    assert_eq!(
+        all_reqs.len(),
+        8,
+        "recall_context must be 100% local deterministic with zero auxiliary LLM requests"
+    );
+    let turn3_wire = all_reqs[3]["payload"]["messages"].to_string();
+    assert!(
+        turn3_wire.contains("<compacted_context") && turn3_wire.contains("<unit_spine>"),
+        "expected Solaris v2.0.1 <compacted_context> with <unit_spine> in wire messages, got: {turn3_wire}"
+    );
+
+    let mut completed_recalls = Vec::new();
+    while let Ok(env) = rx.try_recv() {
+        if let RuntimeEvent::ToolCallState {
+            tool_name,
+            status: ToolCallLifecycle::Completed,
+            raw_input,
+            raw_output,
+            ..
+        } = env.event
+            && tool_name == "recall_context"
+        {
+            completed_recalls.push((raw_input, raw_output));
+        }
+    }
+    assert_eq!(completed_recalls.len(), 4);
+
+    let p_search = project_recall_context(
+        completed_recalls[0].0.as_ref(),
+        completed_recalls[0].1.as_ref(),
+    );
+    assert_eq!(p_search.mode, RecallContextMode::Search);
+    assert_eq!(p_search.subject.as_deref(), Some("QUANTUM_BEACON_42"));
+    // Subword identifier tokenization ("beacon") matches both u_2 (assistant) and u_1 (user).
+    assert_eq!(p_search.completed_status, "2 results");
+
+    let p_range = project_recall_context(
+        completed_recalls[1].0.as_ref(),
+        completed_recalls[1].1.as_ref(),
+    );
+    assert_eq!(p_range.mode, RecallContextMode::Range);
+    assert_eq!(p_range.subject.as_deref(), Some("c_1"));
+    assert!(
+        p_range.completed_status.contains("unit"),
+        "unexpected range status: {}",
+        p_range.completed_status
+    );
+
+    let p_slice = project_recall_context(
+        completed_recalls[2].0.as_ref(),
+        completed_recalls[2].1.as_ref(),
+    );
+    assert!(
+        completed_recalls[2]
+            .1
+            .as_ref()
+            .is_some_and(serde_json::Value::is_object),
+        "expected structured MessageSlice raw_output object, got: {:?}",
+        completed_recalls[2].1
+    );
+    assert_eq!(p_slice.mode, RecallContextMode::MessageSlice);
+    assert_eq!(p_slice.subject.as_deref(), Some("msg #1"));
+    assert!(
+        p_slice.completed_status.starts_with("0 B–64 B / "),
+        "expected live byte-slice progress summary, got: {}",
+        p_slice.completed_status
+    );
+    assert!(
+        p_slice
+            .slice_text
+            .as_deref()
+            .is_some_and(|t| t.starts_with("QUANTUM_BEACON_42")),
+        "expected unescaped slice_text prefix, got: {:?}",
+        p_slice.slice_text
+    );
+
+    // Live WatchStream MessageSlice of a real `role: "tool"` message carries Solaris `callRef`;
+    // `extract_tool_call_output` must preserve its structured JSON object instead of dropping it.
+    let tool_slice_out = completed_recalls[3]
+        .1
+        .as_ref()
+        .expect("expected live raw_output for tool-message MessageSlice");
+    assert_eq!(tool_slice_out["mode"].as_str(), Some("message_slice"));
+    assert_eq!(tool_slice_out["role"].as_str(), Some("tool"));
+    assert!(
+        tool_slice_out["callRef"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected real Solaris callRef on tool-message slice: {tool_slice_out}"
+    );
+    let p_tool_slice = project_recall_context(
+        completed_recalls[3].0.as_ref(),
+        completed_recalls[3].1.as_ref(),
+    );
+    assert_eq!(p_tool_slice.mode, RecallContextMode::MessageSlice);
+    assert_eq!(p_tool_slice.subject.as_deref(), Some("msg #6"));
+    assert!(
+        p_tool_slice.completed_status.starts_with("0 B–64 B / "),
+        "expected live tool-message byte-slice progress summary, got: {}",
+        p_tool_slice.completed_status
+    );
+
+    // Hot-reload `[recall]` on disk -> classifies under `ConfigDomain::Retry` and emits NO `ModelsUpdated`.
+    while rx.try_recv().is_ok() {}
+    let updated_toml = init_toml.replace("spine_max_bytes = 2048", "spine_max_bytes = 0");
+    std::fs::write(home.path().join("config.toml"), updated_toml).unwrap();
+    let changed = ctrl.reconcile_from_disk().await.unwrap();
+    assert!(
+        changed.contains(&ConfigDomain::Retry) && !changed.contains(&ConfigDomain::Models),
+        "expected Retry without Models in changed domains, got: {changed:?}"
+    );
+    assert_eq!(ctrl.config_snapshot().recall.spine_max_bytes, 0);
+    while let Ok(env) = rx.try_recv() {
+        assert!(
+            !matches!(env.event, RuntimeEvent::ModelsUpdated(_)),
+            "[recall] hot-reload must not emit spurious ModelsUpdated"
+        );
+    }
+
+    // Reopen Schema v8 session and verify history pagination preserves all 4 recall_context calls.
+    ctrl.close_session(&sid, "reopen-v8").await;
+    ctrl.load_session(&sid).await.unwrap();
+    let page = ctrl
+        .read_messages_page(
+            &sid,
+            "main",
+            HistoryPageQuery::Latest { limit: 50 },
+            Some(256 * 1024),
+        )
+        .await
+        .unwrap();
+    let recalled_calls: Vec<_> = page
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter())
+        .filter(|tc| tc.name == "recall_context")
+        .collect();
+    assert_eq!(recalled_calls.len(), 4);
     ctrl.shutdown().await;
 }

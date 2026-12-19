@@ -1925,6 +1925,77 @@ fn welcome_typing_and_paste_stay_in_composer_until_submission() {
 
 #[test]
 fn welcome_submission_waits_for_paste_probe() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = project_picker_app();
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let first = key(KeyCode::Char('h'));
+    let InputOutcome::ActionThenForward(action) = app.handle_input(&first) else {
+        panic!("expected welcome input");
+    };
+    let effects = crate::app::root::dispatch::dispatch_before_forward(action, &mut app);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::CreateSession { .. }))
+    );
+    for event in [first, key(KeyCode::Char('2')), key(KeyCode::Backspace)] {
+        app.handle_input(&event);
+    }
+    crate::clipboard::set_clipboard_probe_hook(crate::clipboard::ClipboardProbeHook {
+        text: Some("ello".into()),
+        ..crate::clipboard::ClipboardProbeHook::snapshot_unavailable()
+    });
+    app.handle_input(&Event::Key(KeyEvent::new(
+        KeyCode::Char('v'),
+        KeyModifiers::CONTROL,
+    )));
+    crate::clipboard::clear_clipboard_probe_hook();
+    let agent = &app.agents[&AgentId(0)];
+    assert_eq!(agent.prompt.text(), "h");
+    assert!(agent.question_view.is_none());
+    assert_eq!(agent.paste_probe_in_flight, 1);
+    let effects = dispatch(Action::SendPrompt("h".into()), &mut app);
+    assert!(effects.is_empty());
+    assert!(app.agents[&AgentId(0)].question_view.is_none());
+    let ctx = app
+        .pending_effects
+        .drain(..)
+        .find_map(|effect| match effect {
+            Effect::ProbeClipboardAttachment { ctx, .. } => Some(ctx),
+            _ => None,
+        })
+        .expect("deferred paste must schedule an attachment probe");
+    dispatch(
+        Action::TaskComplete(TaskResult::ClipboardAttachmentProbed {
+            ctx,
+            image: crate::app::actions::ProbedAttachment::NoRaster,
+            file_urls: None,
+        }),
+        &mut app,
+    );
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    assert_eq!(agent.paste_probe_in_flight, 0);
+    assert_eq!(agent.session.queue_len(), 0);
+    assert_eq!(
+        agent.question_view.as_ref().unwrap().stashed_prompt.text,
+        "hello"
+    );
+    let InputOutcome::Action(action) = agent.submit_question_answers_for_test(true) else {
+        panic!("expected current directory");
+    };
+    let effects = dispatch(action, &mut app);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CreateSession { .. }))
+    );
+    assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 1);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn welcome_bracketed_paste_submission_waits_for_paste_probe() {
     check_welcome_paste(
         crate::clipboard::ClipboardProbeHook::snapshot_unavailable(),
         true,

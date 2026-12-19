@@ -2419,7 +2419,10 @@ fn system_tool_activity_description(tc: &event_model::ToolCall) -> Option<String
             })
         }
         "search_skills" => Some("Searching skills".to_owned()),
-        "recall_context" => Some("Recalling context".to_owned()),
+        "recall_context" => Some(
+            grow_runtime::project_recall_context(tc.raw_input.as_ref(), tc.raw_output.as_ref())
+                .activity_label,
+        ),
         "read_artifact" => Some("Reading artifact".to_owned()),
         "search_tools" | "search_tool" => {
             Some(IntegrationSearchToolCallBlock::activity(tc.raw_input.as_ref()).to_owned())
@@ -3005,22 +3008,28 @@ fn system_control_tool_call_to_block(tc: &event_model::ToolCall) -> Option<Other
             (title, status, true, None)
         }
         "recall_context" => {
-            let query = extract_raw_field(tc, "query")
-                .or_else(|| extract_raw_field(tc, "prompt"))
-                .unwrap_or_default();
-            let title = if query.is_empty() {
-                "Recall context".to_owned()
-            } else {
-                format!("Recall context: {}", clamp_activity_subject(&query))
+            let proj =
+                grow_runtime::project_recall_context(tc.raw_input.as_ref(), tc.raw_output.as_ref());
+            let title = match proj.subject {
+                Some(ref subj) if !subj.is_empty() => {
+                    format!("Recall context{}{}", proj.separator, clamp_activity_subject(subj))
+                }
+                _ => "Recall context".to_owned(),
             };
             let status = if pending {
-                "Recalling"
+                if let Some(cue) = async_react_status_label(tc) {
+                    cue.to_owned()
+                } else {
+                    proj.pending_status
+                }
+            } else if cancelled {
+                "Cancelled".to_owned()
             } else if failed {
-                "Failed"
+                "Failed".to_owned()
             } else {
-                ""
+                proj.completed_status
             };
-            (title, status.to_owned(), true, None)
+            (title, status, true, None)
         }
         "read_artifact" => {
             let format_bytes = |n: u64| -> String {
@@ -3270,15 +3279,18 @@ fn system_control_tool_call_to_block(tc: &event_model::ToolCall) -> Option<Other
     if let Some(cid) = target_cid {
         block = block.with_target_conversation_id(cid);
     }
-    let artifact_slice_text = (tool_name == "read_artifact")
-        .then(|| {
-            tc.raw_output
-                .as_ref()
-                .and_then(|v| v.get("text").and_then(|s| s.as_str()))
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .flatten();
+    let artifact_slice_text = if tool_name == "read_artifact" {
+        tc.raw_output
+            .as_ref()
+            .and_then(|v| v.get("text").and_then(|s| s.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else if tool_name == "recall_context" {
+        grow_runtime::project_recall_context(tc.raw_input.as_ref(), tc.raw_output.as_ref())
+            .slice_text
+    } else {
+        None
+    };
     let ct = content_text(tc);
     if failed {
         if cancelled {
@@ -9613,13 +9625,157 @@ mod tests {
         let recall = event_model::ToolCall::new(event_model::ToolCallId::new("r1"), "recall_context")
             .kind(event_model::ToolKind::Other)
             .status(event_model::ToolCallStatus::Completed)
-            .raw_input(Some(serde_json::json!({"query": "auth token flow"})));
+            .raw_input(Some(serde_json::json!({"query": "auth token flow"})))
+            .raw_output(Some(serde_json::json!({
+                "mode": "search",
+                "status": "ok",
+                "query": "auth token flow",
+                "totalMatched": 7,
+                "hits": [{"unitId": "u_1"}, {"unitId": "u_4"}],
+                "hasMore": true,
+                "nextCursor": "rc1.cursor"
+            })));
         let RenderBlock::ToolCall(ToolCallBlock::Other(rblock)) = tool_call_to_block(&recall, None)
         else {
             panic!("expected recall_context system row");
         };
         assert!(rblock.is_system_action());
         assert_eq!(rblock.name, "Recall context: auth token flow");
+        assert_eq!(rblock.summary, "2 of 7 results");
+        assert_eq!(
+            system_tool_activity_description(&recall).as_deref(),
+            Some("Searching compacted context")
+        );
+
+        let recall_no_history =
+            event_model::ToolCall::new(event_model::ToolCallId::new("r1b"), "recall_context")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Completed)
+                .raw_input(Some(serde_json::json!({"query": "legacy"})))
+                .raw_output(Some(serde_json::json!({
+                    "mode": "search",
+                    "status": "no_compacted_history",
+                    "query": "legacy",
+                    "totalMatched": 0,
+                    "hits": [],
+                    "hasMore": false
+                })));
+        let RenderBlock::ToolCall(ToolCallBlock::Other(rnh)) =
+            tool_call_to_block(&recall_no_history, None)
+        else {
+            panic!("expected recall_context no-history row");
+        };
+        assert_eq!(rnh.summary, "No compacted history");
+
+        let recall_range =
+            event_model::ToolCall::new(event_model::ToolCallId::new("r2"), "recall_context")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Completed)
+                .raw_input(Some(serde_json::json!({
+                    "startUnitId": "u_2",
+                    "endUnitId": "u_8",
+                    "detail": "full"
+                })))
+                .raw_output(Some(serde_json::json!({
+                    "mode": "range",
+                    "detail": "full",
+                    "units": [{"unitId": "u_2"}, {"unitId": "u_3"}],
+                    "hasMore": true,
+                    "nextStartUnitId": "u_4",
+                    "remainingUnits": 5
+                })));
+        let RenderBlock::ToolCall(ToolCallBlock::Other(rr_block)) =
+            tool_call_to_block(&recall_range, None)
+        else {
+            panic!("expected recall_context range row");
+        };
+        assert!(rr_block.is_system_action());
+        assert_eq!(rr_block.name, "Recall context · u_2..u_8");
+        assert_eq!(rr_block.summary, "2 of 7 units · full");
+        assert_eq!(
+            system_tool_activity_description(&recall_range).as_deref(),
+            Some("Reading compacted units")
+        );
+
+        let recall_slice_pending =
+            event_model::ToolCall::new(event_model::ToolCallId::new("r3p"), "recall_context")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::InProgress)
+                .raw_input(Some(serde_json::json!({
+                    "messageIndex": 14,
+                    "offset": 2048
+                })));
+        let RenderBlock::ToolCall(ToolCallBlock::Other(rsp_block)) =
+            tool_call_to_block(&recall_slice_pending, None)
+        else {
+            panic!("expected pending recall_context message_slice row");
+        };
+        assert_eq!(rsp_block.name, "Recall context · msg #14");
+        assert_eq!(rsp_block.summary, "Recalling from 2.0 KB");
+        assert_eq!(
+            system_tool_activity_description(&recall_slice_pending).as_deref(),
+            Some("Reading compacted message")
+        );
+
+        let recall_slice_done =
+            event_model::ToolCall::new(event_model::ToolCallId::new("r3"), "recall_context")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Completed)
+                .raw_input(Some(serde_json::json!({
+                    "messageIndex": 14,
+                    "offset": 2048
+                })))
+                .raw_output(Some(serde_json::json!({
+                    "mode": "message_slice",
+                    "messageIndex": 14,
+                    "role": "tool",
+                    "name": "bash",
+                    "callId": "call_bash_1",
+                    "callRef": "call_ref_bash_1",
+                    "offset": 2048,
+                    "nextOffset": 6144,
+                    "totalBytes": 12288,
+                    "done": false,
+                    "text": "exact unescaped slice line"
+                })));
+        let RenderBlock::ToolCall(ToolCallBlock::Other(rs_block)) =
+            tool_call_to_block(&recall_slice_done, None)
+        else {
+            panic!("expected completed recall_context message_slice row");
+        };
+        // Tool message's callId in raw_output must NOT be treated as an argument-slice callId.
+        assert_eq!(rs_block.name, "Recall context · msg #14");
+        assert_eq!(rs_block.summary, "2.0 KB–6.0 KB / 12.0 KB");
+        assert_eq!(rs_block.output.as_deref(), Some("exact unescaped slice line"));
+
+        let recall_arg_slice =
+            event_model::ToolCall::new(event_model::ToolCallId::new("r4"), "recall_context")
+                .kind(event_model::ToolKind::Other)
+                .status(event_model::ToolCallStatus::Completed)
+                .raw_input(Some(serde_json::json!({
+                    "messageIndex": 13,
+                    "callId": "call_edit_1"
+                })))
+                .raw_output(Some(serde_json::json!({
+                    "mode": "message_slice",
+                    "messageIndex": 13,
+                    "role": "assistant",
+                    "callId": "call_edit_1",
+                    "callRef": "call_ref_edit_1",
+                    "oversized": true,
+                    "offset": 0,
+                    "nextOffset": 0,
+                    "totalBytes": 524288,
+                    "done": true,
+                    "text": ""
+                })));
+        let RenderBlock::ToolCall(ToolCallBlock::Other(ra_block)) =
+            tool_call_to_block(&recall_arg_slice, None)
+        else {
+            panic!("expected recall_context argument-slice row");
+        };
+        assert_eq!(ra_block.name, "Recall context · msg #13 (call_edit_1)");
+        assert_eq!(ra_block.summary, "Oversized arguments");
 
         let search_tools = event_model::ToolCall::new(event_model::ToolCallId::new("st1"), "search_tools")
             .kind(event_model::ToolKind::Other)
