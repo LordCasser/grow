@@ -22,19 +22,15 @@ highest-leverage customization:
 - Never edit files under generated/
 ```
 
-## Teach Grow your facts: memory
-
-Start a prompt with `#` (or use `/remember`) to save a note for future
-sessions: `# the staging deploy uses eu-west`.
-
-## Looks, keys, and extensions
+## Appearance, keys, and extensions
 
 - **`/theme`** — color themes (or `auto` to follow your OS); **`/settings`**
-  (or `F2`) for everything else; **`/vim-mode`** if that's your thing.
-- **Skills** (`/skills`) — reusable prompt packages; user-invocable skills
-  become slash commands automatically.
-- **MCP servers** (`/mcps`) and **plugins & hooks** (`/plugins`, `/hooks`).
+  (or `F2`) for compact mode, timestamps, Vim scrollback navigation, and more.
+- **Skills** (`/skills` or `/extensions skills`) — reusable prompt packages in
+  `skills/<name>/SKILL.md`; user-invocable skills become `/` commands.
+- **MCP servers & hooks** (`/mcps`, `/hooks`, or `/extensions`) — inspect and
+  toggle external tool servers and lifecycle hooks per session or in `config.toml`.
 
-Start with `AGENTS.md` and a theme; add the rest when you need it.
+Start with `AGENTS.md` and a theme; add skills, MCP servers, and hooks as needed.
 
 *Go deeper: `/docs Project Rules (AGENTS.md)`, `/docs Skills`, or `/docs MCP Servers`*

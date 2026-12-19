@@ -11,14 +11,14 @@ Grow has two input modes that control how you navigate the scrollback:
 - **Simple mode** (default): Arrow keys for navigation, `Shift+Arrow` for turn navigation, `Space` to focus the prompt, and any letter key auto-focuses the prompt.
 - **Vim mode** (opt-in): `j`/`k` for navigation, `H`/`L` for turn navigation, `J`/`K` for response navigation, `h`/`l` for fold, `e`/`E` for expand/collapse, and `i`/`Tab`/`Space` to focus the prompt.
 
-Simple mode is active by default. To switch to Vim mode, set `vim_mode = true` under `[ui]` in `~/.grow/config.toml`, or toggle it at runtime with `/vim-mode`. See [Configuration](05-configuration.md) for details.
+Simple mode is active by default. To switch to Vim mode, set `vim_mode = true` under `[ui]` in `~/.grow/config.toml`, or toggle it in `/settings` (`F2`). See [Configuration](05-configuration.md) for details.
 
 The tables below document bindings for both modes. The "Key" column shows the Vim-mode binding, and the "Alt Key" column shows the equivalent in simple mode (arrow keys, etc.).
 
 > **Vim-mode required**: Single-letter and `Shift+letter` bindings in the
 > **Scrollback** context (`j/k`, `h/l`, `g/G`, `L/H`, `y/Y`, `o/O`, `r`,
 > `x`, `e/E`, and the `i` insert-mode alt) require `[ui].vim_mode = true`
-> in `~/.grow/config.toml` (or `/vim-mode` to toggle). Arrow keys, `Tab`,
+> in `~/.grow/config.toml` (or toggle it in `/settings`). Arrow keys, `Tab`,
 > `Esc`, `Space`, `PageUp/Down`, and every `Ctrl+letter` shortcut work in
 > both modes.
 
@@ -66,8 +66,8 @@ Control how entries are displayed in the scrollback.
 | `Ctrl+E` | | Expand/collapse all thinking blocks |
 | `r` | | Toggle raw markdown on selected entry |
 
-Setting `respect_manual_folds = true` under `[scrollback.scroll]` in
-`pager.toml` (opt-in, off by default — see
+Setting `respect_manual_folds = true` under `[pager.scrollback.scroll]` in
+`~/.grow/config.toml` (opt-in, off by default — see
 [Configuration](05-configuration.md)) makes a hand-folded block pinned:
 streaming updates and finish events (for example a thinking block ending)
 leave it alone instead of resetting it, and expanding a block while
@@ -136,7 +136,7 @@ Actions that affect the agent session, available from the agent screen.
 | `Ctrl+T` | Agent screen | Toggle the todos pane |
 | `Ctrl+G` | Agent screen (full TUI) | Toggle the tasks pane |
 | `Ctrl+G` | Ordinary composer (minimal mode) | Edit the current draft in an external editor without sending it. If the terminal reserves this chord, choose **Edit Prompt in External Editor** from the command palette. |
-| `Ctrl+L` | Agent screen | Open the extensions modal (**non–VS Code family only**; on VS Code / Cursor / Windsurf / Zed, `Ctrl+L` is mid-turn **interject** and extensions open via `/plugins` / `/hooks`) |
+| `Ctrl+L` | Agent screen | Open the extensions modal (**non–VS Code family only**; on VS Code / Cursor / Windsurf / Zed, `Ctrl+L` is mid-turn **interject** and extensions open via `/extensions`, `/skills`, `/mcps`, or `/hooks`) |
 | `↑` | Prompt focused (empty prompt, normal input mode) | Open the history panel with your last prompt filled in; `↑`/`↓` step through entries (each lands in the input), `↓` at the newest closes the panel, and typing edits the recalled prompt in place. Recalled `!` shell commands re-enter shell mode. `↓` never opens history. |
 | `!` | Prompt focused | Enter shell mode (type `!` on an empty prompt) |
 | `Ctrl+X`, then `M` | Agent screen | Open the configured-model picker |
@@ -155,7 +155,7 @@ Actions that affect the agent session, available from the agent screen.
 
 **Note:** `Ctrl+'` is a Windows alt for `Ctrl+;` — some Windows consoles drop the `Ctrl` modifier on punctuation keys.
 
-Run `/shortcuts` to open the keyboard shortcuts help. It closes with `Esc`.
+Run `/help shortcuts` to open the keyboard shortcuts help. It closes with `Esc`.
 
 ---
 
@@ -199,7 +199,7 @@ While the agent is generating:
 |----------|---------|------------|--------|
 | Default | `Ctrl+Enter` | `Ctrl+I` | Steer the current turn |
 | Apple Terminal | `Ctrl+O` | `Ctrl+Enter`, `Ctrl+I` | Steer the current turn |
-| VS Code family (VS Code, Cursor, Windsurf, Zed) | **`Ctrl+L`** | *(none)* | Steer (`Ctrl+I` not used — Tab / host chat; plugins via `/plugins`) |
+| VS Code family (VS Code, Cursor, Windsurf, Zed) | **`Ctrl+L`** | *(none)* | Steer (`Ctrl+I` not used — Tab / host chat; extensions via `/extensions`) |
 
 In `/multiline` mode, `Shift+Enter` (or `Alt+Enter`) sends while plain `Enter` inserts a newline — except on an **empty** composer mid-turn with a queued follow-up, where plain `Enter` still steers the top prompt row (same as normal mode). (`Ctrl+Enter` steers mid-turn when bound on non–VS Code family; it does not submit a new idle turn.)
 
@@ -209,7 +209,7 @@ Steering is a soft interruption: it targets the current turn identity and preser
 
 > **Windows (non–VS Code family)**: Some consoles drop the `Ctrl` modifier on `Ctrl+Enter` (it can collapse to bare `Enter` or `Ctrl+J`). Use `Ctrl+I` as the alt — letter-key Ctrl chords are stable everywhere. On VS Code family, use **`Ctrl+L`**.
 
-> **VS Code family `Ctrl+L`**: Grow uses it for interject and leaves the extensions shortcut unbound (open plugins with `/plugins` or the command palette). If your terminal profile still maps **Clear** (or another command) to `Ctrl+L`, that host binding can steal the chord — rebind or remove it so the PTY receives form feed (`\x0c`).
+> **VS Code family `Ctrl+L`**: Grow uses it for interject and leaves the extensions shortcut unbound (open extensions with `/extensions` or the command palette). If your terminal profile still maps **Clear** (or another command) to `Ctrl+L`, that host binding can steal the chord — rebind or remove it so the PTY receives form feed (`\x0c`).
 
 ---
 
@@ -223,7 +223,7 @@ Actions available from any screen.
 | `Ctrl+\` | | Open or toggle the [Agent Dashboard](23-dashboard.md) | No |
 | `Ctrl+D` | `Ctrl+Q` | Quit after a second press within one second; execution views suspend their session trees, read-only replay exits its local player | Yes; applies on Welcome, execution views, Dashboard, and read-only replay |
 
-**VS Code family terminal** (VS Code, Cursor, Windsurf, Zed integrated terminals): `Ctrl+D` is the default Quit key; `Ctrl+Q` remains an alias where the host passes it through. Half-page-down uses uppercase **`D`** on all terminals. Custom bindings can reassign either action. Mid-turn interject uses **`Ctrl+L`** (no alternates) because `Ctrl+Enter` / `Ctrl+I` do not reliably reach the PTY; extensions are opened via `/plugins` instead of `Ctrl+L`.
+**VS Code family terminal** (VS Code, Cursor, Windsurf, Zed integrated terminals): `Ctrl+D` is the default Quit key; `Ctrl+Q` remains an alias where the host passes it through. Half-page-down uses uppercase **`D`** on all terminals. Custom bindings can reassign either action. Mid-turn interject uses **`Ctrl+L`** (no alternates) because `Ctrl+Enter` / `Ctrl+I` do not reliably reach the PTY; extensions are opened via `/extensions` instead of `Ctrl+L`.
 
 Normal quit and the first controlled OS quit signal wait for the same suspension confirmation. Saving continues automatically, even when it takes longer than five seconds. If the suspension reports a failure, press `r` to retry. Pressing `f` during saving or after a failure forces quit and may leave the session unable to resume.
 
@@ -268,7 +268,7 @@ Bindings while the [Agent Dashboard](23-dashboard.md) is focused (`Ctrl+\` or `/
 | `Ctrl+\` | Return to the dashboard from session details, or exit the dashboard |
 | `?` | Open the command palette (scrollback focused) |
 
-Use `/shortcuts` in an open session to browse and search keyboard shortcuts.
+Use `/help shortcuts` in an open session to browse and search keyboard shortcuts.
 
 Search prefixes and persistence: [Agent Dashboard](23-dashboard.md).
 
@@ -303,7 +303,7 @@ The TUI supports mouse interaction:
 - **Click** on a scrollback entry to select it
 - **Scroll wheel** to scroll through the scrollback
 - **Click** on the prompt area to focus it
-- **Hover** over the prompt to see a highlight (configurable via `pager.toml`)
+- **Hover** over the prompt to see a highlight (configurable under `[pager.prompt]` in `config.toml`)
 - **Middle click** on Linux X11/XWayland to paste the PRIMARY selection
 
 ---

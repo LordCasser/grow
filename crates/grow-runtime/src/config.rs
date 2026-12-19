@@ -2265,12 +2265,22 @@ async fn probe_single_mcp_server(
     }
 }
 
+pub(crate) fn user_config_display_label_for(home: &Path, default_home: &Path) -> &'static str {
+    if home == default_home {
+        "~/.grow/config.toml"
+    } else {
+        "$GROW_HOME/config.toml"
+    }
+}
+
 pub async fn run_mcp_doctor(cwd: &Path, filter_name: Option<&str>) -> McpDoctorReport {
     use futures::StreamExt as _;
 
     let mut discovered: IndexMap<String, (McpServerConfig, String, bool)> = IndexMap::new();
     let mut user_count = 0usize;
-    let user_cfg = user_config_path();
+    let grow_home = config::grow_home();
+    let user_cfg_label = user_config_display_label_for(&grow_home, &config::default_grow_home());
+    let user_cfg = grow_home.join("config.toml");
     if let Ok(raw) = std::fs::read_to_string(&user_cfg)
         && let Ok(val) = toml::from_str::<toml::Value>(&raw)
         && let Some(tbl) = val.get("mcp_servers").and_then(toml::Value::as_table)
@@ -2280,7 +2290,7 @@ pub async fn run_mcp_doctor(cwd: &Path, filter_name: Option<&str>) -> McpDoctorR
                 && let Ok(cfg) = serde_json::from_value::<McpServerConfig>(jv)
             {
                 user_count += 1;
-                discovered.insert(name.clone(), (cfg, "~/.grow/config.toml".to_owned(), false));
+                discovered.insert(name.clone(), (cfg, user_cfg_label.to_owned(), false));
             }
         }
     }
@@ -2315,14 +2325,14 @@ pub async fn run_mcp_doctor(cwd: &Path, filter_name: Option<&str>) -> McpDoctorR
 
     let mut sources = vec![if user_cfg.is_file() {
         ConfigSourceStatus {
-            path: "~/.grow/config.toml".to_owned(),
+            path: user_cfg_label.to_owned(),
             status: ConfigSourceState::Found {
                 server_count: user_count,
             },
         }
     } else {
         ConfigSourceStatus {
-            path: "~/.grow/config.toml".to_owned(),
+            path: user_cfg_label.to_owned(),
             status: ConfigSourceState::NotFound,
         }
     }];
@@ -2903,5 +2913,42 @@ spine_max_bytes = 0
         let merged = RuntimeConfig::from_toml(user, None).unwrap();
         assert_eq!(merged.recall.max_page_bytes, 24_576);
         assert_eq!(merged.recall.spine_max_bytes, 4_096);
+    }
+
+    #[test]
+    fn user_config_display_label_distinguishes_default_and_custom_grow_home() {
+        let def = Path::new("/Users/alice/.grow");
+        assert_eq!(user_config_display_label_for(def, def), "~/.grow/config.toml");
+        let custom = Path::new("/tmp/custom-grow-home");
+        assert_eq!(
+            user_config_display_label_for(custom, def),
+            "$GROW_HOME/config.toml"
+        );
+    }
+
+    #[test]
+    fn repository_config_example_toml_parses_cleanly_as_v3_runtime_config() {
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("config.example.toml");
+        let text = std::fs::read_to_string(&example_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", example_path.display()));
+        let raw: toml::Value = toml::from_str(&text)
+            .unwrap_or_else(|e| panic!("config.example.toml is invalid TOML: {e}"));
+        assert!(
+            raw.get("permission").is_none(),
+            "config.example.toml must use plural [permissions], not v2 [permission]"
+        );
+        assert!(
+            raw.get("memory").is_none() && raw.get("plugins").is_none(),
+            "config.example.toml must not contain retired v2 [memory] or [plugins] tables"
+        );
+        let cfg = RuntimeConfig::from_toml(raw, None)
+            .unwrap_or_else(|e| panic!("config.example.toml failed RuntimeConfig::from_toml: {e}"));
+        assert!(cfg.default_model.is_some());
+        assert!(!cfg.permission_rules.allow.is_empty());
+        assert!(!cfg.permission_rules.deny.is_empty());
     }
 }

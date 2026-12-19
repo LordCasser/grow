@@ -3,7 +3,7 @@
 The Agent Dashboard is the overview for sessions open in this pager process.
 It provides stable navigation, a read-only preview, session controls, search,
 and a separate input for creating a new session. Open it with `grow dashboard`,
-`/agents`, or `Ctrl+\`.
+`/dashboard`, or `Ctrl+\`.
 
 The dashboard is separate from the Agent-definition view (`/config-agents`) and
 the saved-session picker (`/resume` / `Ctrl+S`).

@@ -1,43 +1,42 @@
 # Session Management
 
-Grow saves every conversation to disk automatically. Whether you work in the TUI, in headless mode, or over agent stdio, Grow records the exchange as a session. You can resume, rewind, or compact it. This document describes how to manage sessions.
+Grow saves every conversation to disk automatically. Whether you work in the TUI or in headless mode, Grow records the exchange as a session. You can resume, fork, rewind, inspect, export, replay, or compact it. This document describes how to manage sessions.
 
 ---
 
 ## What Sessions Are
 
-A session is a persistent conversation with full history. It includes:
+A session is a persistent conversation volume with full causal history. It includes:
 
 - All user prompts and agent responses
 - Tool calls and their results
-- TODO/task list state
-- File snapshots for rewind
+- Task board (`task_board`) and Plan/Goal state
+- Conversation timeline branches for `/rewind`
 - Token usage and turn counts
-- Subagent sessions (when enabled)
+- Child subagent conversations (`conversation_*`)
 
-Sessions are identified by a unique session ID (a UUIDv7 when Grow generates it; a client may supply its own ID with `-s`) and stored on disk under `~/.grow/sessions/`. Set `GROW_HOME` to override the base directory; when it is unset, Grow uses `~/.grow`.
+Sessions are identified by a unique session ID (a UUIDv7 when Grow generates it; a client may supply its own UUID for a new session with `-s`) and stored on disk under `~/.grow/state/sessions/`. Set `GROW_HOME` to override the base directory; when it is unset, Grow uses `~/.grow`.
 
 ---
 
 ## Storage Layout
 
-Grow stores each session in its own directory, grouped by working directory. It URL-encodes the working directory to name the group. When the encoded name exceeds 255 bytes, it instead uses a slug plus a hash and records the original path in a `.cwd` file inside the group.
+Grow v3 stores each session in a flat directory under `$GROW_HOME/state/sessions/<session-id>/` as a pure Solaris Schema v8 session volume, while keeping host-owned tool runtime files separate under `$GROW_HOME/state/session-files/<session-id>/`:
 
 ```
-~/.grow/sessions/<encoded-cwd>/<session-id>/
-  summary.json            # materialized index metadata and title projection
-  timeline.jsonl          # authoritative causal ledger for runtime recovery
-  sidebands/<id>/timeline.jsonl  # independent auxiliary-model ledgers
-  updates.jsonl           # derived ACP replay/display stream
-  prompts/                # immutable content-addressed oversized-prompt blobs
-  resources_state.json    # tool-runtime Resources (separate transactional domain)
-  rewind_points.jsonl     # file snapshots for /rewind undo
-  artifacts/              # immutable content-addressed artifacts referenced by Timeline facts
+~/.grow/state/sessions/<session-id>/
+  journal.jsonl             # authoritative append-only Solaris Schema v8 event journal
+  artifacts/                # immutable content-addressed blobs (compaction, tool outputs, plans)
+  index/manifest.json       # materialized session metadata & conversation tree summary
+  .lock                     # advisory single-writer lock for active sessions
+
+~/.grow/state/session-files/<session-id>/
+  resources.json            # host tool-runtime state (scheduler, background task registry)
 ```
 
-`summary.json` is a rebuildable index entry. It records the model, timestamps, lineage, and the latest canonical title projection; it owns neither conversation content nor title identity. `timeline.jsonl` is the parent causal ledger used to recover model context and lifecycle state. Auxiliary model work lives only in its linked Sideband ledger. `updates.jsonl` is a client replay/display stream and never participates in model-context recovery. `prompts/` contains immutable blobs referenced from Timeline by `artifact:prompt:blake3:<hash>`; local paths are materialized only in the outgoing model request. A fork validates and copies only the blobs referenced by its selected Surface, while state export/import transfers the exact referenced blob set. `resources_state.json` belongs to tool-runtime resources such as scheduler state and citation counters; it is not a second conversation history and is never copied into a fork. The current local TODO plan, links, waits, and review obligations are owned by the session Timeline. The Todo resource and ACP plan updates are projections of that committed plan, including after resume.
+`journal.jsonl` is the single authoritative ledger used to recover model context, lifecycle state, compaction anchors, and timeline branches. `index/manifest.json` caches workspace metadata, title projection, timestamps, active model, sandbox profile, and conversation summaries so `/resume` and `grow sessions list` stay fast without scanning every journal; it can be rebuilt from `journal.jsonl`.
 
-A subagent has its own session directory with its own `summary.json`, `timeline.jsonl`, Sidebands, prompt blobs, and artifacts. The parent Timeline stores only spawn/end facts and an exact reference to the child result; the child Timeline stores its seed-source and terminal result. Session state export/import operates on one session entity at a time, so archiving a full delegation tree requires exporting each referenced child identity as well. A parent can be imported before a child, but resume and other dereferencing operations remain unavailable until the child is present and the causal link validates.
+Child subagent conversations spawned via `conversation_spawn` live inside the same `$GROW_HOME/state/sessions/<session-id>/` volume as their parent conversation rather than creating separate top-level session directories. Host tool state under `state/session-files/<session-id>/` stays isolated from the engine volume.
 
 ---
 
@@ -55,44 +54,35 @@ This clears the current context and begins a new conversation.
 
 ### Exit
 
-Request session-tree suspension and quit Grow:
+Request session suspension and quit Grow:
 
 ```
 /quit
 ```
 
-In the TUI, the default keyboard gesture is `Ctrl+D` twice within one second. The first press only arms confirmation; the second requests suspension of every session tree owned by this process. `Ctrl+C` keeps its input-clearing and current-turn cancellation behavior and never exits. Grow keeps waiting for the session trees to finish saving. Press `f` to force quit if needed, at the risk of losing the ability to resume. If Grow reports a suspension failure, press `r` to retry.
+In the TUI, the default keyboard gesture is `Ctrl+D` twice within one second. The first press arms confirmation; the second closes the active session cleanly and exits. `Ctrl+C` keeps its input-clearing and current-turn cancellation behavior and never exits.
 
-To leave the current session but stay in Grow, use `/home` to return to the welcome screen.
+To leave the current session but stay in Grow, use `/home` to return to the welcome screen, or `/dashboard` (`Ctrl+\`) to open the Agent Dashboard.
 
-### Suspension and recovery
+### Suspension and Recovery
 
-A confirmed exit or update restart preserves the original session and child identities, admitted input, TODO/wait relationships, Turn limits, and Goal state. Resume validates the checkpoint, workspace, routes, and ownership before restoring the unfinished tree. It does not turn a stopped Goal back on or skip a user or permission wait.
+A confirmed exit or update restart preserves the session ID, child conversation histories, task board items, Plan state, and Goal state in `journal.jsonl`. Resuming restores the conversation state and confirmed Behavior/Plan phase without automatically restarting a paused Goal or bypassing a pending user/permission prompt.
 
-When a paused Goal is ready to continue, use `/goal restart` after resume. Grow checks the restored Goal tool catalog before continuing.
+When a paused Goal is ready to continue after resume, run:
 
-Resume restores the confirmed Behavior and Plan phase independently of the transcript. Opening an older history page does not change the current Behavior, restart a completed turn, or add token consumption. An unfinished logical turn keeps its recorded usage across suspension; its eventual result includes the usage recorded before and after resume.
+```
+/goal resume
+```
 
-The main view first loads a recent history window. Scroll toward an unloaded edge to fetch the next segment in the same transcript. Enabling `/timeline` also loads a separate list of prompt positions; clicking a position outside the loaded window reads content around that target directly. A distant jump leaves a visible gap where intervening history has not been loaded. The [continuous history contract](../../../../../openspec/specs/client-surfaces/spec.md#requirement-main-transcript-scrolls-through-bounded-history-windows) records the window behavior; the [accounting contract](../../../../../openspec/specs/session-timeline/spec.md#requirement-suspended-logical-turns-restore-their-accounting-attribution) covers usage across resume.
+Open Tasks with `Ctrl+G` to inspect active or completed background commands, monitors, `/loop` schedules, and child subagent conversations.
 
-Open Tasks with `Ctrl+G`, then press `h` to see interrupted commands in completed history. The elapsed time includes the time a command ran in the foreground before `Ctrl+B`. Older records may display elapsed time based on the available history timestamps.
-
-New child Spawn facts record their birth MCP membership. A suspended child from
-an older version that lacks this fact cannot be cold-resumed for execution;
-its history remains readable. Grow does not infer the missing grant from the
-current configuration or copy old in-memory permits.
-
-Suspension is a durable execution boundary, not a copy of process memory. In-flight model transport and external commands may be interrupted. Their recorded output and outcome remain available; unknown side effects require inspection and commands are not automatically replayed. A forced exit or crash without a valid checkpoint cannot promise the same continuation.
-
-The [session-tree contract](../../../../../openspec/specs/session-timeline/spec.md#requirement-suspended-trees-resume-the-original-identities-automatically) defines recovery, and the [exit contract](../../../../../openspec/specs/client-surfaces/spec.md#requirement-confirmed-quit-waits-for-session-tree-suspension) defines confirmation and failure handling.
-
-### Delete the current session
+### Delete the Current Session
 
 ```
 /delete
 ```
 
-Confirms, then permanently removes the session history and returns to the welcome screen. From `/resume` or the welcome session list, press `d` then `y`. On the [Agent Dashboard](23-dashboard.md), select the session, press `Ctrl+X`, then `D`, and confirm with `Y`. `N` / `Esc` cancels. Repeating `Ctrl+X` only stops work and never deletes history.
+Confirms, then permanently removes the session history and returns to the welcome screen. From `/resume` or the welcome session list, press `d` then `y`. On the [Agent Dashboard](23-dashboard.md), select the session, press `Ctrl+X`, then `D`, and confirm with `Y`. `N` / `Esc` cancels.
 
 ---
 
@@ -100,17 +90,15 @@ Confirms, then permanently removes the session history and returns to the welcom
 
 ### From the TUI
 
-Use the `/resume` command to browse and resume previous sessions:
+Use `/resume` to browse and resume previous sessions:
 
 ```
 /resume
 ```
 
-This opens a session picker that lists recent sessions for the current workspace. Select a session to resume it. The command takes no arguments.
+This opens a session picker that lists recent sessions for the current workspace. Typing in the picker filters by title and searches conversation content; press `Ctrl+/` to trigger full-text search immediately.
 
-Typing in the picker filters the list by title and also searches your conversation content as you type; content matches appear under an "Extended search results" heading. Press `Ctrl+/` to search immediately without the brief pause.
-
-To switch between, rename, or close the sessions that are currently active (the parent session and any forks), use `/agents`.
+To switch between, inspect, or manage active sessions and child subagent conversations, use `/dashboard` (`Ctrl+\`).
 
 ### From the Command Line
 
@@ -120,13 +108,13 @@ Resume a specific session by ID or title:
 grow --resume <session-id-or-title>
 ```
 
-A value that is not a session ID is matched against session titles for the current directory only, ignoring letter case (a simple lowercase comparison) — handy after `/rename`. If several sessions share the title, a single manually renamed session wins over auto-generated duplicates; otherwise the command errors and lists the matching IDs. UUID-shaped values are always treated as session IDs, never titles. Resuming by explicit session ID works from any directory and runs in the session's original working directory (`--cwd` does not relocate an existing session). Scripts should prefer IDs.
+A value that is not a UUID is matched against session titles for the current directory only, ignoring letter case — handy after `/rename`. If several sessions share the title, a single manually renamed session wins over auto-generated duplicates; otherwise the command errors and lists the matching IDs. UUID-shaped values are always treated as session IDs, never titles. Resuming by explicit session ID works from any directory and runs in the session's original working directory (`--cwd` does not relocate an existing session). Scripts should prefer IDs.
 
-Run `grow --resume` without a value to resume the most recent session for the current directory (errors if none exists in that directory).
+Run `grow --resume` without a value (or `grow -c` / `grow --continue`) to resume the most recent session for the current directory.
 
 ### From the Welcome Screen
 
-When you launch `grow`, press `Ctrl+S` on the welcome screen to open the session picker for the current directory. Select a session to resume it.
+When you launch `grow`, press `Ctrl+S` on the welcome screen to open the session picker for the current directory.
 
 ---
 
@@ -134,13 +122,13 @@ When you launch `grow`, press `Ctrl+S` on the welcome screen to open the session
 
 ### Fork
 
-Branch the current session into a peer agent that starts from a copy of the conversation:
+Branch the current session into an independent session starting from a copy of the conversation history:
 
 ```
 /fork [--worktree|--no-worktree] [directive]
 ```
 
-Pass an optional `directive` to set the new session's first prompt. Use `--worktree` or `--no-worktree` to choose whether the fork runs in a new git worktree; omit both to be asked each time. The `--at <turn>` flag is not supported in this version.
+Pass an optional `directive` to set the new session's first prompt. Use `--worktree` or `--no-worktree` to choose whether the fork runs in a new git worktree; omit both to follow your configured worktree hint or be asked.
 
 ### Rename
 
@@ -154,7 +142,7 @@ Rename the current session's title:
 
 ## The /rewind Command
 
-`/rewind` restores files to their state at an earlier point in the conversation. Use it to recover from mistakes.
+`/rewind` branches the conversation timeline back to an earlier user prompt so you can steer the conversation in a different direction.
 
 ```
 /rewind
@@ -162,61 +150,60 @@ Rename the current session's title:
 
 When you run `/rewind` (or press **Esc Esc** within 800ms while idle with an empty prompt and conversation messages), Grow:
 
-1. Shows a list of rewind points (one per user prompt)
-2. Lets you select which point to rewind to
-3. Restores all files to their state at that point
-4. Appends a branch-selection event so the chosen earlier Surface becomes active
+1. Lists the recorded rewind points in the current conversation (one per user prompt)
+2. Lets you select which prompt to rewind back to
+3. Branches the Solaris conversation timeline back to the state immediately before that prompt
+4. Restores that prompt's text into the composer so you can edit and re-submit it
 
-File snapshots are recorded at each prompt, so you can go back to any previous state.
-
-**Important:** `/rewind` modifies files on disk. The changes it reverts are lost unless you have them in git.
+**Important:** `/rewind` rewinds the **conversation timeline only** — it leaves all workspace files on disk untouched. If tools already modified files after that prompt and you want to revert those file changes as well, use `git` (for example `git diff`, `git restore`, or `git checkout`).
 
 ---
 
 ## The /compact Command
 
-`/compact` compresses the conversation history to save context window space. Use it in long sessions where early messages are no longer relevant.
+`/compact` compresses older conversation history to free context window space. Use it in long sessions where early tool outputs are no longer needed verbatim.
 
 ```
 /compact
 /compact [context]
 ```
 
-The optional `context` argument lets you provide additional instructions about what to preserve during compaction.
+The optional `context` argument lets you tell the compactor what details to prioritize in the summary.
 
-Compaction does not delete the conversation. Grow preserves your recent turns verbatim and replaces older closed history spans with a structured `<compacted_context>` anchor containing a summary, preserved artifact references, and a proportional `<unit_spine>` index of compacted units. When exact historical details matter, the agent calls the deterministic, read-only `recall_context` tool in three local modes—keyword search (`query` with pagination `cursor`), closed unit range inspection (`startUnitId` / `endUnitId`), or lossless UTF-8 byte slicing of any message or tool-call arguments (`messageIndex` / `callId` / `offset`)—with zero extra LLM requests and strict page byte caps. Original messages remain immutable on disk and can still be inspected via `/trajectory`, found by session search, or restored on a new branch via `/rewind`.
+Compaction never deletes history from disk. Grow preserves recent turns verbatim and replaces older closed spans with a structured `<compacted_context>` anchor containing a summary, preserved artifact references, and a proportional `<unit_spine>` index (configurable via `[recall]` in `config.toml`). Whenever exact historical details are needed, the agent calls the deterministic, local, read-only `recall_context` tool in three modes — keyword search (`query` with pagination `cursor`), unit range inspection (`startUnitId` / `endUnitId`), or lossless UTF-8 byte slicing (`messageIndex` / `callId` / `offset`) — with zero extra LLM calls and bounded page budgets (`[recall].max_page_bytes`). Original events remain immutable in `journal.jsonl`.
 
 ### Auto-Compact
 
-Grow automatically compacts the conversation when the context window approaches its limit. You will see a notification when auto-compact triggers. The `context_window` setting on your model configuration controls when this threshold is reached.
+Grow automatically compacts the conversation when context usage approaches your configured model `context_window`.
 
 ---
 
-## The /session-info Command
+## The /info and /session-info Commands
 
 View details about the current session:
 
 ```
+/info
 /session-info
 ```
 
 This shows:
 
 - Session title (when set)
-- Shell version
+- Grow version
 - Session ID
 - Working directory
-- Model (with a model hash for coding models)
-- API backend and sandbox profile (when set)
-- Context window usage (used and total tokens, with the percentage used)
+- Active model and API backend
+- Active sandbox profile (when enabled)
+- Context window usage and cumulative token breakdown
 
-In fullscreen and inline modes `/session-info` opens the tabbed usage modal (`Esc` closes it; content never enters the transcript). Click a row — Session ID, working directory, model — to copy it. Minimal mode keeps the inline scrollback output.
+In fullscreen and inline modes `/info` (alias `/session-info`) opens the tabbed session info modal (`Esc` closes it; click a row to copy its value). Minimal mode prints the summary inline.
 
 ---
 
 ## Headless Session Management
 
-In headless mode, you manage sessions through command-line flags:
+In headless mode, manage sessions through command-line flags:
 
 ```bash
 # New session each time (default)
@@ -229,11 +216,9 @@ grow -p "Continue where we left off" -r <session-id-or-title>
 grow -p "What were we doing?" -c
 ```
 
-In headless mode, resume an existing session with `-r`/`--resume`, which errors if the session does not exist, or continue the most recent session in the current directory with `-c`/`--continue` (or bare `-r`). A non-ID value is matched strictly against session titles for the current directory (including `--cwd`), ignoring letter case (a sole manually renamed match wins among duplicates; remaining duplicates error with their IDs; UUID-shaped values always take the ID path) — scripts should pass the session ID from JSON output (see below) to `-r`. Resuming by explicit ID works cross-directory and always runs in that session's original working directory.
+Use `-s`/`--session-id` only to **create** a new session with a **UUID** (errors if the value is not a UUID or already exists). Combine `-s` with `-r`/`-c` only when also passing `--fork-session` to fork history into a new UUID.
 
-Use `-s`/`--session-id` only to **create** a new session with a **UUID** (errors if the value is not a UUID, or if that ID already has a session under the target session directory). It does **not** resume an existing session — that was the old hidden upsert behavior; use `-r`/`-c` instead. Combine `-s` with `-r`/`-c` only when also passing `--fork-session` (forks history into a new ID; optional `-s` names the child UUID). This matches Claude Code’s anti-overwrite model (client preflight under the write cwd; sequential use is reliable, concurrent same-ID is best-effort).
-
-To read the session ID back, request JSON output:
+To read the session ID back in scripts, request JSON output:
 
 ```bash
 grow -p "Hello" --output-format json | jq -r '.sessionId'
@@ -241,32 +226,9 @@ grow -p "Hello" --output-format json | jq -r '.sessionId'
 
 ---
 
-## Agent stdio Session Management
-
-When building with ACP, sessions are managed via protocol methods:
-
-```typescript
-// Create new session
-const { sessionId } = await connection.request("session/new", {
-  cwd: "/path/to/project",
-  mcpServers: [],
-});
-
-// Load existing session
-await connection.request("session/load", {
-  sessionId: "existing-session-id",
-  cwd: "/path/to/project",
-  mcpServers: [],
-});
-```
-
-The agent persists all session updates automatically. Clients can reconnect and load previous sessions by ID.
-
----
-
 ## The grow sessions Subcommand
 
-List or search sessions from the command line. `grow sessions` requires a subcommand:
+List or search local sessions from the command line:
 
 ```bash
 # List recent sessions for the current directory
@@ -275,114 +237,70 @@ grow sessions list
 # Limit the number of results (default 20)
 grow sessions list --limit 50
 
-# Search sessions by keyword (matches titles and prompts)
+# Search local sessions by keyword (matches titles and conversation prompts)
 grow sessions search "rate limit"
 ```
 
-`grow sessions list` shows sessions for the current working directory, grouped by worktree label. Each row lists the session ID, the creation and update dates, the source status, and the summary. `grow sessions search` combines a local SQLite index with remote results.
+`grow sessions list` shows local sessions for the current working directory, including session ID, timestamps, and title/summary from `index/manifest.json`. `grow sessions search` searches local session manifests and journals on disk.
 
 ---
 
 ## Worktree Sessions
 
-When working with subagents or session forks, Grow can create isolated git worktrees per session. Each worktree gets its own copy of the working directory, so file changes in one session do not affect another.
+When working with session forks, `grow -w`, or isolated `coder` subagents (`[subagents] isolate_worktrees = true`), Grow manages isolated git worktrees under `$GROW_HOME/state/worktrees/` (`sessions/`, `pool/`, and `state/worktrees.db`). Each worktree has its own checkout so concurrent file edits do not collide.
 
-Worktree sessions are managed internally through the `grow/git/worktree/*` extension methods. Key operations:
-
-- **Create**: Create a new worktree for an isolated session
-- **Apply**: Merge worktree changes back into the main working directory
-- **Remove**: Clean up a worktree when the session is done
-
-Resume a session in a fresh worktree with `grow -w -r <session-id>`.
+- **CLI worktrees**: Start or resume in a worktree with `grow -w` / `grow -w -r <session-id>`, and inspect or clean up worktrees via `grow worktree`.
+- **Isolated subagent worktrees**: Child `coder` conversations assigned an isolated worktree are fenced to their worktree path; the primary agent inspects, lands, or discards those changes serially using the root-only `worktree_land(action="diff"|"apply"|"discard", conversation_id=...)` tool.
 
 ---
 
-## Session Storage Details
+## Session Inspection, Export, and Replay
 
 ### Trajectory Debugger
 
-Open the causal ledger for the most recent session in the current directory:
+Open the local causal timeline inspector for the most recent session in the current directory:
 
-```
+```bash
 grow trajectory
+grow trajectory <session-id> --no-open
 ```
 
-Pass a session ID to inspect another session, or use `--no-open` to print the local URL without launching a browser. The page incrementally tails the main and Sideband timelines, defaults to aligned Input / Model / Tools lanes, and can regroup the same filtered events by layer, actor, class, or producer. Subagents currently share their family lane, while each ledger row retains the child ID; tool producers use names such as `tool:read_file`. Scrolling away from the live tail pauses following and exposes a single **Jump to live** action; scrolling to the top pages backward automatically. Layer, actor, class, producer, visibility, diagnostic outcome, and text filters remain separate from the timeline view. Selecting a row opens its canonical event inspector with exact Parent, Pair, Turn, and Step navigation, and the current view, filters, relation scope, and selected event stay in the URL for refresh or sharing. Agent/Behavior prompt-context changes and reprojections receive their own visible timeline marks, while terminal outcomes and model request metrics use type-specific summaries. Each launch uses a random URL token, rejects non-loopback bind addresses and non-local Host headers, and never mutates the session.
+`grow trajectory` serves a loopback-only viewer with a random URL token over `journal.jsonl`, allowing you to inspect turns, model requests, tool calls, compaction boundaries, and child subagent conversations without mutating the session.
 
-### Export a transcript tree
+### Export a Transcript Tree
 
-Export a session and its required subagent sessions as Markdown:
+Export a session and its child subagent conversations as Markdown:
 
-```sh
+```bash
 grow export <session-id>
 grow export <session-id> ./reviewed-session
 ```
 
-Without an output path, Grow creates `./<session-id>/` in the current directory. An explicit path names the output directory. Each agent has its own `transcript.md`; child transcripts live under `subagents/<child-session-id>/`, recursively, and the parent transcript links to its direct children. Grow rejects an existing destination instead of merging or overwriting it. CLI export writes files and does not use the clipboard.
+Without an output path, Grow creates `./<session-id>/` in the current directory with `transcript.md` and `subagents/<child-id>/transcript.md` files. Grow refuses to overwrite an existing destination directory.
 
-The trajectory debugger also has a **Download conversation** action. It downloads a `.tar.gz` containing the same session-named directory and transcript tree, independent of the page's current filters.
+### Replay a Session
 
-Each export captures fixed ledger frontiers. A session may keep appending while the captured transcript is read; later records and unfinished final lines are excluded. Missing required sources, corrupt committed records, or inconsistent cross-session links fail the export. The capture is not an atomic transaction across all agents; retry after the writer settles if a required causal link is not yet available.
+Replay a saved session in a read-only terminal viewer:
 
-Transcript files are synced before an export is completed. Unix also syncs the containing directories, including the destination parent after publication; other platforms skip directory-handle operations when the standard filesystem API does not support them. Errors from file writes, file syncs, and supported directory syncs still fail the export. A parent-sync error after publication can leave the complete tree at the target while reporting failure. See the [portable transcript sync contract](../../../../../openspec/specs/client-surfaces/spec.md#requirement-transcript-tree-export-syncs-files-portably).
-
-The [client-surfaces contract](../../../../../openspec/specs/client-surfaces/spec.md#requirement-cli-export-writes-a-session-transcript-directory-tree) defines the verified delegation tree and publication rules.
-
-### Replay a session
-
-Replay a saved session in a read-only terminal page:
-
-```sh
+```bash
 grow replay <session-id>
 grow replay <session-id> --speed 4
 ```
 
-Playback defaults to `1×`; `--speed` accepts a finite positive number within the playback clock's range. The bottom panel replaces the session input area with playback state, speed, progress, historical time, and controls. Press **F8** from any view, or **Space** in the transcript, to pause or continue. **+** / **-** changes speed, and **]** advances to the next saved record while preserving a paused state. Use **Tab** / **Shift-Tab** to select rows, **Enter** to inspect a row, **←** / **→** to fold, **/** to search already displayed text, and **End** to follow the latest output. Click a subagent card to enter its captured process. **Esc** / **q** closes the current search, selection, detail, or child page one layer at a time; **Ctrl+D** twice within one second exits the read-only replay without starting execution. **Ctrl+C** retains local cancel/control behavior and never exits. The finished replay stays open for reading.
+Replay renders recorded conversation and tool events without reconnecting models, running tools or hooks, or modifying session files. Use **F8** or **Space** to pause/resume, **+** / **-** to adjust speed, **]** to step forward, and **Ctrl+D** twice within one second to exit.
 
-Replay captures the selected session and its valid descendant tree before entering the TUI, then only renders recorded information. It does not reconnect an agent, send prompts, execute recorded tools or hooks, answer old permission requests, or modify session files. Assistant and thinking text streams at an approximate pace because the original per-token timing is not stored. You can also start directly from a child session ID. Background-task stdout that was not captured in the transcript is labeled unavailable rather than read from a current task store.
+### Persistence Format and Disk Usage
 
-Recorded cancellation and failure reasons remain visible. A new prompt does not imply that an earlier pending tool succeeded: without its own terminal record, the tool stays unfinished at the captured snapshot. Due cancellation, user input, and tool boundaries complete the preceding text reveal immediately; pausing freezes both events and text. Pasted text is ignored. Replay uses a captured snapshot and does not follow subsequent session writes.
-
-Recorded Behavior changes and Plan phases appear during playback. Goal setup, pause, restart, completion, and clear update the displayed goal; cancellation of a turn alone does not stop it. Only recorded continuations are played, and old confirmation requests never become interactive approvals. If the display cache omits the latest Behavior or Goal state, a labeled captured-state notice restores the verified endpoint. Missing intermediate timing and unsaved interaction screens cannot be reconstructed.
-
-The [client-surfaces replay contract](../../../../../openspec/specs/client-surfaces/spec.md#requirement-cli-replay-runs-an-isolated-observational-tui) covers the read-only and timing boundaries.
-
-Historical timestamps use the local timezone offset at each recorded instant; if that offset cannot be resolved, they use UTC. A reliably bounded IDLE gap strictly longer than 30 seconds is shown as “跳过 xx IDLE 时间” and takes one second of playback time before speed scaling. A cold-recovery gap is labeled as an estimate. Active agents, tools, hooks, sidebands, and background tasks protect their recorded execution spans from ordinary IDLE compression. When a permission wait or timestamp boundary cannot be proven, replay remains conservative; use **]** to move ahead explicitly. Older sessions can lack the facts needed to recover exact timing or historical auxiliary output.
-
-### Persistence Format
-
-Grow stores runtime causality as newline-delimited JSON (JSONL). Each line in `timeline.jsonl` is a sequenced, self-contained lifecycle fact. This format supports:
-
-- Incremental writes (append-only during a session)
-- Deterministic recovery by folding one ordered ledger
-- Easy debugging through `grow trajectory` (each line is valid JSON)
-
-`summary.json` is plain JSON rather than JSONL. `timeline.jsonl` is the source of truth for session content, agent execution, Behavior/Goal control, and recoverable analytics snapshots; `updates.jsonl` remains the client replay stream. `grow sessions search` additionally maintains a local SQLite FTS5 index over session titles and prompts for fast keyword search.
-
-### Session Metadata
-
-`summary.json` records, among other fields:
-
-- `info` -- the session ID and working directory
-- `title`, `title_source`, and `title_event_seq` -- a rebuildable cache of the latest canonical `session/title` Timeline event
-- `created_at` and `updated_at` -- creation and last-update timestamps
-- `num_messages` -- client replay-update count
-- `current_model_id` -- the model in use
-- `parent_session_id` -- the source session for a fork or restore
-- `agent_name` -- the agent definition active when the session was last saved
-
-`summary.json` does not own the title. Generated titles, fallbacks, and `/rename` all append `session/title` events; title generation runs as a separately inspectable Sideband. The summary fields above are only a list/search cache and are repaired from Timeline on load.
-
-### Disk Usage
-
-Rewind point snapshots (copies of modified files) are the largest contributor to disk usage in sessions that modify many files. `/compact` reduces active model context, but intentionally does not discard the causal history required for recovery and cross-compaction rewind.
+- **`journal.jsonl`**: Append-only newline-delimited JSON (Solaris Schema v8) recording every turn, message, tool call, approval decision, compaction anchor, and child conversation event.
+- **`index/manifest.json`**: Plain JSON summary of session metadata (session ID, working directory, title, timestamps, active model, sandbox profile, parent session lineage) cached for fast listing and repairable from `journal.jsonl`.
+- **`artifacts/`**: Content-addressed blobs storing oversized tool outputs, submitted Plan Markdown snapshots, and compaction data. Use `grow du` to inspect disk usage across `$GROW_HOME`.
 
 ---
 
 ## Tips
 
 - Use `/new` to start fresh when your current context is no longer relevant.
-- Use `/compact` proactively in long sessions to keep the context window effective.
-- Use `/rewind` to undo mistakes; it restores actual file snapshots instead of relying on the agent to reconstruct earlier state.
-- In headless mode, capture the `sessionId` from JSON output and pass it to `-r` to build multi-step automations that maintain context.
-- Check `/session-info` to see how much of your context window has been used.
+- Use `/compact` proactively in long sessions; `recall_context` lets the agent page through compacted details on demand.
+- Use `/rewind` (`Esc` twice) to branch the conversation timeline back to an earlier prompt without modifying workspace files on disk.
+- In headless mode, capture `sessionId` from `--output-format json` and pass it to `-r` for multi-step automations.
+- Check `/info` (`/session-info`) to monitor context window consumption and token usage.

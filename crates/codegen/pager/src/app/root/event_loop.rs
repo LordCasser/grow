@@ -978,7 +978,7 @@ pub(crate) async fn run(
         );
     }
 
-    // Apply initial config (may come from existing ~/.grow/pager.toml).
+    // Apply initial config (from [pager] in $GROW_HOME/config.toml).
     let mut initial_config = config_watcher.current().clone();
     // The cache holds the USER compact value; the render value is derived
     // (auto-compact while the startup terminal is short).
@@ -1747,9 +1747,9 @@ pub(crate) async fn run(
             // Hot-reload: config file changed (dev mode) or initial load.
             Ok(()) = config_watcher.changed() => {
                 let mut config = config_watcher.current().clone();
-                // Preserve fields persisted via `~/.grow/config.toml [ui]`
-                // rather than `~/.grow/pager.toml`. The watcher only knows
-                // about pager.toml, so a hot-reload would otherwise revert
+                // Preserve fields persisted via `[ui]` in `$GROW_HOME/config.toml`
+                // rather than `[pager]`. `ConfigWatcher` only parses `[pager]`
+                // appearance tables, so a hot-reload would otherwise revert
                 // these to their hardcoded defaults. Compact carries the
                 // PRE-reload render value; the canonical re-derive below owns
                 // any correction, so its fast path cannot skip a needed

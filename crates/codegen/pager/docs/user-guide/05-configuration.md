@@ -9,23 +9,21 @@ Grow reads settings from config files, environment variables, and CLI flags. Thi
 Global settings resolve highest-priority first:
 
 1. **CLI flags** (e.g. `--permission-mode always-approve`, `--model`, `--sandbox`)
-2. **Environment variables** (e.g. `GROW_API_KEY`, `GROW_MEMORY`)
+2. **Environment variables** (e.g. `GROW_MODEL`, `GROW_SANDBOX`)
 3. **Global config** (`$GROW_HOME/config.toml`)
 4. **Built-in defaults**
 
-Project `.grow/config.toml` files are not deep-merged into the global config. Grow discovers them
-from the repository root toward the current directory and only the following subsystem loaders read
-them:
+Trusted project `.grow/config.toml` files overlay `$GROW_HOME/config.toml` under an explicit per-key security policy:
 
-| Project section | Overlay unit | Trust behavior |
+| Project section | Overlay rule | Trust behavior |
 |-----------------|--------------|----------------|
-| `[mcp_servers.<name>]` | Same-name entry is replaced as a whole; the nearest definition wins | Project winner is admitted only after folder trust |
-| `[plugins].paths` | Paths accumulate from root to cwd | Project paths are admitted only after folder trust |
-| `[plugins].disabled` | Disabled IDs accumulate | Tightening-only; remains effective for an untrusted project |
-| `[permission]` rules | Global and trusted-project rules accumulate; evaluation resolves `deny > ask > allow` | Project rules require folder trust |
-| `[mcp].max_output_bytes` | Nearest project value wins when no environment override is set | Project value requires folder trust |
+| `[mcp_servers.<name>]`, `[mcp]`, `[lsp.servers.<name>]` | Project entries overlay user entries of the same name | Admitted only after folder trust |
+| `[permissions]` (`allow`, `ask`, `deny`) | `deny` unions user and project rules; `allow`/`ask` overlay (`deny > ask > allow`); `mode` is user-only | Admitted only after folder trust |
+| `[skills]`, `[hooks]` (event tables), `[toolset]`, `[web_fetch]` | Project settings overlay (`[hooks].disabled`, `allow_local`, and `proxy_endpoint` remain user-only) | Admitted only after folder trust |
+| `[models]`, `[provider]`, `[agent]`, `[subagents]`, `[goal]` | Project may select models/agents or add new models without overriding existing user provider endpoints/credentials or `[subagents].permission_mode` | Admitted only after folder trust |
+| `[sandbox.profiles.<name>]` | Additive custom profile names only (cannot shadow built-in or user profiles) | Admitted only after folder trust |
 
-All other `config.toml` sections load only from `$GROW_HOME/config.toml`.
+User-only sections (`[cli]`, `[ui]`, `[pager]`, `[dashboard]`, `[folder_trust]`, `[retry]`, `[recall]`, `[sandbox].profile`, `[sandbox].auto_allow_bash`, `[permissions].mode`, `[hooks].disabled`) load exclusively from `$GROW_HOME/config.toml`.
 
 ---
 
@@ -38,6 +36,7 @@ Location: `~/.grow/config.toml`. If the file is missing, Grow uses its built-in 
 ```toml
 [cli]
 auto_update = true                     # check for updates on launch
+crash_handler = true                   # local crash capture under ~/.grow/logs/crash/ (no telemetry)
 
 [models]
 default = "example/model-a"           # provider/model used for new sessions
@@ -70,14 +69,19 @@ page_flip_on_send = true               # pin a just-sent prompt at the top of th
 screen_mode = "fullscreen"             # default render mode: "fullscreen" | "minimal"
                                        # (unset → fullscreen); set via /settings → Default screen mode
 
-[features]
-lsp_tools = false                      # expose the lsp tool
-codebase_indexing = true               # code graph indexing (default: true)
-remote_fetch = false                   # disable optional catalog/settings fetches; explicit BYOK
-                                       # provider requests are unaffected
+[lsp]
+enabled = true                         # enable LSP integration and the lsp tool (env: GROW_LSP)
 
-[diagnostics]
-crash_handler = true                   # local crash capture; Grow has no telemetry exporter
+[retry]
+max_attempts = 10                      # 1..=10 exponential-backoff attempts (user-only)
+initial_delay_ms = 1000                # 0..=60000
+max_delay_ms = 60000                   # 0..=300000 (>= initial_delay_ms)
+retry_on_mid_stream = true
+stream_idle_timeout_ms = 300000        # 0 disables stream idle timeout, or 1..=86400000
+
+[recall]
+max_page_bytes = 16384                 # 2048..=65536 per-call recall_context page budget (user-only)
+spine_max_bytes = 2048                 # 0..=8192 <unit_spine> index budget (0 disables)
 
 [session]
 auto_compact_threshold_percent = 75    # auto-compact at this % of context window (default: 75)
@@ -88,31 +92,6 @@ non_interactive_permission_prompt_timeout_secs = 10 # headless/CI deadline; both
 [tools]
 respect_gitignore = false              # default: false; set true to make every tool skip gitignored files
 ```
-
-### Local announcements
-
-Grow does not download announcements. The welcome page, Dashboard, and session banner read the
-final local `announcements` array and update when the configuration file changes:
-
-```toml
-[[announcements]]
-id = "team-notice"
-title = "Notice"
-message = "Local announcement text"
-severity = "info"                    # info | warning | critical | promo
-dismissible = true
-persistent = false
-expires_at = "2026-12-31T23:59:59Z" # optional RFC 3339 timestamp
-
-[announcements.cta]
-label = "Open docs"
-url = "https://example.com/docs"
-caption = "Optional"
-```
-
-When `announcements` is absent, Grow shows its built-in provider-neutral notice. A configured
-non-empty array replaces that notice completely. Set `announcements = []` to disable announcements.
-Hidden announcement IDs remain local in `~/.grow/announcements.json`.
 
 #### Input mode
 
@@ -163,7 +142,7 @@ You can also override this with `GROW_DEFAULT_SELECTED_PERMISSION`, which is han
 | `false` (default) | Bare-letter and `Shift+letter` keys (`j`/`k`, `h`/`l`, `g`/`G`, `y`/`Y`, `o`/`O`, `r`, `x`, `e`/`E`, `H`/`L`, plus `i`) are suppressed in the scrollback: pressing one focuses the prompt and types the character. Arrows, `Tab`, `Space`, `PageUp`/`PageDown`, and every `Ctrl+letter` shortcut still navigate. `Esc` is **not** a scrollback key — it cancels a running turn, and while idle follows the clear / rewind policy (see [Keyboard Shortcuts](03-keyboard-shortcuts.md#escape)). |
 | `true` | All vim-style scrollback bindings are active, exactly as listed in [Keyboard Shortcuts](03-keyboard-shortcuts.md). Mid-turn `Esc` is swallowed in this mode (use Stop Turn or `Ctrl+C` to cancel); minimal mode keeps Esc-cancel regardless. Quit uses the global confirmed `Ctrl+D` shortcut. |
 
-Toggle it at runtime with `/vim-mode`, or from `/settings` → **Vim scrollback navigation**. Grow writes the change to `[ui] vim_mode` immediately and applies it to every future pager session, including new agents and subagents in the same process. There's no per-session override — `config.toml` is the source of truth on next launch. `vim_mode` is independent of `simple_mode`.
+Toggle it from `/settings` → **Vim scrollback navigation**. Grow writes the change to `[ui] vim_mode` immediately and applies it to every future pager session, including new agents and subagents in the same process. There's no per-session override — `config.toml` is the source of truth on next launch. `vim_mode` is independent of `simple_mode`.
 
 #### Screen mode
 
@@ -172,7 +151,7 @@ Toggle it at runtime with `/vim-mode`, or from `/settings` → **Vim scrollback 
 | Value | Behavior |
 |-------|----------|
 | unset | Settings shows **Fullscreen**. There's no sticky preference at startup: terminals that leak mouse reports (JediTerm/Windows) may auto-open minimal until you set an explicit value. Otherwise the alt-screen policy picks fullscreen vs inline. |
-| `"fullscreen"` | Sticky non-minimal. Fullscreen-vs-inline still follows the alt-screen policy (`--no-alt-screen`, `[terminal] alt_screen`, terminal auto-detection). |
+| `"fullscreen"` | Sticky non-minimal. Fullscreen-vs-inline still follows the alt-screen policy (`--no-alt-screen`, `[pager.terminal] alt_screen`, terminal auto-detection). |
 | `"minimal"` | Sticky minimal (scrollback-native) mode. |
 
 A CLI flag always wins over the config value for that invocation.
@@ -214,7 +193,7 @@ output_byte_limit = 20000              # max captured output in bytes (default: 
 timeout_enabled = true                 # false = wait forever for answers (default: true)
 timeout_secs = 1800                    # seconds to wait when enabled (default: 1800 / 30 min)
 
-[toolset.web_fetch]
+[web_fetch]
 proxy_endpoint = "https://proxy.example.com"   # egress proxy URL
 allowed_domains = ["docs.rs", "example.com"]   # override the built-in allowlist
 allow_local = false                            # true = allow localhost / 127.0.0.0/8 / ::1 only
@@ -278,25 +257,15 @@ repository's [`config.example.toml`](../../../../../config.example.toml) for com
 
 ### Auto permission classifier
 
-Auto permission mode may use the current session model or a dedicated configured model:
+Auto permission mode (`[permissions] mode = "auto"` or `/permission auto`) evaluates non-read-only calls with an LLM safety classifier. By default it uses the active session model; set `[models].classifier` to route classification to a dedicated configured model:
 
 ```toml
-[auto_mode]
-enabled = true
-classifier_model = "example/model-a"  # omit to inherit the session model
-reasoning_effort = "low"              # optional explicit override
-prompt_type = "full"                  # full | no_user_tool_prefix | bare_instructions | just_command
-classify_timeout_ms = 30000             # total judgment deadline (default: 30s)
+[models]
+default = "example/model-a"
+classifier = "example/fast-guard"     # omit to inherit the active session model
 ```
 
-`classifier_model` must resolve through the provider catalog. If it cannot be resolved or its
-credentials are unavailable, the classifier falls back to the session model. An explicit
-`reasoning_effort` applies to either route, so omit it unless both possible models accept that
-value. When omitted, Grow uses the selected model's configured default or leaves the field to the
-upstream service. The judgment deadline covers queueing, preparation, attempts, and settlement.
-The first attempt may use all remaining time; only a returned invalid response or recoverable
-provider error can trigger one retry within that same deadline. See the
-[permission judgment contract](../../../../../openspec/specs/tool-authorization/spec.md#requirement-auto-model-permission-judgments-obey-one-end-to-end-deadline).
+If `[models].classifier` is omitted, Grow uses the active session model. Static `[permissions]` `deny`, `ask`, and `allow` rules always run before the Auto classifier. See [Permissions and Safety](22-permissions-and-safety.md).
 
 ### MCP servers
 
@@ -326,73 +295,48 @@ url = "https://mcp.example.com/api/mcp"  # HTTP/SSE transport
 headers = { "x-mcp-session-id" = "{{session_id}}" }
 ```
 
-MCP servers can also be set per-project in `.grow/config.toml`. Project-scoped config contributes `[mcp_servers]`, `[plugins]`, `[permission]`, and `[mcp] max_output_bytes`; every other section loads only from `$GROW_HOME/config.toml`.
-
-Contributions that can start project code or services take effect only after folder trust. Project plugin `disabled` IDs remain effective as tightening-only input; project permission rules require trust.
+MCP servers can also be set per-project in `.grow/config.toml`. Project-scoped config contributes `[mcp_servers]`, `[mcp]`, `[lsp.servers]`, `[permissions]`, `[skills]`, `[hooks]`, and additive `[sandbox.profiles.<name>]` once folder trust is granted.
 
 For the exact replacement and accumulation units, see [Precedence](#precedence). Permission rule evaluation is described in [Permissions and Safety](22-permissions-and-safety.md).
 
 ### Subagents
 
 ```toml
+[models]
+subagent = "deepseek/deepseek-chat"   # optional default model for spawned child conversations
+
 [subagents]
-enabled = true
-max_depth = 1
-permission_mode = "auto"              # auto | ask | always-approve
-classifier_input = "context"          # context | request_only
+permission_mode = "auto"              # auto | ask | always-approve (user-only)
+isolate_worktrees = false             # run writable child conversations in isolated git worktrees
 
 [subagents.toggle]
-explore = true                        # enable/disable specific types
-plan = false
-
-[subagents.models]
-explore = "deepseek/deepseek-chat"   # route to a configured provider/model
+explore = true                        # enable/disable specific subagent profiles
+general-purpose = true
 ```
 
-To pin the model a subagent uses, set its entry under `[subagents.models]`. `permission_mode` independently controls locked exact child calls and secondary risk escalations; it defaults to `auto` and never follows the primary session's live mode.
-
-`classifier_input` selects the input scope for a child Auto judgment on a locked exact call. `context` (the default) judges the call against an ephemeral, read-only snapshot of the primary task context. `request_only` sends only the structured proposed action and classifier policy, reducing token use when the deployment intentionally does not need task intent. Neither mode writes the judgment prompt or result into the primary conversation.
+When `[models].subagent` is unset and `conversation_spawn` omits `model`, a child conversation inherits the parent's active model binding. `[subagents].permission_mode` independently controls child approval policy (defaulting to `auto`).
 
 ### Goal Behavior
 
-Goal is exposed when `create_goal`, `get_goal`, `update_goal`, and `todo_write` are registered. Goal has no separate planner, verifier, blackboard, or summarizer configuration. An active Goal continues when the session is idle and work is ready; structured waits for all current work suspend model polling until a dependency changes. Each continuation audits the entire objective before either completing it or choosing the next slice tracked by the session-owned durable TODO plan. Paused, blocked, budget-limited, and complete Goals are durable stopped state and do not keep Goal Behavior selected.
+Goal mode is supported by `create_goal`, `get_goal`, `update_goal`, and `task_board`. An active Goal continues across turns while the session is idle and work remains ready, pausing or completing durably when the objective is verified or blocked:
+
+```toml
+[goal]
+verify_completion = false             # require verification check before completing a Goal (env: GROW_GOAL_VERIFY_COMPLETION)
+```
 
 ### Skills
 
 ```toml
 [skills]
-paths = ["~/my-team-skills"]          # additional directories to scan
+paths = ["~/my-team-skills"]          # additional directories or SKILL.md files to scan
 ignore = ["~/my-team-skills/wip"]     # paths to exclude
 disabled = ["wip-skill"]              # skill names to keep listed but inactive
 ```
 
-### Plugins
+### Machine UI State (`state/ui.json`)
 
-```toml
-[plugins]
-paths = ["~/my-plugins/custom-tools"]
-disabled = ["user/a1b2c3d4/noisy-plugin"]
-```
-
-### Hints
-
-`[hints]` holds small persisted UI preferences — mostly "stop asking me" opt-outs. Grow writes these for you when you pick a "don't ask again" option in the TUI, but you can edit or delete them by hand; removing a key restores the default.
-
-`[hints]` is read from the applicable local config. The TUI writes opt-outs to your global
-`$GROW_HOME/config.toml`.
-
-```toml
-[hints]
-project_picker_disabled = false        # skip the project-directory picker
-new_session_worktree_mode = "never"    # /new worktree prompt: "ask" | "always" | "never"
-fork_worktree_mode = "ask"             # /fork worktree prompt: "ask" | "always" | "never"
-```
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `project_picker_disabled` | bool | `false` | When `true`, skips the picker that asks you to choose a project directory on the first prompt when Grow launches from a non-project directory (home, Desktop, Downloads, `/tmp`). Set automatically when you choose **"Don't ask me again"** in that picker. |
-| `new_session_worktree_mode` | string | `"never"` | Worktree prompt for `/new`: `ask` shows the popup, `always` creates a worktree, `never` skips it. |
-| `fork_worktree_mode` | string | `"ask"` | Worktree prompt for `/fork`: `ask`, `always`, or `never`. |
+Ephemeral UI state written automatically by the TUI — slash-command MRU ordering (`slash_mru`), Agent Dashboard grouping/pins/order, and "don't ask again" hints (`project_picker_disabled`, `new_session_worktree_mode`, `fork_worktree_mode`) — is persisted atomically in `~/.grow/state/ui.json` rather than mutating `~/.grow/config.toml`. Delete individual keys or remove `~/.grow/state/ui.json` to restore default UI prompts.
 
 ### Notifications
 
@@ -558,14 +502,14 @@ is `expires_in`, `token_ttl_secs`, then the JWT `exp` claim.
 
 ---
 
-## pager.toml (appearance configuration)
+## `[pager]` (appearance configuration in `config.toml`)
 
-Location: `~/.grow/pager.toml`. This controls the TUI's look and feel. Changes apply on restart.
+Location: `~/.grow/config.toml` under `[pager.*]` tables. Changes hot-reload automatically or apply on restart.
 
 ### Terminal
 
 ```toml
-[terminal]
+[pager.terminal]
 alt_screen = "auto"                   # fullscreen mode: "auto", "always", "never"
 ```
 
@@ -576,7 +520,7 @@ alt_screen = "auto"                   # fullscreen mode: "auto", "always", "neve
 ### Animation
 
 ```toml
-[animation]
+[pager.animation]
 fps = 30                              # animation frame rate (ticks per second)
 wave_rows = 32                        # rows per wave cycle for accent animation
 ```
@@ -584,7 +528,7 @@ wave_rows = 32                        # rows per wave cycle for accent animation
 ### Prompt
 
 ```toml
-[prompt]
+[pager.prompt]
 collapse_unfocused = true             # collapse prompt when scrollback is focused
 mouse_hover = true                    # show hover highlight on the prompt widget
 show_prefix = true                    # show the prompt prefix character
@@ -595,19 +539,19 @@ Compact mode isn't persisted here — control it at runtime with `[ui] compact_m
 ### Scrollback
 
 ```toml
-[scrollback.layout]
+[pager.scrollback.layout]
 outer_vpad = 1                        # vertical padding
 outer_hpad_left = 2                   # left horizontal padding
 outer_hpad_right = 2                  # right horizontal padding
 block_pad_left = 2                    # padding inside block, left of content
 block_pad_right = 2                   # padding inside block, right of content
 
-[scrollback.scrollbar]
+[pager.scrollback.scrollbar]
 enabled = true                        # show scrollbar
 gap_left = 0                          # gap between content and scrollbar
 gap_right = 0                         # gap between scrollbar and screen edge
 
-[scrollback.scroll]
+[pager.scrollback.scroll]
 margin = 0                            # minimum context lines above/below selection
 min_page_fraction = 0                 # minimum scroll as % of viewport (0-100)
 follow_indicator = "center"           # follow indicator: "center" or "none"
@@ -616,7 +560,7 @@ follow_by_overscroll = true           # scrolling past bottom engages follow mod
 anchor_on_fold = true                 # keep block position when folding
 respect_manual_folds = true           # opt-in (default: false): keep manually folded blocks as-is during streaming/finish; expanding while following stops auto-scroll
 
-[scrollback.display]
+[pager.scrollback.display]
 sticky_headers = true                 # pin user prompts as sticky headers
 tab_width = 4                         # spaces per tab character
 expandable_indicator = true           # show expand indicator on foldable entries
@@ -634,7 +578,7 @@ dim_accent = 0.5                      # dimming factor for collapsed accents (0.
 ### Block configuration
 
 ```toml
-[scrollback.blocks.edit]
+[pager.scrollback.blocks.edit]
 indent = true                         # indent diff content
 vpad = false                          # vertical padding
 # expanded_by_default = false         # start collapsed; set true to show diffs initially
@@ -642,12 +586,12 @@ dual_line_numbers = false             # two-column line numbers (old + new)
 # line_summary = true                 # show +N/-M in the collapsed header
 hunk_separator = "…"                  # separator between diff hunks (default: "…")
 
-[scrollback.blocks.prompt]
+[pager.scrollback.blocks.prompt]
 vpad = true                           # vertical padding
 show_prefix = true                    # show prompt prefix character
 min_lines = 2                         # minimum content lines in sticky mode
 
-[scrollback.blocks.thinking]
+[pager.scrollback.blocks.thinking]
 animate = true                        # animated accent while thinking
 truncated_lines = 3                   # lines in truncated mode
 ```
@@ -655,7 +599,7 @@ truncated_lines = 3                   # lines in truncated mode
 ### Todo
 
 ```toml
-[todo]
+[pager.todo]
 badge_format = "default"              # "default", "colon", or "comma"
 ```
 
@@ -665,11 +609,6 @@ Badge format examples:
 - `colon`: `[>:1 [ ]:4 ok:3 x:2]` — icon:count.
 - `comma`: `[1 >, 4 [ ], 3 ok, 2 x]` — count icon, comma-separated.
 
-### Plugins
-
-```toml
-disable_plugins = false               # hide hooks/plugins UI entirely
-```
 
 ---
 
@@ -695,7 +634,7 @@ Common variables are listed below.
 |----------|-------------|
 | `GROW_SUBAGENTS` | Enable (`1`) or disable (`0`) subagents |
 | `GROW_WEB_FETCH` | Enable (`1`) or disable (`0`) the web_fetch tool |
-| `GROW_WEB_FETCH_ALLOW_LOCAL` | Allow `web_fetch` to explicit loopback hosts only (`localhost` / `127.0.0.0/8` / `::1`). Same as `[toolset.web_fetch] allow_local`. Default off; private/metadata stay blocked. |
+| `GROW_WEB_FETCH_ALLOW_LOCAL` | Allow `web_fetch` to explicit loopback hosts only (`localhost` / `127.0.0.0/8` / `::1`). Same as `[web_fetch] allow_local`. Default off; private/metadata stay blocked. |
 | `GROW_AGENT` | Custom agent definition path or name |
 | `GROW_SANDBOX` | Sandbox profile (off, workspace, devbox, read-only, strict; or a custom profile name) |
 
@@ -719,7 +658,6 @@ Common variables are listed below.
 
 | Path | Description |
 |------|-------------|
-| `~/.grow/config.toml` | Main configuration file |
 | `~/.grow/config.toml` | Unified user configuration (`[models]`, `[provider]`, `[ui]`, `[pager]`, `[sandbox]`, `[mcp_servers]`, `[lsp.servers]`, `[hooks]`, `[permissions]`) |
 | `~/.grow/trust.toml` | Folder-trust decisions |
 | `~/.grow/state/sessions/` | Pure engine session volumes |
@@ -753,7 +691,7 @@ Project-scoped MCP servers override global ones with the same name (full replace
 
 ## LSP servers
 
-Language servers power passive diagnostics and the optional `lsp` tool (see the [`lsp_tools`](#general-settings) feature flag). Configure them under `[lsp.servers.<name>]` in `config.toml`:
+Language servers power passive diagnostics and the optional `lsp` tool (controlled by `[lsp] enabled = true`). Configure them under `[lsp.servers.<name>]` in `config.toml`:
 
 | Source | Location | Scope |
 |--------|----------|-------|

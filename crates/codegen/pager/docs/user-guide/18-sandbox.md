@@ -1,6 +1,6 @@
 # Sandbox Mode
 
-Sandbox mode restricts what the agent process and its spawned commands can access on your filesystem and network using OS-level kernel primitives (Landlock on Linux, Seatbelt on macOS). The kernel enforces these limits for the process lifetime.
+Sandbox mode restricts what spawned subprocesses (`bash`, lifecycle hooks, stdio MCP servers, and LSP servers) can access on your filesystem and network using OS-level kernel primitives (Seatbelt on macOS, bubblewrap and Landlock on Linux). Inside every sandboxed subprocess, `$GROW_HOME` (`~/.grow`) is mounted strictly **kernel read-only**.
 
 Sandbox mode is off by default.
 
@@ -9,13 +9,13 @@ Sandbox mode is off by default.
 ## Quick Start
 
 ```bash
-# Run with workspace sandbox (read everywhere, write to CWD + temp dirs + ~/.grow/)
+# Workspace sandbox (read everywhere, write only to CWD/worktree + temp dirs; $GROW_HOME read-only)
 grow --sandbox workspace
 
-# Read-only mode (read everywhere, write only to ~/.grow/ + temp dirs)
+# Read-only mode (read everywhere, write only to temp dirs; child network blocked)
 grow --sandbox read-only
 
-# Most restrictive profile (read CWD + system paths, write CWD + temp dirs + ~/.grow/, no child network)
+# Strictest profile (read CWD + $GROW_HOME + system paths, write CWD/worktree + temp dirs, child network blocked)
 grow --sandbox strict
 ```
 
@@ -23,260 +23,131 @@ grow --sandbox strict
 
 ## Built-in Profiles
 
-| Profile               | FS Read            | FS Write                                       | Child Network | Use Case                          |
-| --------------------- | ------------------ | ---------------------------------------------- | ------------- | --------------------------------- |
-| `off` (default)       | Unrestricted       | Unrestricted                                   | Unrestricted  | No sandbox                        |
-| `workspace`           | Everywhere         | CWD + `~/.grow/` + `/tmp` + `/var/tmp`         | Allowed       | Normal development                |
-| `devbox`              | Everywhere         | All top-level dirs except `/data`              | Allowed       | Disposable dev VMs                |
-| `read-only`           | Everywhere         | `~/.grow/` + `/tmp` + `/var/tmp`               | Blocked¹      | Exploration, code review          |
-| `strict`              | CWD + system paths | CWD + `~/.grow/` + `/tmp` + `/var/tmp`         | Blocked¹      | Untrusted code                    |
+| Profile               | FS Read                              | FS Write                                 | Child Network | Use Case                 |
+| --------------------- | ------------------------------------ | ---------------------------------------- | ------------- | ------------------------ |
+| `off` (default)       | Unrestricted                         | Unrestricted                             | Unrestricted  | No OS subprocess sandbox |
+| `workspace`           | Everywhere                           | CWD/worktree + `/tmp` + `/var/tmp`       | Allowed       | Everyday development     |
+| `devbox`              | Everywhere                           | All top-level dirs except `/data` and `$GROW_HOME` | Allowed | Disposable dev VMs       |
+| `read-only`           | Everywhere                           | `/tmp` + `/var/tmp`                      | Blocked       | Exploration, code review |
+| `strict`              | CWD + `$GROW_HOME` + system paths    | CWD/worktree + `/tmp` + `/var/tmp`       | Blocked       | Untrusted repositories   |
 
-¹ Child-network blocking is enforced on **Linux only** (via seccomp). On macOS it is a no-op — these profiles do not restrict child-process network there.
-
-To block specific files (e.g. `.env` or credential paths) on top of a profile, define a [custom profile](#custom-profiles) with a `deny` list — it is kernel-enforced (read + write/rename) and supports glob patterns like `**/*.pem`.
+To block specific files (such as `.env` or credential files) on top of a built-in profile, define a [custom profile](#custom-profiles) with a `deny` list — it is kernel-enforced (read + write/rename) and supports glob patterns like `**/*.pem`.
 
 ### Profile Details
 
-**workspace** -- The recommended profile for everyday development. Subprocesses (`bash`, hooks, MCP, LSP) can read files on the system, can write only to the active session workspace (or assigned worktree and its linked `git-common-dir`) and temp directories, and receive `$GROW_HOME` strictly **kernel read-only**. Network access is allowed for tools like `web_fetch` and MCP servers. Approved edits to `$GROW_HOME/config.toml` or extensions via Grow's built-in file tools always require explicit Diff approval (and `$GROW_HOME/trust.toml`, `bin/`, `state/` are unconditionally denied).
+**workspace** -- Recommended for everyday development. Subprocesses (`bash`, hooks, MCP, LSP) can read files on the system, can write only to the active session workspace (or an isolated subagent's assigned worktree and its linked `git-common-dir`) and `/tmp` + `/var/tmp`, and receive `$GROW_HOME` strictly **kernel read-only**. Network access remains enabled for child commands as well as in-process tools (`web_fetch`, MCP HTTP).
 
-**devbox** -- A reserved built-in profile for disposable development VMs. Subprocesses can read everywhere and write to every top-level directory except `/data`, `$GROW_HOME`, and virtual filesystems (`/proc`, `/sys`, `/dev`). Network access is allowed. `--sandbox devbox` runs the built-in profile, which shadows any `[sandbox.profiles.devbox]` you define in `config.toml`.
+**devbox** -- Reserved built-in profile for disposable development VMs. Subprocesses can read everywhere and write to top-level directories except `/data`, `$GROW_HOME`, and virtual filesystems (`/proc`, `/sys`, `/dev`). Network access is allowed. `--sandbox devbox` always runs the built-in profile, shadowing any `[sandbox.profiles.devbox]` defined in `config.toml`.
 
-**read-only** -- Use when you want the agent to analyze code without modifying your project files. Subprocesses can read files, cannot write to the workspace or `$GROW_HOME`, and have child-process network access blocked on both macOS and Linux.
+**read-only** -- Use when you want the agent to inspect or audit code without modifying project files. Subprocesses can read files, can write only to `/tmp` and `/var/tmp` (never the workspace or `$GROW_HOME`), and have child-process network access blocked on both macOS and Linux.
 
-**strict** -- The most restrictive profile, for reviewing untrusted code. Subprocesses can only read files within the workspace, `$GROW_HOME`, and essential system paths, can write only to the workspace (or assigned worktree) and temp directories, and have child-process network access blocked on both macOS and Linux.
+**strict** -- The most restrictive profile, designed for untrusted code. Subprocesses can read only the workspace, `$GROW_HOME`, and essential system paths, can write only to the workspace (or assigned worktree) and `/tmp` + `/var/tmp`, and have child-process network access blocked on both macOS and Linux.
 
-### Direct global hook write protection
+### `$GROW_HOME` and Global Hook Write Protection
 
-Under `workspace`, `read-only`, and `strict` (and custom profiles that extend those bases), the Grow state directory remains writable for session/runtime files, but the kernel **write-denies** the Grow-owned direct disk paths used as user-global hook sources (they stay readable):
+Under `workspace`, `read-only`, and `strict` (and custom profiles extending them), the host `grow` process writes session journals under `$GROW_HOME/state/`, while the kernel **write-denies** `$GROW_HOME` and user-global hook targets for all spawned subprocesses (keeping them readable):
 
-- `~/.grow/hooks/` (hook directory)
-- `~/.grow/hooks-paths` (registry file; not loaded as hook JSON — only its absolute targets are)
-- Absolute targets listed in `hooks-paths` (relative lines are ignored; missing targets refuse sandbox start)
+- `~/.grow/` (`$GROW_HOME`, including `config.toml`, `trust.toml`, `skills/`, `agents/`, `rules/`, `state/`, `bin/`)
+- `~/.grow/hooks/` and `~/.grow/hooks-paths`
+- Absolute targets listed in `hooks-paths` (relative lines are ignored; missing targets or symlinked `$GROW_HOME` / `hooks-paths` components refuse sandbox startup fail-closed)
 
-On first launch under these profiles, Grow creates a real empty `hooks/` directory and empty `hooks-paths` file when they are missing (never symlinks or wrong types).
-
-A symlinked `$GROW_HOME` or a `hooks-paths` entry with a symlink component is refused at sandbox start (prevents retargeting). Existing parent directories of protected paths are pinned so they cannot be renamed out from under the deny (siblings remain writable). On Linux, nested user namespaces are disabled inside bubblewrap so mount binds cannot be rearranged. Project hooks remain gated by folder trust. The `devbox` profile does not apply this protection (disposable VMs). Profiles that require it refuse to start if the kernel policy cannot be applied (including Linux without verified read-only mounts).
+Existing parent directories of protected paths are pinned against rename bypasses, and on Linux nested user namespaces are disabled inside `bubblewrap` so mount binds cannot be rearranged.
 
 ---
 
 ## Custom Profiles
 
-Create custom sandbox profiles under `[sandbox.profiles.<name>]` in `~/.grow/config.toml` (global) or `.grow/config.toml` (per-project, additive-only):
+Define custom sandbox profiles under `[sandbox.profiles.<name>]` in `~/.grow/config.toml` (global) or trusted `.grow/config.toml` (project, additive-only for new profile names):
 
 ```toml
+[sandbox]
+profile = "project"
+# Optional: skip interactive Ask prompts for bash commands while an OS sandbox profile is active
+auto_allow_bash = false
+
 [sandbox.profiles.project]
-# Start from a built-in profile, then add overrides
 extends = "workspace"
 restrict_network = true
 
-# Paths the agent can read but NOT write/delete
+# Additional read-only paths
 read_only = ["/data"]
 
 # Additional writable paths
 read_write = ["/tmp/scratch"]
 
-# Paths or globs to kernel-deny (read + write/rename, enforced; see notes below)
+# Kernel-enforced deny paths or globs (blocks both reading and writing/renaming)
 deny = ["/data/shared-secrets", "**/.env", "**/*.pem"]
 ```
 
-Use the custom profile:
+Run with the custom profile:
 
 ```bash
 grow --sandbox project
 ```
 
-A custom profile can't reuse a built-in name. `--sandbox devbox` always runs the built-in `devbox` profile, shadowing any `[profiles.devbox]` you define.
-
-If the user and project files define the same custom profile differently, Grow uses the user profile and shows a startup warning. Run `/doctor` to see both file locations and how to resolve the conflict. Identical definitions do not produce a warning.
+Security layering rules:
+- `[sandbox].profile` and `[sandbox].auto_allow_bash` are **user-only** keys: a project `.grow/config.toml` cannot disable your active sandbox or turn on `auto_allow_bash`.
+- A project `.grow/config.toml` can only add new custom profile names under `[sandbox.profiles.<name>]`; it cannot redefine a user profile of the same name or shadow any built-in profile (`off`, `workspace`, `devbox`, `read-only`, `strict`).
 
 ### Custom Profile Fields
 
 | Field              | Type     | Description                                          |
 | ------------------ | -------- | ---------------------------------------------------- |
-| `extends`          | String   | Base built-in profile to inherit from (`workspace`, `devbox`, `read-only`, `strict`). Defaults to `workspace` when omitted |
-| `restrict_network` | Boolean  | Block network access for child processes             |
+| `extends`          | String   | Base built-in profile (`workspace`, `devbox`, `read-only`, `strict`). Defaults to `workspace` |
+| `restrict_network` | Boolean  | Block network access for spawned child processes     |
 | `read_only`        | String[] | Additional read-only paths                           |
 | `read_write`       | String[] | Additional read-write paths                          |
-| `deny`             | String[] | Paths or globs to kernel-deny (read + write/rename; see notes). An entry with `*`, `?`, or `[` is a glob |
+| `deny`             | String[] | Paths or globs to kernel-deny (read + write/rename). Entries containing `*`, `?`, or `[` are globs |
 
-> **Note on `deny`:** A non-empty `deny` list is **kernel-enforced**. Denied paths
-> are **read-denied and write/rename-denied** via Seatbelt on macOS and a bwrap
-> bind-over on Linux, so a denied path can neither be read (via `bash`, `grep`, or
-> subagents) nor relocated out of the deny set and read elsewhere (the
-> `mv secret x && cat x` bypass is closed). On **Linux**, read-deny requires
-> `bubblewrap`: if it is missing (or any single deny path can't be bound), Grow
-> refuses to start rather than run with denied paths exposed (`devbox`, which only
-> write-denies `/data`, still falls back to Landlock). Writes to paths **not** in
-> `deny` are controlled by what you grant in `read_write`.
-
-> **Globs in `deny`:** An entry is a **glob** if it contains `*`, `?`, or `[`.
-> Those characters **always** mean glob — to deny a literal file whose name
-> contains them, name a parent directory instead. The supported, gitignore-style
-> subset is:
->
-> - `*` — any run of characters within one path segment (stops at `/`)
-> - `?` — exactly one character within a segment
-> - `**` — spans directories (as a whole path segment, e.g. `**/`, `a/**`); `**/`
->   also matches zero directories, so `**/.env` matches `.env` and `sub/.env`
-> - `[abc]` / `[a-z]` — character classes; a leading `!` **or** `^` negates
->   (`[!a]` and `[^a]` both mean "not `a`")
->
-> Brace alternation (`{a,b}`), backslash-escapes, and the unusual class forms
-> `[]…]` (literal `]` first) and POSIX `[[:…:]]` are **not** supported, so the two
-> platforms can never interpret a glob differently. A glob using an unsupported
-> metacharacter, or one that is malformed, makes Grow **refuse to start** (fail
-> closed) on **both** platforms — write `*.pem` and `*.key` as separate entries
-> rather than `*.{pem,key}`.
->
-> Relative globs are anchored at the workspace; absolute globs (e.g.
-> `/home/**/.ssh`) at their literal prefix. Non-glob entries keep exact-path
-> matching. Enforcement otherwise differs by platform:
->
-> - **macOS is airtight:** each glob becomes a Seatbelt regex applied at runtime,
->   so matching files are denied **even if created after Grow starts**.
-> - **Linux is best-effort:** a mount namespace can't glob at runtime, so each
->   glob is expanded to the files that **exist at launch** and those are bound
->   over. Files created **later** that match a glob are **not** covered — name
->   exact paths for anything that must be airtight on Linux. A glob that matches
->   too many files, or whose tree is too deep/broad to walk, makes Grow **refuse
->   to start** rather than under-enforce.
+> **Note on `deny` and globs:** Non-empty `deny` entries are kernel-enforced (Seatbelt regexes on macOS; `bubblewrap` bind-overs on Linux). Supported gitignore-style globs are `*`, `?`, `**`, and `[abc]` / `[!a]` / `[^a]`. Brace alternation (`{a,b}`) and POSIX classes (`[[:...:]]`) are rejected fail-closed on both platforms so macOS and Linux never interpret a policy differently. On macOS, Seatbelt evaluates globs dynamically at runtime (covering files created after launch); on Linux, globs expand against files present at subprocess launch (use exact directory or file paths for anything that must cover newly created files on Linux).
 
 ---
 
 ## How It Works
 
-The sandbox is applied to the **entire grow process** at startup using kernel primitives -- not per-command wrapping. This means all tool operations are covered:
+At startup, Grow resolves the requested sandbox profile (`--sandbox`, `GROW_SANDBOX`, or `[sandbox].profile` in `$GROW_HOME/config.toml`) and installs the subprocess sandbox policy **fail-closed**:
 
-- `read_file`, `search_replace`, `list_dir` -- restricted by Landlock/Seatbelt in-process
-- `bash` commands, `grep` (rg) -- child processes inherit FS restrictions automatically
-- Network -- on Linux, child processes can be blocked via seccomp; on macOS this is a no-op
-
-When a non-`off` sandbox profile is **requested** (CLI, `GROW_SANDBOX`, or `$GROW_HOME/config.toml`):
-
-- The agent runs **in-process**, not through the shared leader, so tool calls stay in this process when the profile is enforced. If leader mode would otherwise have been on, a one-line note at startup says so
-- If a built-in profile fails to apply, Grow warns and continues without enforcement (see [Platform Support](#platform-support)), but still refuses the leader so tools are not delegated elsewhere
-
-Disable the profile at the source that selected it to use the refused commands.
-
-The sandbox is **irreversible** once applied. The agent cannot relax restrictions at runtime.
+- **Host process vs. subprocesses**: The host `grow` process remains unconfined so it can write Solaris session journals under `$GROW_HOME/state/` and communicate with configured LLM providers over HTTPS. Every spawned child process (`bash` / `run_terminal_command`, hooks, stdio MCP servers, LSP servers) is wrapped in the OS kernel sandbox for its effective working directory (or assigned isolated worktree), with `$GROW_HOME` strictly kernel read-only.
+- **In-process file tools**: Grow's built-in file tools (`read_file`, `write`, `search_replace`, `hashline_edit`, `apply_patch`) run in-process under Grow's permission rules, worktree write fence, and non-bypassable Host Protected-Path Gate (`$GROW_HOME/trust.toml`, `bin/`, `cache/`, `logs/`, and `state/` are hard-denied; `$GROW_HOME/config.toml`, global extensions, and `<cwd>/.grow/**` always require explicit Unified Diff approval).
+- **Fail-closed startup**: If a configured profile name is invalid, unknown, malformed in `[sandbox.profiles.<name>]`, or cannot be enforced by the host kernel (for example missing `bubblewrap` on Linux when `deny` or read-only mounts require it), Grow prints an error and exits non-zero (`refusing to start`) rather than silently downgrading to `off`.
 
 ---
 
 ## Resuming Sessions
 
-The profile a session was started with is saved with the session and is **fixed
-for the life of the session**. When you resume it (`grow --resume <id>`,
-`grow --continue`, or `grow -r`), Grow restores that same profile automatically —
-so a session started with `--sandbox workspace` won't silently come back under a
-stricter default and break commands that previously worked.
+The sandbox profile a session starts with is recorded in the session manifest and fixed for the life of that session:
 
-Resuming will **not** change a session's sandbox:
-
-- Omitting `--sandbox` on resume uses the session's saved profile.
-- Passing `--sandbox <profile>` that **matches** the saved profile is allowed.
-- Passing `--sandbox <profile>` that **differs** from the saved profile is
-  **refused with an error** — changing a resumed session's sandbox is a safety
-  footgun (it could widen access the session was meant to be confined to, or
-  break a session that relied on broader access). Start a new session to use a
-  different profile.
+- Resuming without `--sandbox` automatically restores the session's saved sandbox profile.
+- Passing `--sandbox <profile>` matching the saved profile succeeds.
+- Passing `--sandbox <profile>` differing from the saved profile is **refused with an error** so resuming cannot silently widen or break a session's isolation boundary. Start a new session (or fork) to switch profiles.
 
 Profile resolution order for a **new** session:
 
-1. An explicit `--sandbox <profile>` flag or `GROW_SANDBOX` environment variable
-2. The `[sandbox] profile` in your config
-3. `off` (no sandbox)
+1. Explicit `--sandbox <profile>` CLI flag or `GROW_SANDBOX` environment variable
+2. `[sandbox] profile` in `$GROW_HOME/config.toml`
+3. `off`
 
 ---
 
-## Platform Support
+## Platform Support and Network Restrictions
 
-| Platform | Mechanism | Minimum Version        |
-| -------- | --------- | ---------------------- |
-| Linux    | Landlock  | Kernel 5.13 or later   |
-| macOS    | Seatbelt  | macOS (all versions)   |
+| Platform | Mechanism                | Notes                                                        |
+| -------- | ------------------------ | ------------------------------------------------------------ |
+| macOS    | Seatbelt (`sandbox-exec`)| Kernel FS + dynamic glob `deny` + child-process network block |
+| Linux    | `bubblewrap` + Landlock  | Mount-namespace read-only/deny binds + Landlock FS + network namespace isolation |
 
-If the sandbox cannot be applied (e.g., unsupported kernel, missing entitlements), Grow logs a warning and continues without enforcement. The exception is an explicitly-requested **custom profile**: on **both macOS and Linux**, if it cannot be applied (unknown profile, malformed `sandbox.toml`, or — on Linux — `bubblewrap` unavailable for a non-empty `deny`), Grow refuses to start rather than run with its denied paths exposed.
-
----
-
-## Network Restrictions
-
-On Linux, profiles with `restrict_network` block network access in **child processes** (bash commands, scripts) via seccomp. On macOS, network blocking is a no-op. Built-in tools that make HTTP requests in-process (`web_fetch`, LLM API calls) are never affected -- the agent needs network access to function.
-
-In practice, on Linux this means:
-
-- `web_fetch` and the LLM API always have network access
-- `bash` commands like `curl`, `wget`, and `npm install` are blocked when `restrict_network` is enabled
-
----
-
-## Shell Environment Policy
-
-The sandbox controls which files and network a subprocess can reach. The top-level `[shell_environment_policy]` table controls which environment variables it inherits, so a tool command the model runs cannot read a secret that happens to sit in your shell environment.
-
-```toml
-[shell_environment_policy]
-inherit = "core"                 # all (default) | core | none
-ignore_default_excludes = false  # also drop *KEY* / *SECRET* / *TOKEN*
-exclude = ["ACME_*", "CI_*"]     # drop these names
-include_only = ["PATH", "HOME"]  # if set, keep only these names
-set = { MY_FLAG = "1" }          # force these values
-```
-
-Grow builds the child environment in order: it starts from `inherit` (`all` keeps everything, `core` keeps a small platform set such as `PATH` and `HOME`, `none` starts empty); drops the built-in secret patterns `*KEY*`, `*SECRET*`, and `*TOKEN*` unless `ignore_default_excludes = true`; drops any `exclude` matches; applies `set`; and, when `include_only` is non-empty, keeps only the matching names. Patterns are case-insensitive globs (`*`, `?`).
-
-The default (`inherit = "all"`, `ignore_default_excludes = true`) leaves the environment untouched, so nothing changes until you configure a policy. On the non-persistent backend the policy also filters variables captured from your login shell, so an `.rc` file export cannot slip a secret past `exclude` or `include_only`. The persistent shell is one exception: it applies the policy to its base environment, but variables that an `.rc` file exports during login are replayed from a snapshot and are not re-filtered, so keep secrets out of shell startup files there. Enforcement covers the bash tool and terminals on macOS, Linux, and Windows.
+When `restrict_network` is active (`read-only`, `strict`, or a custom profile with `restrict_network = true`), spawned child processes (`curl`, `wget`, `npm install`, package managers, scripts) cannot open network connections on either macOS or Linux, while the host `grow` process retains network access for LLM API requests and `web_fetch` (unless `web_fetch` is disabled or denied by `[permissions]`).
 
 ---
 
 ## Event Logging
 
-Sandbox events are logged to `~/.grow/sandbox-events.jsonl` for debugging. Events include:
-
-- Profile applied (which profile, timestamp)
-- Violations (attempted access to denied paths)
+Sandbox lifecycle events and policy diagnostics are logged locally to `~/.grow/logs/sandbox-events.jsonl` (`$GROW_HOME/logs/sandbox-events.jsonl`).
 
 ---
 
 ## When to Use Sandbox Mode
 
-**Use `workspace` when:**
-
-- Working on your own projects and you want basic write protection
-- Running in shared environments where you want to limit the scope of changes
-
-**Define a custom profile with a `deny` list when:**
-
-- You need to block specific files (e.g. `.env` or credential paths) on top of a base profile
-- You need kernel enforcement that covers `bash`, `grep`, and subagents — not just the `read_file` tool
-
-**Use `read-only` when:**
-
-- Reviewing code you do not trust
-- Exploring a codebase without risk of accidental modification
-- Running code analysis or audits
-
-**Use `strict` when:**
-
-- Analyzing untrusted or third-party code
-- Running in security-sensitive environments
-- You want maximum isolation
-
-**Skip sandbox when:**
-
-- The agent needs to install dependencies (`npm install`, `pip install`)
-- The agent needs to modify files outside the working directory
-- You are working in a trusted environment and want maximum flexibility
-
----
-
-## Trade-offs
-
-| Aspect      | Without Sandbox            | With Sandbox                    |
-| ----------- | -------------------------- | ------------------------------- |
-| Safety      | Agent has full system access | Agent restricted to profile rules |
-| Capability  | Can do anything            | Limited by profile              |
-| Performance | No overhead                | Negligible overhead             |
-| Recovery    | Must trust the agent       | Kernel enforces boundaries      |
-
-The sandbox enforces limits at the OS level -- through Landlock or a mount namespace on Linux, and Seatbelt on macOS -- not a separate VM.
+- **Use `workspace`** for daily development when you want kernel assurance that shell scripts, build tools, hooks, and MCP subprocesses cannot mutate files outside your project or tamper with `~/.grow/`.
+- **Add a custom profile with `deny`** when you want kernel-enforced read/write blocking on sensitive paths (`.env`, `**/*.pem`, `~/.ssh`) across `bash` and all subprocesses.
+- **Use `read-only` or `strict`** when auditing unfamiliar or untrusted repositories where child commands must not phone home over the network.

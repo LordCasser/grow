@@ -620,10 +620,7 @@ pub fn repo_configs_present(cwd: &Path) -> bool {
     let chain = agent::repo::RepoDirChain::resolve(cwd);
     for dir in &chain.dirs {
         let grow_dir = dir.join(".grow");
-        if grow_dir.join("hooks").exists()
-            || grow_dir.join("skills").exists()
-            || grow_dir.join("commands").exists()
-        {
+        if grow_dir.join("hooks").exists() || grow_dir.join("skills").exists() {
             return true;
         }
         let cfg_path = grow_dir.join("config.toml");
@@ -684,7 +681,6 @@ pub fn repo_configs_present(cwd: &Path) -> bool {
     let hook_root = chain.git_root.as_deref().unwrap_or(cwd);
     if hook_root.join(".grow").join("hooks").exists()
         || hook_root.join(".grow").join("skills").exists()
-        || hook_root.join(".grow").join("commands").exists()
         || !agent::discovery::project_agent_dirs_in(&chain.dirs).is_empty()
     {
         return true;
@@ -718,6 +714,15 @@ mod tests {
         let skills_repo = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(skills_repo.path().join(".grow/skills/demo")).unwrap();
         assert!(repo_configs_present(skills_repo.path()));
+
+        let retired_cmds_repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(retired_cmds_repo.path().join(".grow/commands")).unwrap();
+        std::fs::write(
+            retired_cmds_repo.path().join(".grow/commands/legacy.md"),
+            "legacy",
+        )
+        .unwrap();
+        assert!(!repo_configs_present(retired_cmds_repo.path()));
     }
 
     #[test]

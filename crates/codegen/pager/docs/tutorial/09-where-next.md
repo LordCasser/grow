@@ -7,7 +7,7 @@ You know enough to be productive. When you want more:
 - **`/help`** or **`Ctrl+P`** — every command, shortcut, and skill, searchable.
 - **`/docs`** — the full How-to Guides inside the TUI (`/docs web` for the
   online docs). Covers sessions, headless mode, subagents, sandboxing,
-  memory, and much more.
+  hooks, and much more.
 - **Ask Grow itself** — it can read its own user guide and set itself up.
   Try: "How do I run you in CI?" or "add an MCP server for GitHub".
 
@@ -15,12 +15,12 @@ You know enough to be productive. When you want more:
 
 - Sessions save automatically. Resume the latest with `grow -c`, or pick
   one with `/resume` (`Ctrl+S`).
-- Long session getting slow? `/compact` frees context; `/context` shows
-  where it's going.
+- Long session getting heavy? `/compact` frees context; `/usage context`
+  shows where tokens are going.
 - Automate anything: `grow -p "summarize new TODOs" --output-format json`
   runs headless — great for scripts and CI.
-- Stay current with `grow update`; see what changed with `/release-notes`.
-- Something feel off? `/feedback` opens a new issue in the Grow GitHub repository.
+- Stay current with `grow update`; see what changed with `grow --version`.
+- Something feel off? `/feedback` opens a new issue in the repository.
 
 ## Reopen this tutorial
 

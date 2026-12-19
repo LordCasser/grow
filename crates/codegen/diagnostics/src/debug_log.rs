@@ -1,6 +1,6 @@
 //! Bounded file-logging tracing layer for the debug firehose.
 //!
-//! The default target is ~/.grow/debug/firehose.txt. Explicit log paths retain
+//! The default target is $GROW_HOME/logs/debug/firehose.txt. Explicit log paths retain
 //! their selected path and filter. Every line carries process and session
 //! attribution; a single bounded worker keeps disk I/O off the tracing path.
 
@@ -317,7 +317,7 @@ pub(crate) enum DebugTarget {
 
 /// Resolve the debug target, honoring precedence: explicit GROW_LOG_FILE wins
 /// (single file, RUST_LOG filter); else GROW_DEBUG_LOG — a truthy bool selects
-/// the default stream in ~/.grow/debug, and an explicit path selects that file.
+/// the default stream in $GROW_HOME/logs/debug, and an explicit path selects that file.
 ///
 /// Read via `var_os` (not `var`) so a non-UTF-8 path isn't silently dropped.
 pub(crate) fn resolve_debug_target() -> Option<DebugTarget> {

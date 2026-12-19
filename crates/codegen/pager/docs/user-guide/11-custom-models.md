@@ -43,21 +43,17 @@ the API unless its `model` field overrides that value.
 
 These constraints keep provider configuration global while model selection remains session-local.
 
-## Agent control of a running child
+## Agent control of a child conversation
 
-The native `set_subagent_model` tool lets a parent Agent queue a model or effort change for an active child it directly delegated:
+The native `conversation_configure` tool lets a parent conversation update the `model` or reasoning `effort` of a delegated descendant conversation (`targetId` returned by `conversation_spawn`):
 
 ```json
-{"subagent_id":"<child task ID>","model":"provider/model","effort":"high"}
+{"targetId":"<child conversation ID>","model":"provider/model","effort":"high"}
 ```
 
-Use the exact task ID returned by `spawn_subagent` and a selectable catalog model ID. At least one of `model` or `effort` is required. A model-only call uses the same effort defaults as user model selection. An effort-only call applies to the child's newest pending model choice. Omission or JSON null leaves a field unspecified; `"none"` is an explicit effort value that the target model must offer.
+At least one of `model` or `effort` is required (`effort: null` clears explicit effort). If the child conversation is currently `idle` or `paused`, the change applies immediately in place; if the child is `active`, it is queued and applied cleanly at the next safe turn/step boundary without aborting an in-flight provider stream. The parent's own model and effort remain unchanged, and the child's toolset, worktree, and permission ceiling are preserved.
 
-The result `{"subagent_id":"<child task ID>","status":"queued"}` confirms target actor admission. The child's current provider request finishes under its original route, and Grow applies the selection at a closed Step boundary before the next admitted request. A later user or parent selection can supersede it. This operation leaves the parent's model and effort unchanged.
-
-Only active directly owned children can be controlled. Unrelated tasks, siblings, grandchildren, initializing or stopped children, and Workflow-owned children are rejected. Hidden or disallowed models and unsupported efforts also return an error. Sampling changes preserve the child's tools, workspace, MCP and permission limits.
-
-For child creation and continuation, see [subagent model and effort selection](16-subagents.md#resume-semantics).
+For child creation and delegation options, see [Subagents](16-subagents.md).
 
 ## API backends
 
@@ -220,43 +216,20 @@ leaves reasoning effort unset for the upstream service. `Ctrl+X E`, `/effort`, a
 the same model-declared list. The selected value is stored with the session, so reopening a session
 restores its last effort before any configured default is considered.
 
-## Auxiliary models
+## Auxiliary model roles
 
-Session-title Sidebands inherit the active session model when their setting is absent. Image reading is
-different: when `image_description` is absent, images returned by `read_file` and rendered pages of
-scanned or mixed PDFs remain multimodal tool-result content for the active model (text-layer PDFs
-default to Markdown text extraction and never enter the image route). Setting `image_description`
-routes that content to the configured auxiliary model and stores its textual description in model
-context; resolution, transport, and empty-response failures are surfaced as text and never silently
-fall back to another model. User message attachments and PDF `format="text"` / `format="markdown"`
-are independent of this setting.
-
-Auxiliary image-description requests do not hard-code `temperature`, `top_p`, or an output token
-limit. Values configured on the selected model still apply; otherwise Grow omits them so the BYOK
-service can select compatible defaults. This avoids provider errors from models that only accept a
-particular temperature or reject unsupported sampling fields.
-
-Prompt suggestions are disabled unless explicitly assigned a configured catalog model:
+Optional role keys under `[models]` route background or specialized operations to dedicated `provider/model` entries from your configured catalog (falling back to the active session model when omitted):
 
 ```toml
 [models]
 default = "primary/main"
-session_title = "fast/summary"
-image_description = "vision/describe"
-prompt_suggestion = "fast/suggest"
+subagent = "primary/coder"          # default model for spawned child conversations
+classifier = "fast/guard"           # Auto permission mode safety classifier
+compaction = "fast/summarizer"      # context compaction model
+session_title = "fast/title"        # automatic session title generator
 ```
 
-Every referenced value must be a configured `provider/model` catalog ID. Other auxiliary entry
-points may use a stable alias provided by their owner, such as `grow-build`; these selectors still
-have to resolve to a configured catalog entry.
-
-These selectors resolve the full configured provider route, including its endpoint, API backend,
-and credentials. The catalog entry's optional `model` value is the name sent to that provider; a
-wire-model name alone does not identify a route. If a selected auxiliary model is unavailable,
-Grow skips or fails that auxiliary call instead of sending it through the active session provider.
-The same rule applies to explicit AI shell-suggestion and memory note-rewrite selectors. The
-`GROW_PROMPT_SUGGESTIONS_MODEL` override changes prompt-suggestion precedence but still must name a
-catalog entry.
+Every configured selector must match a `provider/model` key defined under `[provider.<id>.models.<slug>]`.
 
 ## Missing or invalid configuration
 

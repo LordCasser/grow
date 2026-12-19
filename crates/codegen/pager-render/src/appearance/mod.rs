@@ -2,7 +2,7 @@
 //!
 //! Two unrelated concerns live under this module name:
 //!
-//! - **`config` + `watcher`**: dev-only `~/.grow/pager.toml` RenderConfig
+//! - **`config` + `watcher`**: `[pager]` appearance tables in `$GROW_HOME/config.toml`
 //!   (200+ fields for terminal rendering tuning). Hot-reloaded in dev mode,
 //!   static defaults in prod.
 //! - **`cache`**: thread-local in-memory caches for the user-facing UI bool
@@ -37,7 +37,7 @@ pub use watcher::ConfigWatcher;
 //
 // Stored as an atomic so MarkdownContent can read the current value
 // without needing the AppearanceConfig threaded through its API.
-// Updated by the event loop whenever pager.toml is (re)loaded.
+// Updated by the event loop whenever [pager] in config.toml is (re)loaded.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 

@@ -1,9 +1,9 @@
 //! `grow-runtime` — Thin local coding host orchestration layer for Grow v3.
 //!
-//! Owns host-level local coding capabilities around `solaris-agent` `v1.5.0`:
+//! Owns host-level local coding capabilities around `solaris-agent` `v2.0.1`:
 //! - A session-wide filtered watch with lossless delta coalescing and snapshot recovery;
 //! - Declarative `PerSessionDir` storage with session-scoped locks (`StorageLockScope::Session`)
-//!   at `$GROW_HOME/sessions/<id>/{journal.jsonl, artifacts/, index/, .lock, grow-session.json, file-baselines/}`,
+//!   at `$GROW_HOME/state/sessions/<id>/{journal.jsonl, artifacts/, index/, .lock}` (with separated host runtime files under `$GROW_HOME/state/session-files/<id>/`),
 //!   native cross-process safe-point `/fork`, atomic `delete_session`, and conversation-timeline `/rewind`;
 //! - Layered BYOK provider/model catalog (`chat-completions`, `openai-responses`, `anthropic-messages`),
 //!   folder trust, permission rules, and conservative command safety checks;

@@ -49,7 +49,7 @@ query/mutation servers. Plan mode uses the same trust-domain declaration.
 > still takes precedence over both. Cold-start `npx`/`uvx` servers that download
 > packages on first launch often need this; the default is 30s.
 >
-> **MCP tool-result size cap:** large MCP / `use_tool` results are truncated
+> **MCP tool-result size cap:** large MCP tool results are truncated
 > inline (full payload spilled under the session `mcp/` folder). Default is
 > **20_000 bytes**. Override via:
 >
@@ -115,7 +115,7 @@ grow mcp add --transport sse linear https://mcp.linear.app/sse
 # Remove a server
 grow mcp remove github
 
-# Enable or disable a configured or plugin-provided server
+# Enable or disable a configured server
 grow mcp enable github
 grow mcp disable github
 
@@ -135,11 +135,7 @@ By default `grow mcp add` writes to `~/.grow/config.toml` (`--scope user`). Use 
 
 `grow mcp remove` searches both scopes and exits 0 after removing the server. It exits 1 when the name is not found, or when the name is defined in both user and project scope — pass `--scope` to say which one to remove.
 
-`grow mcp enable` / `disable` persist the personal on/off state to user `~/.grow/config.toml` (`disabled_mcp_servers`, and `[mcp_servers.<name>].enabled` when that entry exists). Scope:
-
-- **Known names:** user/project Grow TOML, names already on the disabled list, and plugin MCP servers (same discovery as doctor/`/mcps`).
-- **Enable only:** if the cwd-nearest project definition has sticky `enabled = false`, that single key is cleared (comments preserved); disable never rewrites project configs.
-- **Idempotent:** repeated enable/disable requests are no-ops; unknown names exit 1.
+`grow mcp enable` / `disable` persist `enabled = true` / `false` under `[mcp_servers.<name>]` in the owning config file (`~/.grow/config.toml`, or the trusted project `.grow/config.toml` defining that server). Inside a live TUI session, `/mcps` also supports session-scoped overrides that persist in the session journal without modifying `config.toml`.
 
 Breaking changes from earlier releases: `--env` now takes one `KEY=value` per flag (use `-e A=1 -e B=2`, not `--env A=1 B=2`), and server names may only contain letters, numbers, hyphens, and underscores.
 
@@ -176,7 +172,7 @@ Grow walks from the current directory up to the git repo root, loading `.grow/co
 
 If a project defines a server with the same name as a global one, the project version replaces it entirely (fields are not merged).
 
-Project-scoped files contribute `[mcp_servers]`, `[plugins]`, `[permission]`, and `[mcp] max_output_bytes`. Grow reads every other config section only from `$GROW_HOME/config.toml`.
+Project-scoped files contribute `[mcp_servers]`, `[mcp]`, `[lsp.servers]`, `[permissions]`, `[skills]`, `[hooks]`, and additive `[sandbox.profiles.<name>]` once folder trust is granted.
 
 ---
 
@@ -184,8 +180,8 @@ Project-scoped files contribute `[mcp_servers]`, `[plugins]`, `[permission]`, an
 
 MCP tools are namespaced with the server name to avoid collisions:
 
-- Server `filesystem` with tool `read_file` becomes `filesystem__read_file`
-- Server `github` with tool `create_issue` becomes `github__create_issue`
+- Server `filesystem` with tool `read_file` becomes `mcp__filesystem__read_file`
+- Server `github` with tool `create_issue` becomes `mcp__github__create_issue`
 
 ---
 
@@ -198,7 +194,7 @@ You can enable or disable MCP servers without restarting Grow (TUI `/mcps` or CL
 Open the MCP servers modal in the TUI:
 
 - Run `/mcps` as a slash command
-- Or press `Ctrl+L` (non–VS Code family) and navigate to the MCP Servers tab; on VS Code family use `/plugins` or `/mcp` and open the MCP Servers tab
+- Or press `Ctrl+L` (non–VS Code family) and navigate to the MCP Servers tab; on VS Code family use `/extensions mcps` or `/mcps`
 
 From the modal you can:
 
@@ -331,11 +327,12 @@ tail -f ~/.grow/logs/mcp/filesystem.stderr.log
 
 ### Viewing Server Status
 
-Use `grow inspect` to see all loaded MCP servers and their sources:
+Use `grow mcp list` and `grow mcp doctor` to inspect configured MCP servers, sources, and live handshake health:
 
 ```bash
-grow inspect          # Human-readable
-grow inspect --json   # Machine-readable
+grow mcp list            # Configured servers and scopes
+grow mcp doctor          # Live process/HTTP handshake and tool count
+grow mcp doctor --json   # Machine-readable diagnostics
 ```
 
 ### Debug Logging

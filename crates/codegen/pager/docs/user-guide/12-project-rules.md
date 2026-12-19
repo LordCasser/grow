@@ -100,12 +100,4 @@ Avoid generic advice that the model already knows. Prefer repository facts and c
 
 ## Inspecting loaded instructions
 
-Run:
-
-```bash
-grow inspect
-```
-
-The report lists each loaded instruction file, scope, byte size, approximate token cost, and whether it came from `AGENTS.md` or `.grow/rules`.
-
-The Trajectory debug page shows the durable Timeline events that publish and revise project-instruction context for a session.
+Use `/usage context` inside an interactive session to inspect the context window budget and system-prompt composition (including loaded `AGENTS.md` and `.grow/rules` rules), or open the causal timeline viewer with `/trajectory` (or `grow trajectory <session-id>`) to inspect the exact system instructions sent on each turn.

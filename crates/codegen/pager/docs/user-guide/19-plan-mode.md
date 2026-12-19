@@ -10,10 +10,10 @@ When plan mode is active, the agent:
 
 1. Investigates the available environment, constraints, and existing design
 2. Builds the complete plan in context
-3. May use `ask_user_question` to clarify specific questions
+3. May use `ask_user` to clarify specific questions
 4. Calls `plan_control(action="submit", plan=...)` to present the plan for your approval
 
-Plan is a human-approval protocol, not a permission preset. Tool calls use the same capability, permission, sandbox, and path checks as Normal. During Drafting, AwaitingApproval, and Amending, the agent may read, search, run terminal checks, and perform limited recoverable experiments, but only to form, verify, or revise the plan. Allowing a tool call does not approve the plan. The agent must not implement the planned product change, including through a script, file edit, MCP tool, subagent, another session, or Workflow. That instruction guides the agent; it is not a sandbox that blocks every command. After approval, Executing implements only the frozen scope under ordinary permissions. Work outside that scope needs an amendment and another approval.
+Plan is a human-approval protocol, not a permission preset. Tool calls use the same capability, permission, sandbox, and path checks as Normal. During Drafting, AwaitingApproval, and Amending, the agent may read, search, run terminal checks, and perform limited recoverable experiments, but only to form, verify, or revise the plan. Allowing a tool call does not approve the plan. The agent must not implement the planned product change, including through a script, file edit, MCP tool, subagent, or another session. That instruction guides the agent; it is not a sandbox that blocks every command. After approval, Executing implements only the frozen scope under ordinary permissions. Work outside that scope needs an amendment and another approval.
 
 ---
 
@@ -40,12 +40,12 @@ the approval lifecycle inside that Behavior.
 You can enter plan mode yourself in two ways:
 
 - **`/plan`** -- Select Plan for the current session. On the dashboard, this stages Plan for the next session you start. Run `/plan <description>` to enter plan mode and start a turn with that description after the mode switch succeeds.
-- **Ctrl+X, then B** -- Open the Behavior picker and select Plan. The same picker selects Normal, Orchestrator, Workflow, and Goal when those Behaviors are available.
+- **Ctrl+X, then B** -- Open the Behavior picker and select Plan. The same picker selects Normal, Orchestrator, and Goal when those Behaviors are available.
 
 Permission is selected independently through `Ctrl+X P` or `/permission`;
 `Ctrl+R` remains the prompt editor's redo shortcut.
 
-After a plan exists, run **`/view-plan`** to reopen its saved preview.
+After a plan exists, run **`/plan view`** to reopen its saved preview.
 
 The top status bar shows **`[Plan: Drafting]`**, **`[Plan: Review]`**,
 **`[Plan: Executing]`**, or **`[Plan: Amending]`** while Plan is active.
@@ -126,7 +126,7 @@ comment. In a narrow preview, the action bar wraps onto multiple rows.
 
 In the preview, `Esc` first clears transient search or selection, then collapses the page; the close button also only collapses it. From the revision prompt, `Esc` collapses any open preview. Use `Tab` to reopen it. Neither action approves, abandons, or defers the plan, and the approval remains pending. While editing a line comment, `Esc` cancels that edit and restores your previous revision draft.
 
-Press `l` in the approval preview to keep the candidate for later. Once that decision is durably confirmed, Grow releases the approval wait without starting implementation. Run `/view-plan` to read it again, then press `r` in the retained preview to request a new review. Viewing alone never approves it. If another Behavior owns the session, its admission rules still apply; the saved plan does not take over automatically. Press `q` in the approval preview only when you intend to abandon it.
+Press `l` in the approval preview to keep the candidate for later. Once that decision is durably confirmed, Grow releases the approval wait without starting implementation. Run `/plan view` to read it again, then press `r` in the retained preview to request a new review. Viewing alone never approves it. If another Behavior owns the session, its admission rules still apply; the saved plan does not take over automatically. Press `q` in the approval preview only when you intend to abandon it.
 
 Accepted decisions close the confirmation view automatically when the server acknowledges that exact decision. If a decision remains unconfirmed, use `r` to check its status rather than submitting another decision. Approval and comments remain bound to the reviewed session and submission. If the candidate changes, review the new one; old comments remain unsent drafts rather than being applied to a different plan.
 
@@ -160,7 +160,7 @@ Transitions:
 
 ## Edits During Plan Mode
 
-Planning phases do not add a second mutation gate before permission evaluation. Reads, terminal checks, edits, MCP, and subagents are admitted or denied by the ordinary tool, Agent, sandbox, and permission policy. The agent must still keep that work recoverable and limited to forming, verifying, or revising the plan. It must not deliver the product change, discard your work, or commit or deploy it as investigation. Workflow remains unavailable as a way around plan approval.
+Planning phases do not add a second mutation gate before permission evaluation. Reads, terminal checks, edits, MCP, and subagents are admitted or denied by the ordinary tool, Agent, sandbox, and permission policy. The agent must still keep that work recoverable and limited to forming, verifying, or revising the plan. It must not deliver the product change, discard your work, or commit or deploy it as investigation.
 
 During Executing, the same ordinary policy applies, limited to the approved scope. Always-approve and a one-time tool allow do not approve a plan or widen an approved scope. Behavior belongs only to the primary Agent. Child Agents receive an explicit role, task, and capability boundary; delegated planning research carries the same limit, and children neither inherit Plan nor select another Behavior.
 

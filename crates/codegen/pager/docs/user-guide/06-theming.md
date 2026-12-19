@@ -155,16 +155,16 @@ Grow selects the matching file automatically when you switch themes. The `.tmThe
 
 ---
 
-## Deep Customization with pager.toml
+## Deep Customization with `[pager]` in `config.toml`
 
-For fine-grained control over the TUI appearance, create `~/.grow/pager.toml`. This file controls scrollback layout, block styling, animations, and more. All settings have defaults; specify only the values you override. (Dev builds generate this file as a template with every default commented out — uncomment a line to override it; commented values keep tracking future defaults.)
+For fine-grained control over the TUI appearance, add `[pager.*]` tables to `~/.grow/config.toml`. These sections control scrollback layout, block styling, animations, prompt chrome, and alt-screen policy. All settings have defaults; specify only the values you override.
 
 ### Layout
 
 Control viewport padding and block spacing:
 
 ```toml
-[scrollback.layout]
+[pager.scrollback.layout]
 outer_vpad = 1          # Vertical padding (top/bottom) for the viewport
 outer_hpad_left = 2     # Left margin (minimum: 1)
 outer_hpad_right = 2    # Right margin (minimum: 1)
@@ -175,7 +175,7 @@ block_pad_right = 2     # Padding after content at right edge
 ### Scrollbar
 
 ```toml
-[scrollback.scrollbar]
+[pager.scrollback.scrollbar]
 enabled = true          # Show/hide the scrollbar
 gap_left = 0            # Gap between content and scrollbar (0 = adjacent)
 gap_right = 0           # Gap between scrollbar and screen edge (0 = at edge)
@@ -186,7 +186,7 @@ gap_right = 0           # Gap between scrollbar and screen edge (0 = at edge)
 ### Scroll Behavior
 
 ```toml
-[scrollback.scroll]
+[pager.scrollback.scroll]
 margin = 0                  # Context lines above/below selected entry (0 = edge)
 min_page_fraction = 0       # Minimum scroll as % of viewport (0-100)
 follow_indicator = "center" # "center" = show down-arrow, "none" = hidden
@@ -198,7 +198,7 @@ anchor_on_fold = true       # Keep block header at same screen position when fol
 ### Display Options
 
 ```toml
-[scrollback.display]
+[pager.scrollback.display]
 sticky_headers = true              # Pin user prompts as headers when scrolled past
 tab_width = 4                      # Spaces per tab character (0 = pass through)
 expandable_indicator = true        # Show "›" on foldable collapsed entries
@@ -212,7 +212,7 @@ selection_buttons = false          # Show copy/view buttons on selection box
 ### Animation
 
 ```toml
-[animation]
+[pager.animation]
 fps = 30           # Frame rate (1-60). Higher = smoother, more CPU
 wave_rows = 32     # Rows per wave cycle for accent animation
 ```
@@ -220,7 +220,7 @@ wave_rows = 32     # Rows per wave cycle for accent animation
 ### Block Styling: Edit Diffs
 
 ```toml
-[scrollback.blocks.edit]
+[pager.scrollback.blocks.edit]
 indent = true                   # Indent diff content
 vpad = false                    # Vertical padding around diffs
 # expanded_by_default = false   # Start with the one-line summary; set true to show diffs initially
@@ -233,7 +233,7 @@ dual_line_numbers = false       # Two-column line numbers (old + new, like GitHu
 ### Block Styling: Thinking/Reasoning
 
 ```toml
-[scrollback.blocks.thinking]
+[pager.scrollback.blocks.thinking]
 accent_enabled = true       # Show accent line for thinking blocks
 animate = true              # Animate accent line while thinking
 truncated_lines = 3         # Lines to show in truncated mode
@@ -245,7 +245,7 @@ header_bright = false       # Bright header style (vs dim/muted)
 ### Block Styling: Tool Calls
 
 ```toml
-[scrollback.blocks.tool]
+[pager.scrollback.blocks.tool]
 muted_collapsed = true     # Gray out collapsed tool calls
 dim_details = true          # Dim parenthetical details (line counts, match counts)
 bullet = "diamond"          # Bullet style before tool headers
@@ -266,7 +266,7 @@ Available bullet styles:
 ### Block Styling: Execute (Shell Commands)
 
 ```toml
-[scrollback.blocks.execute]
+[pager.scrollback.blocks.execute]
 first_lines = 2                   # Output lines shown at start in truncated mode
 last_lines = 3                    # Output lines shown at end in truncated mode
 accent_enabled = true             # Show accent line (animated while running)
@@ -277,7 +277,7 @@ muted_command_collapsed = true    # Mute command text when collapsed
 ### Block Styling: User Prompts (Scrollback)
 
 ```toml
-[scrollback.blocks.prompt]
+[pager.scrollback.blocks.prompt]
 vpad = true            # Vertical padding
 bg = "light"           # Background ("none", "light", "dark")
 show_prefix = true     # Show the prompt prefix character
@@ -287,7 +287,7 @@ min_lines = 2          # Minimum content lines in truncated/sticky mode
 ### Prompt Input Widget
 
 ```toml
-[prompt]
+[pager.prompt]
 collapse_unfocused = true    # Collapse when scrollback is focused
 mouse_hover = true           # Show hover highlight on mouse over
 show_prefix = true           # Show the prompt prefix character
@@ -296,14 +296,14 @@ show_prefix = true           # Show the prompt prefix character
 ### Todo Badges
 
 ```toml
-[todo]
+[pager.todo]
 badge_format = "default"   # "default" = 2/5 (done/total), "colon" = [▶:1 □:4 ✓:3 ✗:2], "comma" = [1 ▶, 4 □, 3 ✓, 2 ✗]
 ```
 
 ### Terminal Behavior
 
 ```toml
-[terminal]
+[pager.terminal]
 alt_screen = "auto"    # "auto", "always", or "never"
 ```
 
@@ -312,11 +312,6 @@ Alt-screen policies:
 - `always` -- always enter fullscreen.
 - `never` -- never enter fullscreen; run inline in the main scrollback.
 
-### Plugins UI
-
-```toml
-disable_plugins = false   # Set to true to hide /hooks, /plugins commands and annotations
-```
 
 ---
 

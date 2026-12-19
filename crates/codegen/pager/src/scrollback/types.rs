@@ -94,7 +94,7 @@ pub struct BlockContext {
     pub raw: bool,
     /// Optional row budget. When Some(n), block must fit within n lines.
     pub max_lines: Option<u16>,
-    /// Appearance config (from ~/.grow/pager.toml).
+    /// Appearance config (from [pager] in $GROW_HOME/config.toml).
     pub appearance: AppearanceConfig,
     /// Whether this entry is currently selected in the scrollback.
     pub is_selected: bool,

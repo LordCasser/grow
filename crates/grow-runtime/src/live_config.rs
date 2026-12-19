@@ -551,9 +551,9 @@ impl ConfigDomainHashes {
 /// Non-recursive filesystem fingerprint for owned config files & bounded extension directories.
 ///
 /// Complies with `configuration-rules` macOS non-recursive metadata/content polling:
-/// - Owned config files (`config.toml`, `mcp.json`, `.mcp.json`, `disabled-hooks`, `AGENTS.md`)
+/// - Owned config files (`config.toml`, `AGENTS.md`)
 ///   are content-hashed with `blake3` so same-timestamp atomic replacements are always detected.
-/// - Bounded extension directories (`skills/`, `commands/`, `agents/`, `hooks/`, `rules/`) use
+/// - Bounded extension directories (`skills/`, `agents/`, `hooks/`, `rules/`) use
 ///   metadata-only fingerprinting (`path`, file type, `len`, `mtime`, and Unix `dev`/`ino`) with
 ///   a strict depth limit (`<= 3`), NEVER reading or hashing arbitrary extension file contents.
 #[derive(Debug, Clone, PartialEq, Eq)]

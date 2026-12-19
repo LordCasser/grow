@@ -18,15 +18,13 @@ Grow discovers skills from these directories, in priority order:
 
 | Location | Scope | Priority | Notes |
 |----------|-------|----------|-------|
-| `./.grow/skills/`, `./.grow/commands/` | Local (CWD) | Highest | Current directory skills and command Markdown |
-| `<repo_root>/.grow/skills/`, `…/commands/` | Repo | Medium | Shared across the repo |
-| `~/.grow/skills/`, `~/.grow/commands/` | User | Lowest | Personal skills for all projects |
+| `./.grow/skills/<name>/SKILL.md` | Local (CWD) | Highest | Current directory skills (requires folder trust) |
+| `<repo_root>/.grow/skills/<name>/SKILL.md` | Repo | Medium | Shared across the repository (requires folder trust) |
+| `~/.grow/skills/<name>/SKILL.md` | User | Lowest | Personal skills for all projects |
 
-Grow deduplicates skills by name -- a higher-priority location overrides a lower one. Project discovery walks every directory between your working directory and the repo root.
+Grow deduplicates skills by name -- a higher-priority location overrides a lower one. Project discovery walks every directory between your working directory and the repo root once the workspace is trusted.
 
-Flat `*.md` files under a `.grow/commands/` directory become user-invocable slash commands; the filename stem is the command name.
-
-Skill and command discovery does **not** use `.gitignore`. To hide a skill, use `[skills] ignore` in config.
+Skill discovery does **not** use `.gitignore`. To hide a skill, use `[skills] ignore` in `config.toml`.
 
 ### Additional Skill Directories
 
@@ -136,7 +134,7 @@ Grow asks where to save the skill:
 - **Project** (`<repo_root>/.grow/skills/<name>/`) -- available only in this repository and shareable with teammates through version control. Grow recommends this scope inside a git repository.
 - **User** (`~/.grow/skills/<name>/`) -- available across all your projects.
 
-To distribute a skill to a whole team or organization, package it in a plugin and publish it through a marketplace. See [Create your own marketplace](09-plugins.md#create-your-own-marketplace) and [Check and share it](09-plugins.md#check-and-share-it).
+To share a skill across a team or multiple repositories, commit `.grow/skills/<name>/SKILL.md` to version control or point `[skills].paths` in `~/.grow/config.toml` at a shared skills directory.
 
 The new skill appears in the slash menu within a few seconds, because Grow reloads skills when files change on disk.
 
@@ -159,7 +157,7 @@ An explicit slash invocation makes the runtime call the registered `load_skill` 
 /commit fix the build
 ```
 
-To browse your skills, type `/` to open the slash-command menu. Grow lists every built-in command and skill and filters them as you type. To list skills from the command line instead, run `grow inspect` (see [Viewing Skill Details](#viewing-skill-details)).
+To browse your skills, type `/` to open the slash-command menu. Grow lists every built-in command and skill and filters them as you type. To inspect and toggle discovered skills interactively, run `/skills` (or `/extensions skills`).
 
 ### Qualified Names
 
@@ -186,30 +184,11 @@ See [skill loading](../../../../../openspec/specs/extension-runtime/spec.md#requ
 
 ---
 
-## Viewing Skill Details
+## Viewing and Toggling Skills
 
-Run `grow inspect` to see every skill Grow discovers, along with the rest of your configuration:
+Run `/skills` (or `/extensions skills`) inside the TUI to inspect every discovered skill, see its scope (`local`, `repo`, `user`, or custom `[skills].paths` root), and toggle it for the current session or persist the change to `[skills.toggle]` in `~/.grow/config.toml`.
 
-```bash
-grow inspect          # Human-readable summary
-grow inspect --json   # Machine-readable report
-```
-
-In the human-readable output, the Skills section lists each skill's name and its source -- `project`, `user`, `bundled`, `config` (a `[skills].paths` entry), `server` (skills synced from the skill store in managed workspaces), or `plugin: <name>`. Grow tags any skill disabled via `[skills].disabled` or from a disabled vendor surface with `[disabled]`.
-
-The report honors your `[skills]` config the same way a live session does: skills from `paths` are listed, skills under an `ignore` prefix are hidden, and skills named in `disabled` stay listed but tagged `[disabled]`.
-
-The `--json` report includes the full detail for each skill: its `name`, `description`, `source` (with the path to the SKILL.md file), and `userInvocable` flag.
-
----
-
-## Bundled and Plugin Skills
-
-Grow distributes platform skills separately from your personal skills. Bundled skills are cached under `~/.grow/bundled/skills/`; Grow never writes them into `~/.grow/skills/`. A same-named local, repo, or user skill overrides the bundled copy. `grow inspect` labels each definition by its actual source. (A plugin skill of the same name does not override a native skill; it stays available under its qualified `plugin:name` form.)
-
-Skills can also come from plugins. When you install a plugin that includes skills, they appear alongside your user and project skills. `grow inspect` labels each plugin-provided skill with its source as `plugin: <name>`.
-
-See the [Plugins guide](09-plugins.md) for more on installing plugins that provide skills.
+Skills configured under `[skills].paths` are included, paths matching `[skills].ignore` are hidden completely, and names listed in `[skills].disabled` (or set to `false` in `[skills.toggle]`) remain visible in `/skills` as disabled without entering the model's `<available_skills>` catalog.
 
 ---
 

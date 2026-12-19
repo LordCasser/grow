@@ -338,7 +338,7 @@ pub(in crate::app::root::dispatch) fn open_delete_current_session_question(
     super::deletion::request_current(app)
 }
 /// Handle the user accepting the folder-trust question: persist the grant for
-/// the workspace (writes `~/.grow/trusted_folders.toml`), mark trust resolved,
+/// the workspace (writes `$GROW_HOME/trust.toml`), mark trust resolved,
 /// then replay any deferred session startup.
 pub(in crate::app::root::dispatch) fn dispatch_trust_folder(app: &mut AppView) -> Vec<Effect> {
     let TrustState::Pending {

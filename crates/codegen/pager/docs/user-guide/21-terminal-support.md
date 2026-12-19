@@ -190,7 +190,7 @@ check.
 
 Zellij and tmux control mode can limit the alternate screen. Grow normally uses
 inline mode in those environments. Run `/doctor` to see the detected condition.
-You can configure `[terminal] alt_screen` in `~/.grow/pager.toml`, or run
+You can configure `[pager.terminal] alt_screen` in `~/.grow/config.toml`, or run
 `grow --no-alt-screen` to confirm inline mode works.
 
 ### Zellij keybindings interfere with Grow

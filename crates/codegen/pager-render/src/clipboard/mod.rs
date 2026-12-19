@@ -524,7 +524,7 @@ impl CopyDelivery {
 /// Default path for the always-written copy backup file.
 ///
 /// Override with [`GROW_COPY_FILE_ENV`] (supports `~`). Otherwise
-/// `~/.grow/last-copy.txt` (grow's per-user home — short, stable, and
+/// `~/.grow/state/last-copy.txt` (grow's per-user state dir — short, stable, and
 /// readable in a toast, unlike macOS's `/var/folders/...` temp dir).
 ///
 /// `None` when no grow home resolves and the env var is unset: rather than
@@ -2466,7 +2466,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&custom).expect("read"), "payload");
     }
 
-    /// Without `GROW_COPY_FILE`, the default is `~/.grow/last-copy.txt`
+    /// Without `GROW_COPY_FILE`, the default is `~/.grow/state/last-copy.txt`
     /// (grow home) — short and toast-friendly, unlike macOS's temp dir.
     #[test]
     #[serial_test::serial(grow_copy_file)]

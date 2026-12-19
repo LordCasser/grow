@@ -58,24 +58,16 @@ fn discover_local_skills(
     cwd: &Path,
     cfg: &grow_runtime::RuntimeConfig,
 ) -> Vec<tools::implementations::skills::types::SkillInfo> {
-    use tools::implementations::skills::discovery::{
-        find_command_paths, find_skill_paths, parse_skill_files,
-    };
+    use tools::implementations::skills::discovery::{find_skill_paths, parse_skill_files};
     use tools::implementations::skills::types::SkillScope;
 
     let grow_home = config::grow_home();
     let mut files = Vec::new();
-    for path in find_skill_paths(&grow_home)
-        .into_iter()
-        .chain(find_command_paths(&grow_home))
-    {
+    for path in find_skill_paths(&grow_home) {
         files.push((path, SkillScope::User));
     }
     let proj_dir = cwd.join(".grow");
-    for path in find_skill_paths(&proj_dir)
-        .into_iter()
-        .chain(find_command_paths(&proj_dir))
-    {
+    for path in find_skill_paths(&proj_dir) {
         files.push((path, SkillScope::Local));
     }
     let mut skills = parse_skill_files(files);

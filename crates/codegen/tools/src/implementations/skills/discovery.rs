@@ -34,29 +34,7 @@ pub fn find_skill_paths(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Find `.md` files inside a `commands/` subdirectory.
-pub fn find_command_paths(dir: &Path) -> Vec<PathBuf> {
-    scan_md_files(&dir.join("commands"))
-}
 
-/// Scan a directory for `.md` files (flat, no recursion).
-pub fn scan_md_files(dir: &Path) -> Vec<PathBuf> {
-    if !dir.is_dir() {
-        return vec![];
-    }
-    let mut paths = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
-                paths.push(path);
-            }
-        }
-    }
-    // Sorted: collision handling is first-seen-wins (see `walk_for_skill_md`).
-    paths.sort();
-    paths
-}
 
 /// Discover all SKILL.md files for a skill directory: a `SKILL.md` at the
 /// dir's own root (the dir IS a skill — e.g. a plugin manifest `skills` entry
@@ -710,8 +688,8 @@ pub fn parse_skill_files(skill_files: Vec<(PathBuf, SkillScope)>) -> Vec<SkillIn
 /// `cwd` (exclusive). At each directory, checks for `.grow/skills/`.
 /// Skips already-checked dirs.
 ///
-/// Skill/command roots are **not** filtered by `.gitignore`. Discovery only
-/// visits the known `.grow` config root; those are
+/// Skill roots are **not** filtered by `.gitignore`. Discovery only
+/// visits the known `.grow/skills` config root; those are
 /// local harness config (often intentionally gitignored), not tree content.
 /// Contrast with AGENTS.md discovery, which still respects gitignore. Use
 /// `[skills] ignore` to hide a path.
@@ -764,11 +742,7 @@ pub fn discover_skills_for_paths(
 
             for config_dir_name in &config_dir_names {
                 let config_dir = dir.join(config_dir_name);
-                // Skills before commands: skills win name collisions.
-                for path in find_skill_paths(&config_dir)
-                    .into_iter()
-                    .chain(find_command_paths(&config_dir))
-                {
+                for path in find_skill_paths(&config_dir) {
                     let canonical = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
                     if seen_canonical_paths.insert(canonical) {
                         skill_files.push((path, SkillScope::Local));
@@ -1361,6 +1335,13 @@ argument-hint: PR number
         let grow_skill = sub.join(".grow").join("skills").join("grow-dyn");
         std::fs::create_dir_all(&grow_skill).unwrap();
         std::fs::write(grow_skill.join("SKILL.md"), "---\nname: grow-dyn\n---\n").unwrap();
+        let retired_cmds = sub.join(".grow").join("commands");
+        std::fs::create_dir_all(&retired_cmds).unwrap();
+        std::fs::write(
+            retired_cmds.join("retired-cmd.md"),
+            "---\nname: retired-cmd\n---\n",
+        )
+        .unwrap();
 
         let file = sub.join("file.rs");
         std::fs::write(&file, "fn main() {}").unwrap();

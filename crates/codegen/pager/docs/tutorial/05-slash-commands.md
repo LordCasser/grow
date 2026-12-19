@@ -11,23 +11,23 @@ A few worth knowing on day one:
 | `/new` | Start a fresh session |
 | `/compact` | Compress a long conversation to free up context |
 | `/btw` | Send Grow an aside *without* interrupting its current task |
-| `/rewind` | Restore your files and history to an earlier prompt |
+| `/rewind` | Rewind conversation history to an earlier prompt |
 | `/docs` | Full How-to Guides, in the TUI or on the web |
-| `/feedback` | Open a new Grow GitHub issue in your browser |
+| `/feedback` | Open a new Grow issue in your browser |
 
 Two of those deserve a second look:
 
 - **`/compact`** takes an optional hint: `/compact keep the auth details`.
-  Check context usage anytime with `/context` — Grow also auto-compacts
+  Check context usage anytime with `/usage context` — Grow also auto-compacts
   when the window fills up.
-- **`/rewind`** restores actual file snapshots taken at each
-  prompt, not just the chat.
+- **`/rewind`** branches the conversation timeline back to an earlier prompt
+  while leaving workspace files on disk untouched.
 
 ## The command palette
 
 Press **`Ctrl+P`** (or `?` from the scrollback) to open the command palette —
-one searchable list of every command and skill. Use `/shortcuts` to open the
-full shortcuts cheatsheet.
+one searchable list of every command and skill. Use `/help shortcuts` to open
+the full shortcuts cheatsheet.
 
 You don't need to memorize anything: `/` and `Ctrl+P` will always show you
 what's available.

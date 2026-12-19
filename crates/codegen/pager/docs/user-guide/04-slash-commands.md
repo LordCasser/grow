@@ -29,7 +29,7 @@ Exit Grow cleanly.
 Change the working directory for the current session.
 
 ### `/rewind`
-Rewind conversation history (and optionally workspace files) to an earlier safe point.
+Rewind the conversation timeline to an earlier prompt (leaving workspace files on disk untouched).
 
 ### `/compact [focus]`
 Compact the current conversation context to free token budget, with an optional focus instruction.

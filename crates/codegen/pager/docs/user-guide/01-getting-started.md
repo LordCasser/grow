@@ -66,7 +66,7 @@ The `@` operator opens a fuzzy file picker. By default it respects `.gitignore` 
 By default, Grow asks for permission before executing shell commands or editing files. You can approve individually or select another session policy:
 
 - Press `Ctrl+X`, then `P`, to open the Permission picker
-- Use `/permission`, `/ask`, `/auto`, or `/always-approve`
+- Use `/permission [ask | auto | always-approve]`
 - Use the `--permission-mode always-approve` flag at launch: `grow --permission-mode always-approve`
 
 ---
@@ -75,7 +75,7 @@ By default, Grow asks for permission before executing shell commands or editing 
 
 ### Sessions
 
-Every conversation is a **session**. Sessions are automatically saved to `~/.grow/sessions/` and can be resumed later. Each session tracks the full conversation history, tool calls, file edits, and task state.
+Every conversation is a **session**. Sessions are automatically saved to `~/.grow/state/sessions/` and can be resumed later. Each session tracks the full conversation history, tool calls, file edits, and task state.
 
 - Start a new session: `Ctrl+N` or `/new`
 - Resume a previous session: `/resume` in the TUI, or `--resume <ID>` from the CLI
@@ -104,8 +104,8 @@ Grow has built-in tools for:
 | `list_dir` | List directory contents |
 | `run_terminal_command` | Execute shell commands |
 | `web_fetch` | Fetch a known URL |
-| `todo_write` | Create and manage task lists |
-| `spawn_subagent` | Spawn parallel subagent sessions |
+| `task_board` | Create and manage structured task lists |
+| `conversation_spawn` | Spawn parallel child agent conversations |
 
 Tools can be extended with [MCP servers](05-configuration.md#mcp-servers) for integrations like
 GitHub, databases, and Web Search. Grow does not require a fixed name for an MCP search tool.
@@ -137,7 +137,7 @@ grow "fix the failing auth test and run it"
 grow --worktree=feat "refactor module X"
 
 # Base the worktree on a specific branch (e.g. main) instead of the current HEAD:
-grow -w --ref main "implement feature from main"
+grow -w --worktree-ref main "implement feature from main"
 
 
 # Start in a specific project directory
@@ -216,4 +216,4 @@ Deeper files take precedence. `.grow/rules/*.md` provides the canonical multi-fi
 | [Authentication](02-authentication.md) | Provider-scoped API keys, environment variables, and local key helpers |
 | [Keyboard Shortcuts](03-keyboard-shortcuts.md) | Complete reference for all key bindings |
 | [Slash Commands](04-slash-commands.md) | All available `/` commands |
-| [Configuration](05-configuration.md) | config.toml, pager.toml, environment variables |
+| [Configuration](05-configuration.md) | `config.toml`, `[pager]` appearance, environment variables |

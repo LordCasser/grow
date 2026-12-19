@@ -64,8 +64,8 @@ Hooks are discovered from several places (all are merged):
 |-------|------|----------|-------|
 | Global | `~/.grow/hooks/*.json` | Always | Personal hooks |
 | Project | `<project>/.grow/hooks/*.json` | Requires trust | Per-repo automation |
-| Config | `$GROW_HOME/config.toml` | Always | Hooks declared alongside the rest of your config |
-| Plugin | Bundled inside installed plugins | Per-plugin | Shared team hooks |
+| User Config | `$GROW_HOME/config.toml` (`[hooks]`) | Always | Hooks declared alongside user config |
+| Project Config | `<project>/.grow/config.toml` (`[hooks]`) | Requires trust | Hooks declared in repo config |
 
 Config-file hooks live in the same TOML as the rest of your Grow settings; see [Hooks in Config Files](#hooks-in-config-files) for the format.
 
@@ -130,7 +130,7 @@ Each `.json` file can define hooks for multiple events:
 ### Key Fields
 
 - **Event name** (top-level key): any event listed in [Hook Events](#hook-events). Unrecognized event names are rejected.
-- **matcher** (optional): A regular expression that selects which invocations trigger the hook. What it tests depends on the event: the tool name on tool events (`pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `permission_denied`), the notification type on `Notification`, the subagent type on `subagent_start`/`subagent_stop` (e.g. `explore`), the start source on `session_start` (`startup`, `resume`, …), the end reason on `session_end`, the compaction trigger on `pre_compact`/`post_compact` (`manual` or `auto`), and the error type on `stop_failure` (`rate_limit`, `authentication_failed`, `invalid_request`, `server_error`, `context_window_exceeded`, or `unknown`). A matcher on `stop`, `stop_cancelled`, or `user_prompt_submit` is ignored with a warning (those events always fire). An empty or omitted matcher matches everything. The matcher tests the real tool name; MCP calls routed through the internal `use_tool` dispatcher appear as the qualified `server__tool` name (e.g. `linear__save_issue`), so match on that, not the dispatcher name.
+- **matcher** (optional): A regular expression that selects which invocations trigger the hook. What it tests depends on the event: the tool name on tool events (`pre_tool_use`, `post_tool_use`, `post_tool_use_failure`, `permission_denied`), the notification type on `Notification`, the subagent type on `subagent_start`/`subagent_stop` (e.g. `explore`), the start source on `session_start` (`startup`, `resume`, …), the end reason on `session_end`, the compaction trigger on `pre_compact`/`post_compact` (`manual` or `auto`), and the error type on `stop_failure` (`rate_limit`, `authentication_failed`, `invalid_request`, `server_error`, `context_window_exceeded`, or `unknown`). A matcher on `stop`, `stop_cancelled`, or `user_prompt_submit` is ignored with a warning (those events always fire). An empty or omitted matcher matches everything. The matcher tests the registered tool name; MCP tools appear under their canonical `mcp__<server>__<tool>` name (e.g. `mcp__linear__save_issue`).
 - **type**: `"command"` (run a script or shell one-liner) or `"http"` (POST the event to a URL).
 - **command**: Path to executable (relative to the JSON file) or inline shell command.
 - **timeout**: Seconds before killing the hook (default: 5, or 600 for `stop`/`subagent_stop` gates). All hook failures (timeouts, crashes, malformed output, missing required env vars) are fail-open: the failure is recorded for the UI scrollback but the tool call is not blocked. Only an explicit `deny` decision returned by the hook blocks a tool call.
@@ -325,7 +325,7 @@ The full event envelope is POSTed as JSON.
 
 ### The Hooks Tab
 
-Press `Ctrl+L` on non–VS Code family terminals to open the Extensions modal (Plugins tab), or run `/hooks` (any terminal; required on VS Code family where `Ctrl+L` is interject) to open it on the Hooks tab. In the **Hooks** tab:
+Press `Ctrl+L` on non–VS Code family terminals to open the Extensions modal, or run `/hooks` (`/extensions hooks`) (any terminal; required on VS Code family where `Ctrl+L` is interject) to open it on the Hooks tab. In the **Hooks** tab:
 
 | Key | Action |
 |-----|--------|
@@ -335,7 +335,7 @@ Press `Ctrl+L` on non–VS Code family terminals to open the Extensions modal (P
 | `Space` | Enable or disable the selected hook |
 | `f` | Cycle the status filter (All / Enabled / Disabled) |
 
-Hooks are grouped by source: **Global**, **Project**, **Plugin**, and **Custom**.
+Hooks are grouped by source: **Global** and **Project**.
 
 Each hook shows:
 - **Event** it triggers on
@@ -367,7 +367,7 @@ Press `r` in the Hooks tab to reload all hooks from disk. Grow re-reads every ho
 
 ## Hook Annotations in Scrollback
 
-When hooks execute, their results appear as annotations in the TUI scrollback. You can see which hooks ran, whether they allowed or denied an action, and any output they produced. These annotations appear only when the plugins UI is enabled (the default).
+When hooks execute, their results appear as annotations in the TUI scrollback. You can see which hooks ran, whether they allowed or denied an action, and any output they produced.
 
 ---
 

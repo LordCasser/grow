@@ -33,7 +33,7 @@ With a positive timeout, the call returns when every listed task finishes or the
 
 ### Killing Background Tasks
 
-Use `kill_terminal_command(task_id)` to terminate a background terminal command or monitor. It sends SIGTERM and then SIGKILL to the command process group, or terminates the monitor process. It does not cancel subagents. Use `kill_command_or_subagent(task_id)` for a background task or subagent; subagent cancellation does not require an attached Terminal resource.
+Use `kill_task` (`kill_task(task_id="...")`) to terminate a background terminal command or monitor. It sends SIGTERM and then SIGKILL to the command process group, or terminates the monitor process. To cancel an active child subagent turn, use `conversation_cancel(conversation_id="...")`.
 
 ### Common Use Cases
 
@@ -138,7 +138,7 @@ Set `persistent: true` for monitors that should run for the lifetime of the sess
 - Log tailing
 - CI status watching
 
-Stop persistent monitors with `kill_terminal_command(task_id)`.
+Stop persistent monitors with `kill_task(task_id="...")`.
 
 ### Volume Control
 
@@ -195,7 +195,7 @@ Whenever background work is still running while the agent looks idle — between
 
 It counts running background commands, monitors, scheduled `/loop` tasks, and background subagents, and updates live as each finishes. Any of them can wake the agent for a new turn (commands and subagents on completion, monitors on events, loops on their timer), so the cue stays up until nothing is left. The running counts live only on this status line: completions land in the transcript as a single "Task completed" chip, and "Worked for" markers stay plain — the transcript never repeats or restates the running counts.
 
-While a turn is waiting on background work (a `get_command_output` call with a positive timeout, or a `wait_subagent` call), the status line explains the same input contract used by every running turn:
+While a turn is waiting on background work (a `get_command_output` call with a positive timeout, or a `conversation_observe(..., wait=true)` call), the status line explains the same input contract used by every running turn:
 
 ```
 ◎ 1 command still running · Enter queues · Ctrl+Enter steers

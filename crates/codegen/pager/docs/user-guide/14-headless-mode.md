@@ -31,7 +31,7 @@ Grow processes the prompt, runs any necessary tools, and prints the result to st
 | `--include-partial-messages` | Emit raw `stream_event` deltas. Only affects `--output-format streaming-messages-json`; ignored (with a warning) otherwise. |
 | `--rules <TEXT>`        | Custom rules for the system prompt                    |
 | `--tools <TOOLS>`       | Allowlist of built-in tools (comma-separated). MCP meta-tools remain available unless denied. Headless only. |
-| `--disallowed-tools <TOOLS>` | Denylist of built-in tools to remove (comma-separated). Supports `Agent` entries. Headless only. |
+| `--disallowed-tools <TOOLS>` | Denylist of built-in tools to remove (comma-separated). Use `--no-subagents` to disable subagent spawning. |
 | `--max-turns <N>`       | Maximum number of agentic turns before stopping. Headless only. |
 | `--reasoning-effort <LEVEL>` | Reasoning effort for reasoning models. Canonical levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (each a distinct tier; a model only accepts the levels its menu advertises). Also accepts per-model menu option ids (e.g. `deep` → mapped wire value), same as `/effort`. Works in TUI and headless. |
 | `--permission-mode <MODE>` | Permission mode: `ask`, `auto`, or `always-approve` (see [Permissions and safety](22-permissions-and-safety.md#permission-modes)). |
@@ -47,56 +47,38 @@ Grow processes the prompt, runs any necessary tools, and prints the result to st
 
 ### Tool Filtering
 
-Use `--tools` to restrict the agent to an explicit set of tools (allowlist), or `--disallowed-tools` to remove specific tools from the default set (denylist). Both accept comma-separated tool names.
-
-Tool names are internal tool IDs (e.g. the shell tool is `run_terminal_cmd`, not `bash`).
+Use `--tools` to restrict the session to an explicit allowlist of built-in tools, or `--disallowed-tools` to remove specific built-in tools. Both accept comma-separated tool names (`bash` aliases `run_terminal_command`; `write_file` aliases `write`). To disable child conversation spawning completely, pass `--no-subagents`.
 
 ```bash
 # Only allow read-only tools
 grow -p "Explain this codebase" --tools "read_file,grep,list_dir"
 
 # Remove web access and file editing
-grow -p "Review this code" --disallowed-tools "web_fetch,search_replace"
+grow -p "Review this code" --disallowed-tools "web_fetch,search_replace,write"
 
-# Remove shell access
-grow -p "Review this code" --disallowed-tools "run_terminal_cmd"
+# Remove shell access and subagents
+grow -p "Review this code" --disallowed-tools "bash" --no-subagents
 ```
 
-`--disallowed-tools` also supports special `Agent` entries to control subagent spawning:
-
-| Entry                  | Effect                                  |
-| ---------------------- | --------------------------------------- |
-| `Agent`                | Block all subagent spawning             |
-| `Agent(explore)`       | Block the `explore` subagent type only  |
-| `Agent(explore, plan)` | Block multiple specific types           |
-
-```bash
-# Prevent the agent from spawning any subagents
-grow -p "Fix this bug" --disallowed-tools "Agent"
-
-# Block only the explore subagent
-grow -p "Refactor this module" --disallowed-tools "Agent(explore)"
-```
-
-`--tools` preserves the selected agent profile's injection policy: stock profiles inject enabled optional tools before applying the allowlist, while curated profiles remain strict. The final toolset retains requested tools plus always-on MCP meta-tools. When both flags are present, `--disallowed-tools` wins.
+When both flags are provided, `--disallowed-tools` wins over `--tools`.
 
 ### Permission Rules (`--allow` / `--deny`)
 
 Permission rules control whether specific tool invocations are auto-approved, denied, or require user confirmation. Unlike `--disallowed-tools` (which removes tools entirely), permission rules leave tools available but gate their execution.
 
-Rules use `ToolPrefix(glob_pattern)` syntax:
+Rules match bare tool names (or wildcards like `mcp__github__*`) or scoped `tool(arg_glob)` patterns:
 
-| Prefix        | What it controls                   |
-| ------------- | ---------------------------------- |
-| `Bash(...)`   | Shell command execution            |
-| `Edit(...)`   | File editing (path glob)           |
-| `Write(...)`  | File writing (path glob)           |
-| `Read(...)`   | File reading (path glob)           |
-| `Grep(...)`   | Search operations (path glob)      |
-| `WebFetch(...)` | URL fetching (glob or `domain:host`) |
-| `MCPTool(...)` | MCP tool invocations              |
+| Pattern | What it controls |
+| ------- | ---------------- |
+| `Bash(...)` | Shell command execution (`bash` / `run_terminal_command`) |
+| `search_replace(...)` | File editing (path glob) |
+| `write(...)` | File creation/overwriting (path glob) |
+| `read_file(...)` | File reading (path glob) |
+| `grep(...)` / `list_dir(...)` | Search and directory listing (path glob) |
+| `web_fetch(...)` | URL fetching (URL glob) |
+| `mcp__<server>__*` | MCP server tool invocations |
 
-For path rules (`Read`, `Edit`, `Write`, `Grep`), `*` is a single-level wildcard and `**` is recursive. For `Bash` rules, `*` matches any characters including spaces. A bare prefix without parentheses matches all invocations of that type, and `Bash(cmd:*)` is equivalent to prefix matching on `cmd`. See [22-permissions-and-safety.md](22-permissions-and-safety.md#rule-matching-reference) for the full matching semantics.
+See [22-permissions-and-safety.md](22-permissions-and-safety.md#rule-matching-reference) for full matching semantics.
 
 ```bash
 # Deny shell commands matching "rm*"
@@ -317,7 +299,7 @@ Fidelity caveats apply to a few fields.
 
 `modelUsage` carries the per-model token and cost fields grow tracks. A per-model `modelUsage.*.costUSD` is `0` when that model's cost is unknown or withheld. This is the same fail-closed-to-zero behavior as the top-level `total_cost_usd`. The `json` format omits cost floats entirely when partial, but this stream keeps the field present and `0`. `contextWindow` is the current model's real total context window (the same value grow uses for auto-compaction), and it appears only on the current model's row. Other rows omit it, and so does the current row when the window is unknown. `maxOutputTokens` has no grow catalog, so that key is omitted entirely. `modelUsage` is `{}` when no per-model breakdown is available.
 
-Like `streaming-json`, this stream is read only. Tool approvals and other bidirectional flows use the ACP interface (`grow agent`).
+Like `streaming-json`, this stream is read-only output for non-interactive runs.
 
 ---
 
@@ -528,7 +510,6 @@ grow -p "Format all files" --permission-mode always-approve
 grow -p "Run the tests and fix any failures" --cwd ~/projects/my-app --permission-mode always-approve
 ```
 
-For agent servers and SDKs, see [Agent mode](15-agent-mode.md#automation-and-sdks).
 ---
 
 ## Environment Variables for Headless
@@ -594,21 +575,20 @@ the scope small.
 
 ## File Locations
 
-Grow stores data in `~/.grow` (override with `GROW_HOME`; see [Environment Variables for Headless](#environment-variables-for-headless)):
+Grow stores data under `~/.grow` (override with `GROW_HOME`; resolved via `GrowPaths`):
 
-| Path                     | Contents                              |
-| ------------------------ | ------------------------------------- |
-| `config.toml`            | User configuration                    |
-| `version.json`           | Version cache for update checks       |
-| `sessions/`              | Session transcripts (SQLite)          |
-| `memory/`                | Cross-session memory store            |
-| `logs/`                  | Internal log files (for example `unified.jsonl`) |
-| `logs/mcp/`              | MCP server logs                       |
-| `skills/`                | User skill definitions                |
-| `agents/`                | User-scoped Agent definitions         |
-| `crash/`                 | Crash reports                         |
-| `trace-exports/`         | Session trace exports                 |
-| `worktrees/`             | Git worktree metadata                 |
+| Path | Contents |
+| ---- | -------- |
+| `config.toml` | Unified user configuration (`[models]`, `[provider]`, `[ui]`, `[pager]`, `[sandbox]`, `[permissions]`, `[mcp_servers]`, `[lsp.servers]`, `[hooks]`, `[retry]`, `[recall]`) |
+| `trust.toml` | Identity-bound folder-trust decisions |
+| `state/sessions/<id>/` | Pure engine session volume (`journal.jsonl`, `artifacts/`, `index/`, `.lock`) |
+| `state/session-files/<id>/` | Per-session host and tool overflow artifacts |
+| `state/worktrees/` | Managed git worktrees (`sessions/`, `pool/`) and `state/worktrees.db` |
+| `state/ui.json` | Machine-written UI state (slash MRU, dashboard pins/order, hints) |
+| `cache/version.json` | Version check cache |
+| `cache/docs/user-guide/` | Extracted built-in user guide Markdown files |
+| `skills/` / `agents/` / `hooks/` / `rules/` | User-scoped extensions and rule files |
+| `logs/` | Diagnostic logs (`unified.jsonl`, `hooks.log`, `debug/firehose.txt`, `traces/`, `crash/`, `sandbox-events.jsonl`) |
 
 ### Read-Only `~/.grow`
 
@@ -655,10 +635,9 @@ These flags supplement the [Command-Line Options](#command-line-options) table a
 | `--agents <JSON>`             | Inline subagent definitions as JSON               |
 | `--no-plan`                   | Disable plan mode                                 |
 | `--no-subagents`              | Disable subagent spawning                         |
-| `--no-memory`                 | Disable cross-session memory                      |
 | `--no-alt-screen`             | Run inline (no alternate screen)                  |
 | `--worktree [NAME]`           | Start session in a new git worktree               |
-| `--ref <REF>` / `--worktree-ref <REF>` | Branch/tag/commit to base the worktree on (with `--worktree`) |
+| `--worktree-ref <REF>` | Branch/tag/commit to base the worktree on (with `--worktree`) |
 
 ---
 

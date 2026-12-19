@@ -300,13 +300,6 @@ pub async fn discover_available_skills_in_home_with_trust(
             skills_cfg.paths.push(s);
         }
     }
-    let home_cmds = grow_home.join("commands");
-    if home_cmds.is_dir() {
-        let s = home_cmds.to_string_lossy().into_owned();
-        if !skills_cfg.paths.contains(&s) {
-            skills_cfg.paths.push(s);
-        }
-    }
     let cwd_opt = project_trusted.then_some(cwd_str.as_ref());
     let mut skills = list_skills(cwd_opt, &skills_cfg).await;
     for skill in &mut skills {
@@ -1474,8 +1467,12 @@ mod tests {
         let ws = tmp.path().join("project");
         let user_skill = home.join("skills/user-skill");
         let proj_skill = ws.join(".grow/skills/proj-skill");
+        let retired_home_cmds = home.join("commands");
+        let retired_proj_cmds = ws.join(".grow/commands");
         std::fs::create_dir_all(&user_skill).unwrap();
         std::fs::create_dir_all(&proj_skill).unwrap();
+        std::fs::create_dir_all(&retired_home_cmds).unwrap();
+        std::fs::create_dir_all(&retired_proj_cmds).unwrap();
         std::fs::write(
             user_skill.join("SKILL.md"),
             "---\nname: user-skill\ndescription: Global user skill\n---\nBody\n",
@@ -1484,6 +1481,16 @@ mod tests {
         std::fs::write(
             proj_skill.join("SKILL.md"),
             "---\nname: proj-skill\ndescription: Untrusted project skill\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            retired_home_cmds.join("retired-home-cmd.md"),
+            "---\nname: retired-home-cmd\ndescription: Legacy v2 command\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            retired_proj_cmds.join("retired-proj-cmd.md"),
+            "---\nname: retired-proj-cmd\ndescription: Legacy v2 command\n---\nBody\n",
         )
         .unwrap();
 
@@ -1495,10 +1502,13 @@ mod tests {
             !untrusted.iter().any(|s| s.name == "proj-skill"),
             "untrusted workspace must NOT load .grow/skills/"
         );
+        assert!(!untrusted.iter().any(|s| s.name == "retired-home-cmd"));
 
         let trusted = discover_available_skills_in_home_with_trust(&home, &ws, &cfg, true).await;
         assert!(trusted.iter().any(|s| s.name == "user-skill"));
         assert!(trusted.iter().any(|s| s.name == "proj-skill"));
+        assert!(!trusted.iter().any(|s| s.name == "retired-home-cmd"));
+        assert!(!trusted.iter().any(|s| s.name == "retired-proj-cmd"));
     }
 
     #[test]

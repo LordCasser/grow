@@ -250,7 +250,7 @@ pub(crate) async fn try_fetch_stable_pointer() -> Option<String> {
         .and_then(Result::ok)
 }
 
-/// Read the cached stable version from `~/.grow/version.json` (sync, for display).
+/// Read the cached stable version from `$GROW_HOME/cache/version.json` (sync, for display).
 ///
 /// Returns `None` if the file doesn't exist, can't be parsed, or has no
 /// `stable_version` field (e.g. written by an older binary).
@@ -294,7 +294,7 @@ pub fn channel_name() -> Option<&'static str> {
 /// Channel label derived from the cached stable pointer.
 ///
 /// Compares the compiled-in `VERSION` against the stable pointer stored in
-/// `~/.grow/version.json` (written by the auto-updater):
+/// `$GROW_HOME/cache/version.json` (written by the auto-updater):
 /// - `" [alpha]"` when the current version is ahead of stable,
 /// - `" [stable]"` when at or behind stable,
 /// - `""` when no cached pointer is available (first launch, old cache format).

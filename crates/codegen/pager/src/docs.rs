@@ -49,12 +49,12 @@ pub static USER_GUIDE: &[Doc] = &[
     guide!(
         "05-configuration.md",
         "Configuration",
-        "config.toml, pager.toml, environment variables, file locations"
+        "config.toml, [pager] appearance, environment variables, file locations"
     ),
     guide!(
         "06-theming.md",
         "Theming and Appearance",
-        "Themes, color support, pager.toml customization"
+        "Themes, color support, [pager] appearance customization"
     ),
     guide!(
         "07-mcp-servers.md",

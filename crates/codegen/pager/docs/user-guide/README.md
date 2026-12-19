@@ -1,8 +1,6 @@
 # Grow User Guide
 
-Learn how to build, configure, and extend Grow, a BYOK terminal AI coding assistant forked from xAI Grok Build.
-
----
+Learn how to build, configure, and extend Grow, a BYOK terminal AI coding assistant.
 
 ## Tier 1: Essential User Docs
 
@@ -14,9 +12,7 @@ Start here. These guides cover what you need on your first day.
 | 2 | [Authentication](02-authentication.md) | Provider-scoped API keys, environment variables, and local key helpers |
 | 3 | [Keyboard Shortcuts](03-keyboard-shortcuts.md) | Reference for every key binding and mouse action in the TUI |
 | 4 | [Slash Commands](04-slash-commands.md) | Every `/` command, including behaviors, goals, and session tools |
-| 5 | [Configuration](05-configuration.md) | `config.toml`, `pager.toml`, environment variables, and file locations |
-
----
+| 5 | [Configuration](05-configuration.md) | `config.toml`, `[pager]` appearance settings, environment variables, and file locations |
 
 ## Tier 2: Core Feature Docs
 
@@ -24,15 +20,12 @@ Customize and extend Grow.
 
 | # | Document | Description |
 |---|----------|-------------|
-| 6 | [Theming and Appearance](06-theming.md) | Themes, the `/theme` command, `pager.toml`, and color-support detection |
+| 6 | [Theming and Appearance](06-theming.md) | Themes, the `/theme` command, `[pager]` appearance customization, and color-support detection |
 | 7 | [MCP Servers](07-mcp-servers.md) | External tool integrations through the Model Context Protocol |
-| 8 | [Skills](08-skills.md) | Reusable prompt packages in the SKILL.md format |
+| 8 | [Skills](08-skills.md) | Reusable prompt packages in the `SKILL.md` format |
 | 10 | [Hooks](10-hooks.md) | Lifecycle scripts and HTTP callbacks for pre- and post-tool-use events |
-| 11 | [Custom Models](11-custom-models.md) | Bring-your-own-key, Ollama, and OpenAI-compatible endpoints |
-| 12 | [Project Rules (AGENTS.md)](12-project-rules.md) | Per-directory AGENTS.md instructions and their precedence |
-| 13 | [Memory](13-memory.md) | Cross-session knowledge persistence with `/flush`, `/dream`, and hybrid search |
-
----
+| 11 | [Custom Models](11-custom-models.md) | Bring-your-own-key, local endpoints, and multi-protocol providers |
+| 12 | [Project Rules (AGENTS.md)](12-project-rules.md) | Per-directory `AGENTS.md` instructions and their precedence |
 
 ## Tier 3: Advanced Usage Docs
 
@@ -41,13 +34,13 @@ Automate, script, and integrate Grow with other systems.
 | # | Document | Description |
 |---|----------|-------------|
 | 14 | [Headless Mode and Scripting](14-headless-mode.md) | `grow -p`, output formats, CI/CD integration, and piping |
-| 16 | [Subagents](16-subagents.md) | Durable child sessions, Agent types, capability modes, and debugging |
-| 17 | [Session Management](17-sessions.md) | Save, load, resume, rewind, compact, and the session persistence format |
+| 16 | [Subagents](16-subagents.md) | Durable child conversations, Agent types, capability modes, and worktree landing |
+| 17 | [Session Management](17-sessions.md) | Save, load, resume, rewind, compact, and the session volume format |
 | 18 | [Sandbox Mode](18-sandbox.md) | OS-level filesystem and network isolation profiles |
-| 19 | [Plan Mode](19-plan-mode.md) | Structured planning, plan-file edits, and approval before coding |
+| 19 | [Plan Mode](19-plan-mode.md) | Structured planning, approval dialogs, and retained plan review |
 | 20 | [Background Tasks and Monitoring](20-background-tasks.md) | `background: true`, `/loop`, `monitor`, and `Ctrl+B` to demote |
 | 21 | [Terminal Support and Troubleshooting](21-terminal-support.md) | tmux, SSH, truecolor, clipboard, and OSC 52 |
-| 22 | [Permissions and Safety](22-permissions-and-safety.md) | Modes (always-approve, auto, ask), rules, matching, hooks, and examples |
+| 22 | [Permissions and Safety](22-permissions-and-safety.md) | Modes (always-approve, auto, ask), `[permissions]` rules, matching, hooks, and examples |
 | 23 | [Agent Dashboard](23-dashboard.md) | Central overview of local sessions and forks |
 | 24 | [Local Diagnostics](24-monitoring-usage.md) | Local logs and structured diagnostic events |
 | 25 | [Customizing the Grow Logo](25-custom-logo.md) | Replace the built-in character-art logo with per-size UTF-8 files |

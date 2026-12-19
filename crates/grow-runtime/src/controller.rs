@@ -1,4 +1,4 @@
-//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v1.5.0.
+//! `RuntimeController` — Core in-process host orchestrator for Grow v3 over `solaris-agent` v2.0.1.
 //!
 //! Manages:
 //! - Declarative `StorageLayout::PerSessionDir` + `StorageLockScope::Session` volumes
@@ -4746,7 +4746,7 @@ impl RuntimeController {
     }
 
     /// Open a 100% lock-free, point-in-time read-only [`SessionInspector`] over any persisted
-    /// session in `$GROW_HOME/sessions/` (works even while another process holds the write lock).
+    /// session in `$GROW_HOME/state/sessions/` (works even while another process holds the write lock).
     pub async fn inspect_session(&self, session_id: &str) -> anyhow::Result<SessionInspector> {
         let server = self
             .shared_readonly_server()
@@ -4758,7 +4758,7 @@ impl RuntimeController {
             .map_err(|e| anyhow::anyhow!("inspect_session({session_id}) failed ({}): {e}", e.code))
     }
 
-    /// Enumerate all persisted sessions in `$GROW_HOME/sessions/` via Solaris `v0.10.0`
+    /// Enumerate all persisted sessions in `$GROW_HOME/state/sessions/` via Solaris `v0.10.0`
     /// fault-tolerant O(1) `list_session_summaries()` (zero write locks, zero disk mutation).
     pub async fn list_session_summaries(&self) -> anyhow::Result<Vec<SessionSummary>> {
         let server = self
@@ -4928,7 +4928,7 @@ impl RuntimeController {
         }
     }
 
-    /// Cleanly close the currently focused Solaris session and release `$GROW_HOME/sessions/<sid>/.lock`.
+    /// Cleanly close the currently focused Solaris session and release `$GROW_HOME/state/sessions/<sid>/.lock`.
     pub async fn close_active_session(&self, reason: &str) {
         let focused_id = {
             let guard = self.pool.lock().await;

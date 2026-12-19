@@ -2,7 +2,7 @@
 //!
 //! Records sandbox events (profile applied, violations, bypasses) for
 //! diagnostics and debugging. Events are kept in memory and can be flushed
-//! to a JSONL file at `~/.grow/sandbox-events.jsonl`.
+//! to a JSONL file at `$GROW_HOME/logs/sandbox-events.jsonl`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;

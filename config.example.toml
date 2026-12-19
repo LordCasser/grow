@@ -1,81 +1,76 @@
-# Grow 2.x 完整配置示例
+# Grow 3.x 完整配置示例
 #
 # 用法：
-#   1. 复制到 ~/.grow/config.toml。
-#   2. 至少保留一个 [provider.<id>.models.<id>]，并设置 [models].default。
+#   1. 复制到 ~/.grow/config.toml（或自定义 $GROW_HOME/config.toml）。
+#   2. 至少保留一个 [provider.<id>.models.<slug>]，并设置 [models].default。
 #   3. 设置 env_key 指向的环境变量；不要把真实密钥提交到仓库。
-#   4. 删除不需要的段落。除 Provider/BYOK 基线外，本文件主要用于展示配置面。
+#   4. 按需裁剪不需要的段落。未配置项自动采用内置默认值。
 #
-# 本文件覆盖 Grow 面向用户的 config.toml 配置。运行时状态、内部服务字段、已弃用别名和
-# pager.toml 外观细节不在这里重复。项目级 .grow/config.toml 只应放 MCP、插件、权限规则和
-# [mcp] 输出上限；其他设置放在 ~/.grow/config.toml。
-# 项目覆盖单位由子系统决定：MCP 同名 entry 整体替换，插件 paths/disabled 累积，权限规则累积，
-# 并按 deny > ask > allow 收敛。
+# Grow v3 采用单一 config.toml 配置权威（外观配置位于 [pager.*]，不再读取独立 pager.toml、
+# sandbox.toml 或 mcp.json）。界面运行态（斜杠命令 MRU、Dashboard 置顶/排序、已关闭提示）自动
+# 保存在 ~/.grow/state/ui.json，不会污染 config.toml。
 #
-# 一般优先级：CLI > 环境变量 > 全局 config.toml > 内置默认值；项目项按上面的子系统规则叠加。
-# 已存在的 session 恢复退出时的模型和思考强度；新 session 使用这里的全局默认值。
-
-# 若要彻底关闭本地公告，请取消下一行注释，并删除文件末尾的 [[announcements]] 示例。
-# announcements = []
-
-# 可在这里列出要强制忽略的 MCP server；不存在的名称不会产生副作用。
-# disabled_mcp_servers = ["legacy-server"]
+# 优先级：CLI 参数 > 环境变量 > 已信任项目 .grow/config.toml（仅限允许覆盖的项目级配置表）>
+# 用户 ~/.grow/config.toml > 内置默认值。
+# 用户专属安全与终端表（[ui]、[pager]、[dashboard]、[folder_trust]、[retry]、[recall]、
+# [sandbox].profile、[sandbox].auto_allow_bash、[permissions].mode、[hooks].disabled）不会被项目覆盖；
+# [permissions].deny 采用用户与项目并集，冲突规则按 deny > ask > allow 收敛。
 
 # -----------------------------------------------------------------------------
-# CLI 与版本策略
+# CLI、崩溃捕获与版本策略
 # -----------------------------------------------------------------------------
 
 [cli]
-auto_update = false                 # 是否从 LordCasser/grow GitHub Releases 检查更新
-channel = "stable"                  # stable | beta；由发布渠道决定是否存在对应版本
-use_leader = false                  # 多终端共享本地 leader 进程
-show_tips = true                    # 启动时显示本地 tips
+auto_update = false                 # 启动时是否自动检查新版本
+channel = "stable"                  # stable | alpha | enterprise
+crash_handler = true                # 仅本地捕获崩溃日志至 ~/.grow/logs/crash/；无遥测上传
+show_tips = true                    # 启动时显示本地操作提示
 worktree_type = "linked"            # linked | standalone | git
-session_picker_grouped = true       # session picker 按仓库分组
+session_picker_grouped = true       # 会话选择器按仓库分组
 
-# 以下版本边界均为 SemVer。minimum/maximum 约束更新器；required_* 约束启动。
-# minimum_version = "1.1.1"
-# maximum_version = "1.9.0"
-# required_minimum_version = "1.1.1"
-# required_maximum_version = "1.9.0"
+# 以下版本边界均为 SemVer：minimum/maximum 约束更新器；required_* 约束启动。
+# minimum_version = "3.0.0"
+# maximum_version = "3.99.0"
+# required_minimum_version = "3.0.0"
+# required_maximum_version = "3.99.0"
 
 # -----------------------------------------------------------------------------
-# TUI
+# TUI 交互与行为偏好
 # -----------------------------------------------------------------------------
 
 [ui]
 permission_mode = "ask"             # ask | auto | always-approve
 max_thoughts_width = 120
-fork_secondary_model = "deepseek/deepseek-chat" # 留空则跟随主模型
 compact_mode = false
-simple_mode = true                  # true=readline 输入；false=实验性 Vim 输入
-vim_mode = false                    # 仅控制 scrollback 的 Vim 导航
-default_selected_permission = "allow_once" # allow_once | allow_command_always | reject
+simple_mode = true                  # true=readline 输入；false=实验性 Vim 输入编辑
+vim_mode = false                    # 控制 scrollback 区域的 Vim 导航键（j/k/h/l/g/G）
+default_selected_permission = "allow_once" # always_allow_all_sessions | allow_command_always | allow_once | reject
 show_timestamps = false
 show_timeline = false
+show_model_provider = false         # 输入框底栏是否显示完整 provider/model
 page_flip_on_send = true
 scroll_speed = 50                   # 1..100
 scroll_mode = "auto"                # auto | wheel | trackpad
 invert_scroll = false
-scroll_lines = 3                    # 1..10；删除本行则采用终端配置
+# scroll_lines = 3                  # 1..10；不配置则按终端类型自动选择
 render_mermaid = "auto"             # auto | on | off
 hunk_tracker_mode = "agent_only"    # agent_only | all_dirty | off
-mouse_reporting_toggle = false      # 是否暴露 /toggle-mouse-reporting 命令
+mouse_reporting_toggle = false
 cancel_subagents_on_turn_cancel = "ask" # ask | always_stop | always_continue
 remember_tool_approvals = false
 keep_text_selection = "flash"       # flash | hold | word_select
 show_thinking_blocks = true
 group_tool_verbs = true
 prompt_suggestions = true
-cursor_blink = true                 # 删除本行则继承终端光标样式
+cursor_blink = true
 screen_mode = "fullscreen"          # fullscreen | minimal
 combine_queued_prompts = false
-follow_up_behavior = "queue"         # queue | steer：steer 时运行中的 turn 收到 plain Enter 直接并入该 turn
+follow_up_behavior = "queue"        # queue | steer
 
-# 主题名取决于已安装主题；不确定时保持未配置。
-# theme = "dark"
-# auto_dark_theme = "dark"
-# auto_light_theme = "light"
+# 主题设置（支持 grownight / growday / tokyonight / rosepine-moon / oscura-midnight / auto）
+# theme = "auto"
+# auto_dark_theme = "grownight"
+# auto_light_theme = "growday"
 
 [ui.contextual_hints]
 undo = true
@@ -94,10 +89,9 @@ ceiling_ms = 16
 min_hz = 55
 max_hz = 165
 
-# 终端原生通知。
 [ui.notifications]
-method = "auto"                    # auto | osc9 | osc99 | osc777 | bel | none
-condition = "unfocused"            # unfocused | always | never
+method = "auto"                     # auto | osc9 | osc99 | osc777 | bel | none
+condition = "unfocused"             # unfocused | always | never
 idle_threshold_secs = 3
 events = ["turn_complete", "approval_required"]
 sleep_prevention = true
@@ -107,7 +101,7 @@ progress_bar = true
 enabled = true
 items = ["action-required", "spinner", "activity", "session-name", "grow"]
 
-# 通知 hook 会执行本地命令，因此默认不启用。
+# 通知命令回调默认不启用（会执行本地命令）：
 # [[ui.notifications.hooks]]
 # command = "terminal-notifier -title Grow -message '$GROW_MESSAGE'"
 # events = ["turn_complete", "approval_required"]
@@ -115,98 +109,114 @@ items = ["action-required", "spinner", "activity", "session-name", "grow"]
 # timeout_secs = 10
 
 # -----------------------------------------------------------------------------
-# 模型全局默认
+# Pager 外观定制（统一在 config.toml 的 [pager.*] 下配置）
+# -----------------------------------------------------------------------------
+
+[pager.terminal]
+alt_screen = "auto"                 # auto | always | never
+
+[pager.animation]
+fps = 30                            # 1..60
+wave_rows = 32
+
+[pager.prompt]
+collapse_unfocused = true
+mouse_hover = true
+show_prefix = true
+
+[pager.todo]
+badge_format = "default"            # default | colon | comma
+
+[pager.scrollback.layout]
+outer_vpad = 1
+outer_hpad_left = 2
+outer_hpad_right = 2
+block_pad_left = 2
+block_pad_right = 2
+
+[pager.scrollback.scrollbar]
+enabled = true
+gap_left = 0
+gap_right = 0
+
+[pager.scrollback.scroll]
+margin = 0
+min_page_fraction = 0
+follow_indicator = "center"         # center | none
+follow_auto_select = true
+follow_by_overscroll = true
+anchor_on_fold = true
+respect_manual_folds = false
+
+[pager.scrollback.display]
+sticky_headers = true
+tab_width = 4
+expandable_indicator = true
+expandable_indicator_running = true
+expandable_indicator_char = "›"
+selection_buttons = false
+line_under_last_entry = false
+group_selection_split = true
+highlight_overlays_border = false
+dim_accent = 0.5
+
+[pager.scrollback.blocks.edit]
+indent = true
+vpad = false
+dual_line_numbers = false
+hunk_separator = "…"
+
+[pager.scrollback.blocks.thinking]
+accent_enabled = true
+animate = true
+truncated_lines = 3
+
+[pager.scrollback.blocks.tool]
+muted_collapsed = true
+dim_details = true
+bullet = "diamond"                  # none | dot | small-circle | circle | small-triangle | triangle | diamond
+
+[pager.scrollback.blocks.execute]
+first_lines = 2
+last_lines = 3
+accent_enabled = true
+header_style = "label"              # label | shell
+muted_command_collapsed = true
+
+[pager.scrollback.blocks.prompt]
+vpad = true
+show_prefix = true
+min_lines = 2
+
+# -----------------------------------------------------------------------------
+# 模型路由与 Provider / BYOK 目录
 # -----------------------------------------------------------------------------
 
 [models]
-default = "deepseek/deepseek-chat"  # 必须使用 provider/model
-max_retries = 3
-inference_idle_timeout_secs = 300   # 两个流式 chunk 之间的超时，不是整轮超时
-stream_tool_calls = true
-
-# 以下采样参数均为可选覆盖；不配置时不会由 Grow 注入固定值。
-# default_reasoning_effort = "high"
-# output_limit = 65536
-# temperature = 0.7
-# top_p = 0.95
-# extra_headers = { "X-Request-Tags" = "team=example" }
-
-# 辅助模型必须同样存在于 provider/model catalog。未配置 image_description 时，
-# read_file 读取的图片以及扫描/混合 PDF 的渲染页面直接交给当前主模型；
-# 纯文本层 PDF 默认走 Markdown 文本提取，不经过图像路由。
-# session_title = "deepseek/deepseek-chat"
-# image_description = "vision/provider-model"
-# prompt_suggestion = "deepseek/deepseek-chat"
-
-# 模型目录过滤：allowed 控制普通 picker；hidden 仅隐藏；disabled 完全移除。
-allowed_models = ["deepseek/*", "local/*"]
-hidden_models = []
-disabled_models = []
-
-# -----------------------------------------------------------------------------
-# Provider / BYOK
-# -----------------------------------------------------------------------------
+default = "deepseek/deepseek-chat"  # 必填格式：<provider_id>/<model_slug>
+# subagent = "deepseek/deepseek-chat"      # 子会话默认模型（省略则继承父会话绑定）
+# classifier = "deepseek/deepseek-chat"    # Auto 权限模式分类器模型（省略则继承会话模型）
+# compaction = "deepseek/deepseek-chat"    # 上下文压缩模型（省略则继承会话模型）
+# session_title = "deepseek/deepseek-chat" # 会话标题生成模型
 
 [provider.deepseek]
-api_backend = "chat_completions"    # chat_completions | responses | messages
+api_backend = "chat_completions"    # chat_completions | openai_responses | anthropic_messages
 
 [provider.deepseek.options]
 base_url = "https://api.deepseek.com/v1"
-env_key = "DEEPSEEK_API_KEY"       # 也可为 ["PRIMARY_KEY", "FALLBACK_KEY"]
+env_key = "DEEPSEEK_API_KEY"        # 也支持候选数组 ["PRIMARY_KEY", "FALLBACK_KEY"]
 extra_headers = {}
-query_params = {}
-env_http_headers = {}               # { "X-Tenant" = "TENANT_TOKEN_ENV" }
-
-# api_key = "sk-..."                # 不推荐：明文保存在 TOML
-# auth_provider = "corporate"       # 引用 [auth_provider.corporate]
-# context_window = 128000            # Provider 默认；模型级配置优先
+env_http_headers = {}             # 例如 { "X-Tenant" = "TENANT_TOKEN_ENV" }
+context_window = 128000
 
 [provider.deepseek.models.deepseek-chat]
 name = "DeepSeek Chat"
-description = "Primary coding model"
-context_window = 128000             # 仅用于本地上下文管理与自动压缩
-# output_limit = 65536               # 可选：作为 max_tokens/max_output_tokens 发送
-auto_compact_threshold_percent = 75
-system_prompt_label = "Grow"
-inference_idle_timeout_secs = 300
-max_retries = 3
-hidden = false
-stream_tool_calls = true
+context_window = 128000
+max_output_tokens = 16384
+supports_images = false
+reasoning_efforts = ["low", "medium", "high"] # 支持 none|minimal|low|medium|high|xhigh|max
 
-# 可选的停滞检测器。它属于具体模型，而不是 provider 或全局目录；
-# enabled=true 且 max_nudges_per_session=0 时只观测、不注入提醒。
-[provider.deepseek.models.deepseek-chat.laziness_detector]
-enabled = false
-max_nudges_per_session = 0
-# idle_threshold_ms = 10000
-# min_confidence = 0.7
-# include_reasoning = true
-
-# 下列字段可在模型级覆盖 provider 或 [models]：
-# model = "actual-api-routing-slug"
-# base_url = "https://model-specific.example/v1"
-# api_backend = "responses"
-# api_key = "sk-..."
-# env_key = "MODEL_SPECIFIC_API_KEY"
-# auth_provider = "corporate"
-# temperature = 0.7
-# top_p = 0.95
-# extra_headers = { "X-Model-Header" = "value" }
-# query_params = { api-version = "2026-07-22" }
-# env_http_headers = { "X-Tenant" = "TENANT_TOKEN_ENV" }
-
-# Ctrl+X E 和 /effort 按声明顺序展示；default=true 是模型级默认，并覆盖全局默认。
-[[provider.deepseek.models.deepseek-chat.reasoning_efforts]]
-value = "high"                     # none|minimal|low|medium|high|xhigh|max
-label = "High"
-description = "Balanced reasoning"
-
-[[provider.deepseek.models.deepseek-chat.reasoning_efforts]]
-value = "max"
-label = "Max"
-description = "Maximum reasoning"
-
-# 第二个 Provider 示例：本地 OpenAI-compatible 服务可以不配置凭据。
+# 本地 loopback 推理服务（127.0.0.1 / localhost / ::1）无需配置 api_key 或 env_key：
 [provider.local]
 api_backend = "chat_completions"
 
@@ -216,128 +226,51 @@ base_url = "http://127.0.0.1:11434/v1"
 [provider.local.models.qwen3-coder]
 name = "Qwen3 Coder (local)"
 context_window = 131072
-# output_limit = 16384
-reasoning_efforts = ["none", "high"] # 简写形式
-
-# Anthropic Messages-compatible Provider 只需更换 backend；它不是厂商绑定。
-# [provider.anthropic-compatible]
-# api_backend = "messages"
-# [provider.anthropic-compatible.options]
-# base_url = "https://gateway.example.com/v1"
-# env_key = "ANTHROPIC_COMPATIBLE_API_KEY"
-# [provider.anthropic-compatible.models.claude]
-# name = "Claude-compatible model"
-# context_window = 200000
+max_output_tokens = 16384
+reasoning_efforts = ["none", "high"]
 
 # -----------------------------------------------------------------------------
-# 可选 BYOK 密钥读取机制
+# 模型重试与确定性上下文回溯（仅用户级 config.toml 生效）
 # -----------------------------------------------------------------------------
 
-# 外部命令 stdout 返回 token；只有引用它的 Provider 才会调用。
-[auth_provider.corporate]
-command = "/usr/local/bin/company-llm-token"
-args = ["--format", "json"]
-token_ttl_secs = 3600
-timeout_secs = 30
-cwd = "~"
+[retry]
+max_attempts = 10                   # 1..=10（默认 10）
+initial_delay_ms = 1000             # 0..=60000（默认 1000）
+max_delay_ms = 60000                # 0..=300000，且须 >= initial_delay_ms（默认 60000）
+retry_on_mid_stream = true          # 流式中断后是否允许安全重试（默认 true）
+stream_idle_timeout_ms = 300000     # 0 表示关闭空闲超时，或 1..=86400000（默认 300000）
 
-# Grow 仅支持 BYOK，不实现 OAuth/OIDC、设备登录或 refresh token。
-# helper 只应返回用户自有 key；密钥生命周期由 Grow 外部管理。
-# 缓存期限优先级：helper JSON 的 expires_in > token_ttl_secs > 裸 JWT 的 exp claim。
+[recall]
+max_page_bytes = 16384              # 2048..=65536：单次 recall_context 返回分页字节预算（默认 16384）
+spine_max_bytes = 2048              # 0..=8192：压缩摘要附加 <unit_spine> 索引上限，0 关闭（默认 2048）
 
 # -----------------------------------------------------------------------------
-# 主 Agent 与子 Agent
+# 主 Agent、子会话（Subagents）与 Goal 模式
 # -----------------------------------------------------------------------------
 
 [agent]
-# name 与 definition 二选一；均未设置时使用内置主 Agent。
-# name = "review/backend"
-# definition = "/absolute/path/to/agent.md"
-system_prompt_label = "Grow"
+# name 与 definition 可选；均未设置时使用内置主 Agent "grow"
+# name = "grow"
+# definition = "/absolute/path/to/custom-agent.md"
 
 [subagents]
-enabled = true
-max_depth = 2                       # 1=仅主 Agent 可派生；2=允许一级子 Agent 再派生
-permission_mode = "auto"           # auto | ask | always-approve | follow
+permission_mode = "auto"            # auto | ask | always-approve
+isolate_worktrees = false           # 是否默认在独立 git worktree 中运行读写子会话
 
 [subagents.toggle]
 explore = true
-plan = true
-"review/backend" = true
+general-purpose = true
+browser-use = true
 
-# 这是全局执行路由，不写入 Agent Markdown，也不改变 Agent 身份。
-[subagents.models]
-explore = "deepseek/deepseek-chat"
-"review/backend" = "deepseek/deepseek-chat"
-
-# 角色、行为指令、工具集、能力上限与默认隔离只在 Agent Markdown 中定义。
-# 主 Agent 能否看到某个子 Agent，由 Agent Markdown 的 tools: Agent(...) 决定；
-# 未声明或留空 tools 时，可见全部发现且启用的内置与用户 Agent。见 agent.md.example。
+[goal]
+verify_completion = false           # 完成 Goal 前是否强制运行独立校验（环境变量 GROW_GOAL_VERIFY_COMPLETION）
 
 # -----------------------------------------------------------------------------
-# 功能开关、Session 与压缩
-# -----------------------------------------------------------------------------
-
-[features]
-support_permission = true
-codebase_indexing = true             # 也可为 ["src/**", "!vendor/**"]
-non_git_warning = false
-lsp_tools = false
-tool_search = true                   # MCP tool search/discovery
-web_fetch = true
-ask_user_question = true
-session_recap = true
-write_file = true
-cancel_rewind = true
-compaction_verbatim_input = true
-subagent_worktree_snapshot = false
-mcp_liveness_watchers = true
-mcp_auto_restart = true
-mcp_push_server_status = true
-mcp_recursive_config_watch = true    # 名称保留；实际控制 cwd 配置监听
-
-
-# -----------------------------------------------------------------------------
-# 会话搜索索引开关（默认开启）。关闭后本进程不再读写搜索索引，且本进程内不可
-# 重新打开（避免用关闭期间缺失写入的半索引服务搜索）。诊断信息会说明关闭来源。
-# 优先级：环境变量 > 本表 > 默认开启。
-# -----------------------------------------------------------------------------
-
-# [session_search]
-# enabled = false
-
-[session]
-auto_compact_threshold_percent = 75
-load_envrc = true
-permission_prompt_timeout_secs = 60
-non_interactive_permission_prompt_timeout_secs = 10
-
-[compaction.memory_flush]
-enabled = true
-soft_threshold_tokens = 4000
-flush_model = "deepseek/deepseek-chat" # 删除本行则使用当前 session 模型
-max_flush_write_chars = 8000
-# idle_timeout_secs = 1800            # 删除/注释则仅在压缩前 flush
-semantic_dedup_threshold = 0.92
-
-[repo_changes_dedup]
-enabled = true
-include_inline_fallback = false
-max_inline_bytes = 0                # 0=不限
-dedup_untracked = true
-dedup_binary = true
-untracked_max_bytes = 0             # 0=不限
-untracked_exclude_globs = ["target/**", "node_modules/**"]
-
-[storage]
-cleanup_ttl_days = 30               # 本地旧 session 清理周期
-
-# -----------------------------------------------------------------------------
-# 工具、权限与沙箱
+# 工具集、Web Fetch、LSP、沙箱与权限规则
 # -----------------------------------------------------------------------------
 
 [toolset]
-file_toolset = "standard"            # standard | hashline
+file_toolset = "standard"           # standard | concise | hashline
 
 [toolset.hashline]
 scheme = "chunk"                    # chunk | content_only
@@ -346,290 +279,86 @@ chunk_size = 8
 
 [toolset.bash]
 timeout_secs = 120.0
-max_timeout_secs = 36000.0          # 模型可请求的前台命令超时上限
+max_timeout_secs = 36000.0
 output_byte_limit = 20000
-# cmd_prefix = "devbox run --"       # 给每条 shell 命令添加前缀
 auto_background_on_timeout = true
-foreground_block_budget_ms = 15000  # 0=不使用短前台预算
+foreground_block_budget_ms = 15000
 allow_background_operator = true
 login_shell_capture = false
 
-[toolset.ask_user_question]
-timeout_enabled = true
-timeout_secs = 1800
+[web_fetch]
+enabled = true
+allow_local = false                 # 仅在用户级配置中可开启显式 loopback 访问；私网/metadata 始终阻止
+max_content_length = 5242880        # 单次响应解码正文上限（字节）
+max_cache_entries = 64              # 内存缓存条目上限（0 关闭缓存）
+# allowed_domains = []              # 可选域名白名单
 
-[toolset.web_fetch]
-# proxy_endpoint = "https://proxy.example.com"
-# allowed_domains = ["docs.rs", "example.com"] # [] 表示全部阻止
-allow_local = false                 # 只额外允许显式 loopback；私网/metadata 仍阻止
+[lsp]
+enabled = true
 
-[tools]
-respect_gitignore = false           # true 时所有文件工具都跳过 gitignored 文件
+# 自定义 LSP server（支持用户级与已信任项目 .grow/config.toml）：
+# [lsp.servers.rust-analyzer]
+# command = "rust-analyzer"
+# args = []
+# extensions = ["rs"]
 
 [sandbox]
-profile = "off"                     # off | workspace | devbox | read-only | strict | 自定义名
-auto_allow_bash = false
+profile = "off"                     # off | workspace | devbox | read-only | strict | 自定义 profile 名
+auto_allow_bash = false             # 启用内核沙箱后是否自动放行未命中 ask/deny 的命令
 
-[shell_environment_policy]
-inherit = "all"                     # all | core | none
-ignore_default_excludes = true      # false 时过滤 *KEY*/*SECRET*/*TOKEN*
-exclude = []                        # 大小写不敏感 glob
-set = {}
-include_only = []                   # 非空时仅保留匹配项
+# 自定义沙箱 profile（项目级仅允许新增非内置同名 profile，不可覆盖全局 profile）：
+# [sandbox.profiles.custom-ci]
+# extends = "workspace"
+# read_only = ["/opt/toolchains"]
 
-[permission]
-# 简写规则和结构化 rules 可以同时使用；冲突时 deny > ask > allow。
+[permissions]
+mode = "ask"                        # ask | auto | always-approve（仅用户级生效）
 allow = ["Bash(git status*)", "Bash(git diff*)"]
-ask = ["Edit(**)"]
+ask = ["write(*)", "search_replace(*)"]
 deny = ["Bash(rm -rf *)"]
-rules = [
-  { action = "allow", tool = "read" },
-  { action = "allow", tool = "grep" },
-  { action = "ask", tool = "mcp", pattern = "*" },
-  { action = "deny", tool = "webfetch", pattern = "*.internal.example", pattern_mode = "domain" },
-]
 
 # -----------------------------------------------------------------------------
-# MCP（Web Search 也通过普通 MCP 工具提供）
+# MCP 服务与工具过滤
 # -----------------------------------------------------------------------------
 
 [mcp]
-max_output_bytes = 20000            # 单次 MCP 工具结果的本地截断上限，必须为正数
+max_output_bytes = 20000            # 单次 MCP 工具返回内联字节上限
 
-[mcp_servers.web-search]
-command = "/absolute/path/to/search-mcp-server"
+[mcp.disabled_tools]
+# example-server = ["dangerous_tool"]
+
+[mcp_servers.local-tools]
+command = "/absolute/path/to/mcp-server"
 args = []
-env = { SEARCH_API_KEY = "${SEARCH_API_KEY}" }
-cwd = "/absolute/path/to/server-workdir"
-enabled = false                     # 示例默认关闭，改好路径后再启用
+env = {}
+enabled = false                     # 示例默认关闭，配置真实可执行路径后改为 true
 startup_timeout_sec = 30
 tool_timeout_sec = 600
-tool_timeouts = { search = 120 }
-expose_image_base64 = false
-
-[mcp_servers.remote-tools]
-url = "https://mcp.example.com/api/mcp"
-type = "streamable-http"
-bearer_token_env_var = "REMOTE_MCP_TOKEN"
-headers = { "X-Workspace" = "example" }
-enabled = false
-
-# 可选 setup schema 可让 UI 在首次启用 MCP 时收集选项，并把选择映射进 URL/header/env 模板。
-# [[mcp_servers.remote-tools.setup.fields]]
-# id = "region"
-# label = "Region"
-# type = "select"
-# required = true
-# default = "us"
-# options = [
-#   { label = "US", value = "us" },
-#   { label = "EU", value = "eu" },
-# ]
-#
-# [mcp_servers.remote-tools.setup.variables.endpoint]
-# from = "region"
-# map = { us = "https://us-mcp.example.com/api/mcp", eu = "https://eu-mcp.example.com/api/mcp" }
-
-# 声明该 server 信任域的 RWX 上界；默认 all（fail closed）。远端查询因同时
-# 发出请求并读取响应应使用 read_write；含远端 mutation/执行的 server 使用 all。
-# max_access = "read_write"
-
-# 按 server 禁用工具；server/tool 名称均为发现后的实际 ID。
-[disabled_mcp_tools]
-remote-tools = ["dangerous_tool"]
 
 # -----------------------------------------------------------------------------
-# Skills、自定义目录与插件
+# Skills、Hooks、Dashboard 与文件夹信任
 # -----------------------------------------------------------------------------
 
 [skills]
-paths = ["~/my-team-skills"]        # SKILL.md 或递归扫描目录
+paths = ["~/my-team-skills"]        # 额外扫描的 SKILL.md 文件或技能目录
 ignore = ["~/my-team-skills/wip"]
 disabled = ["experimental-skill"]
 
-[paths]
-extra_skill_dirs = ["~/.custom/skills"]
-extra_rule_dirs = ["~/.custom/rules"]
+[skills.toggle]
+# my-skill = true
 
-[plugins]
-paths = ["~/my-plugins/custom-tools"]
-enabled = []                       # 可显式启用默认关闭的 project plugin
-disabled = []
+[hooks]
+disabled = []                       # 全局禁用的 hook 名称列表（仅用户级生效）
 
-# Grow 不内置官方 marketplace。配置后可能访问本地路径或 Git 仓库，因此默认注释。
-# [marketplace.bootstrap]
-# name = "My Marketplace"
-# git = "https://github.com/example/plugin-marketplace.git"
-# branch = "main"
-#
-# [[marketplace.sources]]
-# name = "Local Plugins"
-# path = "~/projects/plugins"
-
-# -----------------------------------------------------------------------------
-# 跨 Session Memory（实验性；还需 --experimental-memory 或 GROW_MEMORY=1）
-# -----------------------------------------------------------------------------
-
-[memory]
-enabled = false
-
-[memory.index]
-max_chunk_chars = 1600
-chunk_overlap_chars = 320
-
-[memory.embedding]
-provider = "api"                    # api | local | auto
-# model = "provider/embedding-model" # 未设置时禁用向量 embedding
-dimensions = 1024
-
-[memory.search]
-max_results = 6
-min_score = 0.35
-vector_weight = 0.7
-text_weight = 0.3
-source_weights = { workspace = 1.0, session = 1.0, global = 1.0 }
-
-[memory.search.temporal_decay]
-enabled = true
-half_life_days = 7.0
-
-[memory.search.mmr]
-enabled = false
-lambda = 0.7                       # 0=最大多样性，1=纯相关性
-
-[memory.initial_injection]
-enabled = true
-min_score = 0.0
-
-[memory.session]
-save_on_end = true
-
-[memory.watcher]
-enabled = true
-stale_claim_secs = 60
-
-[memory.gc]
-max_age_days = 30
-
-[memory.dream]
-enabled = true
-min_hours = 4
-min_sessions = 3
-stale_lock_secs = 3600
-# check_interval_secs = 3600         # 未设置则只在 session 结束或 /dream 时检查
-
-# -----------------------------------------------------------------------------
-# Goal、Workflow 与 Auto 权限模式
-# -----------------------------------------------------------------------------
-
-[goal]
-enabled = true
-classifier_enabled = true
-planner_enabled = true
-summary_enabled = true
-use_current_model_only = true
-verifier_count = 1
-classifier_max_runs = 3
-strategist_every = 3
-reverify_after = 2
-
-# 若关闭 use_current_model_only，可给 Goal 内部角色显式路由模型与 harness。
-# planner_model = { model = "deepseek/deepseek-chat", agent_type = "grow" }
-# strategist_model = { model = "deepseek/deepseek-chat", agent_type = "grow" }
-# skeptic_models = [
-#   { model = "deepseek/deepseek-chat", agent_type = "grow" },
-# ]
-
-[workflows]
-enabled = true
-
-[auto_mode]
-enabled = false
-prompt_type = "just_command"         # full|no_user_tool_prefix|bare_instructions|just_command
-classifier_model = "deepseek/deepseek-chat" # 删除本行则继承 session 模型
-classify_timeout_ms = 30000
-# reasoning_effort = "low"          # 可选；不配置则使用模型配置或上游默认
-
-# -----------------------------------------------------------------------------
-# Worktree 与本地存储维护
-# -----------------------------------------------------------------------------
-
-[worktree_pool]
-enabled = false
-pool_size = 2
-file_count_threshold = 10000
-parallelism = 2
-
-[worktree.auto_gc]
-enabled = true
-max_age_secs = 604800
-min_interval_secs = 21600
-dry_run = false
-include_orphan_snapshots = false
-include_rebuild = false
-rebuild_min_interval_secs = 86400
-
-[worktree.auto_gc.max_age_by_kind]
-session = 604800
-ab = 604800
-pool = 86400
-fork = 604800
-manual = "never"
-subagent = 86400
-
-# -----------------------------------------------------------------------------
-# 本地公告、Tips、Hints、Suggestions 与 Diagnostics
-# -----------------------------------------------------------------------------
-
-[[announcements]]
-id = "team-notice"
-title = "Grow"
-message = "Local configuration is active."
-severity = "info"                  # info | warning | critical | promo
-dismissible = true
-persistent = false
-expires_at = "2027-12-31T23:59:59Z"
-
-[announcements.cta]
-label = "Open docs"
-url = "https://github.com/LordCasser/grow"
-caption = "Optional local announcement action"
-
-[tips]
-exclude_default = false
-tips = ["Use /shortcuts to inspect the current shortcut list."]
-
-[hints]
-project_picker_disabled = false
-memory_modal_fullscreen = false
-new_session_worktree_mode = "never" # ask | always | never
-fork_worktree_mode = "ask"          # ask | always | never
-
-[suggestions]
-enabled = false                     # shell command suggestion pipeline
-ai_enabled = false
-ai_model = "deepseek/deepseek-chat"
-debounce_ms = 50
-
-[diagnostics]
-crash_handler = true                # 仅本地 crash capture；无 telemetry exporter
-
-# -----------------------------------------------------------------------------
-# 本地 Hooks（会执行命令或访问 URL，默认不启用）
-# -----------------------------------------------------------------------------
-
+# 本地生命周期 Hooks（默认注释，按需启用）：
 # [[hooks.PreToolUse]]
-# matcher = "Bash|Write|Edit"
+# matcher = "Bash|write|search_replace"
 # hooks = [
-#   { type = "command", command = "/absolute/path/to/guard.sh", timeout = 10,
-#     env = { POLICY = "strict" } },
-# ]
-#
-# [[hooks.SessionEnd]]
-# hooks = [
-#   { type = "command", command = "/absolute/path/to/session-end.sh", timeout = 10 },
+#   { type = "command", command = "/absolute/path/to/guard.sh", timeout = 10 },
 # ]
 
-# Web Search 不由 Grow 内置。请启用上面的 MCP server，或配置任意提供搜索工具的 MCP。
-# 本地 diagnostics 通过 --debug、GROW_DEBUG_LOG、GROW_LOG_FILE、RUST_LOG 配置，不存在
-# [telemetry]、upload、billing、credits、subscription 或内置 media-generation 配置。
+[dashboard]
+enabled = true                      # 是否启用 Agent Dashboard（环境变量 GROW_AGENT_DASHBOARD）
+
+[folder_trust]
+enabled = true                      # 是否对含项目配置的仓库启用信任门控（环境变量 GROW_FOLDER_TRUST）
