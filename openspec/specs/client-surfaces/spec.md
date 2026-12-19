@@ -6599,3 +6599,10 @@ Cancelled and failed calls SHALL render `Cancelled` and `Failed` respectively.
 
 - **WHEN** a session executes `recall_context` in Search mode (`{"query": "auth token"}`), Range mode (`{"startUnitId": "u_2", "endUnitId": "u_6"}`), and MessageSlice mode (`{"messageIndex": 14, "offset": 2048}`)
 - **THEN** Pager renders each call as a `system_action` row with mode-specific headers (`Recall context: auth token`, `Recall context · u_2..u_6`, `Recall context · msg #14`), accurate pagination/count/byte-range summaries (`2 of 7 results`, `2 of 4 units`, `2.0 KB–6.0 KB / 12.0 KB`), and unescaped `text` body in the expanded MessageSlice block.
+
+### Requirement: Built-in user guide extraction path aligns across disk cache, TUI tip, and client prompt
+Grow 启动时（除无副作用只读子命令 `--version`、`grow doctor`、`grow du` 外）SHALL 将内置用户指南 Markdown 释放至 `$GROW_HOME/cache/docs/user-guide/`（由 `GrowPaths::docs_dir().join("user-guide")` 唯一定义），并通过版本与内容哈希 `.stamp` 跳过重复写入及清理已移除的托管 `NN-*.md` 文件。TUI `/docs`（How-to Guides）弹窗底栏路径提示与交互式会话 `<grow_client>` 系统提示词 SHALL 一致指向 `cache/docs/user-guide`，不得引用已废弃的根级 `~/.grow/docs/user-guide/`。
+
+#### Scenario: 交互式系统提示词与 `/docs` 弹窗路径和实际释放目录一致
+- **WHEN** 渲染交互式会话系统提示词以及打开 `/docs`（How-to Guides）弹窗渲染底栏提示
+- **THEN** `<grow_client>` 系统提示词指向 `~/.grow/cache/docs/user-guide/`，`/docs` 弹窗底栏显示 `~/.grow/cache/docs/user-guide`（自定义 `GROW_HOME` 时为 `$GROW_HOME/cache/docs/user-guide`），与 `extract_user_guide_docs` 的实际落盘目录完全一致。

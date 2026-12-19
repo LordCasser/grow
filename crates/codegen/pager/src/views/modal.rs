@@ -1103,7 +1103,7 @@ pub fn apply_doc_mouse_scroll(kind: crossterm::event::MouseEventKind, scroll: &m
         _ => false,
     }
 }
-const DOCS_USER_GUIDE_REL: &str = "docs/user-guide";
+const DOCS_USER_GUIDE_REL: &str = "cache/docs/user-guide";
 /// Prefer keeping the on-disk path when width is tight.
 fn fit_docs_ask_grow_tip(docs_path: &str, width: usize) -> String {
     use crate::render::line_utils::truncate_str;
@@ -1574,8 +1574,15 @@ mod doc_picker_tip_tests {
             "missing tip footer:\n{all}"
         );
         assert!(
-            all.contains("docs/user-guide") || all.contains("docs\\user-guide"),
-            "missing docs path:\n{all}"
+            all.contains("cache/docs/user-guide") || all.contains("cache\\docs\\user-guide"),
+            "missing cache/docs/user-guide path:\n{all}"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = config::GrowPaths::from_root(tmp.path());
+        assert_eq!(
+            paths.root().join(DOCS_USER_GUIDE_REL),
+            paths.docs_dir().join("user-guide"),
+            "DocPicker tip relative path must match GrowPaths::docs_dir()/user-guide"
         );
     }
     #[test]

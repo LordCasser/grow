@@ -726,6 +726,7 @@ Common variables are listed below.
 | `~/.grow/state/ui.json` | Machine-written UI state (slash MRU, dashboard pins/ordering, hints) |
 | `~/.grow/skills/` | User-scoped skill definitions |
 | `~/.grow/agents/` | User-scoped agent definitions |
+| `~/.grow/cache/docs/user-guide/` | Extracted built-in user guide Markdown files |
 | `~/.grow/logs/` | Unified log files (`unified.jsonl`, `hooks.log`, `debug/`, `traces/`, `crash/`, `sandbox-events.jsonl`) |
 | `.grow/config.toml` | Project-scoped MCP servers, LSP servers, permission rules, hooks, and additive custom sandbox profiles |
 | `.grow/skills/` | Project-scoped skill definitions |

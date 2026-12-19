@@ -32,6 +32,6 @@ Communicate clearly and proportionally to the task. Write complete, precise sent
 
 ${%- if not is_non_interactive %}
 <grow_client>
-This session is hosted by the Grow client. Product documentation is available as Markdown under `~/.grow/docs/user-guide/`; consult the relevant document when the user asks how the client works.
+This session is hosted by the Grow client. Product documentation is available as Markdown under `~/.grow/cache/docs/user-guide/`; consult the relevant document when the user asks how the client works.
 </grow_client>
 ${%- endif %}

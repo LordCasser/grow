@@ -1,0 +1,3 @@
+- [x] 1. 更新 `crates/codegen/agent/prompts/foundation/mandatory-core.md` 与 `template.rs` 单测断言至 `~/.grow/cache/docs/user-guide/`。
+- [x] 2. 更新 `crates/codegen/pager/src/views/modal.rs` 的 `DOCS_USER_GUIDE_REL` 至 `"cache/docs/user-guide"`，增加与 `GrowPaths::docs_dir()` 的一致性单测，并在 `05-configuration.md` 补充路径说明。
+- [x] 3. 运行 `agent`、`pager` 相关测试及 `openspec validate --all --strict --no-interactive`，完成后归档变更。

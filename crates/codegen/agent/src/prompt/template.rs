@@ -561,6 +561,14 @@ mod tests {
             prompt.contains("<grow_client>"),
             "interactive prompt must keep the Grow client context"
         );
+        assert!(
+            prompt.contains("~/.grow/cache/docs/user-guide/"),
+            "interactive prompt must point to cache/docs/user-guide/"
+        );
+        assert!(
+            !prompt.contains("~/.grow/docs/user-guide/"),
+            "interactive prompt must not reference legacy root docs/user-guide/"
+        );
         assert!(!prompt.contains("autonomous agent"));
     }
 
