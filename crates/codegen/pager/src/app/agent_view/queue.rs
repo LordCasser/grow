@@ -96,7 +96,8 @@ impl AgentView {
         let running = self.session.current_prompt_id.as_deref();
         let server = self
             .session
-            .shared_queue
+            .server_queue
+            .items()
             .iter()
             .filter(|e| crate::views::queue_pane::visible_held_server_row(&e.id, running))
             .count();
@@ -113,7 +114,8 @@ impl AgentView {
         // Merge order: server rows render (and send) first.
         if let Some(entry) = self
             .session
-            .shared_queue
+            .server_queue
+            .items()
             .iter()
             .find(|e| crate::views::queue_pane::visible_held_server_row(&e.id, running))
         {
@@ -128,7 +130,7 @@ impl AgentView {
     pub(crate) fn sync_queue_pane(&mut self) {
         self.queue.sync_from_merged(
             &self.session.pending_prompts,
-            &self.session.shared_queue,
+            self.session.server_queue.items(),
             self.session.current_prompt_id.as_deref(),
         );
     }
@@ -203,11 +205,7 @@ impl AgentView {
             return None;
         }
         let server_id = row.server_id?;
-        let wire = self
-            .session
-            .shared_queue
-            .iter()
-            .find(|e| e.id == server_id)?;
+        let wire = self.session.server_queue.find(&server_id)?;
         Some(!wire.text.starts_with("! "))
     }
 
@@ -247,9 +245,8 @@ impl AgentView {
                 // the intent; the confirming `grow/queue/changed` broadcast
                 // fires it with the row's authoritative version (see
                 // `resolve_send_now_awaiting_confirm`).
-                if self.session.has_optimistic_queue_echo(&server_id) {
-                    self.session
-                        .park_send_now_until_queue_confirmation(server_id);
+                if self.session.server_queue.is_unconfirmed(&server_id) {
+                    self.session.server_queue.park_send_now(server_id);
                     return InputOutcome::Changed;
                 }
                 return InputOutcome::Action(Action::QueueInterjectShared {
@@ -413,7 +410,8 @@ impl AgentView {
         let running = self.session.current_prompt_id.as_deref();
         let all_ids: Vec<String> = self
             .session
-            .shared_queue
+            .server_queue
+            .items()
             .iter()
             .filter(|e| Some(e.id.as_str()) != running)
             .map(|e| e.id.clone())
@@ -518,7 +516,7 @@ mod queue_steering_tests {
                 edit_id: None,
             }) if id == "p1"
         ));
-        assert_eq!(agent.session.shared_queue.len(), 1);
+        assert_eq!(agent.session.server_queue.len(), 1);
         assert_eq!(
             agent.session.goal_state.as_ref().map(|goal| &goal.goal_id),
             goal.as_ref().map(|goal| &goal.goal_id)
@@ -603,7 +601,7 @@ mod queue_steering_tests {
                 edit_id: None,
             }) if id == "p1"
         ));
-        assert_eq!(agent.session.shared_queue.len(), 1);
+        assert_eq!(agent.session.server_queue.len(), 1);
         assert_eq!(agent.session.current_prompt_id, running);
         assert!(agent.session.goal_state.is_some());
     }
@@ -626,24 +624,31 @@ mod queue_steering_tests {
     #[test]
     fn optimistic_row_converts_to_steer_only_after_confirmation() {
         let mut agent = running_agent_local_only();
-        agent.session.mark_optimistic_queue_echo("queued-1");
-        agent
-            .session
-            .park_send_now_until_queue_confirmation("queued-1".into());
+        agent.session.server_queue.push_optimistic("queued-1", "hi");
+        agent.session.server_queue.park_send_now("queued-1".into());
+        let confirmed = vec![grow_runtime::queue::DraftQueueItem {
+            id: "queued-1".into(),
+            version: 3,
+            text: "hi".into(),
+            attachments: Vec::new(),
+            skill_information: None,
+            held_by_edit_id: None,
+        }];
         assert_eq!(
             agent
                 .session
-                .resolve_send_now_awaiting_confirm(&[("queued-1".into(), 3)], Some("running")),
+                .server_queue
+                .apply_server_update(confirmed, Some("running")),
             Some(("queued-1".into(), 3))
         );
-        assert!(!agent.session.has_optimistic_queue_echo("queued-1"));
+        assert!(!agent.session.server_queue.is_unconfirmed("queued-1"));
     }
 
     #[test]
     fn optimistic_shared_queue_echo_cannot_claim_an_edit_hold() {
         let mut agent = make_running_agent();
         agent.prompt.set_text("existing draft");
-        agent.session.mark_optimistic_queue_echo("p1");
+        agent.session.server_queue.mark_unconfirmed_for_test("p1");
         let row_id = agent
             .queue
             .entry_ids()
@@ -666,7 +671,7 @@ mod queue_steering_tests {
     #[test]
     fn server_bash_row_cannot_be_steered_or_advertised_as_sendable() {
         let mut agent = make_running_agent();
-        agent.session.shared_queue[0].text = "! echo hi".into();
+        agent.session.server_queue.items_mut()[0].text = "! echo hi".into();
         agent.sync_queue_pane();
         let row = agent.queue.entry_ids()[0];
 
@@ -676,7 +681,7 @@ mod queue_steering_tests {
             agent.force_interject_queue_row(row, &mut effects),
             InputOutcome::Changed
         ));
-        assert_eq!(agent.session.shared_queue.len(), 1);
+        assert_eq!(agent.session.server_queue.len(), 1);
         assert!(
             agent
                 .toast

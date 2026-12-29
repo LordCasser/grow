@@ -39,8 +39,8 @@ use super::transcript::{
 use super::turn::handle_bg_task_killed;
 use crate::app::actions::{
     ClipboardPasteCompletion, ClipboardPasteContext, ClipboardPasteFailure, ClipboardPasteTarget,
-    DoctorFixTarget, DoctorPlanningOutcome, Effect, ProbedAttachment, PromptStatusWire,
-    QueueControlOperation, SubagentKillOutcome, TaskResult,
+    DoctorFixTarget, DoctorPlanningOutcome, Effect, ProbedAttachment, QueueControlOperation,
+    SubagentKillOutcome, TaskResult,
 };
 use crate::app::root::{ActiveView, AppView};
 use crate::app::session::AgentId;
@@ -51,9 +51,11 @@ use crate::scrollback::blocks::{NoticeCategory, NoticeTone};
 fn queue_control_reason(reason: &str) -> &'static str {
     match reason {
         "already_running" => "prompt already started",
-        "not_queued" => "prompt is no longer queued",
-        "stale_version" => "prompt changed; refresh the queue",
-        "held_for_edit" => "prompt is being edited elsewhere",
+        "not_queued" | "not_found" | "item not found" => "prompt is no longer queued",
+        "stale_version" | "version_mismatch" | "version mismatch" => {
+            "prompt changed; refresh the queue"
+        }
+        "held_for_edit" | "already_held" => "prompt is being edited elsewhere",
         "edit_hold_mismatch" => "edit hold is no longer yours",
         "admission_failed" => "edited prompt could not be saved",
         "dismiss_failed" => "prompt removal could not be saved",
@@ -921,239 +923,136 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 }
             }
         }
-        TaskResult::PromptStatusResolved {
+        TaskResult::TurnReconciled {
             agent_id,
             session_id,
             binding_epoch,
-            query_generation,
             prompt_id,
-            response_session_id,
-            response_control_epoch,
-            observation_source,
             status,
         } => {
             let is_active = app.active_view == ActiveView::Agent(agent_id);
-            let Some(agent) = find_agent_view_by_session_id(&mut app.agents, session_id.0.as_ref())
-            else {
-                return vec![];
-            };
-            if agent.session.id != agent_id
-                || agent.session.session_id.as_ref() != Some(&session_id)
-                || agent.session_binding_epoch != binding_epoch
-                || agent.session.current_prompt_id.as_deref() != prompt_id.as_deref()
-                || !agent.session.prompt_status_query_matches_generation_for(
-                    prompt_id.as_deref(),
-                    query_generation,
-                )
-            {
-                return vec![];
-            }
-            agent.session.clear_prompt_status_query();
-            if status.is_ok() {
-                let identity_valid = response_session_id.as_deref() == Some(session_id.0.as_ref())
-                    && match observation_source.as_deref() {
-                        Some("runtime") => response_control_epoch.as_deref().is_some_and(|epoch| {
-                            agent
-                                .session
-                                .prompt_status_control_epoch
-                                .as_ref()
-                                .is_none_or(|(bound_session, current)| {
-                                    bound_session == session_id.0.as_ref() && current == epoch
-                                })
-                        }),
-                        Some("durable") => response_control_epoch.is_none(),
-                        _ => false,
-                    };
-                if !identity_valid {
-                    agent.session.prompt_status_waiting_reason =
-                        Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
-                    agent
-                        .session
-                        .defer_prompt_status_retry(std::time::Instant::now());
-                    agent.show_toast("Session status identity changed; the turn remains open.");
+            let mut page_flip = None;
+            let outcome = {
+                let Some(agent) = app.agents.get_mut(&agent_id) else {
+                    return vec![];
+                };
+                if agent.session.session_id.as_ref() != Some(&session_id)
+                    || agent.session_binding_epoch != binding_epoch
+                    || agent.session.current_prompt_id.as_deref() != prompt_id.as_deref()
+                    || !matches!(
+                        agent.session.state,
+                        crate::app::session::AgentState::TurnSubmitting
+                            | crate::app::session::AgentState::TurnRunning
+                            | crate::app::session::AgentState::TurnCancelling
+                    )
+                {
                     return vec![];
                 }
-                if observation_source.as_deref() == Some("runtime")
-                    && agent
-                        .session
-                        .prompt_status_control_epoch
-                        .as_ref()
-                        .is_none_or(|(bound_session, _)| bound_session != session_id.0.as_ref())
-                {
-                    agent.session.prompt_status_control_epoch = response_control_epoch
-                        .clone()
-                        .map(|epoch| (session_id.0.to_string(), epoch));
-                }
-            }
-            if prompt_id.is_none() {
                 match status {
-                    Ok(PromptStatusWire::Running { .. } | PromptStatusWire::Queued { .. }) => {
-                        agent.session.prompt_status_waiting_reason = None;
-                        agent.session.last_status_observed_at = Some(std::time::Instant::now());
-                    }
-                    Ok(PromptStatusWire::Settling) => {
-                        agent.session.prompt_status_waiting_reason =
-                            Some(crate::stream::tracker::WaitingReason::Settling);
-                        agent.session.last_status_observed_at = Some(std::time::Instant::now());
-                    }
-                    Ok(PromptStatusWire::Terminal { .. }) => {
-                        // Session lifecycle status has no prompt identity. It
-                        // can confirm that the child runtime observed activity,
-                        // but cannot safely finalize a Pager turn.
-                        agent.session.prompt_status_waiting_reason =
-                            Some(crate::stream::tracker::WaitingReason::DeliveryPending);
-                        agent.session.last_status_observed_at = Some(std::time::Instant::now());
-                    }
-                    Ok(
-                        PromptStatusWire::Unknown
-                        | PromptStatusWire::Absent
-                        | PromptStatusWire::TimedOut
-                        | PromptStatusWire::Unavailable { .. }
-                        | PromptStatusWire::InvalidEvidence { .. },
-                    ) => {
-                        agent.session.prompt_status_waiting_reason =
-                            Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
-                        agent
-                            .session
-                            .defer_prompt_status_retry(std::time::Instant::now());
-                        agent.show_toast("Child session status is unknown; its turn remains open.");
-                    }
-                    Err(error) => {
-                        agent.session.prompt_status_waiting_reason =
-                            Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
-                        agent
-                            .session
-                            .defer_prompt_status_retry(std::time::Instant::now());
-                        tracing::warn!(%error, session_id = %session_id.0, "child lifecycle status query failed");
-                        agent.show_toast(
-                            "Child session status could not be confirmed; its turn remains open.",
-                        );
-                    }
-                }
-                return vec![];
-            }
-            let prompt_id = prompt_id.expect("prompt query checked above");
-            match status {
-                Ok(PromptStatusWire::Running { turn_start_ms }) => {
-                    agent.session.prompt_status_waiting_reason = None;
-                    let observed_at = std::time::Instant::now();
-                    // The turn-start shim adopts a server-confirmed running
-                    // turn and belongs to the still-Submitting window only
-                    // (queue/changed's own shim is gated the same way). When
-                    // the turn is already Running the shim already ran — via
-                    // queue/changed or a first Running response — and running
-                    // it again would start a second turn boundary, dropping
-                    // the current turn's follow-up chips (W4). The anchors
-                    // below are shared by both arms.
-                    let page_flip = if agent.session.state.is_turn_submitting() {
-                        super::queue::apply_turn_start_shim(
-                            agent,
-                            prompt_id.clone(),
-                            None,
-                            "prompt",
-                            None,
-                        )
-                    } else {
+                    Some(grow_runtime::PromptStatusSnapshot::Running { turn_start_ms }) => {
+                        if let Some(pid) = prompt_id {
+                            if agent.session.state.is_turn_submitting() {
+                                page_flip = super::queue::apply_turn_start_shim(
+                                    agent,
+                                    pid.clone(),
+                                    None,
+                                    "prompt",
+                                    None,
+                                );
+                            }
+                            let start_i64 = i64::try_from(turn_start_ms).unwrap_or(i64::MAX);
+                            agent.session.turn_start_ms = Some(start_i64);
+                            agent.session.turn_start_ms_prompt = Some(pid);
+                            if agent.session.turn_started_at.is_none() {
+                                agent.session.turn_started_at = Some(
+                                    crate::app::runtime_handler::viewer_turn_anchor(Some(
+                                        turn_start_ms,
+                                    )),
+                                );
+                            }
+                        }
                         None
-                    };
-                    let raw_turn_start_ms = turn_start_ms;
-                    let turn_start_ms = i64::try_from(raw_turn_start_ms).unwrap_or(i64::MAX);
-                    agent.session.turn_start_ms = Some(turn_start_ms);
-                    agent.session.turn_start_ms_prompt = Some(prompt_id);
-                    if agent.session.turn_started_at.is_none() {
-                        agent.session.turn_started_at = Some(
-                            crate::app::runtime_handler::viewer_turn_anchor(Some(
-                                raw_turn_start_ms,
-                            )),
-                        );
                     }
-                    agent.session.last_status_observed_at = Some(observed_at);
-                    super::queue::note_peek_page_flip(app, agent_id, page_flip);
-                    vec![]
-                }
-                Ok(PromptStatusWire::Queued { .. }) => {
-                    agent.session.prompt_status_waiting_reason = None;
-                    // The server admitted the prompt but has NOT promoted it
-                    // — another turn is running and the promoting broadcast
-                    // has not come yet (a busy foreground turn, e.g. a Goal
-                    // round, or any turn the pager has not yet adopted). A
-                    // LOCALLY-DRAINED prompt must not stay on "Sending…" for
-                    // the turn's whole duration: resolve the submitting state
-                    // and let the queue/changed re-merged row represent the
-                    // message; the future promoting broadcast starts the turn
-                    // via the turn-start shim (which reuses the painted user
-                    // block by text). The pre-existing behaviour re-armed the
-                    // 2s watchdog forever, which is what made busy foreground
-                    // turns look hung.
-                    if agent.session.state.is_turn_submitting() {
-                        agent.session.state = crate::app::session::AgentState::Idle;
-                        agent.session.current_prompt_id = None;
-                        agent.session.in_flight_prompt = None;
-                        agent.mark_turn_finished();
-                    } else {
-                        // A non-terminal observation must never rewrite the
-                        // display anchor or fabricate completion. Re-arm the
-                        // reducer-owned liveness window only.
-                        agent.session.last_status_observed_at = Some(std::time::Instant::now());
+                    Some(grow_runtime::PromptStatusSnapshot::Queued { .. }) => {
+                        if agent.session.state.is_turn_submitting() {
+                            agent.session.state = crate::app::session::AgentState::Idle;
+                            agent.session.current_prompt_id = None;
+                            agent.session.active_runtime_turn_id = None;
+                            agent.session.in_flight_prompt = None;
+                            agent.mark_turn_finished();
+                        }
+                        None
                     }
-                    vec![]
-                }
-                Ok(PromptStatusWire::Terminal {
-                    stop_reason,
-                    agent_result,
-                }) => {
-                    // The turn ran while lifecycle signals were lost. Establish
-                    // the exact prompt boundary unless the turn already owns
-                    // the foreground: an already-Running/Cancelling turn's pid
-                    // matches the first-wins finalizer directly, so the
-                    // boundary reset (tracker re-seed, follow-up chips) must
-                    // not run a second time. Submitting and idle-with-stale-pid
-                    // recoveries still need the boundary to seed the finalize.
-                    if !agent.session.state.is_terminal_turn() {
-                        agent.start_turn_boundary(Some(&prompt_id));
+                    Some(grow_runtime::PromptStatusSnapshot::Terminal {
+                        stop_reason,
+                        agent_result,
+                    }) => prompt_id.map(|pid| {
+                        if !agent.session.state.is_terminal_turn() {
+                            agent.start_turn_boundary(Some(&pid));
+                            agent.session.current_prompt_id = Some(pid.clone());
+                        }
+                        agent.finalize_turn_from_durable_terminal(
+                            &pid,
+                            Some(&stop_reason),
+                            agent_result.as_deref(),
+                        )
+                    }),
+                    Some(grow_runtime::PromptStatusSnapshot::Absent) => {
+                        // A `TurnSubmitting` prompt may still be inside a slow
+                        // `UserPromptSubmit` hook, and a local `!cmd` bash turn
+                        // is not stored in Solaris `turns()`. Only settle
+                        // `TurnCancelling` when no turn exists in Solaris.
+                        if matches!(
+                            agent.session.state,
+                            crate::app::session::AgentState::TurnCancelling
+                        ) {
+                            prompt_id.map(|pid| {
+                                agent.finalize_turn_from_durable_terminal(
+                                    &pid,
+                                    Some("cancelled"),
+                                    None,
+                                )
+                            })
+                        } else {
+                            None
+                        }
                     }
-                    agent.session.current_prompt_id = Some(prompt_id.clone());
-                    let outcome = agent.finalize_turn_from_durable_terminal(
-                        &prompt_id,
-                        Some(&stop_reason),
-                        agent_result.as_deref(),
-                    );
-                    app.apply_terminal_outcome(outcome, agent_id, is_active);
-                    vec![]
+                    None => {
+                        // Session is no longer open in the in-process runtime.
+                        if !agent.bash_turn {
+                            prompt_id.map(|pid| {
+                                if agent.session.state.is_turn_submitting() {
+                                    agent.start_turn_boundary(Some(&pid));
+                                    agent.session.current_prompt_id = Some(pid.clone());
+                                }
+                                if matches!(
+                                    agent.session.state,
+                                    crate::app::session::AgentState::TurnCancelling
+                                ) {
+                                    agent.finalize_turn_from_durable_terminal(
+                                        &pid,
+                                        Some("cancelled"),
+                                        None,
+                                    )
+                                } else {
+                                    agent.finalize_turn_from_durable_terminal(
+                                        &pid,
+                                        Some("error"),
+                                        Some("Session is no longer open in runtime"),
+                                    )
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    }
                 }
-                Ok(
-                    PromptStatusWire::Unknown
-                    | PromptStatusWire::Absent
-                    | PromptStatusWire::TimedOut
-                    | PromptStatusWire::Unavailable { .. }
-                    | PromptStatusWire::InvalidEvidence { .. },
-                ) => {
-                    agent.session.prompt_status_waiting_reason =
-                        Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
-                    agent
-                        .session
-                        .defer_prompt_status_retry(std::time::Instant::now());
-                    agent.show_toast("Prompt status is not confirmed; the turn remains open.");
-                    vec![]
-                }
-                Ok(PromptStatusWire::Settling) => {
-                    agent.session.prompt_status_waiting_reason =
-                        Some(crate::stream::tracker::WaitingReason::Settling);
-                    agent.session.last_status_observed_at = Some(std::time::Instant::now());
-                    vec![]
-                }
-                Err(error) => {
-                    agent.session.prompt_status_waiting_reason =
-                        Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
-                    agent
-                        .session
-                        .defer_prompt_status_retry(std::time::Instant::now());
-                    tracing::warn!(%error, %prompt_id, session_id = %session_id.0, "prompt watchdog status query failed");
-                    agent
-                        .show_toast("Prompt status could not be confirmed; the turn remains open.");
-                    vec![]
-                }
+            };
+            super::queue::note_peek_page_flip(app, agent_id, page_flip);
+            if let Some(outcome) = outcome {
+                app.apply_terminal_outcome(outcome, agent_id, is_active);
             }
+            vec![]
         }
         TaskResult::InputIntentCheckpointed {
             agent_id,
@@ -1217,7 +1116,75 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 return vec![];
             }
             match result {
-                Ok(()) => vec![Effect::ReadyInputIntent { send }],
+                Ok(()) => {
+                    if matches!(
+                        *send,
+                        Effect::SendPrompt { .. } | Effect::SendPromptBlocks { .. }
+                    ) {
+                        let is_active = app.active_view == ActiveView::Agent(agent_id);
+                        let mut cancelled_outcome = None;
+                        let allow_send = if let Some(agent) = app.agents.get_mut(&agent_id) {
+                            if agent.session.server_queue.is_unconfirmed(&prompt_id)
+                                || (agent.session.state.is_turn_submitting()
+                                    && agent.session.current_prompt_id.as_deref()
+                                        == Some(prompt_id.as_str()))
+                            {
+                                true
+                            } else {
+                                if agent.session.state.is_cancelling()
+                                    && agent.session.current_prompt_id.as_deref()
+                                        == Some(prompt_id.as_str())
+                                {
+                                    if agent.session.is_withdrawing_prompt()
+                                        && let Some(stashed) = agent.session.in_flight_prompt.take()
+                                    {
+                                        agent.note_rewound_prompt(&prompt_id);
+                                        for entry_id in stashed.combined_scrollback_entries {
+                                            agent.scrollback.remove_entry(entry_id);
+                                        }
+                                        agent.scrollback.remove_entry(stashed.scrollback_entry);
+                                        if agent.prompt.text().is_empty()
+                                            && agent.prompt.images.is_empty()
+                                        {
+                                            agent.prompt.set_text(&stashed.text);
+                                            agent
+                                                .prompt
+                                                .restore_chip_elements(&stashed.chip_elements);
+                                            agent.prompt.set_images(stashed.images);
+                                            agent.prompt.set_cursor(stashed.text.len());
+                                        }
+                                        agent.session.finish_turn(&mut agent.scrollback);
+                                        agent.mark_turn_finished();
+                                        agent.session.activity_started_at = None;
+                                        agent.session.last_activity = None;
+                                        agent.rewind_points = None;
+                                    } else {
+                                        cancelled_outcome = Some(
+                                            agent.finalize_turn_from_durable_terminal(
+                                                &prompt_id,
+                                                Some("cancelled"),
+                                                None,
+                                            ),
+                                        );
+                                    }
+                                }
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if let Some(outcome) = cancelled_outcome {
+                            app.apply_terminal_outcome(outcome, agent_id, is_active);
+                        }
+                        if allow_send {
+                            vec![Effect::ReadyInputIntent { send }]
+                        } else {
+                            vec![]
+                        }
+                    } else {
+                        vec![Effect::ReadyInputIntent { send }]
+                    }
+                }
                 Err(error) => {
                     app.mark_input_ram_only(agent_id, prompt_id.clone());
                     match *send {
@@ -1269,14 +1236,19 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                         }
                         send @ (Effect::SendPrompt { .. } | Effect::SendPromptBlocks { .. }) => {
                             if let Some(agent) = app.agents.get_mut(&agent_id) {
+                                if agent.session.server_queue.retire(&prompt_id) {
+                                    agent.sync_queue_pane();
+                                }
                                 // The checkpoint gate never dispatched this send. Release
                                 // only its local placeholder, not an adopted running turn.
-                                if agent.session.state.is_turn_submitting()
+                                if (agent.session.state.is_turn_submitting()
+                                    || agent.session.state.is_cancelling())
                                     && agent.session.current_prompt_id.as_deref()
                                         == Some(prompt_id.as_str())
                                 {
                                     agent.session.state = crate::app::session::AgentState::Idle;
                                     agent.session.current_prompt_id = None;
+                                    agent.session.active_runtime_turn_id = None;
                                     agent.mark_turn_finished();
                                 }
                                 if let Some(draft) = agent
@@ -1316,8 +1288,104 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             session_id,
             prompt_id,
             result,
+            fallback_status,
         } => {
-            super::turn::finish_prompt_withdrawal(app, &session_id.0, &prompt_id, result);
+            super::turn::finish_prompt_withdrawal(
+                app,
+                &session_id.0,
+                &prompt_id,
+                result,
+                fallback_status,
+            );
+            vec![]
+        }
+        TaskResult::TurnCancelResolved {
+            agent_id,
+            session_id,
+            binding_epoch,
+            prompt_id,
+            error,
+            status,
+        } => {
+            let is_active = app.active_view == ActiveView::Agent(agent_id);
+            let outcome = {
+                let Some(agent) = app.agents.get_mut(&agent_id) else {
+                    return vec![];
+                };
+                if agent.session.session_id.as_ref() != Some(&session_id)
+                    || agent.session_binding_epoch != binding_epoch
+                    || !matches!(
+                        agent.session.state,
+                        crate::app::session::AgentState::TurnCancelling
+                    )
+                    || agent.session.current_prompt_id.as_deref() != prompt_id.as_deref()
+                {
+                    return vec![];
+                }
+                match (error, status) {
+                    (None, Some(grow_runtime::PromptStatusSnapshot::Running { .. })) => {
+                        // Cancel succeeded while the turn is still settling in
+                        // Solaris; let the lossless ordered `TurnCancelled`/
+                        // `TurnCompleted` event finalize after any trailing
+                        // partial output deltas.
+                        None
+                    }
+                    (_, Some(grow_runtime::PromptStatusSnapshot::Queued { .. })) => {
+                        agent.session.state = crate::app::session::AgentState::Idle;
+                        agent.session.current_prompt_id = None;
+                        agent.session.active_runtime_turn_id = None;
+                        agent.session.in_flight_prompt = None;
+                        agent.mark_turn_finished();
+                        None
+                    }
+                    (Some(err), Some(grow_runtime::PromptStatusSnapshot::Running { .. })) => {
+                        // Cancellation failed while the turn is still active:
+                        // restore `TurnRunning` so the user is not stranded in
+                        // `TurnCancelling` and can retry.
+                        agent.session.state = crate::app::session::AgentState::TurnRunning;
+                        agent.show_toast(&format!("Couldn't cancel turn: {err}"));
+                        None
+                    }
+                    (
+                        _,
+                        Some(grow_runtime::PromptStatusSnapshot::Terminal {
+                            stop_reason,
+                            agent_result,
+                        }),
+                    ) => prompt_id.map(|pid| {
+                        // Solaris already reports a durable terminal (whether
+                        // cancel succeeded or raced completion). Finalize via
+                        // first-wins so repeated Ctrl+C or a missed terminal
+                        // never hangs in `TurnCancelling`.
+                        agent.finalize_turn_from_durable_terminal(
+                            &pid,
+                            Some(&stop_reason),
+                            agent_result.as_deref(),
+                        )
+                    }),
+                    (err_opt, status_opt @ (Some(grow_runtime::PromptStatusSnapshot::Absent) | None)) => {
+                        if status_opt.is_none()
+                            && let Some(err) = err_opt
+                        {
+                            agent.show_toast(&err);
+                        }
+                        if let Some(pid) = prompt_id {
+                            Some(agent.finalize_turn_from_durable_terminal(
+                                &pid,
+                                Some("cancelled"),
+                                None,
+                            ))
+                        } else {
+                            agent.session.finish_turn(&mut agent.scrollback);
+                            agent.mark_turn_finished();
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(outcome) = outcome {
+                app.apply_terminal_outcome(outcome, agent_id, is_active);
+            }
             vec![]
         }
         TaskResult::CancelComplete => {

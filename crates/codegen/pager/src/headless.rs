@@ -7,13 +7,16 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use grow_runtime::events::{MainTurnReconcileState, RuntimeEventReceiver, RuntimeRecvError};
 use grow_runtime::types::PromptUsage;
 use grow_runtime::{
-    InteractionPrompt, InteractionResolution, NewSessionParams, PermissionMode, ReasoningEffort,
-    RuntimeConfig, RuntimeController, RuntimeEvent, ToolCallLifecycle,
+    HistoryPageQuery, InteractionPrompt, InteractionResolution, NewSessionParams, PermissionMode,
+    ReasoningEffort, RuntimeConfig, RuntimeController, RuntimeEvent, ToolCallLifecycle,
+    TranscriptMessage,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -110,6 +113,11 @@ struct HeadlessEmitter {
     parse_structured_output: bool,
     text_buffer: String,
     thought_buffer: String,
+    /// Cumulative text already written/reduced to the streaming sink (used for prefix-safe
+    /// backfill if streaming deltas are lagged or dropped across watch reconnects).
+    emitted_text: String,
+    /// Cumulative reasoning already emitted to streaming reducers.
+    emitted_thought: String,
     active_attempt: Option<(String, u32)>,
     attempt_text_start: usize,
     attempt_thought_start: usize,
@@ -120,7 +128,7 @@ struct HeadlessEmitter {
     reducer: Option<Box<dyn Reducer>>,
     /// Set when the prompt is sent; the terminal `result.duration_ms` wall-clock.
     prompt_started: Option<Instant>,
-    out: std::io::Stdout,
+    out: Box<dyn std::io::Write + Send>,
     /// Latched once stdout is unwritable so later writes are dropped instead of panicking.
     output_closed: bool,
     /// First hard stdout IO error (not a broken pipe), surfaced so the process exits non-zero.
@@ -129,11 +137,21 @@ struct HeadlessEmitter {
 
 impl HeadlessEmitter {
     fn new(format: OutputFormat, parse_structured_output: bool) -> Self {
+        Self::with_writer(format, parse_structured_output, Box::new(std::io::stdout()))
+    }
+
+    fn with_writer(
+        format: OutputFormat,
+        parse_structured_output: bool,
+        out: Box<dyn std::io::Write + Send>,
+    ) -> Self {
         Self {
             format,
             parse_structured_output,
             text_buffer: String::new(),
             thought_buffer: String::new(),
+            emitted_text: String::new(),
+            emitted_thought: String::new(),
             active_attempt: None,
             attempt_text_start: 0,
             attempt_thought_start: 0,
@@ -141,7 +159,7 @@ impl HeadlessEmitter {
             usage: None,
             reducer: reducer_for(format),
             prompt_started: None,
-            out: std::io::stdout(),
+            out,
             output_closed: false,
             write_error: None,
         }
@@ -152,13 +170,10 @@ impl HeadlessEmitter {
         if self.output_closed {
             return Ok(());
         }
-        use std::io::Write as _;
-        let result = {
-            let mut handle = self.out.lock();
-            handle
-                .write_all(bytes)
-                .and_then(|()| if flush { handle.flush() } else { Ok(()) })
-        };
+        let result = self
+            .out
+            .write_all(bytes)
+            .and_then(|()| if flush { self.out.flush() } else { Ok(()) });
         self.record_write_result(result)
     }
 
@@ -295,16 +310,19 @@ impl HeadlessEmitter {
     fn on_text_chunk(&mut self, text: &str) {
         match self.format {
             OutputFormat::Plain => {
+                self.emitted_text.push_str(text);
                 let _ = self.write_out(text.as_bytes(), true);
             }
             OutputFormat::Json => {
                 self.text_buffer.push_str(text);
             }
             OutputFormat::StreamingMessagesJson => {
+                self.emitted_text.push_str(text);
                 self.text_buffer.push_str(text);
                 self.reduce_and_emit(StreamEvent::AgentMessage(text.to_string()));
             }
             OutputFormat::StreamingJson => {
+                self.emitted_text.push_str(text);
                 self.reduce_and_emit(StreamEvent::AgentMessage(text.to_string()));
             }
         }
@@ -317,7 +335,108 @@ impl HeadlessEmitter {
                 self.thought_buffer.push_str(text);
             }
             OutputFormat::StreamingJson | OutputFormat::StreamingMessagesJson => {
+                self.emitted_thought.push_str(text);
                 self.reduce_and_emit(StreamEvent::AgentThought(text.to_string()));
+            }
+        }
+    }
+
+    /// Reconcile buffered/streamed output against authoritative persisted assistant messages
+    /// after receiver delta lag or Solaris `WatchStream` `slow-observer` recovery without
+    /// duplicating already-emitted prefixes or breaking JSON/NDJSON schemas.
+    fn reconcile_persisted_messages(
+        &mut self,
+        seen_tool_calls: &mut HashSet<String>,
+        messages: &[TranscriptMessage],
+    ) {
+        if messages.is_empty() {
+            return;
+        }
+        let mut full_thought = String::new();
+        let mut full_text = String::new();
+        for msg in messages {
+            if let Some(ref reasoning) = msg.reasoning
+                && !reasoning.is_empty()
+            {
+                full_thought.push_str(reasoning);
+            }
+            if !msg.text.is_empty() {
+                full_text.push_str(&msg.text);
+            }
+        }
+
+        if matches!(
+            self.format,
+            OutputFormat::StreamingJson | OutputFormat::StreamingMessagesJson
+        ) {
+            for msg in messages {
+                for tc in &msg.tool_calls {
+                    if !seen_tool_calls.contains(&tc.call_id) {
+                        let status = if tc.is_error {
+                            ToolCallLifecycle::Failed
+                        } else {
+                            ToolCallLifecycle::Completed
+                        };
+                        for stream_ev in map_tool_lifecycle_events(
+                            seen_tool_calls,
+                            &tc.call_id,
+                            &tc.name,
+                            status,
+                            Some(tc.arguments.clone()),
+                            tc.result_text.clone(),
+                            tc.is_error,
+                        ) {
+                            self.reduce_and_emit(stream_ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        match self.format {
+            OutputFormat::Json => {
+                if !full_thought.is_empty() {
+                    self.thought_buffer = full_thought;
+                }
+                if !full_text.is_empty() {
+                    self.text_buffer = full_text;
+                }
+            }
+            OutputFormat::Plain => {
+                if self.emitted_text.is_empty() {
+                    if !full_text.is_empty() {
+                        self.on_text_chunk(&full_text);
+                    }
+                } else if let Some(suffix) = full_text.strip_prefix(&self.emitted_text)
+                    && !suffix.is_empty()
+                {
+                    self.on_text_chunk(suffix);
+                }
+            }
+            OutputFormat::StreamingJson | OutputFormat::StreamingMessagesJson => {
+                if self.emitted_thought.is_empty() {
+                    if !full_thought.is_empty() {
+                        self.on_thought_chunk(&full_thought);
+                    }
+                } else if let Some(suffix) = full_thought.strip_prefix(&self.emitted_thought)
+                    && !suffix.is_empty()
+                {
+                    self.on_thought_chunk(suffix);
+                }
+
+                if self.emitted_text.is_empty() {
+                    if !full_text.is_empty() {
+                        self.on_text_chunk(&full_text);
+                    }
+                } else if let Some(suffix) = full_text.strip_prefix(&self.emitted_text) {
+                    if !suffix.is_empty() {
+                        self.on_text_chunk(suffix);
+                    }
+                } else if self.format == OutputFormat::StreamingMessagesJson
+                    && !full_text.is_empty()
+                {
+                    self.text_buffer = full_text;
+                }
             }
         }
     }
@@ -947,22 +1066,130 @@ pub async fn run(
         context_window,
     });
 
+    let baseline_turn_id = controller
+        .latest_main_turn_id_for(Some(&snap.session_id))
+        .await;
+    let baseline_message_index = snap.history.latest_index;
+    let headless_prompt_id = format!("headless-{}", uuid::Uuid::new_v4());
+
     let parts = prompt.into_content_parts();
     emitter.mark_prompt_started();
-    if let Err(e) = controller.submit_prompt(parts, false).await {
+    if let Err(e) = controller
+        .submit_prompt_with_skills_for(
+            Some(&snap.session_id),
+            parts,
+            Vec::new(),
+            false,
+            Some(&headless_prompt_id),
+        )
+        .await
+    {
         let msg = e.to_string();
         emitter.on_error(&msg, None);
         controller.shutdown().await;
         return Err(e);
     }
 
+    let outcome = run_headless_event_loop(
+        &controller,
+        &mut rx,
+        &mut emitter,
+        &snap.session_id,
+        Some(&headless_prompt_id),
+        baseline_turn_id.as_deref(),
+        baseline_message_index,
+        &opts,
+        cancel,
+    )
+    .await;
+
+    controller.shutdown().await;
+    crate::unified_log::flush_blocking().await;
+
+    if let Some(err) = emitter.take_output_error() {
+        return Err(anyhow::Error::new(err).context("headless: stdout write failed"));
+    }
+    outcome
+}
+
+async fn read_assistant_messages_since(
+    controller: &Arc<RuntimeController>,
+    session_id: &str,
+    baseline_message_index: Option<u64>,
+) -> Vec<TranscriptMessage> {
+    let mut collected = Vec::new();
+    let mut cursor = baseline_message_index;
+    for _ in 0..16 {
+        let query = match cursor {
+            Some(after_index) => HistoryPageQuery::After {
+                after_index,
+                limit: 256,
+            },
+            None => HistoryPageQuery::Latest { limit: 256 },
+        };
+        let Ok(page) = controller
+            .read_messages_page(session_id, "main", query, None)
+            .await
+        else {
+            break;
+        };
+        let has_newer = page.has_newer;
+        let next_cursor = page.newest_index;
+        for msg in page.messages {
+            if msg.role == "assistant" && !msg.synthetic {
+                collected.push(msg);
+            }
+        }
+        if !has_newer || next_cursor.is_none() || next_cursor == cursor {
+            break;
+        }
+        cursor = next_cursor;
+    }
+    collected
+}
+
+async fn has_unsettled_newer_main_turn(
+    controller: &RuntimeController,
+    session_id: &str,
+    current_turn_id: Option<&str>,
+    settled_turn_ids: &HashSet<String>,
+) -> bool {
+    controller
+        .latest_main_turn_id_for(Some(session_id))
+        .await
+        .is_some_and(|latest_tid| {
+            current_turn_id != Some(latest_tid.as_str()) && !settled_turn_ids.contains(&latest_tid)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_headless_event_loop(
+    controller: &Arc<RuntimeController>,
+    rx: &mut RuntimeEventReceiver,
+    emitter: &mut HeadlessEmitter,
+    session_id: &str,
+    prompt_id: Option<&str>,
+    baseline_turn_id: Option<&str>,
+    baseline_message_index: Option<u64>,
+    opts: &HeadlessOptions,
+    cancel: CancellationToken,
+) -> Result<()> {
     let mut seen_tool_calls = HashSet::new();
-    let outcome: Result<()> = loop {
+    let mut settled_turn_ids = HashSet::new();
+    let mut last_completed_turn_id: Option<String> = None;
+    let mut bg_wait_deadline: Option<tokio::time::Instant> = None;
+    let mut bg_poll_tick = tokio::time::interval(Duration::from_millis(100));
+    bg_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut saw_lag_or_snapshot = false;
+    let mut needs_reconcile = false;
+
+    loop {
         if emitter.write_error.is_some() {
             let _ = controller.cancel_turn(true).await;
             break Ok(());
         }
 
+        let wait_bg_active = bg_wait_deadline.is_some();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -970,63 +1197,186 @@ pub async fn run(
                 let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                 let mut settled = false;
                 while let Ok(recv_res) = tokio::time::timeout_at(drain_deadline, rx.recv()).await {
-                    match recv_res.map(|env| env.event) {
-                        Ok(RuntimeEvent::TurnCancelled { conversation_id, turn_id })
-                            if conversation_id == "main" =>
-                        {
-                            emitter.on_end("cancelled", &snap.session_id, &turn_id);
-                            settled = true;
-                            break;
-                        }
-                        Ok(RuntimeEvent::TurnCompleted {
-                            conversation_id,
-                            turn_id,
-                            usage,
-                            structured_output,
-                        }) if conversation_id == "main" => {
-                            emitter.usage = serde_json::to_value(&usage).ok();
-                            if opts.json_schema.is_some() {
-                                emitter.structured_output = structured_output.map(Ok);
+                    match recv_res {
+                        Ok(env) if env.session_id.as_deref().is_some_and(|sid| sid != session_id) => {}
+                        Ok(env) => match env.event {
+                            RuntimeEvent::TurnCancelled { conversation_id, turn_id, .. }
+                                if conversation_id == "main" =>
+                            {
+                                emitter.on_end("cancelled", session_id, &turn_id);
+                                settled = true;
+                                break;
                             }
-                            emitter.on_end("end_turn", &snap.session_id, &turn_id);
-                            settled = true;
-                            break;
+                            RuntimeEvent::TurnCompleted {
+                                conversation_id,
+                                turn_id,
+                                usage,
+                                structured_output,
+                                ..
+                            } if conversation_id == "main" => {
+                                if saw_lag_or_snapshot {
+                                    let msgs = read_assistant_messages_since(
+                                        controller,
+                                        session_id,
+                                        baseline_message_index,
+                                    )
+                                    .await;
+                                    emitter.reconcile_persisted_messages(&mut seen_tool_calls, &msgs);
+                                }
+                                emitter.usage = serde_json::to_value(&usage).ok();
+                                if opts.json_schema.is_some() {
+                                    emitter.structured_output = structured_output.map(Ok);
+                                }
+                                emitter.on_end("end_turn", session_id, &turn_id);
+                                settled = true;
+                                break;
+                            }
+                            RuntimeEvent::TurnFailed {
+                                conversation_id,
+                                code,
+                                message,
+                                ..
+                            } if conversation_id == "main" => {
+                                let override_reason = headless_turn_failed_stop_reason(&code);
+                                emitter.on_error(&message, override_reason);
+                                return Err(anyhow::anyhow!("{message}"));
+                            }
+                            RuntimeEvent::Snapshot(_) => {
+                                saw_lag_or_snapshot = true;
+                                if let Ok(reconciled) = controller
+                                    .reconcile_main_turn_for(
+                                        Some(session_id),
+                                        prompt_id,
+                                        baseline_turn_id,
+                                        baseline_message_index,
+                                    )
+                                    .await
+                                {
+                                    match reconciled {
+                                        MainTurnReconcileState::Active => {}
+                                        MainTurnReconcileState::Cancelled(done) => {
+                                            emitter.usage = serde_json::to_value(&done.usage).ok();
+                                            emitter.on_end("cancelled", session_id, &done.turn_id);
+                                            settled = true;
+                                            break;
+                                        }
+                                        MainTurnReconcileState::Completed(done) => {
+                                            emitter.reconcile_persisted_messages(
+                                                &mut seen_tool_calls,
+                                                &done.assistant_messages,
+                                            );
+                                            emitter.usage = serde_json::to_value(&done.usage).ok();
+                                            if opts.json_schema.is_some() {
+                                                emitter.structured_output =
+                                                    done.structured_output.map(Ok);
+                                            }
+                                            emitter.on_end("end_turn", session_id, &done.turn_id);
+                                            settled = true;
+                                            break;
+                                        }
+                                        MainTurnReconcileState::Failed(failed) => {
+                                            emitter.usage =
+                                                serde_json::to_value(&failed.usage).ok();
+                                            let override_reason =
+                                                headless_turn_failed_stop_reason(&failed.code);
+                                            emitter.on_error(&failed.message, override_reason);
+                                            return Err(anyhow::anyhow!("{}", failed.message));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        },
+                        Err(RuntimeRecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "headless: runtime event receiver shed streaming deltas during cancel drain"
+                            );
+                            saw_lag_or_snapshot = true;
                         }
-                        Ok(RuntimeEvent::TurnFailed {
-                            conversation_id,
-                            code,
-                            message,
-                            ..
-                        }) if conversation_id == "main" => {
-                            let override_reason = headless_turn_failed_stop_reason(&code);
-                            emitter.on_error(&message, override_reason);
-                            controller.shutdown().await;
-                            return Err(anyhow::anyhow!("{message}"));
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        _ => {}
+                        Err(RuntimeRecvError::Closed) => break,
                     }
                 }
                 if !settled {
-                    emitter.on_end("cancelled", &snap.session_id, "");
+                    if saw_lag_or_snapshot
+                        && let Ok(reconciled) = controller
+                            .reconcile_main_turn_for(
+                                Some(session_id),
+                                prompt_id,
+                                baseline_turn_id,
+                                baseline_message_index,
+                            )
+                            .await
+                    {
+                        match reconciled {
+                            MainTurnReconcileState::Completed(done) => {
+                                emitter.reconcile_persisted_messages(
+                                    &mut seen_tool_calls,
+                                    &done.assistant_messages,
+                                );
+                                emitter.usage = serde_json::to_value(&done.usage).ok();
+                                if opts.json_schema.is_some() {
+                                    emitter.structured_output = done.structured_output.map(Ok);
+                                }
+                                emitter.on_end("end_turn", session_id, &done.turn_id);
+                                settled = true;
+                            }
+                            MainTurnReconcileState::Failed(failed) => {
+                                emitter.usage = serde_json::to_value(&failed.usage).ok();
+                                let override_reason =
+                                    headless_turn_failed_stop_reason(&failed.code);
+                                emitter.on_error(&failed.message, override_reason);
+                                return Err(anyhow::anyhow!("{}", failed.message));
+                            }
+                            MainTurnReconcileState::Cancelled(done) => {
+                                emitter.usage = serde_json::to_value(&done.usage).ok();
+                                emitter.on_end("cancelled", session_id, &done.turn_id);
+                                settled = true;
+                            }
+                            MainTurnReconcileState::Active => {}
+                        }
+                    }
+                    if !settled {
+                        emitter.on_end("cancelled", session_id, "");
+                    }
                 }
                 break Ok(());
             }
             recv_res = rx.recv() => {
-                let event = match recv_res {
-                    Ok(env) => env.event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "headless: runtime event receiver lagged");
+                let env = match recv_res {
+                    Ok(env) => env,
+                    Err(RuntimeRecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "headless: runtime event receiver shed streaming deltas; scheduling authoritative turn reconciliation"
+                        );
+                        saw_lag_or_snapshot = true;
+                        needs_reconcile = true;
                         continue;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    Err(RuntimeRecvError::Closed) => {
                         let msg = "Runtime event stream closed unexpectedly";
                         emitter.on_error(msg, None);
                         break Err(anyhow::anyhow!(msg));
                     }
                 };
+                if env
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|sid| sid != session_id)
+                {
+                    continue;
+                }
 
-                match event {
+                match env.event {
+                    RuntimeEvent::Snapshot(snap_ev) => {
+                        tracing::warn!(
+                            session_id = %snap_ev.session_id,
+                            "headless: received watch recovery snapshot; scheduling authoritative turn reconciliation"
+                        );
+                        saw_lag_or_snapshot = true;
+                        needs_reconcile = true;
+                    }
                     RuntimeEvent::TextDelta {
                         conversation_id,
                         request_ref,
@@ -1107,18 +1457,59 @@ pub async fn run(
                             async_compact: trigger == "async",
                         });
                     }
+                    RuntimeEvent::TurnStarted {
+                        conversation_id, ..
+                    } if conversation_id == "main" => {
+                        // A wake/summary turn has started on `main`: keep streaming until it settles.
+                        last_completed_turn_id = None;
+                    }
                     RuntimeEvent::TurnCompleted {
                         conversation_id,
                         turn_id,
                         usage,
                         structured_output,
+                        ..
                     } if conversation_id == "main" => {
+                        needs_reconcile = false;
+                        settled_turn_ids.insert(turn_id.clone());
+                        if saw_lag_or_snapshot {
+                            let msgs = read_assistant_messages_since(
+                                controller,
+                                session_id,
+                                baseline_message_index,
+                            )
+                            .await;
+                            emitter.reconcile_persisted_messages(&mut seen_tool_calls, &msgs);
+                        }
                         emitter.usage = serde_json::to_value(&usage).ok();
                         if opts.json_schema.is_some() {
                             emitter.structured_output = structured_output.map(Ok);
                         }
-                        emitter.on_end("end_turn", &snap.session_id, &turn_id);
-                        break Ok(());
+                        if !opts.wait_for_background {
+                            emitter.on_end("end_turn", session_id, &turn_id);
+                            break Ok(());
+                        }
+                        last_completed_turn_id = Some(turn_id.clone());
+                        let deadline = *bg_wait_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + opts.background_wait_timeout
+                        });
+                        let timed_out = tokio::time::Instant::now() >= deadline;
+                        if timed_out || !controller.has_pending_background_or_root_work().await {
+                            if !timed_out
+                                && has_unsettled_newer_main_turn(
+                                    controller,
+                                    session_id,
+                                    Some(&turn_id),
+                                    &settled_turn_ids,
+                                )
+                                .await
+                            {
+                                needs_reconcile = true;
+                                continue;
+                            }
+                            emitter.on_end("end_turn", session_id, &turn_id);
+                            break Ok(());
+                        }
                     }
                     RuntimeEvent::TurnFailed {
                         conversation_id,
@@ -1133,29 +1524,119 @@ pub async fn run(
                     RuntimeEvent::TurnCancelled {
                         conversation_id,
                         turn_id,
+                        ..
                     } if conversation_id == "main" => {
-                        emitter.on_end("cancelled", &snap.session_id, &turn_id);
+                        emitter.on_end("cancelled", session_id, &turn_id);
                         break Ok(());
                     }
                     _ => {}
                 }
             }
+            // Runs only after all immediately queued events in `rx` have been drained (biased select).
+            _ = std::future::ready(()), if needs_reconcile => {
+                needs_reconcile = false;
+                match controller
+                    .reconcile_main_turn_for(
+                        Some(session_id),
+                        prompt_id,
+                        baseline_turn_id,
+                        baseline_message_index,
+                    )
+                    .await
+                {
+                    Ok(MainTurnReconcileState::Active) => {}
+                    Ok(MainTurnReconcileState::Completed(done)) => {
+                        if !settled_turn_ids.insert(done.turn_id.clone()) {
+                            continue;
+                        }
+                        emitter.reconcile_persisted_messages(
+                            &mut seen_tool_calls,
+                            &done.assistant_messages,
+                        );
+                        emitter.usage = serde_json::to_value(&done.usage).ok();
+                        if opts.json_schema.is_some() {
+                            emitter.structured_output = done.structured_output.map(Ok);
+                        }
+                        if !opts.wait_for_background {
+                            emitter.on_end("end_turn", session_id, &done.turn_id);
+                            break Ok(());
+                        }
+                        last_completed_turn_id = Some(done.turn_id.clone());
+                        let deadline = *bg_wait_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + opts.background_wait_timeout
+                        });
+                        let timed_out = tokio::time::Instant::now() >= deadline;
+                        if timed_out || !controller.has_pending_background_or_root_work().await {
+                            if !timed_out
+                                && has_unsettled_newer_main_turn(
+                                    controller,
+                                    session_id,
+                                    Some(&done.turn_id),
+                                    &settled_turn_ids,
+                                )
+                                .await
+                            {
+                                needs_reconcile = true;
+                                continue;
+                            }
+                            emitter.on_end("end_turn", session_id, &done.turn_id);
+                            break Ok(());
+                        }
+                    }
+                    Ok(MainTurnReconcileState::Failed(failed)) => {
+                        emitter.usage = serde_json::to_value(&failed.usage).ok();
+                        let stop_reason_override = headless_turn_failed_stop_reason(&failed.code);
+                        emitter.on_error(&failed.message, stop_reason_override);
+                        break Err(anyhow::anyhow!("{}", failed.message));
+                    }
+                    Ok(MainTurnReconcileState::Cancelled(done)) => {
+                        emitter.usage = serde_json::to_value(&done.usage).ok();
+                        emitter.on_end("cancelled", session_id, &done.turn_id);
+                        break Ok(());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "headless: authoritative turn reconciliation failed"
+                        );
+                    }
+                }
+            }
+            _ = bg_poll_tick.tick(), if wait_bg_active && !needs_reconcile => {
+                let timed_out = bg_wait_deadline
+                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                if timed_out
+                    || (last_completed_turn_id.is_some()
+                        && !controller.has_pending_background_or_root_work().await)
+                {
+                    if !timed_out
+                        && has_unsettled_newer_main_turn(
+                            controller,
+                            session_id,
+                            last_completed_turn_id.as_deref(),
+                            &settled_turn_ids,
+                        )
+                        .await
+                    {
+                        needs_reconcile = true;
+                        continue;
+                    }
+                    if saw_lag_or_snapshot {
+                        let msgs = read_assistant_messages_since(
+                            controller,
+                            session_id,
+                            baseline_message_index,
+                        )
+                        .await;
+                        emitter.reconcile_persisted_messages(&mut seen_tool_calls, &msgs);
+                    }
+                    let tid = last_completed_turn_id.as_deref().unwrap_or("");
+                    emitter.on_end("end_turn", session_id, tid);
+                    break Ok(());
+                }
+            }
         }
-    };
-
-    if outcome.is_ok() && opts.wait_for_background {
-        controller
-            .wait_for_background_work(opts.background_wait_timeout)
-            .await;
     }
-
-    controller.shutdown().await;
-    crate::unified_log::flush_blocking().await;
-
-    if let Some(err) = emitter.take_output_error() {
-        return Err(anyhow::Error::new(err).context("headless: stdout write failed"));
-    }
-    outcome
 }
 
 fn headless_turn_failed_stop_reason(code: &str) -> Option<&'static str> {

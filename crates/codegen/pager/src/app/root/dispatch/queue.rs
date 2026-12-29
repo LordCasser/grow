@@ -228,7 +228,7 @@ fn combine_queued_prompts_enabled() -> bool {
 /// order), preserving FIFO.
 pub(super) fn immediate_server_send_eligible(agent: &AgentView) -> bool {
     let server_busy =
-        agent.session.state.is_turn_running() || !agent.session.shared_queue.is_empty();
+        agent.session.state.is_turn_running() || !agent.session.server_queue.is_empty();
     server_busy
         && agent.session.session_id.is_some()
         && agent.session.pending_prompts.is_empty()
@@ -238,67 +238,12 @@ pub(super) fn immediate_server_send_eligible(agent: &AgentView) -> bool {
         && !agent.session.loading_replay
 }
 
-/// Push the optimistic shared-queue echo for an immediate server-authoritative
-/// send and mirror it into the owning agent so the queue pane renders it
-/// immediately, before the confirming `grow/queue/changed` broadcast.
-pub(super) fn push_server_queue_echo(
-    app: &mut AppView,
-    agent_id: AgentId,
-    session_id: &str,
-    prompt_id: &str,
-    text: &str,
-    kind: &str,
-) {
-    app.push_optimistic_prompt_echo(session_id, prompt_id, text, kind);
-    let snapshot = app
-        .shared_prompt_queue(session_id)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(agent) = app.agents.get_mut(&agent_id) {
-        agent.session.shared_queue = snapshot;
-        // Track the unconfirmed echo so a queue-row send-now against it is
-        // parked until the confirming broadcast (see
-        // `AgentSession::send_now_awaiting_confirm`).
-        agent.session.mark_optimistic_queue_echo(prompt_id);
-    }
-}
-
-/// Retire the optimistic placeholder for a prompt that has definitively left
-/// the server-authoritative queue (restored on cancel, removed, drained, or
-/// otherwise resolved without becoming the running turn).
-///
-/// The agent's `pending_inputs` is the single source of truth for queue
-/// contents and order; the only client-side queue state is the optimistic echo
-/// that bridges the round-trip before the confirming `grow/queue/changed`
-/// broadcast. Once a prompt's RPC resolves (or we pull it back into the input
-/// on cancel) it will never reappear in a future broadcast, so its echo must be
-/// dropped — otherwise the reconcile in [`AppView::apply_queue_changed`] keeps
-/// re-pinning the stale row onto the END of every subsequent broadcast, which
-/// both resurrects the removed prompt and scrambles the queue order.
-///
-/// Takes the two backing maps by `&mut` (rather than `&mut AppView`) so callers
-/// can invoke it while holding a disjoint borrow of `app.agents`.
-pub(super) fn retire_optimistic_echo(
-    optimistic: &mut std::collections::HashMap<
-        String,
-        Vec<grow_runtime::queue::DraftQueueItem>,
-    >,
-    shared: &mut std::collections::HashMap<String, Vec<grow_runtime::queue::DraftQueueItem>>,
-    session_id: &str,
-    prompt_id: &str,
-) {
-    if let Some(opt) = optimistic.get_mut(session_id) {
-        opt.retain(|e| e.id != prompt_id);
-        if opt.is_empty() {
-            optimistic.remove(session_id);
-        }
-    }
-    if let Some(q) = shared.get_mut(session_id) {
-        q.retain(|e| e.id != prompt_id);
-        if q.is_empty() {
-            shared.remove(session_id);
-        }
-    }
+/// Push an unconfirmed optimistic echo into the owning agent's single
+/// per-session [`ServerQueueProjection`] so the queue pane renders it
+/// immediately before the confirming `RuntimeEvent::QueueUpdated` arrives.
+pub(super) fn push_server_queue_echo(agent: &mut AgentView, prompt_id: &str, text: &str) {
+    agent.session.server_queue.push_optimistic(prompt_id, text);
+    agent.sync_queue_pane();
 }
 
 /// Drain prompt-side images and snapshot all chip elements (paste blocks,
@@ -416,12 +361,7 @@ pub(crate) fn maybe_drain_queue(agent: &mut AgentView) -> QueueDrain {
     // and render nothing (the FIFO invariant documented on
     // `immediate_server_send_eligible`).
     let running = agent.session.current_prompt_id.as_deref();
-    if agent
-        .session
-        .shared_queue
-        .iter()
-        .any(|e| Some(e.id.as_str()) != running)
-    {
+    if agent.session.server_queue.has_non_running(running) {
         log_blocked("server_queue_owns_next_turn", sid);
         return QueueDrain::blocked();
     }
@@ -500,7 +440,7 @@ pub(crate) fn maybe_drain_queue(agent: &mut AgentView) -> QueueDrain {
         event = "local_drain",
         kind = queued.kind.as_label(),
         remaining = agent.session.pending_prompts.len(),
-        shared_queue_len = agent.session.shared_queue.len(),
+        shared_queue_len = agent.session.server_queue.len(),
         session = session_id.0.as_ref(),
         text = %queued.text.chars().take(48).collect::<String>(),
         "draining prompt LOCALLY as a new running turn",
@@ -830,7 +770,7 @@ pub(crate) fn apply_turn_start_shim(
         kind,
         adopted_from_other_client,
         prev_current_prompt_id = agent.session.current_prompt_id.as_deref().unwrap_or(""),
-        shared_queue_len = agent.session.shared_queue.len(),
+        shared_queue_len = agent.session.server_queue.len(),
         text = %text.as_deref().unwrap_or("").chars().take(48).collect::<String>(),
         "adopting server-driven running turn (turn-start shim)",
     );

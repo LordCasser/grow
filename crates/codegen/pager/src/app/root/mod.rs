@@ -491,10 +491,6 @@ pub struct AppView {
     pub leader_roster: Vec<crate::app::roster::RosterEntry>,
     pub dashboard_local_sessions: Vec<crate::app::roster::RosterEntry>,
     pub dashboard_sessions_loading: bool,
-    pub shared_prompt_queues:
-        std::collections::HashMap<String, Vec<grow_runtime::queue::DraftQueueItem>>,
-    pub optimistic_prompt_echoes:
-        std::collections::HashMap<String, Vec<grow_runtime::queue::DraftQueueItem>>,
     /// Whether the session picker groups entries by repo name with
     /// non-selectable headers. Gated by `GROW_SESSION_PICKER_GROUPED` env var
     /// or remote settings `session_picker_grouped`; defaults to `false`.
@@ -1328,8 +1324,6 @@ impl AppView {
             leader_roster: Vec::new(),
             dashboard_local_sessions: Vec::new(),
             dashboard_sessions_loading: false,
-            shared_prompt_queues: std::collections::HashMap::new(),
-            optimistic_prompt_echoes: std::collections::HashMap::new(),
             session_picker_grouped: false,
             cancel_rewind_enabled: true,
             session_recap_available: false,
@@ -1470,48 +1464,6 @@ impl AppView {
         } else {
             &self.dashboard_local_sessions
         }
-    }
-    /// Reconcile the shared prompt queue for a session from a
-    /// `grow/queue/changed` broadcast. The broadcast is
-    /// authoritative: it fully replaces the previously-known queue for that
-    /// session. An empty list clears the entry.
-    ///
-    pub fn push_optimistic_prompt_echo(
-        &mut self,
-        session_id: &str,
-        prompt_id: &str,
-        text: &str,
-        _kind: &str,
-    ) {
-        let entry = grow_runtime::queue::DraftQueueItem {
-            id: prompt_id.to_string(),
-            version: 1,
-            text: text.to_string(),
-            attachments: Vec::new(),
-            skill_information: None,
-            held_by_edit_id: None,
-        };
-        let opt = self
-            .optimistic_prompt_echoes
-            .entry(session_id.to_string())
-            .or_default();
-        if !opt.iter().any(|e| e.id == entry.id) {
-            opt.push(entry.clone());
-        }
-        let shared = self
-            .shared_prompt_queues
-            .entry(session_id.to_string())
-            .or_default();
-        if !shared.iter().any(|e| e.id == entry.id) {
-            shared.push(entry);
-        }
-    }
-    /// The shared (server-authoritative) prompt queue for a session, if any.
-    pub fn shared_prompt_queue(
-        &self,
-        session_id: &str,
-    ) -> Option<&Vec<grow_runtime::queue::DraftQueueItem>> {
-        self.shared_prompt_queues.get(session_id)
     }
     /// Apply a (possibly hot-reloaded) appearance config to all agents.
     pub fn set_appearance(&mut self, config: AppearanceConfig) {
@@ -4204,8 +4156,6 @@ pub(crate) mod tests {
             leader_roster: Vec::new(),
             dashboard_local_sessions: Vec::new(),
             dashboard_sessions_loading: false,
-            shared_prompt_queues: std::collections::HashMap::new(),
-            optimistic_prompt_echoes: std::collections::HashMap::new(),
             session_picker_grouped: false,
             cancel_rewind_enabled: true,
             session_recap_available: false,
@@ -4380,15 +4330,7 @@ pub(crate) mod tests {
             .get_mut(&background)
             .unwrap()
             .session
-            .turn_started_at = Some(
-            Instant::now()
-                - crate::app::root::dispatch::PROMPT_STATUS_WATCHDOG_DELAY
-                - Duration::from_millis(1),
-        );
-        assert!(
-            crate::app::root::dispatch::next_prompt_watchdog_deadline(&app).is_some(),
-            "the independent lifecycle clock must still observe background submissions"
-        );
+            .turn_started_at = Some(Instant::now() - Duration::from_secs(5));
         app.agents.get_mut(&background).unwrap().session.state = AgentState::Idle;
         assert_eq!(app.visible_frame_interval(TEST_FRAME_INTERVAL), None);
     }

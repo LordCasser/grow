@@ -373,6 +373,7 @@ pub struct RuntimeConfig {
     pub subagent_toggle: HashMap<String, bool>,
     pub isolate_subagent_worktrees: bool,
     pub goal_verify_completion: bool,
+    pub combine_queued_prompts: bool,
     pub model_retry: ModelRetryConfig,
     pub recall: RecallConfig,
     pub stream_idle_timeout_ms: Option<u64>,
@@ -408,6 +409,7 @@ impl Default for RuntimeConfig {
             subagent_toggle: HashMap::new(),
             isolate_subagent_worktrees: false,
             goal_verify_completion: false,
+            combine_queued_prompts: false,
             model_retry: ModelRetryConfig::default(),
             recall: RecallConfig::default(),
             stream_idle_timeout_ms: Some(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
@@ -724,6 +726,12 @@ impl RuntimeConfig {
             },
         );
 
+        let combine_queued_prompts = raw
+            .get("ui")
+            .and_then(|u| u.get("combine_queued_prompts"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+
         let (model_retry, stream_idle_timeout_ms) = parse_retry_config(&raw)?;
         let recall = parse_recall_config(&raw)?;
 
@@ -755,6 +763,7 @@ impl RuntimeConfig {
             subagent_toggle,
             isolate_subagent_worktrees,
             goal_verify_completion,
+            combine_queued_prompts,
             model_retry,
             recall,
             stream_idle_timeout_ms,

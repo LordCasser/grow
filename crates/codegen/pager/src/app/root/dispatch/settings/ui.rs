@@ -552,15 +552,12 @@ pub(in crate::app::root::dispatch) fn dispatch_toggle_timestamps(app: &mut AppVi
 /// (click-to-focus, scrollback selection, scrollbar drag, etc.).
 ///
 /// The on-wire enable/disable sequences mirror the auth-screen toggle in
-/// [`AppView::draw`]; the process-wide [`MOUSE_CAPTURE_ENABLED`] atomic is
-/// the single source of truth that teardown / panic paths read to decide
-/// whether to emit the reset sequence.
-///
-/// [`MOUSE_CAPTURE_ENABLED`]: crate::app::MOUSE_CAPTURE_ENABLED
+/// [`AppView::draw`]; [`crate::app::mouse_capture_enabled`] and
+/// [`crate::app::set_mouse_capture_enabled`] track the toggle state (updating
+/// the process-wide atomic read by teardown / panic paths in production, and
+/// isolating per thread under `#[cfg(test)]`).
 pub(in crate::app::root::dispatch) fn dispatch_toggle_mouse_capture(app: &mut AppView) {
-    use std::sync::atomic::Ordering;
-
-    let was_enabled = crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire);
+    let was_enabled = crate::app::mouse_capture_enabled();
     let enable = !was_enabled;
     crate::unified_log::info(
         "mouse_reporting_toggle.toggle",
@@ -586,7 +583,7 @@ pub(in crate::app::root::dispatch) fn dispatch_toggle_mouse_capture(app: &mut Ap
     if !enable {
         crate::app::win_native_selection::enable_native_selection();
     }
-    crate::app::MOUSE_CAPTURE_ENABLED.store(enable, Ordering::Release);
+    crate::app::set_mouse_capture_enabled(enable);
     // Use with_active_agent (not app.show_toast) so the toast lands on the
     // visible surface — same path as copy-to-clipboard toasts, including
     // when a subagent view is active.

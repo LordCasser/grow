@@ -1196,7 +1196,6 @@ impl Default for LocalDraftRuntime {
 }
 
 impl LocalDraftRuntime {
-    #[cfg(test)]
     pub(crate) fn with_test_root(root: PathBuf) -> Self {
         Self::direct(LocalDraftStore::new(root))
     }

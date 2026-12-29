@@ -76,5 +76,8 @@ pub mod unified_log;
 pub mod views;
 pub mod worktree_cmd;
 
+#[doc(hidden)]
+pub mod contract_harness;
+
 #[cfg(test)]
 pub mod test_util;

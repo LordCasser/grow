@@ -175,8 +175,6 @@ fn test_app() -> AppView {
         leader_roster: Vec::new(),
         dashboard_local_sessions: Vec::new(),
         dashboard_sessions_loading: false,
-        shared_prompt_queues: std::collections::HashMap::new(),
-        optimistic_prompt_echoes: std::collections::HashMap::new(),
         session_picker_grouped: false,
         cancel_rewind_enabled: true,
         session_recap_available: false,
@@ -563,7 +561,7 @@ struct MouseCaptureTestReset;
 
 impl Drop for MouseCaptureTestReset {
     fn drop(&mut self) {
-        reset_mouse_capture_enabled(true);
+        crate::app::clear_mouse_capture_enabled_for_test();
     }
 }
 fn agent_scrollback_len(app: &AppView) -> usize {
@@ -683,10 +681,10 @@ fn push_synthetic_permission(
 }
 const MOUSE_OFF_STICKY: &str = crate::app::MOUSE_OFF_HINT;
 fn reset_mouse_capture_enabled(on: bool) {
-    crate::app::MOUSE_CAPTURE_ENABLED.store(on, std::sync::atomic::Ordering::Release);
+    crate::app::set_mouse_capture_enabled(on);
 }
 fn mouse_capture_is_enabled() -> bool {
-    crate::app::MOUSE_CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+    crate::app::mouse_capture_enabled()
 }
 
 /// Complete the runtime half of a pristine interrupt before testing user input again.
@@ -700,6 +698,7 @@ fn confirm_prompt_withdrawal(app: &mut AppView, id: AgentId) {
             session_id,
             prompt_id,
             result: Ok("withdrawn-turn".into()),
+            fallback_status: None,
         }),
         app,
     );

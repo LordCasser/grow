@@ -4,9 +4,8 @@ use super::ctx::find_agent_by_session_id;
 use super::permissions::drain_root_permission_queue;
 use crate::app::actions::Effect;
 use crate::app::agent_view::ActivePane;
-use crate::app::agent_view::AgentView;
 use crate::app::root::{ActiveView, AppView};
-use crate::app::session::{AgentId, InterruptIntent};
+use crate::app::session::InterruptIntent;
 use crate::views::modal::GoalInterruptChoice;
 use std::time::Instant;
 
@@ -80,7 +79,10 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
                 })),
             );
             return vec![Effect::CancelTurn {
+                agent_id: id,
                 session_id,
+                binding_epoch: agent.session_binding_epoch,
+                prompt_id: agent.session.current_prompt_id.clone(),
                 // Replay the exact original intent (pause_goal AND
                 // cancel_subagents); without a stashed intent fall back to the
                 // resolved non-Goal cancel preference.
@@ -316,7 +318,10 @@ pub(super) fn do_cancel_turn_with_pause(
             return vec![];
         };
         return vec![Effect::CancelTurn {
+            agent_id: id,
             session_id,
+            binding_epoch: agent.session_binding_epoch,
+            prompt_id: None,
             cancel_subagents,
             pause_goal,
             trigger: agent.cancel_trigger_hint.take(),
@@ -345,13 +350,15 @@ pub(super) fn do_cancel_turn_with_pause(
     // non-empty composer holds a NEWER draft the rewind would clobber.
     // Trigger-agnostic on purpose: fall back to the standard cancel.
     let composer_has_draft = !agent.prompt.text().is_empty() || !agent.prompt.images.is_empty();
-    let rewinding = agent.session.shared_queue.is_empty()
+    let rewinding = agent.session.server_queue.is_empty()
         && app.cancel_rewind_enabled
         && can_restore_current_prompt
         && agent.session.pending_prompts.is_empty()
         && !composer_has_draft;
+    let prompt_id = agent.session.current_prompt_id.clone();
+    let binding_epoch = agent.session_binding_epoch;
     let rewind_prompt = if rewinding && !pause_goal {
-        agent.session.current_prompt_id.clone()
+        prompt_id.clone()
     } else {
         agent.session.in_flight_prompt = None;
         None
@@ -373,13 +380,12 @@ pub(super) fn do_cancel_turn_with_pause(
 
     // Server-authoritative queue: the agent owns the drain. On an interactive
     // cancel we only tear down the running turn and let the agent promote the
-    // FRONT queued prompt as the next turn — its `grow/queue/changed`
-    // rebroadcast (carrying `running_prompt_id`) is the source of truth, and the
-    // pager adopts it via `handle_queue_changed` / `apply_turn_start_shim`. We
-    // do NOT pull any queued prompt back into the input or predict the new queue
-    // order client-side; the user's first queued prompt is what runs next.
+    // FRONT queued prompt as the next turn.
     vec![Effect::CancelTurn {
+        agent_id: id,
         session_id,
+        binding_epoch,
+        prompt_id,
         cancel_subagents,
         pause_goal,
         // Consume the gesture hint set by the key/mouse handler (persists
@@ -397,309 +403,90 @@ pub(super) fn finish_prompt_withdrawal(
     session_id: &str,
     prompt_id: &str,
     result: Result<String, String>,
+    fallback_status: Option<grow_runtime::PromptStatusSnapshot>,
 ) {
-    let Some(agent) = find_agent_by_session_id(&mut app.agents, session_id) else {
+    let Some(agent_id) = app.agents.iter().find_map(|(&id, agent)| {
+        agent
+            .session
+            .session_id
+            .as_ref()
+            .is_some_and(|sid| sid.0.as_ref() == session_id)
+            .then_some(id)
+    }) else {
         return;
     };
-    if !agent.session.is_withdrawing_prompt()
-        || agent.session.current_prompt_id.as_deref() != Some(prompt_id)
-    {
-        return;
-    }
-    let Some(stashed) = agent.session.in_flight_prompt.take() else {
-        return;
-    };
-    let turn_id = match result {
-        Ok(id) => id,
-        Err(error) => {
-            agent.show_toast(&format!("Could not withdraw prompt: {error}"));
-            // Keep the visible prompt. The normal status watchdog can now
-            // reconcile a cancellation that committed without the rewind.
+    let is_active = app.active_view == ActiveView::Agent(agent_id);
+    let outcome = {
+        let Some(agent) = app.agents.get_mut(&agent_id) else {
+            return;
+        };
+        if !agent.session.is_withdrawing_prompt()
+            || agent.session.current_prompt_id.as_deref() != Some(prompt_id)
+        {
             return;
         }
-    };
-    agent.note_rewound_prompt(prompt_id);
-    agent.note_rewound_prompt(&turn_id);
-    for id in stashed.combined_scrollback_entries {
-        agent.scrollback.remove_entry(id);
-    }
-    agent.scrollback.remove_entry(stashed.scrollback_entry);
-    if agent.prompt.text().is_empty() && agent.prompt.images.is_empty() {
-        agent.prompt.set_text(&stashed.text);
-        agent.prompt.restore_chip_elements(&stashed.chip_elements);
-        agent.prompt.set_images(stashed.images);
-        agent.prompt.set_cursor(stashed.text.len());
-    }
-    agent.session.finish_turn(&mut agent.scrollback);
-    agent.mark_turn_finished();
-    agent.session.activity_started_at = None;
-    agent.session.last_activity = None;
-    agent.rewind_points = None;
-}
-
-/// A submitting prompt that receives no queue or terminal signal asks the
-/// shell for authoritative status. Time never fabricates a terminal.
-pub(crate) const PROMPT_STATUS_WATCHDOG_DELAY: std::time::Duration =
-    std::time::Duration::from_secs(2);
-
-/// Cancellation is an ACP notification and has no direct acknowledgement.
-/// Reconcile quickly so a vanished shell/session cannot strand the composer.
-pub(crate) const PROMPT_STATUS_CANCEL_WATCHDOG_DELAY: std::time::Duration =
-    std::time::Duration::from_secs(2);
-
-/// A prompt that is already `Running` (admitted) but whose lifecycle
-/// signals (TurnCompleted / PromptResponse) went missing asks for
-/// authoritative status once this much time passes with no NEW activity.
-/// Bounded: one query in flight per prompt, and every non-terminal
-/// response simply re-arms the observation window — time never fabricates
-/// a terminal; only a status response that reports one ends the turn.
-pub(crate) const PROMPT_STATUS_RUNNING_WATCHDOG_DELAY: std::time::Duration =
-    std::time::Duration::from_secs(30);
-
-/// Bound each watchdog pass so one large app tree cannot enqueue a burst of
-/// status RPCs or repeatedly favor later targets with an expired retry.
-pub(crate) const PROMPT_STATUS_QUERY_BATCH_LIMIT: usize = 4;
-pub(crate) const PROMPT_STATUS_CAPACITY_RETRY_DELAY: std::time::Duration =
-    std::time::Duration::from_millis(250);
-
-pub(crate) fn poll_stalled_prompt_submissions(
-    app: &mut AppView,
-    now: std::time::Instant,
-) -> Option<Vec<Effect>> {
-    fn collect_stalled(
-        root_id: AgentId,
-        agent: &mut AgentView,
-        now: Instant,
-        out: &mut Vec<(
-            AgentId,
-            crate::event_model::SessionId,
-            u32,
-            Option<String>,
-        )>,
-    ) {
-        if let (Some(prompt_id), Some(session_id)) = (
-            agent.session.current_prompt_id.as_ref(),
-            agent.session.session_id.clone(),
-        ) {
-            // One status query in flight per prompt: the response handler
-            // clears the marker, re-arming the watchdog for the next window.
-            let retry_deferred = agent
-                .session
-                .prompt_status_retry_at
-                .is_some_and(|retry| now < retry);
-            let stalled = !retry_deferred
-                && !agent
-                    .session
-                    .prompt_status_query_matches_for(Some(prompt_id))
-                && if agent.session.state.is_turn_submitting() {
-                    // Submission is silent client-side (no activity can exist),
-                    // so the elapsed window alone decides.
-                    agent.session.turn_started_at.is_some_and(|started| {
-                        now.saturating_duration_since(started) >= PROMPT_STATUS_WATCHDOG_DELAY
-                    })
-                } else if matches!(
-                    agent.session.state,
-                    crate::app::session::AgentState::TurnCancelling
-                ) {
-                    agent
-                        .session
-                        .last_status_observed_at
-                        .or(agent.session.turn_started_at)
-                        .is_some_and(|observed| {
-                            now.saturating_duration_since(observed)
-                                >= PROMPT_STATUS_CANCEL_WATCHDOG_DELAY
-                        })
-                } else if agent.session.state.is_turn_running() {
-                    running_turn_stalled(agent, now)
-                } else {
-                    false
-                };
-            if stalled {
-                let prompt_id = Some(prompt_id.clone());
-                if out.len() >= PROMPT_STATUS_QUERY_BATCH_LIMIT
-                    || !crate::app::root::effects::status_rpc_capacity_available()
-                    || crate::app::root::effects::prompt_status_rpc_in_flight(
-                        session_id.0.as_ref(),
-                        prompt_id.as_deref(),
-                    )
-                {
-                    agent.session.prompt_status_retry_at =
-                        now.checked_add(PROMPT_STATUS_CAPACITY_RETRY_DELAY);
-                } else {
-                    out.push((root_id, session_id, agent.session_binding_epoch, prompt_id));
+        let Some(stashed) = agent.session.in_flight_prompt.take() else {
+            return;
+        };
+        match result {
+            Ok(turn_id) => {
+                agent.note_rewound_prompt(prompt_id);
+                agent.note_rewound_prompt(&turn_id);
+                for id in stashed.combined_scrollback_entries {
+                    agent.scrollback.remove_entry(id);
                 }
+                agent.scrollback.remove_entry(stashed.scrollback_entry);
+                if agent.prompt.text().is_empty() && agent.prompt.images.is_empty() {
+                    agent.prompt.set_text(&stashed.text);
+                    agent.prompt.restore_chip_elements(&stashed.chip_elements);
+                    agent.prompt.set_images(stashed.images);
+                    agent.prompt.set_cursor(stashed.text.len());
+                }
+                agent.session.finish_turn(&mut agent.scrollback);
+                agent.mark_turn_finished();
+                agent.session.activity_started_at = None;
+                agent.session.last_activity = None;
+                agent.rewind_points = None;
+                None
             }
-        } else if agent.is_subagent_view
-            && agent.session.current_prompt_id.is_none()
-            && agent.session.session_id.is_some()
-            && (agent.session.state.is_turn_submitting()
-                || agent.session.state.is_turn_running()
-                || matches!(
-                    agent.session.state,
-                    crate::app::session::AgentState::TurnCancelling
-                ))
-        {
-            let retry_deferred = agent
-                .session
-                .prompt_status_retry_at
-                .is_some_and(|retry| now < retry);
-            let stalled = !retry_deferred
-                && !agent.session.prompt_status_query_matches_for(None)
-                && if agent.session.state.is_turn_submitting() {
-                    agent.session.turn_started_at.is_some_and(|started| {
-                        now.saturating_duration_since(started) >= PROMPT_STATUS_WATCHDOG_DELAY
-                    })
-                } else if matches!(
-                    agent.session.state,
-                    crate::app::session::AgentState::TurnCancelling
-                ) {
-                    agent
-                        .session
-                        .last_status_observed_at
-                        .or(agent.session.turn_started_at)
-                        .is_some_and(|observed| {
-                            now.saturating_duration_since(observed)
-                                >= PROMPT_STATUS_CANCEL_WATCHDOG_DELAY
-                        })
-                } else {
-                    running_turn_stalled(agent, now)
-                };
-            if stalled {
-                let session_id = agent.session.session_id.clone().expect("checked above");
-                if out.len() >= PROMPT_STATUS_QUERY_BATCH_LIMIT
-                    || !crate::app::root::effects::status_rpc_capacity_available()
-                    || crate::app::root::effects::prompt_status_rpc_in_flight(
-                        session_id.0.as_ref(),
-                        None,
-                    )
-                {
-                    agent.session.prompt_status_retry_at =
-                        now.checked_add(PROMPT_STATUS_CAPACITY_RETRY_DELAY);
-                } else {
-                    out.push((root_id, session_id, agent.session_binding_epoch, None));
+            Err(error) => {
+                agent.show_toast(&format!("Could not withdraw prompt: {error}"));
+                // Reconcile deterministically from the runtime's authoritative
+                // post-withdrawal status (no polling watchdog needed).
+                match fallback_status {
+                    Some(grow_runtime::PromptStatusSnapshot::Running { .. }) => {
+                        agent.session.state = crate::app::session::AgentState::TurnRunning;
+                        None
+                    }
+                    Some(grow_runtime::PromptStatusSnapshot::Queued { .. }) => {
+                        agent.session.state = crate::app::session::AgentState::Idle;
+                        agent.session.current_prompt_id = None;
+                        agent.session.active_runtime_turn_id = None;
+                        agent.mark_turn_finished();
+                        None
+                    }
+                    Some(grow_runtime::PromptStatusSnapshot::Terminal {
+                        stop_reason,
+                        agent_result,
+                    }) => Some(agent.finalize_turn_from_durable_terminal(
+                        prompt_id,
+                        Some(&stop_reason),
+                        agent_result.as_deref(),
+                    )),
+                    Some(grow_runtime::PromptStatusSnapshot::Absent) | None => Some(
+                        agent.finalize_turn_from_durable_terminal(
+                            prompt_id,
+                            Some("cancelled"),
+                            None,
+                        ),
+                    ),
                 }
             }
         }
-        for child in agent.subagent_views.values_mut() {
-            collect_stalled(root_id, child, now, out);
-        }
-    }
-
-    let mut stalled_submissions = Vec::new();
-    for (root_id, agent) in &mut app.agents {
-        collect_stalled(*root_id, agent, now, &mut stalled_submissions);
-    }
-    if stalled_submissions.is_empty() {
-        return None;
-    }
-
-    let mut effects = Vec::new();
-    for (agent_id, session_id, binding_epoch, prompt_id) in stalled_submissions {
-        let Some(agent) =
-            super::ctx::find_agent_view_by_session_id(&mut app.agents, session_id.0.as_ref())
-        else {
-            continue;
-        };
-        let query_generation = match prompt_id.as_deref() {
-            Some(prompt_id) => agent.session.begin_prompt_status_query(prompt_id),
-            None => agent.session.begin_lifecycle_status_query(),
-        };
-        effects.push(Effect::QueryPromptStatus {
-            agent_id,
-            session_id,
-            binding_epoch,
-            query_generation,
-            prompt_id,
-        });
-    }
-    Some(effects)
-}
-
-/// Whether a `TurnRunning` turn looks stalled: the running window elapsed
-/// since the turn started, and no NEW activity arrived for the full window.
-///
-/// "New activity" is reducer-owned: accepted prompt events and authoritative
-/// Running status observations re-arm the window. Rendering and visibility
-/// never participate in lifecycle recovery.
-///
-/// The tracker cannot gate this on its own: its in-flight state only clears
-/// via `finish_turn`, which never runs when TurnCompleted AND PromptResponse
-/// are both lost, so `tracker.activity()` would keep reporting "activity"
-/// forever. A stale anchor on a genuinely busy turn costs only one bounded
-/// status query per window whose `Running` response refreshes the anchors
-/// without re-running the turn-start shim (see the `PromptStatusResolved`
-/// `Running` arm), so it is safe by construction.
-fn running_turn_stalled(agent: &AgentView, now: std::time::Instant) -> bool {
-    let Some(started) = agent.session.turn_started_at else {
-        return false;
     };
-    if now.saturating_duration_since(started) < PROMPT_STATUS_RUNNING_WATCHDOG_DELAY {
-        return false;
+    if let Some(outcome) = outcome {
+        app.apply_terminal_outcome(outcome, agent_id, is_active);
     }
-    let liveness = [
-        agent.session.last_prompt_event_at,
-        agent.session.last_status_observed_at,
-        Some(started),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(started);
-    now.saturating_duration_since(liveness) >= PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-}
-
-/// Earliest lifecycle reconciliation deadline across every local agent.
-pub(crate) fn next_prompt_watchdog_deadline(app: &AppView) -> Option<std::time::Instant> {
-    fn view_deadline(agent: &AgentView) -> Option<Instant> {
-        let own = (|| {
-            let prompt_id = agent.session.current_prompt_id.as_deref();
-            if prompt_id.is_none() && !agent.is_subagent_view {
-                return None;
-            }
-            if agent.session.prompt_status_query_matches_for(prompt_id) {
-                return None;
-            }
-            let retry_at = agent.session.prompt_status_retry_at;
-            if agent.session.state.is_turn_submitting() {
-                return agent
-                    .session
-                    .turn_started_at?
-                    .checked_add(PROMPT_STATUS_WATCHDOG_DELAY)
-                    .map(|deadline| retry_at.map_or(deadline, |retry| deadline.max(retry)));
-            }
-            if matches!(
-                agent.session.state,
-                crate::app::session::AgentState::TurnCancelling
-            ) {
-                return agent
-                    .session
-                    .last_status_observed_at
-                    .or(agent.session.turn_started_at)?
-                    .checked_add(PROMPT_STATUS_CANCEL_WATCHDOG_DELAY)
-                    .map(|deadline| retry_at.map_or(deadline, |retry| deadline.max(retry)));
-            }
-            if !agent.session.state.is_turn_running() {
-                return None;
-            }
-            [
-                agent.session.last_prompt_event_at,
-                agent.session.last_status_observed_at,
-                agent.session.turn_started_at,
-            ]
-            .into_iter()
-            .flatten()
-            .max()?
-            .checked_add(PROMPT_STATUS_RUNNING_WATCHDOG_DELAY)
-            .map(|deadline| retry_at.map_or(deadline, |retry| deadline.max(retry)))
-        })();
-        agent
-            .subagent_views
-            .values()
-            .filter_map(|view| view_deadline(view))
-            .chain(own)
-            .min()
-    }
-    app.agents.values().filter_map(view_deadline).min()
 }
 
 pub(super) fn dispatch_cancel_scheduled_task(app: &mut AppView, task_id: String) -> Vec<Effect> {

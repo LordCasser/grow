@@ -423,6 +423,8 @@ pub(super) fn dispatch_rewind_success(
     }
 
     let stashed_draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
+    agent.session.server_queue.clear();
+    agent.sync_queue_pane();
     let latest = response.history.latest_index;
     if app.screen_mode.is_minimal() {
         // Committed native terminal lines cannot be reprinted. Retain the

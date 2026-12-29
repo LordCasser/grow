@@ -51,8 +51,49 @@ use std::panic;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Tracks whether mouse capture is currently active.
-pub(crate) static MOUSE_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Tracks whether mouse capture is currently active in production.
+///
+/// Production lifecycle paths (`init_terminal`, `emit_terminal_teardown_sequences`
+/// on its spawned teardown thread, and panic/signal hooks) use this process-wide
+/// atomic directly. Dispatch and unit tests use [`mouse_capture_enabled`] and
+/// [`set_mouse_capture_enabled`], which isolate state per thread under
+/// `#[cfg(test)]` (mirroring [`MINIMAL_MODE_ACTIVE_TEST`]) so parallel unit tests
+/// never contend on global atomic state.
+static MOUSE_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static MOUSE_CAPTURE_ENABLED_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn mouse_capture_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(value) = MOUSE_CAPTURE_ENABLED_TEST.with(std::cell::Cell::get) {
+        return value;
+    }
+    MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_mouse_capture_enabled(on: bool) {
+    // Unit tests run in parallel threads; keep writes scoped to the calling
+    // test thread so unrelated tests never observe or race on a temporary toggle,
+    // while production builds write straight to the process-wide atomic read by
+    // cross-thread teardown and panic/signal hooks.
+    #[cfg(test)]
+    {
+        MOUSE_CAPTURE_ENABLED_TEST.with(|slot| slot.set(Some(on)));
+    }
+    #[cfg(not(test))]
+    {
+        MOUSE_CAPTURE_ENABLED.store(on, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_mouse_capture_enabled_for_test() {
+    MOUSE_CAPTURE_ENABLED_TEST.with(|slot| slot.set(None));
+}
 
 /// Whether minimal was auto-selected solely because the terminal leaks mouse
 /// reports as raw text (JediTerm/Windows) and the user expressed no preference.
@@ -1326,5 +1367,48 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "\nResume this session with:\n  grow --resume sess-abc\n"
         );
+    }
+
+    #[test]
+    fn mouse_capture_enabled_is_thread_local_in_tests() {
+        clear_mouse_capture_enabled_for_test();
+        assert_eq!(MOUSE_CAPTURE_ENABLED_TEST.with(std::cell::Cell::get), None);
+
+        set_mouse_capture_enabled(true);
+        assert_eq!(
+            MOUSE_CAPTURE_ENABLED_TEST.with(std::cell::Cell::get),
+            Some(true)
+        );
+        assert!(mouse_capture_enabled());
+
+        // Spawned worker thread starts with an independent TLS slot (None),
+        // writes its own value without clobbering this thread, and clears cleanly.
+        let worker_seen = std::thread::spawn(|| {
+            let initial_tls = MOUSE_CAPTURE_ENABLED_TEST.with(std::cell::Cell::get);
+            set_mouse_capture_enabled(false);
+            let after_false = mouse_capture_enabled();
+            set_mouse_capture_enabled(true);
+            let after_true = mouse_capture_enabled();
+            clear_mouse_capture_enabled_for_test();
+            let after_clear = MOUSE_CAPTURE_ENABLED_TEST.with(std::cell::Cell::get);
+            (initial_tls, after_false, after_true, after_clear)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            worker_seen,
+            (None, false, true, None),
+            "sibling test thread must have an independent thread-local slot"
+        );
+        assert!(
+            mouse_capture_enabled(),
+            "sibling thread writes/clears must not clobber this thread's override"
+        );
+
+        set_mouse_capture_enabled(false);
+        assert!(!mouse_capture_enabled());
+
+        clear_mouse_capture_enabled_for_test();
+        assert_eq!(MOUSE_CAPTURE_ENABLED_TEST.with(std::cell::Cell::get), None);
     }
 }

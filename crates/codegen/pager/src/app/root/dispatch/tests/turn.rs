@@ -1,6 +1,5 @@
 //! Tests for turn cancellation, subagent kills, and cancel preferences.
 
-use super::super::turn::{PROMPT_STATUS_CAPACITY_RETRY_DELAY, PROMPT_STATUS_QUERY_BATCH_LIMIT};
 use super::*;
 
 #[test]
@@ -176,7 +175,7 @@ fn cancel_turn_leaves_shared_queue_for_agent_to_drain() {
     {
         let agent = app.agents.get_mut(&id).unwrap();
         agent.session.state = AgentState::TurnRunning;
-        agent.session.shared_queue = vec![
+        agent.session.server_queue.replace_authoritative(vec![
             DraftQueueItem {
                 id: "q1".into(),
                 version: 1,
@@ -193,7 +192,7 @@ fn cancel_turn_leaves_shared_queue_for_agent_to_drain() {
                 skill_information: None,
                 held_by_edit_id: None,
             },
-        ];
+        ]);
         assert!(agent.prompt.text().is_empty());
     }
 
@@ -207,7 +206,7 @@ fn cancel_turn_leaves_shared_queue_for_agent_to_drain() {
     );
     // The local mirror is left intact; the agent's rebroadcast drives the
     // queue, so the pager must not predict the post-cancel order.
-    let q = &app.agents[&id].session.shared_queue;
+    let q = app.agents[&id].session.server_queue.items();
     assert_eq!(
         q.len(),
         2,
@@ -677,1108 +676,112 @@ fn cancel_turn_retry_honors_subagent_preference() {
 }
 
 #[test]
-fn stalled_unacknowledged_submission_queries_exact_prompt_status() {
+fn cancel_during_turn_submitting_settles_on_absent_without_hanging() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnSubmitting;
-        agent.session.current_prompt_id = Some("pid-submitting".into());
-        agent.session.turn_started_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_WATCHDOG_DELAY
-                - std::time::Duration::from_millis(1),
-        );
-    }
-
-    let effects = poll_stalled_prompt_submissions(&mut app, std::time::Instant::now())
-        .expect("watchdog must fire");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryPromptStatus {
-            agent_id,
-            prompt_id,
-            ..
-        }] if *agent_id == id && prompt_id.as_deref() == Some("pid-submitting")
-    ));
-    assert!(
-        app.agents[&id]
-            .session
-            .prompt_status_query_matches("pid-submitting")
-    );
-}
-
-#[test]
-fn cancelling_turn_queries_exact_prompt_after_short_window() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnCancelling;
-        agent.session.current_prompt_id = Some("pid-cancelling".into());
-        agent.session.last_status_observed_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_CANCEL_WATCHDOG_DELAY
-                - std::time::Duration::from_millis(1),
-        );
-    }
-
-    let effects = poll_stalled_prompt_submissions(&mut app, std::time::Instant::now())
-        .expect("cancellation reconciliation must fire");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryPromptStatus {
-            agent_id,
-            prompt_id,
-            ..
-        }] if *agent_id == id && prompt_id.as_deref() == Some("pid-cancelling")
-    ));
-    assert!(
-        app.agents[&id]
-            .session
-            .prompt_status_query_matches("pid-cancelling")
-    );
-}
-
-#[test]
-fn cancelling_running_status_rearms_without_unlocking() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnCancelling;
-        agent.session.current_prompt_id = Some("pid-cancelling".into());
-        agent.session.begin_prompt_status_query("pid-cancelling");
-        agent.session.last_status_observed_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_CANCEL_WATCHDOG_DELAY
-                - std::time::Duration::from_secs(1),
-        );
-    }
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: 1,
-            prompt_id: Some("pid-cancelling".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Running { turn_start_ms: 1 }),
-        }),
-        &mut app,
-    );
-
-    assert!(effects.is_empty());
-    assert!(matches!(
-        app.agents[&id].session.state,
-        AgentState::TurnCancelling
-    ));
-    assert!(
-        !app.agents[&id]
-            .session
-            .prompt_status_query_matches("pid-cancelling")
-    );
-    assert!(
-        next_prompt_watchdog_deadline(&app)
-            .is_some_and(|deadline| deadline > std::time::Instant::now())
-    );
-}
-
-#[test]
-fn cancelling_unknown_or_error_preserves_target_without_draining() {
-    for status in [
-        Ok(crate::app::actions::PromptStatusWire::Unknown),
-        Err("session unavailable".to_string()),
-    ] {
-        let mut app = test_app_with_agent();
-        let id = AgentId(0);
-        let last_confirmed = std::time::Instant::now() - std::time::Duration::from_secs(20);
-        {
-            let agent = app.agents.get_mut(&id).unwrap();
-            agent.session.state = AgentState::TurnCancelling;
-            agent.session.current_prompt_id = Some("pid-cancelling".into());
-            agent.session.last_status_observed_at = Some(last_confirmed);
-            agent.session.begin_prompt_status_query("pid-cancelling");
-        }
-
-        let _ = dispatch(
-            Action::TaskComplete(TaskResult::PromptStatusResolved {
-                agent_id: id,
-                session_id: event_model::SessionId::new("test-session"),
-                binding_epoch: 0,
-                query_generation: 1,
-                prompt_id: Some("pid-cancelling".into()),
-                response_session_id: Some("test-session".into()),
-                response_control_epoch: Some("test-epoch".into()),
-                observation_source: Some("runtime".into()),
-                status,
-            }),
-            &mut app,
-        );
-
-        assert!(app.agents[&id].session.state.is_cancelling());
-        assert_eq!(
-            app.agents[&id].session.last_status_observed_at,
-            Some(last_confirmed),
-            "unknown/error observations must not refresh the last confirmed timestamp"
-        );
-        assert_eq!(
-            app.agents[&id].session.current_prompt_id.as_deref(),
-            Some("pid-cancelling")
-        );
-        assert!(app.agents[&id].session.prompt_status_retry_at.is_some());
-        assert!(
-            !app.agents[&id]
-                .session
-                .prompt_status_query_matches("pid-cancelling")
-        );
-    }
-}
-
-#[test]
-fn late_prompt_status_reply_does_not_clear_a_newer_query_generation() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let newer_generation = {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnCancelling;
-        agent.session.current_prompt_id = Some("pid-cancelling".into());
-        agent.session.begin_prompt_status_query("pid-cancelling");
-        agent.session.begin_prompt_status_query("pid-cancelling")
+    let send_effects = dispatch(Action::SendPrompt("slow hook prompt".into()), &mut app);
+    let pid = match send_effects.as_slice() {
+        [Effect::SendPrompt { prompt_id, .. }] => prompt_id.clone(),
+        other => panic!("expected Effect::SendPrompt, got {other:?}"),
     };
+    assert!(app.agents[&id].session.state.is_turn_submitting());
 
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: newer_generation - 1,
-            prompt_id: Some("pid-cancelling".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Terminal {
-                stop_reason: "cancelled".into(),
-                agent_result: None,
-            }),
-        }),
-        &mut app,
-    );
-
-    let session = &app.agents[&id].session;
-    assert!(session.state.is_cancelling());
-    assert!(session.prompt_status_query_matches_generation("pid-cancelling", newer_generation));
-}
-
-#[test]
-fn prompt_status_from_a_different_control_epoch_cannot_finalize_cancelled_turn() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnCancelling;
-        agent.session.current_prompt_id = Some("pid-cancelling".into());
-        agent.session.prompt_status_control_epoch =
-            Some(("test-session".into(), "epoch-old".into()));
-        agent.session.begin_prompt_status_query("pid-cancelling");
-    }
-
-    dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: 1,
-            prompt_id: Some("pid-cancelling".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("epoch-new".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Terminal {
-                stop_reason: "cancelled".into(),
-                agent_result: None,
-            }),
-        }),
-        &mut app,
-    );
-
-    let session = &app.agents[&id].session;
-    assert!(session.state.is_cancelling());
-    assert_eq!(session.current_prompt_id.as_deref(), Some("pid-cancelling"));
-    assert!(session.prompt_status_retry_at.is_some());
-    assert_eq!(
-        session
-            .prompt_status_control_epoch
-            .as_ref()
-            .map(|(_, epoch)| epoch.as_str()),
-        Some("epoch-old")
-    );
-}
-
-#[test]
-fn nested_prompt_watchdog_targets_the_child_session() {
-    let mut app = test_app_with_agent();
-    let root_id = AgentId(0);
-    let child_session_id = "nested-child";
-    let mut child = AgentView::new(
-        make_test_agent_session(&app, AgentId(1), child_session_id),
-        ScrollbackState::new(),
-    );
-    child.session.state = AgentState::TurnRunning;
-    child.session.current_prompt_id = Some("nested-prompt".into());
-    child.session.turn_started_at = Some(
-        std::time::Instant::now()
-            - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-            - std::time::Duration::from_secs(1),
-    );
-    app.agents
-        .get_mut(&root_id)
-        .unwrap()
-        .insert_subagent_view(child_session_id.into(), Box::new(child));
-
-    let effects = poll_stalled_prompt_submissions(&mut app, std::time::Instant::now())
-        .expect("nested child watchdog must fire");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryPromptStatus {
-            agent_id: AgentId(0),
+    // Disable rewind so CancelTurn takes the standard TurnCancelResolved path.
+    app.cancel_rewind_enabled = false;
+    let cancel_effects = dispatch(Action::CancelTurn, &mut app);
+    let (session_id, binding_epoch) = match cancel_effects.as_slice() {
+        [Effect::CancelTurn {
+            agent_id,
             session_id,
+            binding_epoch,
             prompt_id,
+            rewind_prompt: None,
             ..
-        }] if session_id.0.as_ref() == child_session_id && prompt_id.as_deref() == Some("nested-prompt")
-    ));
-}
+        }] if *agent_id == id && prompt_id.as_deref() == Some(pid.as_str()) => {
+            (session_id.clone(), *binding_epoch)
+        }
+        other => panic!("expected Effect::CancelTurn for submitting prompt, got {other:?}"),
+    };
+    assert!(app.agents[&id].session.state.is_cancelling());
 
-#[test]
-fn active_child_without_prompt_id_queries_session_lifecycle() {
-    let mut app = test_app_with_agent();
-    let child_session_id = "nested-child-no-prompt";
-    let mut child = AgentView::new(
-        make_test_agent_session(&app, AgentId(1), child_session_id),
-        ScrollbackState::new(),
-    );
-    child.session.state = AgentState::TurnRunning;
-    child.session.turn_started_at = Some(
-        std::time::Instant::now()
-            - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-            - std::time::Duration::from_secs(1),
-    );
-    app.agents
-        .get_mut(&AgentId(0))
-        .unwrap()
-        .insert_subagent_view(child_session_id.into(), Box::new(child));
-
-    let effects = poll_stalled_prompt_submissions(&mut app, std::time::Instant::now())
-        .expect("active child lifecycle watchdog must fire");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryPromptStatus {
-            session_id,
-            prompt_id: None,
-            ..
-        }] if session_id.0.as_ref() == child_session_id
-    ));
-}
-
-#[test]
-fn child_lifecycle_terminal_without_prompt_identity_does_not_finalize_turn() {
-    let mut app = test_app_with_agent();
-    let child_session_id = "nested-child-no-prompt";
-    let mut child = AgentView::new(
-        make_test_agent_session(&app, AgentId(1), child_session_id),
-        ScrollbackState::new(),
-    );
-    child.session.state = AgentState::TurnCancelling;
-    child.session.turn_started_at = Some(std::time::Instant::now());
-    let generation = child.session.begin_lifecycle_status_query();
-    app.agents
-        .get_mut(&AgentId(0))
-        .unwrap()
-        .insert_subagent_view(child_session_id.into(), Box::new(child));
-
-    dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: AgentId(0),
-            session_id: event_model::SessionId::new(child_session_id),
-            binding_epoch: 0,
-            query_generation: generation,
-            prompt_id: None,
-            response_session_id: Some(child_session_id.into()),
-            response_control_epoch: Some("child-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Terminal {
-                stop_reason: "cancelled".into(),
-                agent_result: None,
-            }),
-        }),
-        &mut app,
-    );
-
-    let child = &app.agents[&AgentId(0)].subagent_views[child_session_id];
-    assert!(child.session.state.is_cancelling());
-    assert!(child.session.current_prompt_id.is_none());
-}
-
-#[test]
-fn cancelling_terminal_status_uses_first_wins_finalizer() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnCancelling;
-        agent.session.current_prompt_id = Some("pid-cancelling".into());
-        agent.session.begin_prompt_status_query("pid-cancelling");
-    }
-
+    // Solaris has no turn yet (hook still running / pre-submit) -> Absent settles cleanly.
     let effects = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
+        Action::TaskComplete(TaskResult::TurnCancelResolved {
             agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: 1,
-            prompt_id: Some("pid-cancelling".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Terminal {
-                stop_reason: "cancelled".into(),
-                agent_result: None,
-            }),
+            session_id,
+            binding_epoch,
+            prompt_id: Some(pid),
+            error: None,
+            status: Some(grow_runtime::PromptStatusSnapshot::Absent),
         }),
         &mut app,
     );
-
     assert!(effects.is_empty());
-    let agent = &app.agents[&id];
-    assert!(agent.session.state.is_idle());
-    let markers = (0..agent.scrollback.len())
-        .filter(|&index| {
-            matches!(
-                agent.scrollback.entry(index).map(|entry| &entry.block),
-                Some(RenderBlock::SessionEvent(event))
-                    if matches!(event.event, SessionEvent::TurnCancelled { .. })
-            )
-        })
-        .count();
-    assert_eq!(markers, 1);
+    assert!(
+        app.agents[&id].session.state.is_idle(),
+        "cancelling during TurnSubmitting with Absent status must return cleanly to Idle"
+    );
+    assert!(app.agents[&id].session.current_prompt_id.is_none());
 }
 
 #[test]
-fn running_turn_stalled_without_activity_queries_prompt_status() {
-    // C1: a turn that is already Running (admitted) but whose lifecycle
-    // signals went missing must be re-queried once the running watchdog
-    // window elapsed with no activity. The query alone must not fabricate a
-    // terminal: state stays TurnRunning until the response says otherwise.
+fn cancel_error_while_running_reverts_to_turn_running_with_toast() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
+    let sid = app.agents[&id].session.session_id.clone().unwrap();
+    let epoch = app.agents[&id].session_binding_epoch;
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
+        agent.session.state = AgentState::TurnCancelling;
         agent.session.current_prompt_id = Some("pid-running".into());
-        agent.session.turn_started_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-                - std::time::Duration::from_secs(1),
-        );
-        // No activity_started_at: nothing ever rendered/streamed for this
-        // turn (background pane), so the turn counts as stalled.
     }
 
-    let effects = poll_stalled_prompt_submissions(&mut app, std::time::Instant::now())
-        .expect("watchdog must fire");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryPromptStatus {
-            agent_id,
-            prompt_id,
-            ..
-        }] if *agent_id == id && prompt_id.as_deref() == Some("pid-running")
-    ));
-    assert!(
-        app.agents[&id]
-            .session
-            .prompt_status_query_matches("pid-running")
-    );
-    assert!(
-        app.agents[&id].session.state.is_turn_running(),
-        "the watchdog must query, never fabricate a terminal locally"
-    );
-    assert!(
-        app.agents[&id].session.current_prompt_id.as_deref() == Some("pid-running"),
-        "the watchdog must not clear the prompt locally"
-    );
-}
-
-#[test]
-fn running_turn_with_recent_activity_skips_query() {
-    // Reducer-owned liveness, not rendering, re-arms the running watchdog.
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.session.current_prompt_id = Some("pid-busy".into());
-        agent.session.turn_started_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-                - std::time::Duration::from_secs(60),
-        );
-        agent.session.last_prompt_event_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
-    }
-
-    assert!(
-        poll_stalled_prompt_submissions(&mut app, std::time::Instant::now()).is_none(),
-        "recent activity must suppress the running watchdog"
-    );
-    assert!(
-        !app.agents[&id]
-            .session
-            .prompt_status_query_matches("pid-running")
-    );
-}
-
-#[test]
-fn running_turn_with_stale_activity_queries_prompt_status() {
-    // A stale reducer liveness anchor for the full window means the activity
-    // stream went quiet. Rendering cannot affect this decision.
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.session.current_prompt_id = Some("pid-stale".into());
-        agent.session.turn_started_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-                - std::time::Duration::from_secs(1),
-        );
-        agent.session.last_prompt_event_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-                - std::time::Duration::from_secs(1),
-        );
-        agent.session.last_activity = Some(crate::stream::tracker::TurnActivity::Responding);
-    }
-
-    let effects = poll_stalled_prompt_submissions(&mut app, std::time::Instant::now())
-        .expect("watchdog must fire");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryPromptStatus {
-            agent_id,
-            prompt_id,
-            ..
-        }] if *agent_id == id && prompt_id.as_deref() == Some("pid-stale")
-    ));
-}
-
-#[test]
-fn running_turn_below_threshold_skips_query() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.session.current_prompt_id = Some("pid-young".into());
-        agent.session.turn_started_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(10));
-    }
-
-    assert!(
-        poll_stalled_prompt_submissions(&mut app, std::time::Instant::now()).is_none(),
-        "a running window below the threshold must not query"
-    );
-    assert!(
-        !app.agents[&id]
-            .session
-            .prompt_status_query_matches("pid-running")
-    );
-}
-
-#[test]
-fn running_turn_query_in_flight_skips_duplicate() {
-    // The single-in-flight guard applies to the running watchdog too: a
-    // prompt with a pending status RPC must not be re-queried on the next
-    // tick; the response handler clears the marker, re-arming the window.
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.session.current_prompt_id = Some("pid-inflight".into());
-        agent.session.begin_prompt_status_query("pid-inflight");
-        agent.session.turn_started_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-                - std::time::Duration::from_secs(1),
-        );
-    }
-
-    assert!(
-        poll_stalled_prompt_submissions(&mut app, std::time::Instant::now()).is_none(),
-        "an in-flight status query must suppress a duplicate"
-    );
-}
-
-#[test]
-fn running_status_response_rearms_from_observation_time() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let old_start = std::time::Instant::now()
-        - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-        - std::time::Duration::from_secs(10);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.session.current_prompt_id = Some("pid-running".into());
-        agent.session.begin_prompt_status_query("pid-running");
-        agent.session.turn_started_at = Some(old_start);
-    }
-
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnCancelResolved {
             agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: 1,
+            session_id: sid,
+            binding_epoch: epoch,
             prompt_id: Some("pid-running".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Running { turn_start_ms: 1 }),
+            error: Some("cancel rejected".into()),
+            status: Some(grow_runtime::PromptStatusSnapshot::Running { turn_start_ms: 1 }),
         }),
         &mut app,
     );
 
     let agent = &app.agents[&id];
-    assert_eq!(
-        agent.session.turn_started_at,
-        Some(old_start),
-        "display anchor is stable"
+    assert!(
+        matches!(agent.session.state, AgentState::TurnRunning),
+        "cancel error while still running must restore TurnRunning so user can retry"
     );
-    assert!(!agent.session.prompt_status_query_matches("pid-running"));
     assert!(
         agent
-            .session
-            .last_status_observed_at
-            .is_some_and(|at| at >= old_start)
-    );
-    assert!(
-        next_prompt_watchdog_deadline(&app)
-            .is_some_and(|deadline| deadline > std::time::Instant::now()),
-        "Running response must arm a fresh silent window"
-    );
-    assert!(
-        poll_stalled_prompt_submissions(&mut app, std::time::Instant::now()).is_none(),
-        "a Running response must not trigger an immediate re-query"
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.message.contains("cancel rejected"))
     );
 }
 
 #[test]
-fn nonterminal_watchdog_answers_never_end_a_running_turn() {
-    for status in [
-        Ok(crate::app::actions::PromptStatusWire::Unknown),
-        Err("temporary status lookup failure".to_string()),
-    ] {
-        let mut app = test_app_with_agent();
-        let id = AgentId(0);
-        let old_start = std::time::Instant::now()
-            - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-            - std::time::Duration::from_secs(1);
-        {
-            let agent = app.agents.get_mut(&id).unwrap();
-            agent.session.state = AgentState::TurnRunning;
-            agent.session.current_prompt_id = Some("pid-running".into());
-            agent.session.begin_prompt_status_query("pid-running");
-            agent.session.turn_started_at = Some(old_start);
-        }
-
-        let effects = dispatch(
-            Action::TaskComplete(TaskResult::PromptStatusResolved {
-                agent_id: id,
-                session_id: event_model::SessionId::new("test-session"),
-                binding_epoch: 0,
-                query_generation: 1,
-                prompt_id: Some("pid-running".into()),
-                response_session_id: Some("test-session".into()),
-                response_control_epoch: Some("test-epoch".into()),
-                observation_source: Some("runtime".into()),
-                status,
-            }),
-            &mut app,
-        );
-
-        assert!(effects.is_empty());
-        let agent = &app.agents[&id];
-        assert!(agent.session.state.is_turn_running());
-        assert_eq!(
-            agent.session.current_prompt_id.as_deref(),
-            Some("pid-running")
-        );
-        assert_eq!(agent.session.turn_started_at, Some(old_start));
-        assert!(agent.session.last_status_observed_at.is_none());
-        assert!(
-            next_prompt_watchdog_deadline(&app)
-                .is_some_and(|deadline| deadline > std::time::Instant::now())
-        );
-    }
-}
-
-#[test]
-fn running_watchdog_terminal_response_finalizes_via_first_wins_finalizer() {
-    // C1 end-to-end loop: the running watchdog re-queries a stalled turn,
-    // and a Terminal status response ends it through the same first-wins
-    // durable finalizer as a live TurnCompleted — exactly once, without any
-    // locally fabricated terminal.
+fn cancel_error_on_already_terminal_turn_finalizes_once() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
+    let sid = app.agents[&id].session.session_id.clone().unwrap();
+    let epoch = app.agents[&id].session_binding_epoch;
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.session.current_prompt_id = Some("pid-terminal".into());
-        agent.session.turn_started_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_RUNNING_WATCHDOG_DELAY
-                - std::time::Duration::from_secs(1),
-        );
-    }
-
-    let effects = poll_stalled_prompt_submissions(&mut app, std::time::Instant::now())
-        .expect("watchdog must fire");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::QueryPromptStatus { prompt_id, .. }] if prompt_id.as_deref() == Some("pid-terminal")
-    ));
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: 1,
-            prompt_id: Some("pid-terminal".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Terminal {
-                stop_reason: "end_turn".into(),
-                agent_result: None,
-            }),
-        }),
-        &mut app,
-    );
-
-    assert!(effects.is_empty());
-    let agent = &app.agents[&id];
-    assert!(agent.session.state.is_idle());
-    assert!(agent.session.current_prompt_id.is_none());
-    assert!(
-        !agent.session.prompt_status_query_matches("pid-running"),
-        "the in-flight guard must clear so a later prompt can be re-queried"
-    );
-    let markers = (0..agent.scrollback.len())
-        .filter(|&index| {
-            matches!(
-                agent.scrollback.entry(index).map(|entry| &entry.block),
-                Some(RenderBlock::SessionEvent(event))
-                    if matches!(event.event, SessionEvent::TurnCompleted { .. })
-            )
-        })
-        .count();
-    assert_eq!(
-        markers, 1,
-        "status reconciliation must finalize exactly once"
-    );
-}
-
-#[test]
-fn queued_prompt_status_observes_without_claiming_or_rearming_a_turn() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    let old_start = std::time::Instant::now()
-        - PROMPT_STATUS_WATCHDOG_DELAY
-        - std::time::Duration::from_secs(1);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.current_prompt_id = Some("pid-queued".into());
-        agent.session.begin_prompt_status_query("pid-queued");
-        agent.session.turn_started_at = Some(old_start);
-    }
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: 1,
-            prompt_id: Some("pid-queued".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Queued {
-                position: 2,
-                queue_version: 7,
-            }),
-        }),
-        &mut app,
-    );
-
-    assert!(effects.is_empty());
-    let agent = &app.agents[&id];
-    assert!(agent.session.state.is_idle());
-    assert_eq!(
-        agent.session.current_prompt_id.as_deref(),
-        Some("pid-queued")
-    );
-    assert!(!agent.session.prompt_status_query_matches("pid-queued"));
-    assert_eq!(
-        agent.session.turn_started_at,
-        Some(old_start),
-        "a queue observation must not rewrite the user-visible turn anchor"
-    );
-    assert!(agent.session.last_status_observed_at.is_some());
-    assert_eq!(
-        next_prompt_watchdog_deadline(&app),
-        None,
-        "an idle queued prompt does not own a lifecycle watchdog"
-    );
-}
-
-/// A LOCALLY-DRAINED prompt (TurnSubmitting) that the shell admits but does
-/// NOT promote — another turn (typically a non-adoptable Goal round the
-/// pager chose not to adopt) is running — must resolve out of "Sending…" on
-/// the first Queued status answer: the queue/changed re-merged row
-/// represents the message and the future promoting broadcast starts the
-/// turn via the shim. The old behaviour re-armed the 2s watchdog forever,
-/// which made Goal rounds look hung until the user hit Ctrl+C.
-#[test]
-fn queued_prompt_status_resolves_submitting_state() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnSubmitting;
-        agent.session.current_prompt_id = Some("pid-queued".into());
-        agent.session.in_flight_prompt = Some(crate::app::session::InFlightPrompt {
-            prompt_id: None,
-            admission_resolved: None,
-            frozen_skill_selection: None,
-            expected_turn_id: None,
-            text: "hello".into(),
-            images: vec![],
-            scrollback_entry: crate::scrollback::EntryId::new(1),
-            combined_scrollback_entries: vec![],
-            chip_elements: vec![],
-        });
-        agent.session.begin_prompt_status_query("pid-queued");
-        agent.session.turn_started_at = Some(
-            std::time::Instant::now()
-                - PROMPT_STATUS_WATCHDOG_DELAY
-                - std::time::Duration::from_secs(1),
-        );
-    }
-
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: 1,
-            prompt_id: Some("pid-queued".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Queued {
-                position: 2,
-                queue_version: 7,
-            }),
-        }),
-        &mut app,
-    );
-
-    assert!(effects.is_empty());
-    let agent = &app.agents[&id];
-    assert!(
-        agent.session.state.is_idle(),
-        "\"Sending…\" must resolve to Idle when the shell queued the prompt"
-    );
-    assert!(
-        agent.session.current_prompt_id.is_none(),
-        "the queued row (re-merged via queue/changed) represents the message"
-    );
-    assert!(agent.session.in_flight_prompt.is_none());
-    assert!(!agent.session.prompt_status_query_matches("pid-queued"));
-    assert!(
-        agent.session.turn_started_at.is_none(),
-        "the submitting watchdog must NOT re-arm (mark_turn_finished cleared the window)"
-    );
-}
-
-#[test]
-fn prompt_status_watchdog_bounds_each_poll_and_retries_skipped_children() {
-    let mut app = test_app_with_agent();
-    let root_id = AgentId(0);
-    let now = std::time::Instant::now();
-    for index in 0..7 {
-        let session_id = format!("bounded-child-{index}");
-        let mut child = AgentView::new(
-            make_test_agent_session(&app, AgentId(index + 1), &session_id),
-            ScrollbackState::new(),
-        );
-        child.session.state = AgentState::TurnSubmitting;
-        child.session.current_prompt_id = Some(format!("pid-{index}"));
-        child.session.turn_started_at =
-            Some(now - PROMPT_STATUS_WATCHDOG_DELAY - std::time::Duration::from_millis(1));
-        app.agents
-            .get_mut(&root_id)
-            .unwrap()
-            .insert_subagent_view(session_id, Box::new(child));
-    }
-
-    let first = poll_stalled_prompt_submissions(&mut app, now).expect("first bounded batch");
-    assert_eq!(
-        first.len(),
-        PROMPT_STATUS_QUERY_BATCH_LIMIT,
-        "one watchdog pass must never enqueue more than its fixed batch"
-    );
-    let skipped = app.agents[&root_id]
-        .subagent_views
-        .values()
-        .filter(|child| child.session.prompt_status_retry_at.is_some())
-        .count();
-    assert_eq!(skipped, 7 - PROMPT_STATUS_QUERY_BATCH_LIMIT);
-    assert!(
-        poll_stalled_prompt_submissions(&mut app, now).is_none(),
-        "in-flight targets and short retry_at values must prevent a repeated-poll burst"
-    );
-
-    let retry_at = now + PROMPT_STATUS_CAPACITY_RETRY_DELAY + std::time::Duration::from_millis(1);
-    let second =
-        poll_stalled_prompt_submissions(&mut app, retry_at).expect("deferred children retry");
-    assert_eq!(
-        second.len(),
-        7 - PROMPT_STATUS_QUERY_BATCH_LIMIT,
-        "skipped candidates must become eligible again after the short retry delay"
-    );
-}
-
-#[test]
-fn root_and_nested_watchdog_queries_survive_disconnect_and_replay_generation_change() {
-    let mut app = test_app_with_agent();
-    let root_id = AgentId(0);
-    let child_session_id = "watchdog-nested-child";
-    let old_confirmed = std::time::Instant::now() - std::time::Duration::from_secs(20);
-    let mut child = AgentView::new(
-        make_test_agent_session(&app, root_id, child_session_id),
-        ScrollbackState::new(),
-    );
-    child.session.state = AgentState::TurnCancelling;
-    child.session.current_prompt_id = Some("child-prompt".into());
-    child.session.last_status_observed_at = Some(old_confirmed);
-    {
-        let root = app.agents.get_mut(&root_id).unwrap();
-        root.session.state = AgentState::TurnCancelling;
-        root.session.current_prompt_id = Some("root-prompt".into());
-        root.session.last_status_observed_at = Some(old_confirmed);
-        root.insert_subagent_view(child_session_id.into(), Box::new(child));
-    }
-
-    let now = std::time::Instant::now();
-    let effects = poll_stalled_prompt_submissions(&mut app, now).expect("root and child probes");
-    assert_eq!(effects.len(), 2);
-    let root_query = effects
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::QueryPromptStatus {
-                session_id,
-                query_generation,
-                ..
-            } if session_id.0.as_ref() == "test-session" => Some(*query_generation),
-            _ => None,
-        })
-        .expect("root status query");
-    let child_query = effects
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::QueryPromptStatus {
-                session_id,
-                query_generation,
-                ..
-            } if session_id.0.as_ref() == child_session_id => Some(*query_generation),
-            _ => None,
-        })
-        .expect("nested status query");
-
-    for (session_id, query_generation, prompt_id) in [
-        ("test-session", root_query, "root-prompt"),
-        (child_session_id, child_query, "child-prompt"),
-    ] {
-        let _ = dispatch(
-            Action::TaskComplete(TaskResult::PromptStatusResolved {
-                agent_id: root_id,
-                session_id: event_model::SessionId::new(session_id),
-                binding_epoch: 0,
-                query_generation,
-                prompt_id: Some(prompt_id.into()),
-                response_session_id: None,
-                response_control_epoch: None,
-                observation_source: None,
-                status: Err("runtime disconnected".into()),
-            }),
-            &mut app,
-        );
-    }
-    assert_eq!(
-        app.agents[&root_id].session.last_status_observed_at,
-        Some(old_confirmed)
-    );
-    assert_eq!(
-        app.agents[&root_id].session.prompt_status_waiting_reason,
-        Some(crate::stream::tracker::WaitingReason::ObservationUnknown)
-    );
-    assert!(app.agents[&root_id].session.state.is_cancelling());
-
-    // The root query belongs to the pre-replay generation. A late terminal
-    // reply from it must not close the same prompt after reload starts.
-    let root = app.agents.get_mut(&root_id).unwrap();
-    root.begin_replay_window();
-    root.session.state = AgentState::TurnCancelling;
-    root.session.current_prompt_id = Some("root-prompt".into());
-    root.session.last_status_observed_at = Some(old_confirmed);
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: root_id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: root_query,
-            prompt_id: Some("root-prompt".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Terminal {
-                stop_reason: "cancelled".into(),
-                agent_result: None,
-            }),
-        }),
-        &mut app,
-    );
-    assert!(app.agents[&root_id].session.state.is_cancelling());
-
-    let retry_at = std::time::Instant::now()
-        + PROMPT_STATUS_CANCEL_WATCHDOG_DELAY
-        + PROMPT_STATUS_CAPACITY_RETRY_DELAY
-        + std::time::Duration::from_millis(10);
-    let requery = poll_stalled_prompt_submissions(&mut app, retry_at)
-        .expect("replay invalidation permits a fresh exact query");
-    let next_root_query = requery
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::QueryPromptStatus {
-                session_id,
-                query_generation,
-                ..
-            } if session_id.0.as_ref() == "test-session" => Some(*query_generation),
-            _ => None,
-        })
-        .expect("new root generation");
-    assert_ne!(next_root_query, root_query);
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: root_id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: next_root_query,
-            prompt_id: Some("root-prompt".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Settling),
-        }),
-        &mut app,
-    );
-    assert!(app.agents[&root_id].session.state.is_cancelling());
-    assert_eq!(
-        app.agents[&root_id].session.prompt_status_waiting_reason,
-        Some(crate::stream::tracker::WaitingReason::Settling)
-    );
-
-    let terminal_at = std::time::Instant::now()
-        + PROMPT_STATUS_CANCEL_WATCHDOG_DELAY
-        + PROMPT_STATUS_CAPACITY_RETRY_DELAY
-        + std::time::Duration::from_millis(10);
-    let terminal_query = poll_stalled_prompt_submissions(&mut app, terminal_at)
-        .expect("Settling re-arms a bounded status observation");
-    let terminal_generation = terminal_query
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::QueryPromptStatus {
-                session_id,
-                query_generation,
-                ..
-            } if session_id.0.as_ref() == "test-session" => Some(*query_generation),
-            _ => None,
-        })
-        .expect("fresh terminal query");
-    for _ in 0..2 {
-        let _ = dispatch(
-            Action::TaskComplete(TaskResult::PromptStatusResolved {
-                agent_id: root_id,
-                session_id: event_model::SessionId::new("test-session"),
-                binding_epoch: 0,
-                query_generation: terminal_generation,
-                prompt_id: Some("root-prompt".into()),
-                response_session_id: Some("test-session".into()),
-                response_control_epoch: Some("test-epoch".into()),
-                observation_source: Some("runtime".into()),
-                status: Ok(crate::app::actions::PromptStatusWire::Terminal {
-                    stop_reason: "cancelled".into(),
-                    agent_result: None,
-                }),
-            }),
-            &mut app,
-        );
-    }
-    assert!(app.agents[&root_id].session.state.is_idle());
-    let completed_markers = (0..app.agents[&root_id].scrollback.len())
-        .filter(|&index| {
-            matches!(
-                app.agents[&root_id].scrollback.entry(index).map(|entry| &entry.block),
-                Some(RenderBlock::SessionEvent(event))
-                    if matches!(event.event, SessionEvent::TurnCancelled { .. })
-            )
-        })
-        .count();
-    assert_eq!(
-        completed_markers, 1,
-        "only the accepted terminal query finalizes"
-    );
-}
-
-#[test]
-fn terminal_prompt_status_uses_same_first_wins_finalizer() {
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.current_prompt_id = Some("pid-terminal".into());
-        agent.session.begin_prompt_status_query("pid-terminal");
+        agent.session.state = AgentState::TurnCancelling;
+        agent.session.current_prompt_id = Some("pid-done".into());
         agent.session.turn_started_at = Some(std::time::Instant::now());
     }
 
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnCancelResolved {
             agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: 1,
-            prompt_id: Some("pid-terminal".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Terminal {
+            session_id: sid,
+            binding_epoch: epoch,
+            prompt_id: Some("pid-done".into()),
+            error: Some("no active turn".into()),
+            status: Some(grow_runtime::PromptStatusSnapshot::Terminal {
                 stop_reason: "end_turn".into(),
                 agent_result: None,
             }),
@@ -1786,25 +789,292 @@ fn terminal_prompt_status_uses_same_first_wins_finalizer() {
         &mut app,
     );
 
-    assert!(effects.is_empty());
-    let agent = &app.agents[&id];
-    assert!(agent.session.state.is_idle());
-    assert!(agent.session.current_prompt_id.is_none());
-    let markers = (0..agent.scrollback.len())
+    assert!(app.agents[&id].session.state.is_idle());
+    let completed = (0..app.agents[&id].scrollback.len())
+        .filter(|&i| {
+            matches!(
+                app.agents[&id].scrollback.entry(i).map(|e| &e.block),
+                Some(RenderBlock::SessionEvent(ev))
+                    if matches!(ev.event, SessionEvent::TurnCompleted { .. })
+            )
+        })
+        .count();
+    assert_eq!(completed, 1);
+}
+
+#[test]
+fn cancel_resolved_ok_while_running_defers_to_lossless_stream_and_terminal_finalizes_once() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let sid = app.agents[&id].session.session_id.clone().unwrap();
+    let epoch = app.agents[&id].session_binding_epoch;
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnCancelling;
+        agent.session.current_prompt_id = Some("pid-cancel".into());
+        agent.session.turn_started_at = Some(std::time::Instant::now());
+    }
+
+    // Ok cancel while Solaris still reports Running defers settlement to the lossless stream.
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnCancelResolved {
+            agent_id: id,
+            session_id: sid.clone(),
+            binding_epoch: epoch,
+            prompt_id: Some("pid-cancel".into()),
+            error: None,
+            status: Some(grow_runtime::PromptStatusSnapshot::Running { turn_start_ms: 1 }),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].session.state.is_cancelling());
+
+    // Stale binding_epoch reply with Absent or Terminal must not close the active turn.
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnCancelResolved {
+            agent_id: id,
+            session_id: sid.clone(),
+            binding_epoch: epoch.wrapping_add(1),
+            prompt_id: Some("pid-cancel".into()),
+            error: None,
+            status: Some(grow_runtime::PromptStatusSnapshot::Terminal {
+                stop_reason: "cancelled".into(),
+                agent_result: None,
+            }),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].session.state.is_cancelling());
+
+    // Ok cancel when Solaris already reports Terminal (e.g., retry Ctrl+C or missed terminal)
+    // finalizes immediately via first-wins, and a late duplicate TurnCancelled is ignored.
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnCancelResolved {
+            agent_id: id,
+            session_id: sid.clone(),
+            binding_epoch: epoch,
+            prompt_id: Some("pid-cancel".into()),
+            error: None,
+            status: Some(grow_runtime::PromptStatusSnapshot::Terminal {
+                stop_reason: "cancelled".into(),
+                agent_result: None,
+            }),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].session.state.is_idle());
+    crate::app::runtime_handler::handle_runtime_event(
+        grow_runtime::RuntimeEventEnvelope::session(
+            sid.0.to_string(),
+            grow_runtime::RuntimeEvent::TurnCancelled {
+                conversation_id: "main".into(),
+                turn_id: "t-cancel".into(),
+                prompt_id: Some("pid-cancel".into()),
+            },
+        ),
+        &mut app,
+    );
+    let cancelled_markers = (0..app.agents[&id].scrollback.len())
+        .filter(|&i| {
+            matches!(
+                app.agents[&id].scrollback.entry(i).map(|e| &e.block),
+                Some(RenderBlock::SessionEvent(ev))
+                    if matches!(ev.event, SessionEvent::TurnCancelled { .. })
+            )
+        })
+        .count();
+    assert_eq!(
+        cancelled_markers, 1,
+        "TurnCancelResolved(Terminal) + duplicate TurnCancelled must produce exactly one marker"
+    );
+
+    // Queued status clears TurnCancelling back to Idle cleanly.
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnCancelling;
+        agent.session.current_prompt_id = Some("pid-queued".into());
+    }
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnCancelResolved {
+            agent_id: id,
+            session_id: sid,
+            binding_epoch: epoch,
+            prompt_id: Some("pid-queued".into()),
+            error: None,
+            status: Some(grow_runtime::PromptStatusSnapshot::Queued { position: 0 }),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].session.state.is_idle());
+}
+
+#[test]
+fn failed_withdrawal_reconciles_fallback_status_without_watchdog() {
+    // 1. Cancel committed (TurnCancelled suppressed while withdrawing) then rewind failed ->
+    //    fallback_status Terminal("cancelled") settles TurnCancelling to Idle.
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    dispatch(Action::SendPrompt("withdraw me".into()), &mut app);
+    let effects = dispatch(Action::CancelTurn, &mut app);
+    let Effect::CancelTurn {
+        session_id,
+        rewind_prompt: Some(pid),
+        ..
+    } = &effects[0]
+    else {
+        panic!("expected targeted withdrawal");
+    };
+    assert!(app.agents[&id].session.is_withdrawing_prompt());
+    dispatch(
+        Action::TaskComplete(TaskResult::PromptWithdrawalComplete {
+            session_id: session_id.clone(),
+            prompt_id: pid.clone(),
+            result: Err("conversation advanced".into()),
+            fallback_status: Some(grow_runtime::PromptStatusSnapshot::Terminal {
+                stop_reason: "cancelled".into(),
+                agent_result: None,
+            }),
+        }),
+        &mut app,
+    );
+    assert!(
+        app.agents[&id].session.state.is_idle(),
+        "Terminal fallback must finalize cancelling turn after failed withdrawal"
+    );
+
+    // 2. Withdrawal failed before cancel while turn is still Running -> reverts to TurnRunning.
+    let mut app = test_app_with_agent();
+    dispatch(Action::SendPrompt("still running".into()), &mut app);
+    let effects = dispatch(Action::CancelTurn, &mut app);
+    let Effect::CancelTurn {
+        session_id,
+        rewind_prompt: Some(pid),
+        ..
+    } = &effects[0]
+    else {
+        panic!("expected targeted withdrawal");
+    };
+    dispatch(
+        Action::TaskComplete(TaskResult::PromptWithdrawalComplete {
+            session_id: session_id.clone(),
+            prompt_id: pid.clone(),
+            result: Err("busy".into()),
+            fallback_status: Some(grow_runtime::PromptStatusSnapshot::Running { turn_start_ms: 1 }),
+        }),
+        &mut app,
+    );
+    assert!(
+        matches!(app.agents[&id].session.state, AgentState::TurnRunning),
+        "Running fallback must revert TurnCancelling back to TurnRunning"
+    );
+}
+
+#[test]
+fn turn_reconciled_handles_terminal_queued_absent_and_stale_binding() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let sid = app.agents[&id].session.session_id.clone().unwrap();
+    let epoch = app.agents[&id].session_binding_epoch;
+
+    // 1. Slow hook in TurnSubmitting + Absent snapshot reconciliation leaves TurnSubmitting intact.
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnSubmitting;
+        agent.session.current_prompt_id = Some("pid-hook".into());
+    }
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnReconciled {
+            agent_id: id,
+            session_id: sid.clone(),
+            binding_epoch: epoch,
+            prompt_id: Some("pid-hook".into()),
+            status: Some(grow_runtime::PromptStatusSnapshot::Absent),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].session.state.is_turn_submitting());
+
+    // 2. TurnSubmitting + Queued returns cleanly to Idle.
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnReconciled {
+            agent_id: id,
+            session_id: sid.clone(),
+            binding_epoch: epoch,
+            prompt_id: Some("pid-hook".into()),
+            status: Some(grow_runtime::PromptStatusSnapshot::Queued { position: 0 }),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].session.state.is_idle());
+    assert!(app.agents[&id].session.current_prompt_id.is_none());
+
+    // 3. Running bash turn + Absent leaves TurnRunning untouched (bash turns aren't in Solaris turns()).
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent.session.current_prompt_id = Some("pid-bash".into());
+        agent.bash_turn = true;
+    }
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnReconciled {
+            agent_id: id,
+            session_id: sid.clone(),
+            binding_epoch: epoch,
+            prompt_id: Some("pid-bash".into()),
+            status: Some(grow_runtime::PromptStatusSnapshot::Absent),
+        }),
+        &mut app,
+    );
+    assert!(matches!(app.agents[&id].session.state, AgentState::TurnRunning));
+    app.agents.get_mut(&id).unwrap().bash_turn = false;
+
+    // 4. Stale binding_epoch Terminal reply is discarded; matching binding finalizes once.
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent.session.current_prompt_id = Some("pid-terminal".into());
+        agent.session.turn_started_at = Some(std::time::Instant::now());
+    }
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnReconciled {
+            agent_id: id,
+            session_id: sid.clone(),
+            binding_epoch: epoch.wrapping_add(1),
+            prompt_id: Some("pid-terminal".into()),
+            status: Some(grow_runtime::PromptStatusSnapshot::Terminal {
+                stop_reason: "end_turn".into(),
+                agent_result: None,
+            }),
+        }),
+        &mut app,
+    );
+    assert!(matches!(app.agents[&id].session.state, AgentState::TurnRunning));
+
+    dispatch(
+        Action::TaskComplete(TaskResult::TurnReconciled {
+            agent_id: id,
+            session_id: sid,
+            binding_epoch: epoch,
+            prompt_id: Some("pid-terminal".into()),
+            status: Some(grow_runtime::PromptStatusSnapshot::Terminal {
+                stop_reason: "end_turn".into(),
+                agent_result: None,
+            }),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].session.state.is_idle());
+    let markers = (0..app.agents[&id].scrollback.len())
         .filter(|&index| {
             matches!(
-                agent.scrollback.entry(index).map(|entry| &entry.block),
+                app.agents[&id].scrollback.entry(index).map(|entry| &entry.block),
                 Some(RenderBlock::SessionEvent(event))
                     if matches!(event.event, SessionEvent::TurnCompleted { .. })
             )
         })
         .count();
-    assert_eq!(
-        markers, 1,
-        "status reconciliation must finalize exactly once"
-    );
+    assert_eq!(markers, 1, "snapshot reconciliation must finalize exactly once");
 }
-
 #[test]
 fn always_stop_preference_skips_panel() {
     let mut app = test_app_with_agent();
@@ -2552,7 +1822,6 @@ fn subagent_label_strips_control_characters() {
 
 /// Sticky must land on parent + subagent and remain on parent after leaving
 /// the subagent view (Esc clears `active_subagent` only).
-#[serial_test::serial(MOUSE_CAPTURE_ENABLED)]
 #[test]
 fn mouse_reporting_toggle_sticky_survives_subagent_esc_to_parent() {
     let _reset = MouseCaptureTestReset;
@@ -2595,8 +1864,6 @@ fn mouse_reporting_toggle_sticky_survives_subagent_esc_to_parent() {
         "parent keeps sticky after leaving subagent fullscreen"
     );
     assert!(parent.toast.is_none() || parent.sticky_toast.is_some());
-
-    reset_mouse_capture_enabled(true);
 }
 
 #[test]
@@ -2690,6 +1957,7 @@ fn failed_withdrawal_keeps_the_only_visible_copy_and_the_new_draft() {
             session_id: session_id.clone(),
             prompt_id: pid.clone(),
             result: Err("branch changed".into()),
+            fallback_status: Some(grow_runtime::PromptStatusSnapshot::Running { turn_start_ms: 1 }),
         }),
         &mut app,
     );

@@ -3936,9 +3936,8 @@ fn new_session_inherits_switched_default_model_for_welcome() {
              switched model, not the previous default"
     );
 }
-/// Config on: toggle off sets process atomic + sticky banner that survives
+/// Config on: toggle off updates capture flag + sticky banner that survives
 /// transient toasts and tick/keypress dismissal of transients.
-#[serial_test::serial(MOUSE_CAPTURE_ENABLED)]
 #[test]
 fn mouse_reporting_toggle_off_sticky_persists_after_transient_toast() {
     let _reset = MouseCaptureTestReset;
@@ -3987,7 +3986,6 @@ fn mouse_reporting_toggle_off_sticky_persists_after_transient_toast() {
         parent.toast.as_ref().map(|(m, _)| m.as_str()),
         Some("Mouse reporting on"),
     );
-    reset_mouse_capture_enabled(true);
 }
 
 #[test]

@@ -4,7 +4,7 @@ use super::ctx::with_active_agent;
 use super::interject;
 use super::queue::{
     drain_prompt_state_to_last_queued, immediate_server_send_eligible, maybe_drain_queue,
-    note_peek_page_flip, push_server_queue_echo, retire_optimistic_echo,
+    note_peek_page_flip, push_server_queue_echo,
 };
 use super::router::dispatch;
 use super::session::fork::open_project_question;
@@ -935,7 +935,7 @@ pub(super) fn dispatch_send_prompt_inner(
             event = "send_route_plain",
             immediate = immediate_server_send,
             is_turn_running = agent.session.state.is_turn_running(),
-            shared_queue_len = agent.session.shared_queue.len(),
+            shared_queue_len = agent.session.server_queue.len(),
             pending_len = agent.session.pending_prompts.len(),
             current_prompt_id = agent.session.current_prompt_id.as_deref().unwrap_or(""),
             session = agent.session.session_id.as_ref().map(|s| s.0.as_ref()).unwrap_or(""),
@@ -1000,9 +1000,8 @@ pub(super) fn dispatch_send_prompt_inner(
                 chip_elements: Vec::new(),
             });
 
-            // `agent` borrow ends here; push the optimistic echo via `app`.
             let sid_str = session_id.0.to_string();
-            push_server_queue_echo(app, agent_id, &sid_str, &prompt_id, &text, "prompt");
+            push_server_queue_echo(agent, &prompt_id, &text);
             crate::unified_log::info(
                 "prompt.send_server_authoritative",
                 Some(&sid_str),
@@ -1424,21 +1423,14 @@ pub(super) fn handle_prompt_response(
             // Not the running turn: this response must not touch the active turn.
             // Server-authoritative queue lifecycle: this prompt's RPC
             // resolved without becoming the running turn (removed,
-            // cancelled, rewound). Retire its optimistic echo so a
-            // later `grow/queue/changed` broadcast can't re-pin a
-            // stale placeholder and reorder the queue.
-            if let Some(sid) = agent.session.session_id.as_ref().map(|s| s.0.to_string()) {
-                retire_optimistic_echo(
-                    &mut app.optimistic_prompt_echoes,
-                    &mut app.shared_prompt_queues,
-                    &sid,
-                    response_pid,
-                );
-                agent.session.shared_queue.retain(|e| e.id != response_pid);
-                agent.session.note_queue_echo_retired(response_pid);
+            // cancelled, rewound, or submission error). Retire its optimistic
+            // echo and re-sync the queue pane.
+            if agent.session.server_queue.retire(response_pid) {
+                agent.sync_queue_pane();
             }
-            // Resolved-without-running never adopts; explicit for the
-            // session-less arm (no note_queue_echo_retired above).
+            if let Err(err) = &result {
+                agent.show_toast(&format!("Couldn't submit queued prompt: {err}"));
+            }
             return vec![];
         }
     }
@@ -1480,7 +1472,7 @@ pub(super) fn handle_prompt_response(
         event = "turn_end",
         prompt_id = prompt_id.as_deref().unwrap_or(""),
         was_cancelling,
-        shared_queue_len = agent.session.shared_queue.len(),
+        shared_queue_len = agent.session.server_queue.len(),
         pending_len = agent.session.pending_prompts.len(),
         session = agent.session.session_id.as_ref().map(|s| s.0.as_ref()).unwrap_or(""),
         "turn ended; client returning to idle",

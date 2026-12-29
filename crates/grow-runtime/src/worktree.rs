@@ -221,10 +221,10 @@ fn worktree_has_uncommitted_changes(worktree: &Path) -> Result<bool> {
             }
         })
         .untracked_files(gix::status::UntrackedFiles::Collapsed);
-    let iter = status
+    let mut iter = status
         .into_iter(Vec::<gix::bstr::BString>::new())
         .context("failed to start git status scan")?;
-    for item in iter {
+    if let Some(item) = iter.next() {
         let _ = item.context("failed to inspect worktree status")?;
         return Ok(true);
     }

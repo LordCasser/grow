@@ -1,9 +1,7 @@
 //! Shared helpers, TOML setting persistence, multimodal attachment loading,
 //! and session-list conversion for [`super::execute`].
 
-use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use grow_runtime::storage::SessionListEntry;
@@ -14,44 +12,8 @@ use tokio::task::JoinSet;
 use super::actions::TaskResult;
 use crate::event_model;
 
-pub(super) const STATUS_RPC_MAX_IN_FLIGHT_TARGETS: usize = 8;
 pub(super) const CLIPBOARD_PROBE_TIMEOUT_SECS: u64 = 10;
 pub(super) const SESSION_SEARCH_DEBOUNCE_MS: u64 = 250;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum StatusRpcKind {
-    Prompt,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct StatusRpcTarget {
-    kind: StatusRpcKind,
-    session_id: String,
-    prompt_id: Option<String>,
-}
-
-static STATUS_RPC_TARGETS: std::sync::LazyLock<Mutex<HashSet<StatusRpcTarget>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
-
-pub(crate) fn prompt_status_rpc_in_flight(session_id: &str, prompt_id: Option<&str>) -> bool {
-    let target = StatusRpcTarget {
-        kind: StatusRpcKind::Prompt,
-        session_id: session_id.to_owned(),
-        prompt_id: prompt_id.map(str::to_owned),
-    };
-    STATUS_RPC_TARGETS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&target)
-}
-
-pub(crate) fn status_rpc_capacity_available() -> bool {
-    STATUS_RPC_TARGETS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len()
-        < STATUS_RPC_MAX_IN_FLIGHT_TARGETS
-}
 
 fn file_uri_from_path(path: &Path) -> Option<String> {
     let canonical = dunce::canonicalize(path).ok()?;

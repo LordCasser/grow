@@ -101,7 +101,7 @@ impl AppView {
         let agent = self.agents.get_mut(&agent_id)?;
         if !agent.prompt.text().is_empty()
             || !agent.session.pending_prompts.is_empty()
-            || !agent.session.shared_queue.is_empty()
+            || !agent.session.server_queue.is_empty()
             || !agent.session.state.is_idle()
         {
             return None;

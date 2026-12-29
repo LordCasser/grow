@@ -1918,17 +1918,17 @@ pub(crate) mod test_fixtures {
         };
         session.enqueue_prompt("local one".to_string());
         let mut agent = AgentView::new(session, ScrollbackState::new());
-        agent.session.shared_queue = vec![DraftQueueItem {
+        agent.session.server_queue.replace_authoritative(vec![DraftQueueItem {
             id: "p1".into(),
             version: 2,
             text: "server one".into(),
             attachments: Vec::new(),
             skill_information: None,
             held_by_edit_id: None,
-        }];
+        }]);
         agent.queue.sync_from_merged(
             &agent.session.pending_prompts,
-            &agent.session.shared_queue,
+            agent.session.server_queue.items(),
             agent.session.current_prompt_id.as_deref(),
         );
         agent.queue.overlay.visible = true;
@@ -2548,11 +2548,11 @@ pub(crate) mod test_fixtures {
     pub fn running_agent_local_only() -> AgentView {
         let mut agent = make_running_agent();
         agent.active_pane = AgentPane::Queue;
-        agent.session.shared_queue.clear();
+        agent.session.server_queue.clear();
         agent.session.current_prompt_id = None;
         agent.queue.sync_from_merged(
             &agent.session.pending_prompts,
-            &agent.session.shared_queue,
+            agent.session.server_queue.items(),
             None,
         );
         agent.queue.overlay.visible = true;

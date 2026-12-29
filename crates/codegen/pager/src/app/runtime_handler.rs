@@ -838,6 +838,17 @@ fn ensure_child_subagent_inner(
                     info.task_board_rev = Some(entry_rev);
                 }
             }
+            if authoritative_snapshot
+                && matches!(
+                    entry.lifecycle.as_str(),
+                    "idle" | "closed" | "completed" | "failed" | "cancelled" | "terminated"
+                )
+                && child_view.session.state.is_busy()
+            {
+                child_view.session.finish_turn(&mut child_view.scrollback);
+                child_view.mark_turn_finished();
+                child_view.scrollback.finish_all_running();
+            }
         }
     }
 }
@@ -927,7 +938,18 @@ pub(crate) fn apply_snapshot_to_agent(
         .as_ref()
         .map(|g| GoalDisplayState::from_runtime_goal(g, prev_floor));
 
-    agent.session.shared_queue = snap.draft_queue.clone();
+    if replay_messages {
+        agent
+            .session
+            .server_queue
+            .replace_authoritative(snap.draft_queue.clone());
+    } else {
+        let running_pid = agent.session.current_prompt_id.clone();
+        let _ = agent
+            .session
+            .server_queue
+            .apply_server_update(snap.draft_queue.clone(), running_pid.as_deref());
+    }
     agent.sync_queue_pane();
     agent
         .session
@@ -1057,19 +1079,6 @@ fn format_child_tool_activity(
     }
 }
 
-fn note_live_turn_activity(target: &mut AgentView) {
-    target.session.last_prompt_event_at = Some(Instant::now());
-    if matches!(
-        target.session.prompt_status_waiting_reason,
-        Some(
-            crate::stream::tracker::WaitingReason::ObservationUnknown
-                | crate::stream::tracker::WaitingReason::DeliveryPending
-        )
-    ) {
-        target.session.prompt_status_waiting_reason = None;
-    }
-}
-
 // Only the local prompt that owns this turn can be withdrawn. Its cancellation
 // and the rewind acknowledgement arrive through different channels.
 fn accept_turn_output(root: &mut AgentView, turn_id: &str) -> bool {
@@ -1084,6 +1093,36 @@ fn accept_turn_output(root: &mut AgentView, turn_id: &str) -> bool {
     true
 }
 
+fn retire_optimistic_echo_for_agent(app: &mut AppView, root_id: AgentId, prompt_id: &str) {
+    if prompt_id.is_empty() {
+        return;
+    }
+    if let Some(root) = app.agents.get_mut(&root_id)
+        && root.session.server_queue.retire(prompt_id)
+    {
+        root.sync_queue_pane();
+    }
+}
+
+fn resolve_durable_terminal_pid(
+    root: &AgentView,
+    turn_id: &str,
+    prompt_id: Option<&str>,
+) -> String {
+    match prompt_id.filter(|s| !s.is_empty()) {
+        Some(pid) => pid.to_owned(),
+        None if root.session.state.is_terminal_turn()
+            && root.session.active_runtime_turn_id.as_deref() == Some(turn_id) =>
+        {
+            root.session
+                .current_prompt_id
+                .clone()
+                .unwrap_or_else(|| turn_id.to_owned())
+        }
+        None => turn_id.to_owned(),
+    }
+}
+
 fn ensure_streaming_turn_active(target: &mut AgentView, turn_id: &str) {
     if target.session.state.is_idle() {
         let pid = target
@@ -1092,6 +1131,9 @@ fn ensure_streaming_turn_active(target: &mut AgentView, turn_id: &str) {
             .clone()
             .unwrap_or_else(|| turn_id.to_owned());
         target.adopt_running_prompt(pid);
+        if !turn_id.is_empty() {
+            target.session.active_runtime_turn_id = Some(turn_id.to_owned());
+        }
     } else if target.session.state.is_turn_submitting() {
         let pid = target
             .session
@@ -1100,8 +1142,12 @@ fn ensure_streaming_turn_active(target: &mut AgentView, turn_id: &str) {
             .unwrap_or_else(|| turn_id.to_owned());
         target.session.state = AgentState::TurnRunning;
         target.session.current_prompt_id = Some(pid);
+        if !turn_id.is_empty() {
+            target.session.active_runtime_turn_id = Some(turn_id.to_owned());
+        }
+    } else if target.session.active_runtime_turn_id.is_none() && !turn_id.is_empty() {
+        target.session.active_runtime_turn_id = Some(turn_id.to_owned());
     }
-    note_live_turn_activity(target);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1592,23 +1638,62 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
     let event = envelope.event;
     match event {
         RuntimeEvent::Snapshot(snap) => {
-            app.shared_prompt_queues
-                .insert(snap.session_id.clone(), snap.draft_queue.clone());
             let Some(root_id) = find_root_agent_for_snapshot(app, &snap.session_id) else {
                 return false;
             };
-            let Some(agent) = app.agents.get_mut(&root_id) else {
+            let mut snapshot_effects = Vec::new();
+            if let Some(agent) = app.agents.get_mut(&root_id) {
+                let same_session = agent
+                    .session
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|sid| sid.0.as_ref() == snap.session_id);
+                let replay = !same_session
+                    || agent.scrollback.is_empty()
+                    || agent.session.loading_replay;
+                if same_session && !replay {
+                    let running_pid = agent.session.current_prompt_id.clone();
+                    if let Some((interject_id, version)) = agent
+                        .session
+                        .server_queue
+                        .apply_server_update(snap.draft_queue.clone(), running_pid.as_deref())
+                        && agent.session.state.is_turn_running()
+                        && let (Some(session_id), Some(expected_turn_id)) = (
+                            agent.session.session_id.clone(),
+                            agent.session.current_prompt_id.clone(),
+                        )
+                    {
+                        snapshot_effects.push(Effect::QueueInterject {
+                            session_id,
+                            expected_turn_id,
+                            id: interject_id,
+                            expected_version: version,
+                            new_text: None,
+                        });
+                    }
+                }
+                apply_snapshot_to_agent(agent, &snap, replay);
+                if same_session
+                    && !replay
+                    && matches!(
+                        agent.session.state,
+                        AgentState::TurnSubmitting
+                            | AgentState::TurnRunning
+                            | AgentState::TurnCancelling
+                    )
+                    && let Some(session_id) = agent.session.session_id.clone()
+                {
+                    snapshot_effects.push(Effect::ReconcileTurnOnSnapshot {
+                        agent_id: root_id,
+                        session_id,
+                        binding_epoch: agent.session_binding_epoch,
+                        prompt_id: agent.session.current_prompt_id.clone(),
+                    });
+                }
+            } else {
                 return false;
-            };
-            let same_session = agent
-                .session
-                .session_id
-                .as_ref()
-                .is_some_and(|sid| sid.0.as_ref() == snap.session_id);
-            let replay = !same_session
-                || agent.scrollback.len() == 0
-                || agent.session.loading_replay;
-            apply_snapshot_to_agent(agent, &snap, replay);
+            }
+            app.pending_effects.extend(snapshot_effects);
             true
         }
 
@@ -1787,19 +1872,59 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
         RuntimeEvent::TurnStarted {
             conversation_id,
             turn_id,
+            prompt_id,
         } => {
             let Some(root_id) = resolve_target_root_agent_id(app, target_sid) else {
                 return false;
             };
-            let Some(root) = app.agents.get_mut(&root_id) else {
-                return false;
-            };
             if conversation_id == "main" {
-                if root.session.is_withdrawing_prompt() || root.is_rewound_prompt(&turn_id) {
+                let skip = app.agents.get(&root_id).is_some_and(|root| {
+                    root.session.is_withdrawing_prompt()
+                        || root.is_rewound_prompt(&turn_id)
+                        || prompt_id
+                            .as_deref()
+                            .is_some_and(|pid| root.is_rewound_prompt(pid))
+                });
+                if skip {
                     return false;
                 }
-                ensure_streaming_turn_active(root, &turn_id);
+                if let Some(pid) = prompt_id.as_deref() {
+                    retire_optimistic_echo_for_agent(app, root_id, pid);
+                }
+                retire_optimistic_echo_for_agent(app, root_id, &turn_id);
+                let Some(root) = app.agents.get_mut(&root_id) else {
+                    return false;
+                };
+                let effective_pid = prompt_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&turn_id);
+                if root.session.state.is_idle() {
+                    root.adopt_running_prompt(effective_pid.to_owned());
+                    if !turn_id.is_empty() {
+                        root.session.active_runtime_turn_id = Some(turn_id);
+                    }
+                } else if root.session.state.is_turn_submitting() {
+                    let matches_submitting = match prompt_id.as_deref().filter(|s| !s.is_empty()) {
+                        Some(pid) => root.session.current_prompt_id.as_deref() == Some(pid),
+                        None => root.session.current_prompt_id.as_deref() == Some(turn_id.as_str()),
+                    };
+                    if matches_submitting {
+                        root.session.state = AgentState::TurnRunning;
+                        if !turn_id.is_empty() {
+                            root.session.active_runtime_turn_id = Some(turn_id);
+                        }
+                    }
+                } else if !turn_id.is_empty()
+                    && (prompt_id.is_none()
+                        || root.session.current_prompt_id.as_deref() == prompt_id.as_deref())
+                {
+                    root.session.active_runtime_turn_id = Some(turn_id);
+                }
             } else {
+                let Some(root) = app.agents.get_mut(&root_id) else {
+                    return false;
+                };
                 ensure_child_subagent(root, &conversation_id, None);
                 if let Some(info) = root.session.subagent_sessions.get_mut(&conversation_id) {
                     let now = Instant::now();
@@ -1824,6 +1949,7 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
         RuntimeEvent::TurnCompleted {
             conversation_id,
             turn_id,
+            prompt_id,
             usage,
             structured_output: _,
         } => {
@@ -1837,12 +1963,7 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                         return false;
                     };
                     root.session.session_usage = Some(usage);
-                    ensure_streaming_turn_active(root, &turn_id);
-                    let pid = root
-                        .session
-                        .current_prompt_id
-                        .clone()
-                        .unwrap_or(turn_id);
+                    let pid = resolve_durable_terminal_pid(root, &turn_id, prompt_id.as_deref());
                     root.finalize_turn_from_durable_terminal(&pid, Some("end_turn"), None)
                 };
                 app.apply_terminal_outcome(outcome, root_id, is_active);
@@ -1914,6 +2035,7 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
         RuntimeEvent::TurnFailed {
             conversation_id,
             turn_id,
+            prompt_id,
             code,
             message,
         } => {
@@ -1927,12 +2049,7 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                     let Some(root) = app.agents.get_mut(&root_id) else {
                         return false;
                     };
-                    ensure_streaming_turn_active(root, &turn_id);
-                    let pid = root
-                        .session
-                        .current_prompt_id
-                        .clone()
-                        .unwrap_or(turn_id);
+                    let pid = resolve_durable_terminal_pid(root, &turn_id, prompt_id.as_deref());
                     root.finalize_turn_from_durable_terminal(&pid, Some("error"), Some(&detail))
                 };
                 app.apply_terminal_outcome(outcome, root_id, is_active);
@@ -1959,6 +2076,7 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
         RuntimeEvent::TurnCancelled {
             conversation_id,
             turn_id,
+            prompt_id,
         } => {
             let Some(root_id) = resolve_target_root_agent_id(app, target_sid) else {
                 return false;
@@ -1969,15 +2087,15 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                     let Some(root) = app.agents.get_mut(&root_id) else {
                         return false;
                     };
-                    if root.session.is_withdrawing_prompt() || root.is_rewound_prompt(&turn_id) {
+                    if root.session.is_withdrawing_prompt()
+                        || root.is_rewound_prompt(&turn_id)
+                        || prompt_id
+                            .as_deref()
+                            .is_some_and(|pid| root.is_rewound_prompt(pid))
+                    {
                         return false;
                     }
-                    ensure_streaming_turn_active(root, &turn_id);
-                    let pid = root
-                        .session
-                        .current_prompt_id
-                        .clone()
-                        .unwrap_or(turn_id);
+                    let pid = resolve_durable_terminal_pid(root, &turn_id, prompt_id.as_deref());
                     root.finalize_turn_from_durable_terminal(&pid, Some("cancelled"), None)
                 };
                 app.apply_terminal_outcome(outcome, root_id, is_active);
@@ -2014,12 +2132,17 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             text,
             is_interjection,
         } => {
-            if text.trim().is_empty() {
-                return false;
-            }
             let Some(root_id) = resolve_target_root_agent_id(app, target_sid) else {
                 return false;
             };
+            if conversation_id == "main"
+                && let Some(ref mid) = message_id
+            {
+                retire_optimistic_echo_for_agent(app, root_id, mid);
+            }
+            if text.trim().is_empty() {
+                return false;
+            }
             let Some(root) = app.agents.get_mut(&root_id) else {
                 return false;
             };
@@ -2058,9 +2181,6 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             };
             block.message_id = message_id;
             target.scrollback.push_block(RenderBlock::UserPrompt(block));
-            if target.session.state.is_busy() {
-                note_live_turn_activity(target);
-            }
             true
         }
 
@@ -2075,11 +2195,7 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             let Some(root) = app.agents.get_mut(&root_id) else {
                 return false;
             };
-            if conversation_id == "main" {
-                if lifecycle == "active" {
-                    note_live_turn_activity(root);
-                }
-            } else {
+            if conversation_id != "main" {
                 ensure_child_subagent(root, &conversation_id, None);
                 let terminal = matches!(
                     lifecycle.as_str(),
@@ -2144,15 +2260,10 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                     if let Some(child) = root.subagent_views.get_mut(&conversation_id) {
                         finalize_cancelled_child_view(child, elapsed);
                     }
-                } else if settle_running_only {
-                    if let Some(child) = root.subagent_views.get_mut(&conversation_id) {
-                        child.scrollback.finish_all_running();
-                    }
-                } else if !terminal
+                } else if settle_running_only
                     && let Some(child) = root.subagent_views.get_mut(&conversation_id)
-                    && child.session.state.is_busy()
                 {
-                    note_live_turn_activity(child);
+                    child.scrollback.finish_all_running();
                 }
             }
             true
@@ -2992,14 +3103,45 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
                 return false;
             };
             let mut updated = false;
+            let mut pending_interject: Option<Effect> = None;
             if let Some(root) = app.agents.get_mut(&root_id) {
-                if let Some(sid) = root.session.session_id.as_ref() {
-                    app.shared_prompt_queues
-                        .insert(sid.0.to_string(), items.clone());
+                let running_pid = root.session.current_prompt_id.clone();
+                let confirmed_submitting = root.session.state.is_turn_submitting()
+                    && root
+                        .session
+                        .current_prompt_id
+                        .as_deref()
+                        .is_some_and(|pid| items.iter().any(|item| item.id == pid));
+                if let Some((interject_id, version)) = root
+                    .session
+                    .server_queue
+                    .apply_server_update(items, running_pid.as_deref())
+                    && root.session.state.is_turn_running()
+                    && let (Some(session_id), Some(expected_turn_id)) = (
+                        root.session.session_id.clone(),
+                        root.session.current_prompt_id.clone(),
+                    )
+                {
+                    pending_interject = Some(Effect::QueueInterject {
+                        session_id,
+                        expected_turn_id,
+                        id: interject_id,
+                        expected_version: version,
+                        new_text: None,
+                    });
                 }
-                root.session.shared_queue = items;
+                if confirmed_submitting {
+                    root.session.state = AgentState::Idle;
+                    root.session.current_prompt_id = None;
+                    root.session.active_runtime_turn_id = None;
+                    root.session.in_flight_prompt = None;
+                    root.mark_turn_finished();
+                }
                 root.sync_queue_pane();
                 updated = true;
+            }
+            if let Some(effect) = pending_interject {
+                app.pending_effects.push(effect);
             }
             if updated {
                 let effects =
@@ -3773,6 +3915,7 @@ mod tests {
                 RuntimeEvent::TurnStarted {
                     conversation_id: "conv_child_1".into(),
                     turn_id: "t1".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -3791,6 +3934,7 @@ mod tests {
                 RuntimeEvent::TurnCompleted {
                     conversation_id: "conv_child_1".into(),
                     turn_id: "t1".into(),
+                    prompt_id: None,
                     usage: grow_runtime::types::PromptUsage::default(),
                     structured_output: None,
                 },
@@ -3830,6 +3974,7 @@ mod tests {
                 RuntimeEvent::TurnStarted {
                     conversation_id: "conv_child_1".into(),
                     turn_id: "t2".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -4320,13 +4465,14 @@ mod tests {
             .session
             .apply_agent_name(Some("grow".into()));
 
-        // 1. Live turn events arrive before SubagentUpdated -> creates placeholder & updates heartbeat.
+        // 1. Live turn events arrive before SubagentUpdated -> creates placeholder & enters running state.
         assert!(handle_runtime_event(
             RuntimeEventEnvelope::session(
                 sid.0.to_string(),
                 RuntimeEvent::TurnStarted {
                     conversation_id: "conv_live_1".into(),
                     turn_id: "t-sub-1".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -4337,20 +4483,10 @@ mod tests {
                 .get("conv_live_1")
                 .expect("child view created");
             assert!(
-                child.session.last_prompt_event_at.is_some(),
-                "TurnStarted must stamp last_prompt_event_at so watchdog does not stall"
+                child.session.state.is_turn_running(),
+                "TurnStarted must activate the child view without watchdog heartbeats"
             );
         }
-        // Simulate stale ObservationUnknown on child, then stream a delta -> must clear it.
-        app.agents
-            .get_mut(&id)
-            .unwrap()
-            .subagent_views
-            .get_mut("conv_live_1")
-            .unwrap()
-            .session
-            .prompt_status_waiting_reason =
-            Some(crate::stream::tracker::WaitingReason::ObservationUnknown);
         assert!(handle_runtime_event(
             RuntimeEventEnvelope::session(
                 sid.0.to_string(),
@@ -4364,13 +4500,6 @@ mod tests {
             ),
             &mut app,
         ));
-        assert_eq!(
-            app.agents[&id].subagent_views["conv_live_1"]
-                .session
-                .prompt_status_waiting_reason,
-            None,
-            "live delta must clear stale ObservationUnknown"
-        );
 
         // 2. Authoritative SubagentUpdated arrives -> upgrades placeholder metadata + parent card + prepends delegated prompt!
         let entry = grow_runtime::events::SubagentEntry {
@@ -4464,6 +4593,7 @@ mod tests {
                 RuntimeEvent::TurnStarted {
                     conversation_id: "main".into(),
                     turn_id: "t-orch-1".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -5004,6 +5134,7 @@ label = "X-High"
                 RuntimeEvent::TurnStarted {
                     conversation_id: "conv_worker".into(),
                     turn_id: "t1".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -5044,6 +5175,7 @@ label = "X-High"
                 RuntimeEvent::TurnCompleted {
                     conversation_id: "conv_worker".into(),
                     turn_id: "t1".into(),
+                    prompt_id: None,
                     usage: grow_runtime::types::PromptUsage::default(),
                     structured_output: None,
                 },
@@ -5097,6 +5229,7 @@ label = "X-High"
                 RuntimeEvent::TurnStarted {
                     conversation_id: "conv_worker".into(),
                     turn_id: "t2".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -5115,6 +5248,7 @@ label = "X-High"
                 RuntimeEvent::TurnCompleted {
                     conversation_id: "conv_worker".into(),
                     turn_id: "t2".into(),
+                    prompt_id: None,
                     usage: grow_runtime::types::PromptUsage::default(),
                     structured_output: None,
                 },
@@ -5196,6 +5330,7 @@ label = "X-High"
                 RuntimeEvent::TurnStarted {
                     conversation_id: "conv_grand".into(),
                     turn_id: "gt1".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -5206,6 +5341,7 @@ label = "X-High"
                 RuntimeEvent::TurnCompleted {
                     conversation_id: "conv_grand".into(),
                     turn_id: "gt1".into(),
+                    prompt_id: None,
                     usage: grow_runtime::types::PromptUsage::default(),
                     structured_output: None,
                 },
@@ -5302,6 +5438,7 @@ label = "X-High"
                 RuntimeEvent::TurnStarted {
                     conversation_id: "main".into(),
                     turn_id: "t-retry".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -5599,6 +5736,7 @@ label = "X-High"
                 RuntimeEvent::TurnStarted {
                     conversation_id: "main".into(),
                     turn_id: "t-comp-order".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -5727,6 +5865,7 @@ label = "X-High"
                 RuntimeEvent::TurnFailed {
                     conversation_id: "main".into(),
                     turn_id: "t-comp-order".into(),
+                    prompt_id: None,
                     code: "transport".into(),
                     message: "sse-error-token, 1071 B, 17.2s".into(),
                 },
@@ -5786,6 +5925,7 @@ label = "X-High"
                 RuntimeEvent::TurnStarted {
                     conversation_id: "main".into(),
                     turn_id: "t-bg-comp".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -5935,6 +6075,7 @@ label = "X-High"
                 RuntimeEvent::TurnStarted {
                     conversation_id: "main".into(),
                     turn_id: "t-bg-contig".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -6173,6 +6314,7 @@ label = "X-High"
                 RuntimeEvent::TurnCancelled {
                     conversation_id: "conv_close_1".into(),
                     turn_id: "t1".into(),
+                    prompt_id: None,
                 },
             ),
             &mut app,
@@ -6214,6 +6356,7 @@ label = "X-High"
                 RuntimeEvent::TurnFailed {
                     conversation_id: "conv_fail_1".into(),
                     turn_id: "t2".into(),
+                    prompt_id: None,
                     code: "model-error".into(),
                     message: "upstream failed".into(),
                 },
@@ -6850,6 +6993,638 @@ label = "X-High"
             app.agents[&id_b].session.models.reasoning_effort,
             Some(ReasoningEffort::Low),
             "still-supported tier `low` must be preserved on peer tab"
+        );
+    }
+
+    #[test]
+    fn optimistic_echo_retires_on_direct_accept_and_parked_send_now_fires_on_queue_updated() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        // Start a foreground running turn.
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .adopt_running_prompt("turn-1-pid".into());
+        assert!(app.agents[&id].session.state.is_turn_running());
+
+        // 1. Busy plain prompt routes via immediate_server_send -> optimistic echo + parked Send-Now.
+        let effects = crate::app::root::dispatch::dispatch(
+            crate::app::actions::Action::SendPrompt("steer me fast".into()),
+            &mut app,
+        );
+        let queued_pid = match effects.as_slice() {
+            [Effect::SendPrompt { prompt_id, text, .. }] if text == "steer me fast" => {
+                prompt_id.clone()
+            }
+            other => panic!("expected immediate Effect::SendPrompt, got: {other:?}"),
+        };
+        assert!(app.agents[&id].session.server_queue.is_unconfirmed(&queued_pid));
+        assert_eq!(app.agents[&id].session.server_queue.len(), 1);
+
+        // User triggers Send now on the unconfirmed optimistic echo before QueueUpdated arrives.
+        let mut side_effects = Vec::new();
+        app.agents.get_mut(&id).unwrap().sync_queue_pane();
+        let row_id = app.agents[&id].queue.entry_ids()[0];
+        let _ = app
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .force_interject_queue_row(row_id, &mut side_effects);
+
+        // Confirming QueueUpdated arrives with matching client prompt_id -> clears echo AND emits QueueInterject!
+        app.pending_effects.clear();
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::QueueUpdated(vec![grow_runtime::queue::DraftQueueItem {
+                    id: queued_pid.clone(),
+                    version: 1,
+                    text: "steer me fast".into(),
+                    attachments: Vec::new(),
+                    skill_information: None,
+                    held_by_edit_id: None,
+                }]),
+            ),
+            &mut app,
+        ));
+        assert!(!app.agents[&id].session.server_queue.is_unconfirmed(&queued_pid));
+        assert_eq!(
+            app.agents[&id].session.server_queue.unconfirmed_count(),
+            0,
+            "confirmed item must be cleared from unconfirmed_ids"
+        );
+        assert!(
+            app.pending_effects.iter().any(|e| matches!(
+                e,
+                Effect::QueueInterject {
+                    id,
+                    expected_version: 1,
+                    ..
+                } if id == &queued_pid
+            )),
+            "parked Send-Now must auto-dispatch Effect::QueueInterject on confirmation: {:?}",
+            app.pending_effects
+        );
+
+        // 2. P0-1 TOCTOU race: immediate_server_send lands after turn ended, backend sends
+        //    UserPromptAccepted(message_id = Some(pid)) + QueueUpdated([]).
+        app.agents.get_mut(&id).unwrap().session.server_queue.clear();
+        let effects2 = crate::app::root::dispatch::dispatch(
+            crate::app::actions::Action::SendPrompt("race prompt".into()),
+            &mut app,
+        );
+        let race_pid = match effects2.as_slice() {
+            [Effect::SendPrompt { prompt_id, .. }] => prompt_id.clone(),
+            other => panic!("expected immediate Effect::SendPrompt, got: {other:?}"),
+        };
+        assert_eq!(app.agents[&id].session.server_queue.len(), 1);
+
+        // Turn 1 completes, then direct submit emits UserPromptAccepted + QueueUpdated([]).
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnCompleted {
+                    conversation_id: "main".into(),
+                    turn_id: "t1".into(),
+                    prompt_id: Some("turn-1-pid".into()),
+                    usage: grow_runtime::types::PromptUsage::default(),
+                    structured_output: None,
+                },
+            ),
+            &mut app,
+        ));
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::UserPromptAccepted {
+                    conversation_id: "main".into(),
+                    message_id: Some(race_pid.clone()),
+                    text: "race prompt".into(),
+                    is_interjection: false,
+                },
+            ),
+            &mut app,
+        ));
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::QueueUpdated(Vec::new()),
+            ),
+            &mut app,
+        ));
+
+        assert!(
+            app.agents[&id].session.server_queue.is_empty(),
+            "optimistic echo must not remain stuck in server_queue after direct submit (P0-1)"
+        );
+        assert_eq!(
+            app.agents[&id].session.server_queue.unconfirmed_count(),
+            0,
+            "unconfirmed_ids must be empty after retirement"
+        );
+        let user_bubbles = app.agents[&id]
+            .scrollback
+            .iter_entries()
+            .filter(|(_, e)| {
+                matches!(&e.block, RenderBlock::UserPrompt(u) if u.text == "race prompt")
+            })
+            .count();
+        assert_eq!(
+            user_bubbles, 1,
+            "direct submit after TOCTOU race must render UserPrompt bubble once"
+        );
+
+        // Subsequent idle prompt must take normal local drain (TurnSubmitting, empty server_queue),
+        // NOT be trapped in a self-sustaining immediate_server_send loop!
+        let idle_effects = crate::app::root::dispatch::dispatch(
+            crate::app::actions::Action::SendPrompt("next idle prompt".into()),
+            &mut app,
+        );
+        assert!(matches!(
+            idle_effects.as_slice(),
+            [Effect::SendPrompt { text, .. }] if text == "next idle prompt"
+        ));
+        assert!(app.agents[&id].session.state.is_turn_submitting());
+        assert!(app.agents[&id].session.server_queue.is_empty());
+    }
+
+    #[test]
+    fn terminal_events_enforce_first_wins_no_idle_resurrection_and_protect_submitting() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        let count_worked_for = |app: &AppView| -> usize {
+            app.agents[&id]
+                .scrollback
+                .iter_entries()
+                .filter(|(_, e)| {
+                    matches!(
+                        &e.block,
+                        RenderBlock::SessionEvent(se)
+                            if matches!(se.event, crate::scrollback::blocks::SessionEvent::TurnCompleted { .. })
+                    )
+                })
+                .count()
+        };
+
+        // 1. Duplicate/late TurnCompleted while Idle MUST NOT resurrect and print "Worked for 0.0s".
+        assert!(app.agents[&id].session.state.is_idle());
+        let _ = handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnCompleted {
+                    conversation_id: "main".into(),
+                    turn_id: "stale-turn".into(),
+                    prompt_id: Some("stale-pid".into()),
+                    usage: grow_runtime::types::PromptUsage::default(),
+                    structured_output: None,
+                },
+            ),
+            &mut app,
+        );
+        assert!(app.agents[&id].session.state.is_idle());
+        assert_eq!(count_worked_for(&app), 0);
+
+        // 2. While TurnSubmitting(p_new), an older/wake TurnCompleted MUST NOT kill p_new!
+        let send_effects = crate::app::root::dispatch::dispatch(
+            crate::app::actions::Action::SendPrompt("new foreground prompt".into()),
+            &mut app,
+        );
+        let p_new = match send_effects.as_slice() {
+            [Effect::SendPrompt { prompt_id, .. }] => prompt_id.clone(),
+            other => panic!("expected local SendPrompt, got: {other:?}"),
+        };
+        assert!(app.agents[&id].session.state.is_turn_submitting());
+
+        let _ = handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnCompleted {
+                    conversation_id: "main".into(),
+                    turn_id: "old-turn-0".into(),
+                    prompt_id: Some("old-pid-0".into()),
+                    usage: grow_runtime::types::PromptUsage::default(),
+                    structured_output: None,
+                },
+            ),
+            &mut app,
+        );
+        let _ = handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnCompleted {
+                    conversation_id: "main".into(),
+                    turn_id: "wake-turn-0".into(),
+                    prompt_id: None,
+                    usage: grow_runtime::types::PromptUsage::default(),
+                    structured_output: None,
+                },
+            ),
+            &mut app,
+        );
+        assert!(
+            app.agents[&id].session.state.is_turn_submitting(),
+            "unrelated TurnCompleted must not kill TurnSubmitting"
+        );
+        assert_eq!(
+            app.agents[&id].session.current_prompt_id.as_deref(),
+            Some(p_new.as_str())
+        );
+        assert_eq!(count_worked_for(&app), 0);
+
+        // 3. Matching TurnStarted -> TurnCompleted finalizes EXACTLY ONCE; duplicate is ignored.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnStarted {
+                    conversation_id: "main".into(),
+                    turn_id: "solaris-t-new".into(),
+                    prompt_id: Some(p_new.clone()),
+                },
+            ),
+            &mut app,
+        ));
+        assert!(app.agents[&id].session.state.is_turn_running());
+
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnCompleted {
+                    conversation_id: "main".into(),
+                    turn_id: "solaris-t-new".into(),
+                    prompt_id: Some(p_new.clone()),
+                    usage: grow_runtime::types::PromptUsage::default(),
+                    structured_output: None,
+                },
+            ),
+            &mut app,
+        ));
+        assert!(app.agents[&id].session.state.is_idle());
+        assert_eq!(count_worked_for(&app), 1);
+
+        // Replay the same TurnCompleted -> still exactly 1 marker!
+        let _ = handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnCompleted {
+                    conversation_id: "main".into(),
+                    turn_id: "solaris-t-new".into(),
+                    prompt_id: Some(p_new),
+                    usage: grow_runtime::types::PromptUsage::default(),
+                    structured_output: None,
+                },
+            ),
+            &mut app,
+        );
+        assert_eq!(count_worked_for(&app), 1);
+    }
+
+    #[test]
+    fn queue_hold_edit_confirms_without_version_mismatch_and_allows_save() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        // Populate a server-queued item at version 1 and focus the Queue pane.
+        let item = grow_runtime::queue::DraftQueueItem {
+            id: "srv-edit-1".into(),
+            version: 1,
+            text: "original queued text".into(),
+            attachments: Vec::new(),
+            skill_information: None,
+            held_by_edit_id: None,
+        };
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(sid.0.to_string(), RuntimeEvent::QueueUpdated(vec![item])),
+            &mut app,
+        ));
+        let mut toggle_effects = Vec::new();
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .toggle_queue_pane(&mut toggle_effects);
+        assert!(app.agents[&id].queue.is_visible());
+
+        // Enter edit mode via real QueuePane 'e' keypress -> emits Effect::QueueHoldEdit { expected_version: 1 }.
+        let row_id = app.agents[&id].queue.entry_ids()[0];
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .queue
+            .list_state
+            .select_by_id(row_id);
+        let mut hold_effects = Vec::new();
+        let key_e = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('e'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let registry = crate::actions::ActionRegistry::defaults();
+        let _ = app
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .handle_queue_key(&key_e, &registry, &mut hold_effects);
+        let (edit_id, binding_epoch) = match hold_effects.as_slice() {
+            [Effect::QueueHoldEdit {
+                id: item_id,
+                expected_version: 1,
+                edit_id,
+                binding_epoch,
+                ..
+            }] if item_id == "srv-edit-1" => (edit_id.clone(), *binding_epoch),
+            other => panic!("expected Effect::QueueHoldEdit v1, got: {other:?}"),
+        };
+
+        // Backend confirms hold at real item content revision `1` (P1-1 fix).
+        let follow_effects = crate::app::root::dispatch::dispatch(
+            crate::app::actions::Action::TaskComplete(crate::app::actions::TaskResult::QueueControlResolved {
+                agent_id: id,
+                session_id: sid.clone(),
+                binding_epoch,
+                operation: crate::app::actions::QueueControlOperation::Hold,
+                id: "srv-edit-1".into(),
+                expected_version: 1,
+                edit_id: Some(edit_id.clone()),
+                result: Ok(crate::app::actions::QueueControlWire {
+                    applied: true,
+                    version: Some(1),
+                    reason: None,
+                }),
+            }),
+            &mut app,
+        );
+        assert!(
+            !follow_effects
+                .iter()
+                .any(|e| matches!(e, Effect::QueueReleaseEdit { .. })),
+            "confirmed hold must not release edit lock: {follow_effects:?}"
+        );
+        assert!(
+            matches!(
+                app.agents[&id].prompt_mode,
+                crate::app::agent_view::PromptMode::EditingQueued {
+                    server_id: Some(ref s),
+                    ..
+                } if s == "srv-edit-1"
+            ),
+            "hold confirmation must enter EditingQueued mode"
+        );
+        assert_eq!(app.agents[&id].prompt.text(), "original queued text");
+    }
+
+    fn test_runtime_snapshot(sid: &str) -> grow_runtime::SessionRuntimeSnapshot {
+        grow_runtime::SessionRuntimeSnapshot {
+            session_id: sid.to_owned(),
+            title: "Test".into(),
+            manual_title: false,
+            cwd: PathBuf::from("/tmp"),
+            worktree_path: None,
+            behavior: tools::types::BehaviorId::Normal,
+            behavior_availability: None,
+            permission_mode: grow_runtime::PermissionMode::Ask,
+            agent_name: "grow".into(),
+            model_state: grow_runtime::types::SessionModelState::new("test/m", Vec::new()),
+            context: grow_runtime::types::ContextInfo::default(),
+            usage: grow_runtime::types::PromptUsage::default(),
+            active_headline: None,
+            task_board_rev: None,
+            todos: Vec::new(),
+            goal: None,
+            draft_queue: Vec::new(),
+            scheduled_tasks: Vec::new(),
+            background_tasks: Vec::new(),
+            subagents: Vec::new(),
+            available_tools: Vec::new(),
+            safe_points: Vec::new(),
+            history: grow_runtime::HistoryMeta::default(),
+        }
+    }
+
+    #[test]
+    fn server_queue_projection_partial_confirm_failure_and_rewind_snapshot() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .adopt_running_prompt("turn-1-pid".into());
+
+        // Queue two plain prompts while turn is active -> both are unconfirmed optimistic echoes.
+        let eff1 = crate::app::root::dispatch::dispatch(
+            crate::app::actions::Action::SendPrompt("first queued".into()),
+            &mut app,
+        );
+        let p1 = match eff1.as_slice() {
+            [Effect::SendPrompt { prompt_id, .. }] => prompt_id.clone(),
+            other => panic!("expected Effect::SendPrompt for p1, got: {other:?}"),
+        };
+        let eff2 = crate::app::root::dispatch::dispatch(
+            crate::app::actions::Action::SendPrompt("second queued".into()),
+            &mut app,
+        );
+        let p2 = match eff2.as_slice() {
+            [Effect::SendPrompt { prompt_id, .. }] => prompt_id.clone(),
+            other => panic!("expected Effect::SendPrompt for p2, got: {other:?}"),
+        };
+        assert_eq!(app.agents[&id].session.server_queue.len(), 2);
+        assert_eq!(app.agents[&id].session.server_queue.unconfirmed_count(), 2);
+
+        // User triggers Send-Now on P1 before confirmation -> parks under P1.
+        app.agents.get_mut(&id).unwrap().sync_queue_pane();
+        let row_p1 = app.agents[&id].queue.entry_ids()[0];
+        let _ = app
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .force_interject_queue_row(row_p1, &mut Vec::new());
+
+        // Partial QueueUpdated confirms P1 only -> P1 confirmed + QueueInterject emitted,
+        // while P2 remains preserved as unconfirmed at the tail.
+        app.pending_effects.clear();
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::QueueUpdated(vec![grow_runtime::queue::DraftQueueItem {
+                    id: p1.clone(),
+                    version: 1,
+                    text: "first queued".into(),
+                    attachments: Vec::new(),
+                    skill_information: None,
+                    held_by_edit_id: None,
+                }]),
+            ),
+            &mut app,
+        ));
+        assert_eq!(app.agents[&id].session.server_queue.len(), 2);
+        assert!(!app.agents[&id].session.server_queue.is_unconfirmed(&p1));
+        assert!(app.agents[&id].session.server_queue.is_unconfirmed(&p2));
+        assert_eq!(app.agents[&id].session.server_queue.items()[0].id, p1);
+        assert_eq!(app.agents[&id].session.server_queue.items()[1].id, p2);
+        assert!(
+            app.pending_effects.iter().any(|e| matches!(
+                e,
+                Effect::QueueInterject {
+                    id,
+                    expected_version: 1,
+                    ..
+                } if id == &p1
+            )),
+            "partial confirmation must fire parked Send-Now for P1: {:?}",
+            app.pending_effects
+        );
+
+        // P2 submission fails (e.g., UserPromptSubmit hook deny) -> retires P2 and syncs QueuePane.
+        let _ = crate::app::root::dispatch::dispatch(
+            crate::app::actions::Action::TaskComplete(
+                crate::app::actions::TaskResult::PromptResponse {
+                    agent_id: id,
+                    result: Err("Prompt blocked by UserPromptSubmit hook".into()),
+                    http_status: None,
+                    prompt_id: Some(p2.clone()),
+                },
+            ),
+            &mut app,
+        );
+        assert_eq!(app.agents[&id].session.server_queue.len(), 1);
+        assert!(!app.agents[&id].session.server_queue.contains(&p2));
+        assert_eq!(app.agents[&id].session.server_queue.unconfirmed_count(), 0);
+        assert_eq!(app.agents[&id].queue.entry_ids().len(), 1);
+        assert!(
+            app.agents[&id]
+                .toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.message.contains("Couldn't submit queued prompt"))
+        );
+
+        // Authoritative /rewind Snapshot with empty draft_queue clears remaining queue cleanly.
+        let mut snap = test_runtime_snapshot(sid.0.as_ref());
+        snap.draft_queue.clear();
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::Snapshot(Box::new(snap)),
+            ),
+            &mut app,
+        ));
+        assert!(app.agents[&id].session.server_queue.is_empty());
+        assert_eq!(app.agents[&id].queue.entry_ids().len(), 0);
+    }
+
+    #[test]
+    fn live_snapshot_settles_stuck_child_view_and_emits_root_reconcile_effect() {
+        let mut app = crate::app::root::dispatch::tests::test_app_with_agent();
+        let id = AgentId(0);
+        let sid = app.agents[&id].session.session_id.clone().unwrap();
+
+        // Populate scrollback so live Snapshot takes the `same_session && !replay` path.
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt("hello"));
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .adopt_running_prompt("root-pid-1".into());
+        let expected_epoch = app.agents[&id].session_binding_epoch;
+
+        // Start a child subagent turn so its view is busy.
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::TurnStarted {
+                    conversation_id: "conv_child_stuck".into(),
+                    turn_id: "t-child-1".into(),
+                    prompt_id: None,
+                },
+            ),
+            &mut app,
+        ));
+        assert!(
+            app.agents[&id].subagent_views["conv_child_stuck"]
+                .session
+                .state
+                .is_busy()
+        );
+
+        // Live slow-observer Snapshot arrives with child lifecycle == "completed".
+        app.pending_effects.clear();
+        let mut snap = test_runtime_snapshot(sid.0.as_ref());
+        snap.subagents.push(grow_runtime::events::SubagentEntry {
+            conversation_id: "conv_child_stuck".into(),
+            parent_id: Some("main".into()),
+            profile_id: "agent:researcher".into(),
+            lifecycle: "completed".into(),
+            phase: None,
+            worktree_path: None,
+            active_headline: None,
+            description: Some("Inspect code".into()),
+            initial_prompt: None,
+            model: None,
+            effort: None,
+            task_board_rev: None,
+            todos: Vec::new(),
+        });
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::Snapshot(Box::new(snap)),
+            ),
+            &mut app,
+        ));
+
+        // 1. Stuck child view is immediately settled to Idle from the snapshot.
+        assert!(
+            app.agents[&id].subagent_views["conv_child_stuck"]
+                .session
+                .state
+                .is_idle(),
+            "authoritative snapshot with terminal lifecycle must settle stuck child view"
+        );
+        // 2. Root view emits a single binding-checked ReconcileTurnOnSnapshot effect.
+        assert!(
+            app.pending_effects.iter().any(|e| matches!(
+                e,
+                Effect::ReconcileTurnOnSnapshot {
+                    agent_id,
+                    session_id,
+                    binding_epoch,
+                    prompt_id,
+                } if *agent_id == id
+                    && session_id == &sid
+                    && *binding_epoch == expected_epoch
+                    && prompt_id.as_deref() == Some("root-pid-1")
+            )),
+            "live snapshot on open root turn must emit ReconcileTurnOnSnapshot: {:?}",
+            app.pending_effects
+        );
+
+        // 3. When root is Idle, live Snapshot emits no ReconcileTurnOnSnapshot effect.
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .session
+            .state = AgentState::Idle;
+        app.agents.get_mut(&id).unwrap().session.current_prompt_id = None;
+        app.pending_effects.clear();
+        let snap_idle = test_runtime_snapshot(sid.0.as_ref());
+        assert!(handle_runtime_event(
+            RuntimeEventEnvelope::session(
+                sid.0.to_string(),
+                RuntimeEvent::Snapshot(Box::new(snap_idle)),
+            ),
+            &mut app,
+        ));
+        assert!(
+            !app.pending_effects
+                .iter()
+                .any(|e| matches!(e, Effect::ReconcileTurnOnSnapshot { .. })),
+            "idle root view must not emit ReconcileTurnOnSnapshot"
         );
     }
 }

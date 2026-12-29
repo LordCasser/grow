@@ -5237,6 +5237,7 @@ dependencies = [
  "fast-worktree",
  "flate2",
  "fs2",
+ "futures",
  "gix",
  "grow-runtime",
  "hooks",

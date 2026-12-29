@@ -258,6 +258,12 @@ incremental = true
 debug = true
 
 [workspace.lints.clippy]
+# Guard against holding synchronous locks (`std::sync`/`parking_lot`) across `.await`
+# points (deadlock hazard).
+await_holding_lock = "deny"
+# Surface disproportionately oversized enum variants across workspace crates.
+large_enum_variant = "warn"
+
 doc_lazy_continuation = "allow"
 doc_overindented_list_items = "allow"
 needless_lifetimes = "allow"

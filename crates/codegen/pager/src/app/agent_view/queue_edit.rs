@@ -289,7 +289,7 @@ impl AgentView {
             }) else {
                 return;
             };
-            if self.session.has_optimistic_queue_echo(&server_id) {
+            if self.session.server_queue.is_unconfirmed(&server_id) {
                 self.show_toast("Queued prompt is still being submitted");
                 return;
             }
@@ -332,11 +332,7 @@ impl AgentView {
         if !hold.pending || hold.id != id || hold.edit_id != edit_id || hold.version != version {
             return;
         }
-        let exists = self
-            .session
-            .shared_queue
-            .iter()
-            .any(|entry| entry.id == id);
+        let exists = self.session.server_queue.contains(id);
         if !exists {
             self.server_queue_edit = None;
             self.show_toast("Queued prompt is no longer in the queue");
@@ -373,7 +369,7 @@ impl AgentView {
         // it. Ignore until the confirming `grow/queue/changed` lands (mirrors
         // the send-now park gate in `force_interject_queue_row`).
         if let Some(sid) = row.as_ref().and_then(|r| r.server_id.as_deref())
-            && self.session.has_optimistic_queue_echo(sid)
+            && self.session.server_queue.is_unconfirmed(sid)
         {
             return;
         }
@@ -393,11 +389,7 @@ impl AgentView {
             row.as_ref()
                 .and_then(|r| r.server_id.clone())
                 .and_then(|server_id| {
-                    self.session
-                        .shared_queue
-                        .iter()
-                        .find(|e| e.id == server_id)
-                        .map(|w| {
+                    self.session.server_queue.find(&server_id).map(|w| {
                             let kind = if w.text.starts_with("! ") {
                                 QueueEntryKind::BashCommand
                             } else {

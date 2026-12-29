@@ -23,10 +23,7 @@ use super::super::actions::{
 use crate::event_model;
 use crate::unified_log as ulog;
 
-pub(crate) use helpers::{
-    EffectMeta, SessionFlags, persist_setting, prompt_status_rpc_in_flight, sanitize_user_error,
-    status_rpc_capacity_available,
-};
+pub(crate) use helpers::{EffectMeta, SessionFlags, persist_setting, sanitize_user_error};
 use helpers::*;
 
 static AGENT_CATALOG_SLOT: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
@@ -1209,7 +1206,11 @@ pub(crate) fn execute(
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
                 match rt
-                    .execute_local_bash_turn_for(Some(session_id.0.as_ref()), &command)
+                    .execute_local_bash_turn_for(
+                        Some(session_id.0.as_ref()),
+                        &command,
+                        Some(&prompt_id),
+                    )
                     .await
                 {
                     Ok(_) => TaskResult::PromptResponse {
@@ -1229,7 +1230,10 @@ pub(crate) fn execute(
         }
 
         Effect::CancelTurn {
+            agent_id,
             session_id,
+            binding_epoch,
+            prompt_id,
             cancel_subagents,
             pause_goal,
             trigger: _,
@@ -1245,23 +1249,37 @@ pub(crate) fn execute(
                     goal.pause("User cancelled turn");
                     let _ = rt.set_goal_for(sid, Some(goal)).await;
                 }
-                if let Some(prompt_id) = rewind_prompt {
+                if let Some(withdraw_prompt_id) = rewind_prompt {
                     let result = rt
-                        .withdraw_prompt_for(&session_id.0, &prompt_id, cancel_subagents)
+                        .withdraw_prompt_for(&session_id.0, &withdraw_prompt_id, cancel_subagents)
                         .await
                         .map_err(|e| sanitize_user_error(&e.to_string()));
+                    let fallback_status = if result.is_err() {
+                        rt.query_prompt_status_for(sid, Some(withdraw_prompt_id.as_str()))
+                            .await
+                    } else {
+                        None
+                    };
                     return TaskResult::PromptWithdrawalComplete {
                         session_id,
-                        prompt_id,
+                        prompt_id: withdraw_prompt_id,
                         result,
+                        fallback_status,
                     };
                 }
-                match rt.cancel_turn_for(sid, cancel_subagents).await {
-                    Ok(()) => TaskResult::CancelComplete,
-                    Err(e) => TaskResult::InteractionResolved {
-                        interaction_id: String::new(),
-                        error: Some(sanitize_user_error(&e.to_string())),
-                    },
+                let error = rt
+                    .cancel_turn_for(sid, cancel_subagents)
+                    .await
+                    .err()
+                    .map(|e| sanitize_user_error(&e.to_string()));
+                let status = rt.query_prompt_status_for(sid, prompt_id.as_deref()).await;
+                TaskResult::TurnCancelResolved {
+                    agent_id,
+                    session_id,
+                    binding_epoch,
+                    prompt_id,
+                    error,
+                    status,
                 }
             });
         }
@@ -1356,7 +1374,6 @@ pub(crate) fn execute(
                         reason: None,
                     })
                     .map_err(|e| sanitize_user_error(&e.to_string()));
-                let _ = rt.queue_release_edit_for(sid, &id, &edit_id).await;
                 TaskResult::QueueControlResolved {
                     agent_id,
                     session_id,
@@ -1381,12 +1398,24 @@ pub(crate) fn execute(
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
                 let result = rt
-                    .queue_hold_for_edit_for(Some(session_id.0.as_ref()), &id, edit_id.clone())
+                    .queue_hold_for_edit_for(
+                        Some(session_id.0.as_ref()),
+                        &id,
+                        Some(expected_version),
+                        edit_id.clone(),
+                    )
                     .await
-                    .map(|applied| QueueControlWire {
-                        applied,
-                        version: Some(expected_version.saturating_add(1)),
-                        reason: (!applied).then(|| "not_found".to_owned()),
+                    .map(|hold_res| match hold_res {
+                        Ok(version) => QueueControlWire {
+                            applied: true,
+                            version: Some(version),
+                            reason: None,
+                        },
+                        Err(reason) => QueueControlWire {
+                            applied: false,
+                            version: None,
+                            reason: Some(reason.to_owned()),
+                        },
                     })
                     .map_err(|e| sanitize_user_error(&e.to_string()));
                 TaskResult::QueueControlResolved {
@@ -1948,9 +1977,17 @@ pub(crate) fn execute(
             value,
             rollback_value,
         } => {
+            let rt = Arc::clone(runtime);
             tasks.spawn(async move {
                 match persist_setting(key, value.clone()).await {
-                    Ok(()) => TaskResult::SettingPersisted { key, value },
+                    Ok(()) => {
+                        if key == "combine_queued_prompts"
+                            && let crate::settings::SettingValue::Bool(enabled) = value
+                        {
+                            rt.set_combine_queued_prompts(enabled).await;
+                        }
+                        TaskResult::SettingPersisted { key, value }
+                    }
                     Err(error) => TaskResult::SettingPersistFailed {
                         key,
                         rollback_value,
@@ -2646,51 +2683,22 @@ pub(crate) fn execute(
             });
         }
 
-        Effect::QueryPromptStatus {
+        Effect::ReconcileTurnOnSnapshot {
             agent_id,
             session_id,
             binding_epoch,
-            query_generation,
             prompt_id,
         } => {
             let rt = Arc::clone(runtime);
             tasks.spawn(async move {
-                let status = match rt
+                let status = rt
                     .query_prompt_status_for(Some(session_id.0.as_ref()), prompt_id.as_deref())
-                    .await
-                {
-                    Some(grow_runtime::PromptStatusSnapshot::Running { turn_start_ms }) => {
-                        Ok(actions::PromptStatusWire::Running { turn_start_ms })
-                    }
-                    Some(grow_runtime::PromptStatusSnapshot::Queued { position }) => {
-                        Ok(actions::PromptStatusWire::Queued {
-                            position,
-                            queue_version: 0,
-                        })
-                    }
-                    Some(grow_runtime::PromptStatusSnapshot::Terminal {
-                        stop_reason,
-                        agent_result,
-                    }) => Ok(actions::PromptStatusWire::Terminal {
-                        stop_reason,
-                        agent_result,
-                    }),
-                    Some(grow_runtime::PromptStatusSnapshot::Absent) => {
-                        Ok(actions::PromptStatusWire::Absent)
-                    }
-                    None => Ok(actions::PromptStatusWire::Unavailable {
-                        reason: "session is not open in runtime".to_owned(),
-                    }),
-                };
-                TaskResult::PromptStatusResolved {
+                    .await;
+                TaskResult::TurnReconciled {
                     agent_id,
-                    session_id: session_id.clone(),
+                    session_id,
                     binding_epoch,
-                    query_generation,
                     prompt_id,
-                    response_session_id: Some(session_id.0.to_string()),
-                    response_control_epoch: Some("in-process".to_owned()),
-                    observation_source: Some("runtime".into()),
                     status,
                 }
             });

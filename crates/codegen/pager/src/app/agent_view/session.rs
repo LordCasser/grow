@@ -100,6 +100,8 @@ impl AgentView {
                     "Queued edit ended with the previous session; copy text or press Esc",
                 );
             }
+            self.session.server_queue.clear();
+            self.sync_queue_pane();
             self.clear_behavior_switch_confirmation();
             self.session_binding_epoch = self.session_binding_epoch.wrapping_add(1);
             self.descendant_restore_generation = self.descendant_restore_generation.wrapping_add(1);
@@ -120,6 +122,8 @@ impl AgentView {
             self.pending_queue_release = Some(effect);
             self.show_toast("Queued edit ended with the previous session; copy text or press Esc");
         }
+        self.session.server_queue.clear();
+        self.sync_queue_pane();
         self.clear_behavior_switch_confirmation();
         if self.session.session_id.take().is_some() {
             self.session.reset_behavior_binding();
@@ -516,9 +520,6 @@ impl AgentView {
     /// wall-max against a previous attempt's anchor in
     /// [`honest_turn_elapsed`].
     pub fn mark_turn_finished(&mut self) {
-        self.session.clear_prompt_status_observation();
-        self.session.last_prompt_event_at = None;
-        self.session.last_status_observed_at = None;
         self.session.turn_started_at = None;
         self.session.turn_paused_duration = std::time::Duration::ZERO;
         self.session.turn_paused_wall = std::time::Duration::ZERO;
@@ -554,15 +555,7 @@ impl AgentView {
         // must not merge a late PromptResponse into the reloaded turn.
         self.session.finalized_prompt = None;
         self.session.finalized_pr_meta = None;
-        // Re-arm the prompt-status watchdog (same invariant as
-        // `start_turn_boundary` / `mark_turn_finished`): a status RPC issued
-        // before the reload is in flight for a prompt that may not survive
-        // the reload, and its in-flight guard would otherwise block
-        // re-querying the prompt's authoritative status forever.
-        self.session.clear_prompt_status_query();
-        self.session.last_prompt_event_at = None;
-        self.session.last_status_observed_at = None;
-        self.session.clear_queue_echo_state();
+        self.session.server_queue.clear();
     }
     fn rearm_controls_for_reconnect_recursively(&mut self) {
         self.session.rearm_controls_for_reconnect();
@@ -780,9 +773,6 @@ impl AgentView {
     /// it. Deliberately NOT used by server-initiated synthetic turns
     /// (auto-wake / actor runs): they never call `start_turn`.
     pub(crate) fn start_turn_boundary(&mut self, starting_prompt_id: Option<&str>) {
-        self.session.clear_prompt_status_observation();
-        self.session.last_prompt_event_at = None;
-        self.session.last_status_observed_at = None;
         // A new turn invalidates the previous turn's finalized marker: a
         // late PromptResponse for the OLD pid must be discarded (not merged)
         // once a newer turn owns the slot.
@@ -1005,13 +995,6 @@ impl AgentView {
     pub(crate) fn resolve_turn_activity(&self) -> Option<crate::stream::tracker::TurnActivity> {
         use crate::stream::tracker::{TurnActivity, WaitingReason};
         use crate::app::session::AgentState;
-        if matches!(
-            self.session.state,
-            AgentState::TurnSubmitting | AgentState::TurnRunning | AgentState::TurnCancelling
-        ) && let Some(reason) = self.session.prompt_status_waiting_reason.clone()
-        {
-            return Some(TurnActivity::Waiting(reason));
-        }
         if let Some(activity) = self.session.turn_activity() {
             return Some(self.enrich_waiting_activity(activity));
         }
@@ -1547,36 +1530,6 @@ mod resolve_turn_activity_tests {
             Some(TurnActivity::AutoCompacting)
         );
     }
-
-    #[test]
-    fn prompt_status_observation_is_displayed_without_rewriting_tracker_activity() {
-        let mut view = running_view();
-        view.session
-            .set_compaction_activity(Some(TurnActivity::Responding));
-        view.session.prompt_status_waiting_reason = Some(WaitingReason::ObservationUnknown);
-
-        assert_eq!(
-            view.resolve_turn_activity(),
-            Some(TurnActivity::Waiting(WaitingReason::ObservationUnknown))
-        );
-        assert_eq!(
-            view.session.turn_activity(),
-            Some(TurnActivity::Responding),
-            "the read-only observation must not fabricate tracker activity"
-        );
-    }
-
-    #[test]
-    fn settling_observation_is_displayed_while_cancelling() {
-        let mut view = running_view();
-        view.session.state = AgentState::TurnCancelling;
-        view.session.prompt_status_waiting_reason = Some(WaitingReason::Settling);
-
-        assert_eq!(
-            view.resolve_turn_activity(),
-            Some(TurnActivity::Waiting(WaitingReason::Settling))
-        );
-    }
     /// When waiting on task output, the spinner subject is the bg task's
     /// description (preferred over the raw command).
     #[test]
@@ -2033,18 +1986,21 @@ mod status_window_tests {
         assert!(agent.session.state.is_turn_running());
     }
     #[test]
-    fn begin_replay_window_rearms_prompt_status_watchdog() {
-        // W6: a status RPC issued before a replay/reload window is in flight
-        // for a prompt that may not survive the reload. If its in-flight
-        // guard survives, the watchdog can never re-query the prompt's
-        // authoritative status after the reload. The window must clear it —
-        // the same invariant `start_turn_boundary` / `mark_turn_finished`
-        // enforce. `begin_session_reload` ends in `begin_replay_window`, so
-        // this single site covers both entry points.
+    fn begin_replay_window_and_session_rebind_clear_server_queue_projection() {
         let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
-        agent.session.begin_prompt_status_query("pid-lost");
+        agent.session.server_queue.push_optimistic("pid-1", "queued");
+        agent.session.server_queue.park_send_now("pid-1".into());
         agent.begin_replay_window();
-        assert!(!agent.session.prompt_status_query_matches("pid-lost"));
+        assert!(agent.session.server_queue.is_empty());
+        assert!(!agent.session.server_queue.is_unconfirmed("pid-1"));
+
+        agent.session.server_queue.push_optimistic("pid-2", "queued 2");
+        agent.bind_session_id(crate::event_model::SessionId::new("s2"));
+        assert!(agent.session.server_queue.is_empty());
+
+        agent.session.server_queue.push_optimistic("pid-3", "queued 3");
+        agent.unbind_session_id();
+        assert!(agent.session.server_queue.is_empty());
     }
     #[test]
     fn begin_replay_window_closes_transcript_search() {

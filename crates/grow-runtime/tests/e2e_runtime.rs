@@ -860,12 +860,14 @@ async fn e2e_task_board_streaming_stop_hook_completion_gate_and_spawn_metadata()
     );
 
     // Verify the 4th model request received the Stop hook's feedback inside the same turn.
-    let reqs = proto.requests.lock().unwrap();
-    assert!(reqs.len() >= 4, "expected 4 model steps, got {}", reqs.len());
-    assert!(
-        reqs[3].to_string().contains("Run final check before finishing"),
-        "bounced step must include Stop hook feedback"
-    );
+    {
+        let reqs = proto.requests.lock().unwrap();
+        assert!(reqs.len() >= 4, "expected 4 model steps, got {}", reqs.len());
+        assert!(
+            reqs[3].to_string().contains("Run final check before finishing"),
+            "bounced step must include Stop hook feedback"
+        );
+    }
 
     ctrl.shutdown().await;
 }
@@ -1098,27 +1100,29 @@ async fn e2e_subagent_spawn_metadata_and_custom_subagent_profile() {
     );
 
     // Verify the child conversation actually received the custom `.grow/agents/audit-helper.md` system prompt!
-    let reqs = proto.requests.lock().unwrap();
-    let child_request = reqs.iter().find(|req| {
-        req.pointer("/payload/messages")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|m| {
-                m.get("role").and_then(Value::as_str) == Some("system")
-                    && m.get("content")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| c.contains("CUSTOM_AUDIT_SUBAGENT_MARKER"))
-            })
-    });
-    let child_request = child_request.expect("custom subagent must receive its authored prompt");
-    assert!(
-        child_request["payload"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|tool| tool["name"] != "get_goal")
-    );
+    {
+        let reqs = proto.requests.lock().unwrap();
+        let child_request = reqs.iter().find(|req| {
+            req.pointer("/payload/messages")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|m| {
+                    m.get("role").and_then(Value::as_str) == Some("system")
+                        && m.get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| c.contains("CUSTOM_AUDIT_SUBAGENT_MARKER"))
+                })
+        });
+        let child_request = child_request.expect("custom subagent must receive its authored prompt");
+        assert!(
+            child_request["payload"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["name"] != "get_goal")
+        );
+    }
 
     ctrl.shutdown().await;
 }
@@ -1291,28 +1295,30 @@ async fn e2e_goal_tools_drive_completion_gate_and_settle() {
     );
 
     // Verify all 5 model steps happened (proving Step 3 was bounced by Solaris CompletionGate `"goal"`).
-    let reqs = proto.requests.lock().unwrap();
-    assert!(
-        reqs.len() >= 5,
-        "expected >=5 model calls (create, get, premature-stop bounce, update, settle); got {}",
-        reqs.len()
-    );
-    let offers = |step: usize, name: &str| {
-        reqs[step]["payload"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == name)
-    };
-    assert!(offers(0, "create_goal"));
-    assert!(!offers(0, "get_goal"));
-    assert!(offers(1, "get_goal"));
-    assert!(offers(4, "get_goal"));
-    let step3_payload = reqs[2].to_string();
-    assert!(
-        step3_payload.contains("Ship verified end-to-end goal"),
-        "get_goal output must be fed back to the model"
-    );
+    {
+        let reqs = proto.requests.lock().unwrap();
+        assert!(
+            reqs.len() >= 5,
+            "expected >=5 model calls (create, get, premature-stop bounce, update, settle); got {}",
+            reqs.len()
+        );
+        let offers = |step: usize, name: &str| {
+            reqs[step]["payload"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name)
+        };
+        assert!(offers(0, "create_goal"));
+        assert!(!offers(0, "get_goal"));
+        assert!(offers(1, "get_goal"));
+        assert!(offers(4, "get_goal"));
+        let step3_payload = reqs[2].to_string();
+        assert!(
+            step3_payload.contains("Ship verified end-to-end goal"),
+            "get_goal output must be fed back to the model"
+        );
+    }
 
     ctrl.shutdown().await;
 }
@@ -1703,122 +1709,124 @@ async fn e2e_skills_knowledge_file_toolset_hashline_webfetch_and_headless_clamps
         .await
         .unwrap();
 
-    let reqs = proto.requests.lock().unwrap();
-    assert!(reqs.len() >= 2, "expected 2 model calls (load_skill + final)");
+    {
+        let reqs = proto.requests.lock().unwrap();
+        assert!(reqs.len() >= 2, "expected 2 model calls (load_skill + final)");
 
-    let tool_names: Vec<&str> = reqs[0]
-        .pointer("/payload/tools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.get("name").and_then(Value::as_str))
-        .collect();
-    assert!(
-        tool_names.contains(&"hashline_read")
-            && tool_names.contains(&"hashline_edit")
-            && tool_names.contains(&"hashline_grep"),
-        "FileToolsetMode::Hashline must register hashline_* tools: {tool_names:?}"
-    );
-    assert!(
-        !tool_names.contains(&"read_file") && !tool_names.contains(&"search_replace"),
-        "FileToolsetMode::Hashline must replace standard read_file/search_replace: {tool_names:?}"
-    );
-    assert!(
-        tool_names.contains(&"web_fetch"),
-        "web_fetch_enabled must register web_fetch tool: {tool_names:?}"
-    );
-    assert!(
-        tool_names.contains(&"load_skill"),
-        "Solaris ProfileOptions.knowledge must register native load_skill (search_skills is only added when SkillDisclosureMode::Auto exceeds the inline catalog budget): {tool_names:?}"
-    );
-    assert!(
-        !tool_names.contains(&"bash") && !tool_names.contains(&"run_terminal_command"),
-        "cli_disallowed_tools=['bash'] must strip shell tool: {tool_names:?}"
-    );
+        let tool_names: Vec<&str> = reqs[0]
+            .pointer("/payload/tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(
+            tool_names.contains(&"hashline_read")
+                && tool_names.contains(&"hashline_edit")
+                && tool_names.contains(&"hashline_grep"),
+            "FileToolsetMode::Hashline must register hashline_* tools: {tool_names:?}"
+        );
+        assert!(
+            !tool_names.contains(&"read_file") && !tool_names.contains(&"search_replace"),
+            "FileToolsetMode::Hashline must replace standard read_file/search_replace: {tool_names:?}"
+        );
+        assert!(
+            tool_names.contains(&"web_fetch"),
+            "web_fetch_enabled must register web_fetch tool: {tool_names:?}"
+        );
+        assert!(
+            tool_names.contains(&"load_skill"),
+            "Solaris ProfileOptions.knowledge must register native load_skill (search_skills is only added when SkillDisclosureMode::Auto exceeds the inline catalog budget): {tool_names:?}"
+        );
+        assert!(
+            !tool_names.contains(&"bash") && !tool_names.contains(&"run_terminal_command"),
+            "cli_disallowed_tools=['bash'] must strip shell tool: {tool_names:?}"
+        );
 
-    let req0_str = reqs[0].to_string();
-    assert!(
-        req0_str.contains("CLI_EXTRA_RULE_MARKER_99"),
-        "extra_rules (--rules) must be injected into system prompt"
-    );
-    assert!(
-        req0_str.contains("hashline_edit"),
-        "TemplateRenderer must render hashline guidance into system prompt"
-    );
-    assert!(
-        req0_str.contains("<skills>") && req0_str.contains("Base directory for this skill"),
-        "mandatory-core <skills> guidance must be injected into system prompt"
-    );
+        let req0_str = reqs[0].to_string();
+        assert!(
+            req0_str.contains("CLI_EXTRA_RULE_MARKER_99"),
+            "extra_rules (--rules) must be injected into system prompt"
+        );
+        assert!(
+            req0_str.contains("hashline_edit"),
+            "TemplateRenderer must render hashline guidance into system prompt"
+        );
+        assert!(
+            req0_str.contains("<skills>") && req0_str.contains("Base directory for this skill"),
+            "mandatory-core <skills> guidance must be injected into system prompt"
+        );
 
-    // Step 2 (after Solaris native load_skill): extract decoded message strings from `/payload/messages`
-    // (unwrapping nested JSON tool-result strings) so assertions are cross-OS (no JSON backslash
-    // double-escaping) and verify contiguous absolute paths!
-    fn collect_decoded_strings(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::String(s) => {
-                out.push(s.clone());
-                if s.starts_with('{')
-                    && let Ok(parsed) = serde_json::from_str::<Value>(s)
-                {
-                    collect_decoded_strings(&parsed, out);
+        // Step 2 (after Solaris native load_skill): extract decoded message strings from `/payload/messages`
+        // (unwrapping nested JSON tool-result strings) so assertions are cross-OS (no JSON backslash
+        // double-escaping) and verify contiguous absolute paths!
+        fn collect_decoded_strings(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::String(s) => {
+                    out.push(s.clone());
+                    if s.starts_with('{')
+                        && let Ok(parsed) = serde_json::from_str::<Value>(s)
+                    {
+                        collect_decoded_strings(&parsed, out);
+                    }
                 }
-            }
-            Value::Array(arr) => {
-                for item in arr {
-                    collect_decoded_strings(item, out);
+                Value::Array(arr) => {
+                    for item in arr {
+                        collect_decoded_strings(item, out);
+                    }
                 }
-            }
-            Value::Object(map) => {
-                for val in map.values() {
-                    collect_decoded_strings(val, out);
+                Value::Object(map) => {
+                    for val in map.values() {
+                        collect_decoded_strings(val, out);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    let canon_skill_dir = dunce::canonicalize(&skill_dir).unwrap();
-    let mut decoded_parts = Vec::new();
-    if let Some(payload_msgs) = reqs[1].pointer("/payload/messages") {
-        collect_decoded_strings(payload_msgs, &mut decoded_parts);
-    }
-    let decoded_receipt = decoded_parts.join("\n");
-    assert!(
-        decoded_receipt.contains("RUST_LINT_SKILL_SECRET_BODY"),
-        "Solaris native load_skill must inject materialized skill body into subsequent model request: {decoded_receipt}"
-    );
-    assert!(
-        decoded_receipt.contains(&format!(
-            "Base directory for this skill: {}",
-            canon_skill_dir.display()
-        )),
-        "load_skill receipt must include the skill base directory header: {decoded_receipt}"
-    );
-    let expected_rules_link = {
-        let joined = canon_skill_dir.join("references").join("rules.md");
-        let raw = format!("{}#clippy", joined.display());
-        let escaped = if raw.contains('\\') {
-            raw.replace('\\', "\\\\")
-        } else {
-            raw.clone()
+        let canon_skill_dir = dunce::canonicalize(&skill_dir).unwrap();
+        let mut decoded_parts = Vec::new();
+        if let Some(payload_msgs) = reqs[1].pointer("/payload/messages") {
+            collect_decoded_strings(payload_msgs, &mut decoded_parts);
+        }
+        let decoded_receipt = decoded_parts.join("\n");
+        assert!(
+            decoded_receipt.contains("RUST_LINT_SKILL_SECRET_BODY"),
+            "Solaris native load_skill must inject materialized skill body into subsequent model request: {decoded_receipt}"
+        );
+        assert!(
+            decoded_receipt.contains(&format!(
+                "Base directory for this skill: {}",
+                canon_skill_dir.display()
+            )),
+            "load_skill receipt must include the skill base directory header: {decoded_receipt}"
+        );
+        let expected_rules_link = {
+            let joined = canon_skill_dir.join("references").join("rules.md");
+            let raw = format!("{}#clippy", joined.display());
+            let escaped = if raw.contains('\\') {
+                raw.replace('\\', "\\\\")
+            } else {
+                raw.clone()
+            };
+            if raw.chars().any(char::is_whitespace) {
+                format!("[Rules](<{escaped}>)")
+            } else {
+                format!("[Rules]({escaped})")
+            }
         };
-        if raw.chars().any(char::is_whitespace) {
-            format!("[Rules](<{escaped}>)")
-        } else {
-            format!("[Rules]({escaped})")
-        }
-    };
-    assert!(
-        decoded_receipt.contains(&expected_rules_link),
-        "load_skill receipt must resolve relative Markdown links to contiguous absolute paths preserving #fragment: {decoded_receipt}"
-    );
-    assert!(
-        decoded_receipt.contains(&format!("{}/check.sh", canon_skill_dir.display())),
-        "load_skill receipt must expand ${{SKILL_DIR}} statically: {decoded_receipt}"
-    );
-    assert!(
-        !decoded_receipt.contains("description: Enforce strict clippy lints"),
-        "load_skill receipt must strip YAML frontmatter: {decoded_receipt}"
-    );
+        assert!(
+            decoded_receipt.contains(&expected_rules_link),
+            "load_skill receipt must resolve relative Markdown links to contiguous absolute paths preserving #fragment: {decoded_receipt}"
+        );
+        assert!(
+            decoded_receipt.contains(&format!("{}/check.sh", canon_skill_dir.display())),
+            "load_skill receipt must expand ${{SKILL_DIR}} statically: {decoded_receipt}"
+        );
+        assert!(
+            !decoded_receipt.contains("description: Enforce strict clippy lints"),
+            "load_skill receipt must strip YAML frontmatter: {decoded_receipt}"
+        );
+    }
 
     ctrl.shutdown().await;
 }
@@ -1925,12 +1933,14 @@ context_window = 128000
         .await
         .unwrap();
 
-    let reqs = proto.requests.lock().unwrap();
-    assert_eq!(
-        reqs[0].pointer("/provider/type").and_then(Value::as_str),
-        Some("anthropic-messages"),
-        "per-model api_backend override must route through anthropic-messages Solaris provider"
-    );
+    {
+        let reqs = proto.requests.lock().unwrap();
+        assert_eq!(
+            reqs[0].pointer("/provider/type").and_then(Value::as_str),
+            Some("anthropic-messages"),
+            "per-model api_backend override must route through anthropic-messages Solaris provider"
+        );
+    }
 
     ctrl.shutdown().await;
 }
@@ -3501,9 +3511,12 @@ async fn e2e_plain_enter_draft_steers_at_tool_step_boundary_and_respects_edit_ho
     let snap = ctrl.snapshot().await.unwrap();
     assert_eq!(snap.draft_queue.len(), 2);
     let held_id = snap.draft_queue[1].id.clone();
-    ctrl.queue_hold_for_edit(&held_id, "edit-tok-1".to_owned())
-        .await
-        .unwrap();
+    assert_eq!(
+        ctrl.queue_hold_for_edit(&held_id, "edit-tok-1".to_owned())
+            .await
+            .unwrap(),
+        Ok(1)
+    );
 
     // Approve the tool -> tool completes -> step-boundary steer drains draft #1 BEFORE Step 2!
     ctrl.resolve_interaction(
@@ -4404,5 +4417,965 @@ async fn e2e_solaris_v2_0_1_compaction_unit_spine_three_mode_recall_and_hot_relo
         .filter(|tc| tc.name == "recall_context")
         .collect();
     assert_eq!(recalled_calls.len(), 4);
+    ctrl.shutdown().await;
+}
+
+/// Regression (P0-1, P0-2, P0-3, P0-4, P1-2):
+/// 1. Explicit `prompt_id` watchdog query returns `Absent` (never falls back to previous `turns.last()`).
+/// 2. Direct idle `submit_prompt_with_skills_for` emits `UserPromptAccepted` + `QueueUpdated` + `prompt_id`
+///    on `TurnStarted`/`TurnCompleted`.
+/// 3. Busy queued draft retains client `prompt_id` in `DraftQueue`, reports `Queued` to watchdog, and
+///    WatchStream idle drain emits `UserPromptAccepted` with that `prompt_id` + `TurnCompleted(prompt_id)`.
+#[tokio::test]
+async fn e2e_direct_submit_watch_idle_drain_and_scoped_watchdog_identity() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let target_file = workspace.path().join("note.txt");
+    std::fs::write(&target_file, "hello\n").unwrap();
+
+    let edit_args = serde_json::to_string(&json!({
+        "file_path": target_file.to_string_lossy(),
+        "old_string": "hello",
+        "new_string": "world",
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        // Turn 1: direct idle submit with explicit client prompt_id.
+        json!({ "text": "TURN_ONE_DONE", "stop": "stop" }),
+        // Turn 2: pauses on search_replace approval; we enqueue a held draft, approve, finish Turn 2,
+        // then watch idle drain runs Draft -> Turn 3!
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_watch_idle_edit",
+                "name": "search_replace",
+                "arguments": edit_args,
+            }],
+        }),
+        json!({ "text": "TURN_TWO_DONE", "stop": "stop" }),
+        // Turn 3: triggered by WatchStream idle drain from DraftQueue.
+        json!({ "text": "TURN_THREE_QUEUED_DONE", "stop": "stop" }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+    let snap = ctrl
+        .new_session(NewSessionParams {
+            session_id: Some("sess-p0-queue-watchdog".to_owned()),
+            permission_mode: Some(PermissionMode::Ask),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.session_id.clone();
+
+    // 1. Direct idle submission with client prompt_id.
+    ctrl.submit_prompt_with_skills_for(
+        Some(&sid),
+        vec![ContentPart::text("first direct prompt")],
+        Vec::new(),
+        false,
+        Some("client-pid-1"),
+    )
+    .await
+    .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let mut saw_direct_accepted = false;
+    let mut saw_direct_queue_updated = false;
+    let mut saw_direct_started_pid = false;
+    let mut saw_direct_completed_pid = false;
+    let t1_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < t1_deadline
+        && !(saw_direct_accepted
+            && saw_direct_queue_updated
+            && saw_direct_started_pid
+            && saw_direct_completed_pid)
+    {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            match env.event {
+                RuntimeEvent::UserPromptAccepted {
+                    message_id: Some(ref mid),
+                    ref text,
+                    is_interjection: false,
+                    ..
+                } if mid == "client-pid-1" && text == "first direct prompt" => {
+                    saw_direct_accepted = true;
+                }
+                RuntimeEvent::QueueUpdated(ref items) if items.is_empty() => {
+                    saw_direct_queue_updated = true;
+                }
+                RuntimeEvent::TurnStarted {
+                    prompt_id: Some(ref pid),
+                    ..
+                } if pid == "client-pid-1" => {
+                    saw_direct_started_pid = true;
+                }
+                RuntimeEvent::TurnCompleted {
+                    prompt_id: Some(ref pid),
+                    ..
+                } if pid == "client-pid-1" => {
+                    saw_direct_completed_pid = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_direct_accepted, "direct submit must emit UserPromptAccepted");
+    assert!(
+        saw_direct_queue_updated,
+        "direct submit must emit QueueUpdated to reconcile optimistic client echoes"
+    );
+    assert!(saw_direct_started_pid, "TurnStarted must carry client prompt_id");
+    assert!(saw_direct_completed_pid, "TurnCompleted must carry client prompt_id");
+
+    // 2. Scoped watchdog query for an unknown prompt_id MUST return Absent, NOT Turn 1's Terminal!
+    assert_eq!(
+        ctrl.query_prompt_status_for(Some(&sid), Some("unseen-client-uuid"))
+            .await,
+        Some(grow_runtime::PromptStatusSnapshot::Absent),
+        "scoped watchdog query must never fall back to turns.last() from an earlier completed turn"
+    );
+
+    // 3. Submit Turn 2 which pauses on search_replace approval.
+    ctrl.submit_prompt_with_skills_for(
+        Some(&sid),
+        vec![ContentPart::text("run edit")],
+        Vec::new(),
+        false,
+        Some("client-pid-2"),
+    )
+    .await
+    .unwrap();
+    let approval_id = {
+        let mut found = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                && let RuntimeEvent::InteractionRequested(InteractionPrompt::ToolApproval {
+                    interaction_id,
+                    ..
+                }) = env.event
+            {
+                found = Some(interaction_id);
+                break;
+            }
+        }
+        found.expect("expected search_replace approval")
+    };
+
+    // Enqueue a draft while Turn 2 is active and immediately hold it so step-boundary steer skips it,
+    // then release it AFTER approving? Wait: to test WatchStream idle drain (P0-2) specifically,
+    // hold the draft during Turn 2's tool approval? Better: hold during tool step, wait until Turn 2
+    // completes with zero tools... Or approve with deny? No: hold while tool runs, wait for Turn 2
+    // to finish? If held while Turn 2 finishes, release_edit calls drain_next_ready_draft_if_idle.
+    // To exercise WatchStream's own idle drain (`project_watch_event` conversation_state idle):
+    // enqueue the draft AFTER search_replace finishes or during Turn 2's Step 2? No — we can enqueue
+    // TWO drafts while paused on search_replace: Draft A is steered at tool boundary, Draft B stays
+    // in DraftQueue until Turn 2 reaches WatchStream `idle`!
+    ctrl.submit_prompt_with_skills_for(
+        Some(&sid),
+        vec![ContentPart::text("step-steer draft A")],
+        Vec::new(),
+        false,
+        Some("client-pid-steer-a"),
+    )
+    .await
+    .unwrap();
+    ctrl.submit_prompt_with_skills_for(
+        Some(&sid),
+        vec![ContentPart::text("watch-idle draft B")],
+        Vec::new(),
+        false,
+        Some("client-pid-idle-b"),
+    )
+    .await
+    .unwrap();
+
+    // DraftQueue preserved exact client UUIDs and watchdog reports Queued with exact positions!
+    let q_snap = ctrl.snapshot_for(Some(&sid)).await.unwrap().draft_queue;
+    assert_eq!(q_snap.len(), 2);
+    assert_eq!(q_snap[0].id, "client-pid-steer-a");
+    assert_eq!(q_snap[1].id, "client-pid-idle-b");
+    assert_eq!(
+        ctrl.query_prompt_status_for(Some(&sid), Some("client-pid-idle-b"))
+            .await,
+        Some(grow_runtime::PromptStatusSnapshot::Queued { position: 1 })
+    );
+
+    // Approve search_replace -> Draft A steers Turn 2 Step 2 -> Turn 2 finishes ->
+    // WatchStream `conversation_state(idle)` automatically drains Draft B as Turn 3!
+    ctrl.resolve_interaction(
+        &approval_id,
+        InteractionResolution::ToolApproval {
+            approved: true,
+            remember_rule: None,
+            switch_mode: None,
+            feedback: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Wait until all 4 model requests have run (Turn 1 + Turn 2 step 1 + Turn 2 step 2 + Turn 3).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if proto.requests.lock().unwrap().len() >= 4
+            && !ctrl.is_session_busy(&sid).await
+            && ctrl.snapshot_for(Some(&sid)).await.unwrap().draft_queue.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let mut saw_watch_idle_prompt_accepted = false;
+    let mut saw_watch_idle_turn_completed_pid = false;
+    let t3_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < t3_deadline
+        && !(saw_watch_idle_prompt_accepted && saw_watch_idle_turn_completed_pid)
+    {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            match env.event {
+                RuntimeEvent::UserPromptAccepted {
+                    message_id: Some(ref mid),
+                    ref text,
+                    is_interjection: false,
+                    ..
+                } if mid == "client-pid-idle-b" && text == "watch-idle draft B" => {
+                    saw_watch_idle_prompt_accepted = true;
+                }
+                RuntimeEvent::TurnCompleted {
+                    prompt_id: Some(ref pid),
+                    ..
+                } if pid == "client-pid-idle-b" => {
+                    saw_watch_idle_turn_completed_pid = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_watch_idle_prompt_accepted,
+        "WatchStream idle drain must emit UserPromptAccepted with client prompt_id (P0-2)"
+    );
+    assert!(
+        saw_watch_idle_turn_completed_pid,
+        "WatchStream idle-drained turn must carry client prompt_id through Solaris requestId"
+    );
+    ctrl.shutdown().await;
+}
+
+/// Regression (P1-4): in a concurrent tool batch `[call_batch_fast, call_batch_slow]`,
+/// finishing `call_batch_fast` while sibling `call_batch_slow` is still running MUST NOT
+/// prematurely drain `DraftQueue` into Solaris `"steer"`. Once `call_batch_slow` finishes
+/// with `combine_queued_prompts` enabled, consecutive plain drafts combine into one steer
+/// with one `UserPromptAccepted` per item.
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_concurrent_tool_batch_defers_steer_until_batch_settles_and_combines_drafts() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    let flag1 = workspace.path().join("batch_flag_1");
+    let flag2 = workspace.path().join("batch_flag_2");
+
+    let cmd1_args = serde_json::to_string(&json!({
+        "command": format!("while [ ! -e {} ]; do /bin/sleep 0.01; done; echo FAST_OK", flag1.display()),
+        "description": "fast flag-gated batch tool 1",
+    }))
+    .unwrap();
+    let cmd2_args = serde_json::to_string(&json!({
+        "command": format!("while [ ! -e {} ]; do /bin/sleep 0.01; done; echo SLOW_OK", flag2.display()),
+        "description": "slow flag-gated batch tool 2",
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [
+                {
+                    "id": "call_batch_fast",
+                    "name": "run_terminal_command",
+                    "arguments": cmd1_args,
+                },
+                {
+                    "id": "call_batch_slow",
+                    "name": "run_terminal_command",
+                    "arguments": cmd2_args,
+                }
+            ],
+        }),
+        json!({ "text": "BATCH_DONE_WITH_COMBINED_STEER", "stop": "stop" }),
+        json!({ "text": "BATCH_DONE_AFTER_SETTLE", "stop": "stop" }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let mut rx = ctrl.subscribe();
+    let snap = ctrl
+        .new_session(NewSessionParams {
+            session_id: Some("sess-batch-steer".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.session_id.clone();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Run concurrent tools")], false)
+        .await
+        .unwrap();
+
+    // Wait until BOTH concurrent tool calls are actively Running.
+    let mut running_calls = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && running_calls.len() < 2 {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            && let RuntimeEvent::ToolCallState {
+                call_id,
+                status: ToolCallLifecycle::Running,
+                ..
+            } = env.event
+        {
+            running_calls.insert(call_id);
+        }
+    }
+    assert_eq!(running_calls.len(), 2, "expected both concurrent tools running");
+
+    // Enqueue two plain drafts while both tools are running and enable combining.
+    ctrl.set_combine_queued_prompts(true).await;
+    ctrl.submit_prompt_with_skills_for(
+        Some(&sid),
+        vec![ContentPart::text("first combined steer")],
+        Vec::new(),
+        false,
+        Some("comb-1"),
+    )
+    .await
+    .unwrap();
+    ctrl.submit_prompt_with_skills_for(
+        Some(&sid),
+        vec![ContentPart::text("second combined steer")],
+        Vec::new(),
+        false,
+        Some("comb-2"),
+    )
+    .await
+    .unwrap();
+
+    // Release ONLY Tool 1 (`call_batch_fast`) while Tool 2 (`call_batch_slow`) is STILL running!
+    std::fs::write(&flag1, b"go").unwrap();
+    let mut fast_completed = false;
+    let fast_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < fast_deadline && !fast_completed {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            && let RuntimeEvent::ToolCallState {
+                call_id,
+                status: ToolCallLifecycle::Completed,
+                ..
+            } = env.event
+            && call_id == "call_batch_fast"
+        {
+            fast_completed = true;
+        }
+    }
+    assert!(fast_completed, "expected call_batch_fast to complete");
+
+    // Drafts MUST remain in DraftQueue while call_batch_slow is still running!
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        ctrl.snapshot_for(Some(&sid)).await.unwrap().draft_queue.len(),
+        2,
+        "drafts must stay in DraftQueue until all foreground tools in the batch settle"
+    );
+
+    // Release Tool 2 -> batch completes -> both drafts combine into a single steer!
+    std::fs::write(&flag2, b"go").unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    assert!(ctrl.snapshot_for(Some(&sid)).await.unwrap().draft_queue.is_empty());
+    let recorded = proto.requests.lock().unwrap().clone();
+    assert!(
+        recorded.len() >= 2,
+        "expected follow-up model step after batch settles"
+    );
+    let final_req = recorded.last().unwrap().to_string();
+    assert!(
+        final_req.contains("first combined steer\\n\\nsecond combined steer"),
+        "expected combined steer text in follow-up request: {final_req}"
+    );
+
+    let mut accepted_ids = Vec::new();
+    let accept_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < accept_deadline && accepted_ids.len() < 2 {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await
+            && let RuntimeEvent::UserPromptAccepted {
+                message_id: Some(mid),
+                is_interjection: true,
+                ..
+            } = env.event
+        {
+            accepted_ids.push(mid);
+        }
+    }
+    assert_eq!(
+        accepted_ids,
+        vec!["comb-1".to_owned(), "comb-2".to_owned()],
+        "each combined item must emit its own UserPromptAccepted bubble"
+    );
+    ctrl.shutdown().await;
+}
+
+/// Regression (P2-1a): `/rewind` reconstructs `retained_plan`/`plan_approved`, syncs reverted
+/// `BehaviorId` from `main`'s `activeBinding`, and clears stale `DraftQueue` items.
+#[tokio::test]
+async fn e2e_rewind_reconstructs_plan_syncs_behavior_and_clears_draft_queue() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let submit_plan_args = serde_json::to_string(&json!({
+        "action": "submit",
+        "plan": "# Plan\n1. Do step A",
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        // Turn 1 in Normal mode.
+        json!({ "text": "NORMAL_TURN_OK", "stop": "stop" }),
+        // Turn 2 in Plan mode submits a plan.
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_plan_submit_rewind",
+                "name": "plan_control",
+                "arguments": submit_plan_args,
+            }],
+        }),
+        json!({ "text": "PLAN_APPROVED_AND_DONE", "stop": "stop" }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto),
+    );
+    let mut rx = ctrl.subscribe();
+    let snap = ctrl
+        .new_session(NewSessionParams {
+            session_id: Some("sess-rewind-state".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.session_id.clone();
+
+    // Run Turn 1 in Normal mode and capture a safe point right after it (before switching to Plan).
+    ctrl.submit_prompt(vec![ContentPart::text("hello normal")], false)
+        .await
+        .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let safe_point_before_plan = ctrl
+        .snapshot_for(Some(&sid))
+        .await
+        .unwrap()
+        .safe_points
+        .last()
+        .expect("safe point after Turn 1")
+        .point_id
+        .clone();
+
+    // Switch to Plan mode, submit a plan, and approve it.
+    ctrl.switch_behavior_for(Some(&sid), BehaviorId::Plan)
+        .await
+        .unwrap();
+    assert_eq!(
+        ctrl.snapshot_for(Some(&sid)).await.unwrap().behavior,
+        BehaviorId::Plan
+    );
+
+    ctrl.submit_prompt(vec![ContentPart::text("draft a plan")], false)
+        .await
+        .unwrap();
+    let plan_interaction = {
+        let mut found = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                && let RuntimeEvent::InteractionRequested(InteractionPrompt::PlanApproval {
+                    interaction_id,
+                    submission_id,
+                    ..
+                }) = env.event
+            {
+                found = Some((interaction_id, submission_id));
+                break;
+            }
+        }
+        found.expect("expected PlanApproval prompt")
+    };
+    // Stage a held draft in DraftQueue while Turn 2 is paused on PlanApproval so it stays queued
+    // after Turn 2 finishes, then verify explicit `/rewind` clears it alongside plan & behavior.
+    ctrl.submit_prompt_with_skills_for(
+        Some(&sid),
+        vec![ContentPart::text("stale draft from abandoned branch")],
+        Vec::new(),
+        false,
+        Some("stale-draft-rewind"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ctrl.queue_hold_for_edit_for(
+            Some(&sid),
+            "stale-draft-rewind",
+            Some(1),
+            "rewind-hold-1".to_owned(),
+        )
+        .await
+        .unwrap(),
+        Ok(1)
+    );
+
+    ctrl.resolve_interaction(
+        &plan_interaction.0,
+        InteractionResolution::PlanApproval {
+            outcome: grow_runtime::PlanApprovalOutcome::Approved,
+            feedback: None,
+            submission_id: Some(plan_interaction.1),
+            decision_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert!(
+        ctrl.retained_plan_state_for(Some(&sid)).await.is_some(),
+        "approved plan should be retained before rewind"
+    );
+    assert_eq!(
+        ctrl.snapshot_for(Some(&sid)).await.unwrap().draft_queue.len(),
+        1,
+        "held draft should remain queued prior to rewind"
+    );
+    // Approving Plan transitioned Plan -> Normal; now switch to Goal so rewind must also revert
+    // BehaviorId from Goal back to Normal and broadcast BehaviorChanged!
+    ctrl.switch_behavior_for(Some(&sid), BehaviorId::Goal)
+        .await
+        .unwrap();
+    assert_eq!(
+        ctrl.snapshot_for(Some(&sid)).await.unwrap().behavior,
+        BehaviorId::Goal
+    );
+    while rx.try_recv().is_ok() {}
+
+    // Rewind to before the Plan switch & submission.
+    let rewound_snap = ctrl
+        .rewind_session_for(Some(&sid), &safe_point_before_plan)
+        .await
+        .unwrap();
+    assert_eq!(
+        rewound_snap.behavior,
+        BehaviorId::Normal,
+        "rewind must restore BehaviorId::Normal from main's rewound activeBinding"
+    );
+    assert!(
+        ctrl.retained_plan_state_for(Some(&sid)).await.is_none(),
+        "rewind before plan submission must clear retained_plan"
+    );
+    assert!(
+        rewound_snap.draft_queue.is_empty(),
+        "explicit /rewind must clear stale DraftQueue items"
+    );
+    let mut saw_behavior_normal = false;
+    let mut saw_queue_cleared = false;
+    while let Ok(env) = rx.try_recv() {
+        match env.event {
+            RuntimeEvent::BehaviorChanged {
+                behavior: BehaviorId::Normal,
+                ..
+            } => saw_behavior_normal = true,
+            RuntimeEvent::QueueUpdated(items) if items.is_empty() => saw_queue_cleared = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_behavior_normal,
+        "rewind must broadcast RuntimeEvent::BehaviorChanged when behavior changes"
+    );
+    assert!(
+        saw_queue_cleared,
+        "rewind must broadcast RuntimeEvent::QueueUpdated([]) when clearing stale drafts"
+    );
+    ctrl.shutdown().await;
+}
+
+/// Regression (P2-1b + P2-1c): a detached background command exiting cleanly with `exit_code == 0`
+/// auto-wakes `"main"` via `post_to_inbox`, and `wait_for_background_work` does not return until
+/// both the background command AND the resulting `"main"` summary wake turn have settled.
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_background_exit_zero_wakes_main_and_wait_for_background_waits_for_summary_turn() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let bg_args = serde_json::to_string(&json!({
+        "command": "sleep 0.25 && echo BG_ZERO_EXIT_OK",
+        "description": "clean exit-0 bg task",
+        "is_background": true,
+    }))
+    .unwrap();
+
+    let proto = ScriptedProtocol::new(vec![
+        // Turn 1 Step 1: start detached background command.
+        json!({
+            "text": "",
+            "stop": "tools",
+            "toolCalls": [{
+                "id": "call_bg_zero",
+                "name": "run_terminal_command",
+                "arguments": bg_args,
+            }],
+        }),
+        // Turn 1 Step 2: settle Turn 1 while bg command is still sleeping.
+        json!({ "text": "TURN1_BG_STARTED", "stop": "stop" }),
+        // Turn 2: auto-woken when bg command exits with exit_code == 0!
+        json!({ "text": "TURN2_BG_ZERO_SUMMARY", "stop": "stop" }),
+    ]);
+
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto.clone()),
+    );
+    let snap = ctrl
+        .new_session(NewSessionParams {
+            session_id: Some("sess-bg-zero-wake".to_owned()),
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.session_id.clone();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Launch bg job")], false)
+        .await
+        .unwrap();
+
+    // Wait for Turn 1 to finish while the 250ms background command is still running.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if proto.requests.lock().unwrap().len() >= 2 && !ctrl.is_session_busy(&sid).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Now wait_for_background_work MUST wait for BOTH the background command AND Turn 2's wake summary!
+    ctrl.wait_for_background_work(Duration::from_secs(10)).await;
+
+    let requests = proto.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        3,
+        "exit_code == 0 background command must auto-wake main for Turn 2 and wait_for_background_work must wait until Turn 2 finishes"
+    );
+    let turn2_req = requests[2].to_string();
+    assert!(
+        turn2_req.contains("completed with exit code 0"),
+        "expected exit-0 wake event in Turn 2 prompt: {turn2_req}"
+    );
+    assert!(!ctrl.has_pending_background_or_root_work().await);
+    ctrl.shutdown().await;
+}
+
+/// Regression (P0 event reliability): a heavy burst of thousands of streaming deltas interleaved
+/// with a real tool call on an undrained receiver coalesces cleanly with ZERO lag, drops ZERO
+/// lifecycle/control events, and never reorders `TurnCompleted` ahead of trailing deltas.
+#[tokio::test]
+async fn e2e_heavy_delta_burst_preserves_control_events_and_strict_order() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "hello burst\n").unwrap();
+
+    let mut step1_frames = Vec::with_capacity(2_502);
+    let mut expected_step1_reasoning = String::new();
+    let mut expected_step1_text = String::new();
+    for i in 0..1_250 {
+        let r = format!("r{i}-");
+        expected_step1_reasoning.push_str(&r);
+        step1_frames.push(json!({"type": "delta", "kind": "reasoning", "text": r}));
+    }
+    for i in 0..1_250 {
+        let t = format!("s{i}-");
+        expected_step1_text.push_str(&t);
+        step1_frames.push(json!({"type": "delta", "kind": "text", "text": t}));
+    }
+    step1_frames.push(json!({
+        "type": "result",
+        "text": expected_step1_text,
+        "stop": "tools",
+        "toolCalls": [{
+            "id": "call_read_burst",
+            "name": "read_file",
+            "arguments": serde_json::to_string(&json!({
+                "target_file": workspace.path().join("note.txt").display().to_string()
+            })).unwrap()
+        }]
+    }));
+
+    let mut step2_frames = Vec::with_capacity(2_502);
+    let mut expected_step2_text = String::new();
+    for i in 0..2_500 {
+        let t = format!("f{i}-");
+        expected_step2_text.push_str(&t);
+        step2_frames.push(json!({"type": "delta", "kind": "text", "text": t}));
+    }
+    step2_frames.push(json!({"type": "delta", "kind": "text", "text": "FINAL_MARKER"}));
+    expected_step2_text.push_str("FINAL_MARKER");
+    step2_frames.push(json!({
+        "type": "result",
+        "text": expected_step2_text,
+        "stop": "stop"
+    }));
+
+    let proto = ScriptedProtocol::new(vec![Value::Array(step1_frames), Value::Array(step2_frames)]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto),
+    );
+    let snap = ctrl
+        .new_session(NewSessionParams {
+            permission_mode: Some(PermissionMode::AlwaysApprove),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut rx = ctrl.subscribe();
+
+    ctrl.submit_prompt(vec![ContentPart::text("Run burst test")], false)
+        .await
+        .unwrap();
+    // Deliberately do NOT drain `rx` until the entire multi-step burst turn has finished!
+    ctrl.wait_until_idle(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    let mut saw_started = false;
+    let mut saw_tool_completed = false;
+    let mut saw_completed = false;
+    let mut got_reasoning = String::new();
+    let mut got_text = String::new();
+
+    loop {
+        match rx.try_recv() {
+            Ok(env) if env.session_id.as_deref() == Some(snap.session_id.as_str()) => {
+                match env.event {
+                    RuntimeEvent::TurnStarted {
+                        conversation_id, ..
+                    } if conversation_id == "main" => {
+                        assert!(got_reasoning.is_empty() && got_text.is_empty());
+                        saw_started = true;
+                    }
+                    RuntimeEvent::ReasoningDelta {
+                        conversation_id,
+                        delta,
+                        ..
+                    } if conversation_id == "main" => {
+                        assert!(!saw_completed, "TurnCompleted overtook ReasoningDelta");
+                        got_reasoning.push_str(&delta);
+                    }
+                    RuntimeEvent::TextDelta {
+                        conversation_id,
+                        delta,
+                        ..
+                    } if conversation_id == "main" => {
+                        assert!(!saw_completed, "TurnCompleted overtook TextDelta");
+                        got_text.push_str(&delta);
+                    }
+                    RuntimeEvent::ToolCallState {
+                        conversation_id,
+                        call_id,
+                        status: ToolCallLifecycle::Completed,
+                        ..
+                    } if conversation_id == "main" && call_id == "call_read_burst" => {
+                        assert!(!saw_completed, "TurnCompleted overtook ToolCallState");
+                        saw_tool_completed = true;
+                    }
+                    RuntimeEvent::TurnCompleted {
+                        conversation_id, ..
+                    } if conversation_id == "main" => {
+                        assert!(
+                            got_text.ends_with("FINAL_MARKER"),
+                            "trailing delta must arrive before TurnCompleted"
+                        );
+                        saw_completed = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(grow_runtime::events::RuntimeTryRecvError::Empty) => break,
+            Err(other) => panic!("heavy delta burst must not lag or close: {other:?}"),
+        }
+    }
+
+    assert!(saw_started, "TurnStarted must not be dropped");
+    assert!(saw_tool_completed, "ToolCallState(Completed) must not be dropped");
+    assert!(saw_completed, "TurnCompleted must not be dropped");
+    assert_eq!(got_reasoning, expected_step1_reasoning);
+    assert_eq!(
+        got_text,
+        format!("{expected_step1_text}{expected_step2_text}")
+    );
+    ctrl.shutdown().await;
+}
+
+/// Regression (P0 event reliability): when a stalled subscriber's streaming delta budget overflows,
+/// ONLY streaming deltas are shed (`RuntimeTryRecvError::Lagged`), all lifecycle/tool control
+/// events stay intact in FIFO order, and `reconcile_main_turn_for` returns authoritative persisted
+/// text and completion status.
+#[tokio::test]
+async fn e2e_delta_budget_overflow_sheds_only_deltas_and_preserves_lifecycle_order() {
+    let workspace = tempfile::tempdir().unwrap();
+    let grow_home = tempfile::tempdir().unwrap();
+
+    let mut frames = Vec::new();
+    let mut full_text = String::new();
+    for i in 0..80 {
+        let piece = format!("chunk-{i:02}-payload ");
+        full_text.push_str(&piece);
+        frames.push(json!({"type": "delta", "kind": "text", "text": piece}));
+    }
+    frames.push(json!({
+        "type": "result",
+        "text": full_text,
+        "stop": "stop"
+    }));
+
+    let proto = ScriptedProtocol::new(vec![Value::Array(frames)]);
+    let ctrl = RuntimeController::new(
+        workspace.path().to_path_buf(),
+        Some(grow_home.path().to_path_buf()),
+        test_runtime_config(),
+        Some(proto),
+    );
+    let snap = ctrl.new_session(NewSessionParams::default()).await.unwrap();
+    let baseline_turn = ctrl.latest_main_turn_id_for(Some(&snap.session_id)).await;
+    let mut rx = ctrl.subscribe_with_config(grow_runtime::events::RuntimeEventChannelConfig {
+        max_delta_items: 1,
+        max_delta_bytes: 24,
+        max_coalesced_delta_bytes: 16,
+    });
+
+    ctrl.submit_prompt_with_skills_for(
+        Some(&snap.session_id),
+        vec![ContentPart::text("Overflow deltas")],
+        Vec::new(),
+        false,
+        Some("prompt-overflow-1"),
+    )
+    .await
+    .unwrap();
+    ctrl.wait_until_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    let mut saw_lagged = false;
+    let mut saw_started = false;
+    let mut saw_completed = false;
+    let mut saw_delta_after_completed = false;
+
+    loop {
+        match rx.try_recv() {
+            Ok(env) if env.session_id.as_deref() == Some(snap.session_id.as_str()) => {
+                match env.event {
+                    RuntimeEvent::TurnStarted {
+                        conversation_id, ..
+                    } if conversation_id == "main" => {
+                        assert!(!saw_completed);
+                        saw_started = true;
+                    }
+                    RuntimeEvent::TextDelta {
+                        conversation_id, ..
+                    } if conversation_id == "main" => {
+                        if saw_completed {
+                            saw_delta_after_completed = true;
+                        }
+                    }
+                    RuntimeEvent::TurnCompleted {
+                        conversation_id, ..
+                    } if conversation_id == "main" => {
+                        saw_completed = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(grow_runtime::events::RuntimeTryRecvError::Lagged(skipped)) => {
+                assert!(skipped > 0);
+                saw_lagged = true;
+            }
+            Err(grow_runtime::events::RuntimeTryRecvError::Empty) => break,
+            Err(grow_runtime::events::RuntimeTryRecvError::Closed) => break,
+        }
+    }
+
+    assert!(saw_lagged, "tight delta budget must report Lagged");
+    assert!(saw_started, "TurnStarted must survive delta overflow");
+    assert!(saw_completed, "TurnCompleted must survive delta overflow");
+    assert!(
+        !saw_delta_after_completed,
+        "TurnCompleted must never overtake surviving deltas"
+    );
+
+    let reconciled = ctrl
+        .reconcile_main_turn_for(
+            Some(&snap.session_id),
+            Some("prompt-overflow-1"),
+            baseline_turn.as_deref(),
+            snap.history.latest_index,
+        )
+        .await
+        .unwrap();
+    match reconciled {
+        grow_runtime::events::MainTurnReconcileState::Completed(done) => {
+            let text: String = done
+                .assistant_messages
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect();
+            assert_eq!(text, full_text);
+        }
+        other => panic!("expected reconciled Completed state, got {other:?}"),
+    }
     ctrl.shutdown().await;
 }

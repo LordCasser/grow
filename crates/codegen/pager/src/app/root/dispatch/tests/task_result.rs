@@ -32,7 +32,7 @@ fn bash_command_mid_turn_queues_locally_until_terminal_drain() {
         crate::app::session::QueueEntryKind::BashCommand
     );
     assert!(
-        agent.session.shared_queue.is_empty(),
+        agent.session.server_queue.is_empty(),
         "local bash must not synthesize a server queue echo"
     );
 
@@ -1414,11 +1414,8 @@ fn kill_nothing_live_with_status_stamps_real_terminal_status() {
     );
 }
 
-/// W4: a `Running` status response adopts the turn (turn-start shim) only
-/// while the prompt is still `TurnSubmitting` — the queue/changed path
-/// gates its own shim with the same `is_turn_submitting()` guard. From
-/// `TurnSubmitting` the shim renders the prompt block and enters
-/// `TurnRunning`.
+/// Event-driven snapshot reconciliation adopts `Running` via the turn-start
+/// shim ONLY while the prompt is still `TurnSubmitting`.
 #[test]
 fn running_status_shims_only_while_submitting() {
     let mut app = test_app_with_agent();
@@ -1427,21 +1424,16 @@ fn running_status_shims_only_while_submitting() {
         let agent = app.agents.get_mut(&id).unwrap();
         agent.session.state = AgentState::TurnSubmitting;
         agent.session.current_prompt_id = Some("pid-run".into());
-        agent.session.begin_prompt_status_query("pid-run");
         agent.apply_follow_ups("resp-1".into(), "pid-run", vec!["follow up".into()]);
     }
 
     let effects = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
+        Action::TaskComplete(TaskResult::TurnReconciled {
             agent_id: id,
             session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
-            query_generation: 1,
             prompt_id: Some("pid-run".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Running {
+            status: Some(grow_runtime::PromptStatusSnapshot::Running {
                 turn_start_ms: chrono::Utc::now().timestamp_millis() as u64,
             }),
         }),
@@ -1452,7 +1444,7 @@ fn running_status_shims_only_while_submitting() {
     let agent = &app.agents[&id];
     assert!(
         agent.session.state.is_turn_running(),
-        "a Running response must adopt the turn from Submitting"
+        "a Running reconciliation must adopt the turn from Submitting"
     );
     assert!(
         agent.follow_ups.is_none(),
@@ -1460,14 +1452,11 @@ fn running_status_shims_only_while_submitting() {
     );
     assert!(agent.session.turn_start_ms.is_some());
     assert!(agent.session.turn_started_at.is_some());
-    assert!(!agent.session.prompt_status_query_matches("pid-run"));
 }
 
-/// W4: once the turn is already `TurnRunning`, a further `Running` status
-/// response (the C1 watchdog's bounded re-poll, or a duplicate
-/// queue/changed + status delivery) must only refresh the anchors — never
-/// re-run the shim. Re-running it would start a second turn boundary and
-/// drop the current turn's follow-up chips.
+/// Once the turn is already `TurnRunning`, a live-snapshot `Running`
+/// reconciliation only refreshes anchors and skips the turn-start shim so
+/// follow-up chips are never dropped.
 #[test]
 fn running_status_skips_shim_when_turn_already_running() {
     let mut app = test_app_with_agent();
@@ -1476,21 +1465,16 @@ fn running_status_skips_shim_when_turn_already_running() {
         let agent = app.agents.get_mut(&id).unwrap();
         agent.session.state = AgentState::TurnRunning;
         agent.session.current_prompt_id = Some("pid-run".into());
-        agent.session.begin_prompt_status_query("pid-run");
         agent.apply_follow_ups("resp-1".into(), "pid-run", vec!["follow up".into()]);
     }
 
     let effects = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
+        Action::TaskComplete(TaskResult::TurnReconciled {
             agent_id: id,
             session_id: event_model::SessionId::new("test-session"),
             binding_epoch: 0,
-            query_generation: 1,
             prompt_id: Some("pid-run".into()),
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(crate::app::actions::PromptStatusWire::Running {
+            status: Some(grow_runtime::PromptStatusSnapshot::Running {
                 turn_start_ms: chrono::Utc::now().timestamp_millis() as u64,
             }),
         }),
@@ -1506,145 +1490,6 @@ fn running_status_skips_shim_when_turn_already_running() {
     );
     assert!(agent.session.turn_start_ms.is_some());
     assert!(agent.session.turn_started_at.is_some());
-    assert!(!agent.session.prompt_status_query_matches("pid-run"));
-}
-
-#[test]
-fn prompt_status_observations_project_waiting_copy_without_finalizing() {
-    use crate::stream::tracker::{TurnActivity, WaitingReason};
-    use crate::app::actions::PromptStatusWire;
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.state = AgentState::TurnRunning;
-        agent.session.current_prompt_id = Some("pid-observe".into());
-        agent
-            .session
-            .set_compaction_activity(Some(TurnActivity::Responding));
-    }
-
-    for (status, expected) in [
-        (PromptStatusWire::Unknown, WaitingReason::ObservationUnknown),
-        (PromptStatusWire::Settling, WaitingReason::Settling),
-    ] {
-        let generation = app.agents[&id]
-            .session
-            .begin_prompt_status_query("pid-observe");
-        let _ = dispatch(
-            Action::TaskComplete(TaskResult::PromptStatusResolved {
-                agent_id: id,
-                session_id: event_model::SessionId::new("test-session"),
-                binding_epoch: 0,
-                query_generation: generation,
-                prompt_id: Some("pid-observe".into()),
-                response_session_id: Some("test-session".into()),
-                response_control_epoch: Some("test-epoch".into()),
-                observation_source: Some("runtime".into()),
-                status: Ok(status),
-            }),
-            &mut app,
-        );
-
-        let agent = &app.agents[&id];
-        assert!(matches!(agent.session.state, AgentState::TurnRunning));
-        assert_eq!(
-            agent.session.prompt_status_waiting_reason,
-            Some(expected.clone())
-        );
-        assert_eq!(
-            agent.resolve_turn_activity(),
-            Some(TurnActivity::Waiting(expected))
-        );
-        assert_eq!(
-            agent.session.turn_activity(),
-            Some(TurnActivity::Responding),
-            "status observation must not overwrite tracker facts"
-        );
-    }
-
-    // Session lifecycle terminal evidence has no prompt identity, so it may
-    // describe delivery as pending but must not finalize the foreground turn.
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.current_prompt_id = None;
-    }
-    let generation = app.agents[&id].session.begin_lifecycle_status_query();
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::PromptStatusResolved {
-            agent_id: id,
-            session_id: event_model::SessionId::new("test-session"),
-            binding_epoch: 0,
-            query_generation: generation,
-            prompt_id: None,
-            response_session_id: Some("test-session".into()),
-            response_control_epoch: Some("test-epoch".into()),
-            observation_source: Some("runtime".into()),
-            status: Ok(PromptStatusWire::Terminal {
-                stop_reason: "completed".into(),
-                agent_result: None,
-            }),
-        }),
-        &mut app,
-    );
-    let agent = &app.agents[&id];
-    assert!(matches!(agent.session.state, AgentState::TurnRunning));
-    assert_eq!(
-        agent.session.prompt_status_waiting_reason,
-        Some(WaitingReason::DeliveryPending)
-    );
-    assert_eq!(
-        agent.resolve_turn_activity(),
-        Some(TurnActivity::Waiting(WaitingReason::DeliveryPending))
-    );
-}
-
-#[test]
-fn confirmed_running_or_queued_prompt_clears_observation_copy() {
-    use crate::stream::tracker::WaitingReason;
-    use crate::app::actions::PromptStatusWire;
-
-    let mut app = test_app_with_agent();
-    let id = AgentId(0);
-    for status in [
-        PromptStatusWire::Running {
-            turn_start_ms: chrono::Utc::now().timestamp_millis() as u64,
-        },
-        PromptStatusWire::Queued {
-            position: 1,
-            queue_version: 1,
-        },
-    ] {
-        {
-            let agent = app.agents.get_mut(&id).unwrap();
-            agent.session.state = AgentState::TurnRunning;
-            agent.session.current_prompt_id = Some("pid-confirmed".into());
-            agent.session.prompt_status_waiting_reason = Some(WaitingReason::ObservationUnknown);
-        }
-        let generation = app.agents[&id]
-            .session
-            .begin_prompt_status_query("pid-confirmed");
-        let _ = dispatch(
-            Action::TaskComplete(TaskResult::PromptStatusResolved {
-                agent_id: id,
-                session_id: event_model::SessionId::new("test-session"),
-                binding_epoch: 0,
-                query_generation: generation,
-                prompt_id: Some("pid-confirmed".into()),
-                response_session_id: Some("test-session".into()),
-                response_control_epoch: Some("test-epoch".into()),
-                observation_source: Some("runtime".into()),
-                status: Ok(status),
-            }),
-            &mut app,
-        );
-        assert_eq!(app.agents[&id].session.prompt_status_waiting_reason, None);
-        assert!(matches!(
-            app.agents[&id].session.state,
-            AgentState::TurnRunning
-        ));
-    }
 }
 
 #[test]

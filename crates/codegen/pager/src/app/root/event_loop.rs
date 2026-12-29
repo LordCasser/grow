@@ -3,7 +3,7 @@
 //! A thin `tokio::select!` loop. All input routing, rendering, and state
 //! management is delegated to [`AppView`]. The event loop only handles
 //! IO plumbing: terminal events, in-process runtime event broadcast, spawned task results,
-//! independent motion/UI/lifecycle/scroll deadlines, and hot-reloadable config changes.
+//! independent motion/UI/scroll deadlines, and hot-reloadable config changes.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use client_support::stderr::with_locked_stderr;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-use tokio::sync::broadcast;
+use grow_runtime::events::{RuntimeEventReceiver, RuntimeRecvError, RuntimeTryRecvError};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
@@ -701,7 +701,7 @@ fn run_pending_suspends(
 pub(crate) async fn run(
     terminal: &mut PagerTerminal,
     runtime: Arc<grow_runtime::RuntimeController>,
-    mut runtime_rx: broadcast::Receiver<grow_runtime::RuntimeEventEnvelope>,
+    mut runtime_rx: RuntimeEventReceiver,
     raw_config: &toml::Value,
     config_watcher: &mut ConfigWatcher,
     args: &PagerArgs,
@@ -1314,14 +1314,6 @@ pub(crate) async fn run(
             }
         };
 
-        let lifecycle_tick_at = dispatch::next_prompt_watchdog_deadline(&app);
-        let lifecycle_tick = async {
-            match lifecycle_tick_at {
-                Some(at) => sleep_until(at.into()).await,
-                None => std::future::pending().await,
-            }
-        };
-
         // Background workers publish immutable snapshots and wake this edge.
         // The edge is independent from both animation sampling and UI expiry.
         let async_view_update = crate::async_view::notifier().notified();
@@ -1454,13 +1446,6 @@ pub(crate) async fn run(
                     presenter.request_throttled(now, automatic_draw_interval(&app, min_draw_interval));
                     schedule_ui_maintenance(&mut ui_state_deadline, &mut app, tick_interval);
                 }
-                if lifecycle_deadline_due(lifecycle_tick_at, now.into_std())
-                    && let Some(effs) =
-                        dispatch::poll_stalled_prompt_submissions(&mut app, now.into_std())
-                    && process_effects(effs, &mut tasks, &mut app)
-                {
-                    break;
-                }
 
                 let mut state_changed = false;
                 let mut lagged = false;
@@ -1468,10 +1453,14 @@ pub(crate) async fn run(
                     Ok(ev) => {
                         state_changed |= runtime_handler::handle_runtime_event(ev, &mut app);
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                    Err(RuntimeRecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "pager: runtime event receiver shed streaming deltas; reconciling open sessions"
+                        );
                         lagged = true;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(RuntimeRecvError::Closed) => break,
                 }
                 if !app.pending_effects.is_empty() {
                     let effs = std::mem::take(&mut app.pending_effects);
@@ -1495,14 +1484,15 @@ pub(crate) async fn run(
                                 }
                             }
                         }
-                        Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        Err(RuntimeTryRecvError::Lagged(skipped)) => {
+                            drained += 1;
+                            tracing::warn!(
+                                skipped,
+                                "pager: runtime event receiver shed streaming deltas during drain; reconciling open sessions"
+                            );
                             lagged = true;
-                            break;
                         }
-                        Err(
-                            broadcast::error::TryRecvError::Empty
-                            | broadcast::error::TryRecvError::Closed,
-                        ) => break,
+                        Err(RuntimeTryRecvError::Empty | RuntimeTryRecvError::Closed) => break,
                     }
                 }
                 if should_exit {
@@ -1711,15 +1701,6 @@ pub(crate) async fn run(
                 }
             }
 
-            _ = lifecycle_tick => {
-                if let Some(effs) =
-                    dispatch::poll_stalled_prompt_submissions(&mut app, Instant::now().into_std())
-                    && process_effects(effs, &mut tasks, &mut app)
-                {
-                    break;
-                }
-            }
-
             _ = roster_poll => {
                 roster_poll_at = None;
                 let dashboard_open = matches!(app.active_view, ActiveView::AgentDashboard);
@@ -1830,10 +1811,6 @@ fn take_due_deadline(tick_at: &mut Option<Instant>, now: Instant) -> bool {
     } else {
         false
     }
-}
-
-fn lifecycle_deadline_due(deadline: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    deadline.is_some_and(|deadline| now >= deadline)
 }
 
 /// Decode `UiConfig` from an already-parsed effective config.
@@ -3062,17 +3039,6 @@ mod tests {
         assert!(take_due_deadline(&mut ui_state, now));
         assert!(animation.is_none());
         assert!(ui_state.is_none());
-    }
-
-    #[test]
-    fn simultaneous_animation_and_lifecycle_deadlines_are_independent() {
-        let now = Instant::now();
-        let mut animation = Some(now);
-        let lifecycle = Some(now.into_std());
-
-        assert!(take_due_deadline(&mut animation, now));
-        assert!(lifecycle_deadline_due(lifecycle, now.into_std()));
-        assert!(animation.is_none());
     }
 
     #[test]

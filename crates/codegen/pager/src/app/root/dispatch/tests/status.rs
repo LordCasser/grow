@@ -19,18 +19,15 @@ fn session_usage_response() -> grow_runtime::types::SessionUsageResponse {
 fn send_while_idle_with_nonempty_shared_queue_routes_to_server() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    // Two prompts already queued on the server (as a broadcast would leave
-    // things): populate the authoritative map AND mirror it into the agent.
-    app.push_optimistic_prompt_echo("test-session", "q1", "a", "prompt");
-    app.push_optimistic_prompt_echo("test-session", "q2", "b", "prompt");
+    // Two prompts already queued on the server in the per-session projection:
     {
-        let snapshot = app.shared_prompt_queue("test-session").cloned().unwrap();
         let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.server_queue.push_optimistic("q1", "a");
+        agent.session.server_queue.push_optimistic("q2", "b");
         // Turn-end window: locally Idle with no current prompt, but the
-        // server's queue (mirrored from the last broadcast) still has work.
+        // server's queue still has work.
         agent.session.state = AgentState::Idle;
         agent.session.current_prompt_id = None;
-        agent.session.shared_queue = snapshot;
         assert!(agent.session.pending_prompts.is_empty());
     }
 
@@ -55,10 +52,8 @@ fn send_while_idle_with_nonempty_shared_queue_routes_to_server() {
         app.agents[&id].session.current_prompt_id.is_none(),
         "must not set current_prompt_id locally for a server-queued prompt"
     );
-    // Echoed into the shared queue BEHIND the existing entries (position 3).
-    let q = app
-        .shared_prompt_queue("test-session")
-        .expect("optimistic echo present");
+    // Echoed into the single per-session projection BEHIND the existing entries (position 3).
+    let q = app.agents[&id].session.server_queue.items();
     assert_eq!(q.len(), 3, "c queued behind q1, q2");
     assert_eq!(q.last().map(|e| e.id.as_str()), Some(pid.as_str()));
     assert_eq!(q.last().map(|e| e.text.as_str()), Some("c"));

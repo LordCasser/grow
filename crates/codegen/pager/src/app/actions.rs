@@ -921,7 +921,10 @@ pub enum Effect {
         prompt_id: String,
     },
     CancelTurn {
+        agent_id: AgentId,
         session_id: event_model::SessionId,
+        binding_epoch: u32,
+        prompt_id: Option<String>,
         cancel_subagents: bool,
         pause_goal: bool,
         trigger: Option<CancelTrigger>,
@@ -1210,11 +1213,13 @@ pub enum Effect {
         session_id: event_model::SessionId,
         request: crate::slash::HostCommandRequest,
     },
-    QueryPromptStatus {
+    /// Event-driven one-shot reconciliation triggered when a live
+    /// `RuntimeEvent::Snapshot` (`slow-observer` / lag recovery) arrives while
+    /// the root view still has an open turn.
+    ReconcileTurnOnSnapshot {
         agent_id: AgentId,
         session_id: event_model::SessionId,
         binding_epoch: u32,
-        query_generation: u64,
         prompt_id: Option<String>,
     },
     ReadyInputIntent {
@@ -1391,32 +1396,6 @@ pub enum DoctorPlanningOutcome {
     RunLocally(String),
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum PromptStatusWire {
-    Unknown,
-    Absent,
-    TimedOut,
-    Settling,
-    Unavailable {
-        reason: String,
-    },
-    InvalidEvidence {
-        reason: String,
-    },
-    Queued {
-        position: usize,
-        queue_version: u64,
-    },
-    Running {
-        turn_start_ms: u64,
-    },
-    Terminal {
-        stop_reason: String,
-        agent_result: Option<String>,
-    },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlRpcOutcome {
     AuthoritativeUpdatePending,
@@ -1517,16 +1496,12 @@ pub enum TaskResult {
         agent_id: AgentId,
         error: String,
     },
-    PromptStatusResolved {
+    TurnReconciled {
         agent_id: AgentId,
         session_id: event_model::SessionId,
         binding_epoch: u32,
-        query_generation: u64,
         prompt_id: Option<String>,
-        response_session_id: Option<String>,
-        response_control_epoch: Option<String>,
-        observation_source: Option<String>,
-        status: Result<PromptStatusWire, String>,
+        status: Option<grow_runtime::PromptStatusSnapshot>,
     },
     InputIntentCheckpointed {
         agent_id: AgentId,
@@ -1681,10 +1656,19 @@ pub enum TaskResult {
         result: Result<ControlRpcOutcome, ControlRequestFailure>,
     },
     CancelComplete,
+    TurnCancelResolved {
+        agent_id: AgentId,
+        session_id: event_model::SessionId,
+        binding_epoch: u32,
+        prompt_id: Option<String>,
+        error: Option<String>,
+        status: Option<grow_runtime::PromptStatusSnapshot>,
+    },
     PromptWithdrawalComplete {
         session_id: event_model::SessionId,
         prompt_id: String,
         result: Result<String, String>,
+        fallback_status: Option<grow_runtime::PromptStatusSnapshot>,
     },
     KillSubagentComplete {
         session_id: event_model::SessionId,

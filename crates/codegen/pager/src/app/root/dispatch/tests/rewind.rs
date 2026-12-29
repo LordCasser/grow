@@ -67,6 +67,7 @@ fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
             grow_runtime::RuntimeEvent::TurnCancelled {
                 conversation_id: "main".into(),
                 turn_id: "withdrawn-turn".into(),
+                prompt_id: None,
             },
         ),
         &mut app,

@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-29
+skip_specs: true
+# 纯工程护栏与内部运行时/测试隔离卫生改造（Workspace Clippy 护栏与 worktree.rs never_loop 修复、LiveToolGateState::call_io_cache 多模态 base64 剥离与有界淘汰、build_session_toolset/AgentBuilder 单一权威审计留档、MOUSE_CAPTURE_ENABLED 线程局部测试隔离），不改变对外行为契约、工具协议或规范要求。

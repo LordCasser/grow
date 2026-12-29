@@ -1419,7 +1419,8 @@ impl AgentView {
         let queue_len = self.session.queue_len()
             + self
                 .session
-                .shared_queue
+                .server_queue
+                .items()
                 .iter()
                 .filter(|e| Some(e.id.as_str()) != running)
                 .count();

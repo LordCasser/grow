@@ -1695,7 +1695,10 @@ fn stop_top_level_activity(agent: &mut crate::app::agent_view::AgentView) -> Opt
                 agent.session.cancel_turn(&mut agent.scrollback);
             }
             effects.push(Effect::CancelTurn {
+                agent_id: agent.session.id,
                 session_id: session_id.clone(),
+                binding_epoch: agent.session_binding_epoch,
+                prompt_id: agent.session.current_prompt_id.clone(),
                 cancel_subagents: true,
                 pause_goal: activity.goal_active,
                 trigger: None,

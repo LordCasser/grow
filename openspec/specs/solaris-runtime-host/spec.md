@@ -41,3 +41,47 @@
 
 - **WHEN** `$GROW_HOME/config.toml` configures `[recall]` with valid `max_page_bytes` and `spine_max_bytes` (while a trusted project `.grow/config.toml` attempts to override `[recall]`) and later updates `[recall]` on disk
 - **THEN** `RuntimeConfig` retains the user's `[recall]` values, rejects out-of-range or unknown `[recall]` keys fail-closed, populates `ContextOptions.recall` on root and subagent `ProfileDefinition`s, and updates open session profile surfaces on hot-reload without rebuilding model catalogs.
+
+### Requirement: Turn lifecycle events carry authoritative prompt identity and enforce first-wins terminal gating
+`RuntimeEvent::{TurnStarted, TurnCompleted, TurnFailed, TurnCancelled}` SHALL carry `prompt_id: Option<String>` derived from Solaris `requestId` (`grow.<node>.<seq>.<prompt_id>`) or the local bash turn's `prompt_id`. In Pager, `TurnCompleted`, `TurnFailed`, and `TurnCancelled` for `"main"` SHALL NOT call `ensure_streaming_turn_active` or fabricate completion markers from `Idle` state, and SHALL pass the event's own identity (not self-compared against `current_prompt_id`) into `finalize_turn_from_durable_terminal` so duplicate, late, or cross-turn terminals are ignored by the first-wins gate.
+
+#### Scenario: Duplicate or late TurnCompleted while Idle produces no spurious marker
+- **WHEN** `"main"` is already `Idle` (e.g., finalized earlier by the watchdog or a prior terminal) and a late `RuntimeEvent::TurnCompleted` arrives
+- **THEN** Pager updates session usage if present without resurrecting the turn or appending a `"Worked for 0.0s"` completion marker
+
+#### Scenario: Old or wake TurnCompleted during TurnSubmitting does not kill the new prompt
+- **WHEN** Pager is in `TurnSubmitting` for `prompt_new` and `RuntimeEvent::TurnCompleted` arrives for an older turn `turn_old`
+- **THEN** Pager ignores the unrelated terminal, leaving `prompt_new` intact without prematurely closing it or clearing pending interactions
+
+### Requirement: Timeline rewind reconstructs host plan, behavior, and draft queue state
+`rewind_session_for_at_head` SHALL reconstruct `gate.retained_plan` via `reconstruct_retained_plan_state`, clear `gate.pending_plan_review`, update `state.plan_approved`, and synchronize `"main"`'s post-rewind `activeBinding` (`model`, `effort`, `behavior`, and active primary agent) into runtime state, persisted metadata, and live `RuntimeEvent` broadcasts. Explicit timeline `/rewind` calls SHALL clear stale `DraftQueue` items and emit `RuntimeEvent::QueueUpdated`, whereas `withdraw_prompt_for` SHALL preserve unrelated queued drafts.
+
+#### Scenario: Rewinding past an approved Plan and Behavior switch restores pre-branch host state
+- **WHEN** a session switches from `Normal` to `Plan`, approves a plan (`plan_approved == true`), and then executes `/rewind` to a safe point prior to the switch and plan submission
+- **THEN** `state.behavior` returns to `Normal`, `state.plan_approved` resets to `false`, `gate.retained_plan` and `gate.pending_plan_review` are cleared, and `RuntimeEvent::BehaviorChanged` is emitted
+
+### Requirement: Detached background tasks and monitors auto-wake main on natural completion unless already observed or killed
+In `spawn_tool_notification_pump`, `ToolNotification::TaskCompleted(snap)` SHALL update `gate.background_tasks` and emit `RuntimeEvent::BackgroundTasksUpdated`, and whenever `!snap.block_waited && !snap.explicitly_killed`, SHALL post a wakeable inbox event (`wake = "always"`) to `"main"` for both normal (`exit_code == 0`) and abnormal (non-zero exit or signal) completions as well as monitor natural exits. Tasks already consumed by a blocking waiter (`block_waited == true`) or explicitly killed (`explicitly_killed == true`) SHALL NOT generate a redundant wake event.
+
+#### Scenario: Background command exiting with code 0 wakes main automatically
+- **WHEN** a detached background bash command finishes with `exit_code == Some(0)`, `block_waited == false`, and `explicitly_killed == false`
+- **THEN** `grow-runtime` updates `background_tasks`, emits `BackgroundTasksUpdated`, and posts a `wake: "always"` inbox event to `"main"` so the agent resumes automatically
+
+#### Scenario: Blocking wait or explicit kill suppresses redundant completion wake
+- **WHEN** a background command finishes with `block_waited == true` or `explicitly_killed == true`
+- **THEN** `grow-runtime` updates `background_tasks` and emits `BackgroundTasksUpdated` without posting an inbox wake to `"main"`
+
+### Requirement: Ordered per-subscriber runtime event transport preserves non-delta control events without reordering
+`RuntimeController` and `RuntimeEventSender` SHALL deliver `RuntimeEventEnvelope`s to each subscriber via a single FIFO-ordered per-subscriber queue (`RuntimeEventReceiver`) using synchronous non-blocking `send` and weak-reference dead-subscriber pruning. Only high-frequency streaming delta events (`TextDelta`, `ReasoningDelta`, `ToolProgress`) SHALL be eligible for in-place tail coalescing (strictly behind any non-delta event barrier and without crossing turn, attempt, or text/reasoning kind boundaries) and bounded per-subscriber shedding (`max_delta_items`, `max_delta_bytes`). All non-delta control, lifecycle, tool-state, interaction, queue, retry, and snapshot events SHALL remain lossless and SHALL NOT overtake preceding retained streaming deltas.
+
+#### Scenario: Heavy streaming delta burst preserves ordering and drops no control events
+- **WHEN** a subscriber does not drain while thousands of `TextDelta`, `ReasoningDelta`, and `ToolProgress` frames interleave with `TurnStarted`, `ToolCallState`, `QueueUpdated`, `AttemptRetry`, and `TurnCompleted`
+- **THEN** contiguous compatible streaming deltas coalesce in place behind control barriers, no non-delta control or lifecycle event is dropped, and `TurnCompleted` is never delivered before preceding retained deltas of the same turn
+
+#### Scenario: Stalled subscriber exceeding delta budget sheds only streaming deltas and reports lag
+- **WHEN** a stalled subscriber accumulates unread streaming delta frames exceeding `max_delta_items` or `max_delta_bytes` while non-delta lifecycle events are also queued
+- **THEN** the queue sheds only oldest streaming deltas (compacting tombstones to keep memory bounded), surfaces `RuntimeRecvError::Lagged(n)` to the subscriber, and still delivers every queued non-delta control and lifecycle event in exact FIFO order
+
+#### Scenario: Dropped subscribers are pruned without blocking active senders or peers
+- **WHEN** one of multiple subscribers is dropped or stops draining
+- **THEN** `RuntimeEventSender::send` returns synchronously without awaiting, continues delivering normally to active subscribers, and prunes dropped subscribers without leaking memory

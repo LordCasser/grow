@@ -1,0 +1,13 @@
+# Tasks: Harden Runtime Event Delivery and Headless Lag Recovery
+
+- [x] 1. Author OpenSpec proposal, design, delta specs (`solaris-runtime-host`, `client-surfaces`), and tasks under `openspec/changes/harden-runtime-event-delivery/`.
+- [x] 2. Implement single-queue ordered `RuntimeEventSender` / `RuntimeEventReceiver` with barrier-respecting delta coalescing, bounded O(1)-amortized delta-only shedding, dead-subscriber pruning, and `MainTurnReconcileState` in `crates/grow-runtime/src/events.rs`.
+- [x] 3. Wire `RuntimeEventSender` / `RuntimeEventReceiver` and add `subscribe_with_config`, `latest_main_turn_id_for`, and `reconcile_main_turn_for` in `crates/grow-runtime/src/controller.rs`; fix `clippy::await_holding_lock` at `controller.rs:850`.
+- [x] 4. Update `crates/codegen/pager/src/app/root/event_loop.rs` to consume `RuntimeEventReceiver` / `RuntimeRecvError` / `RuntimeTryRecvError`.
+- [x] 5. Harden `crates/codegen/pager/src/headless.rs` with baseline turn/message tracking, `Lagged` + `Snapshot` reconciliation across main loop and cancel drain loop, format-safe backfill (`Plain`, `Json`, `StreamingJson`, `StreamingMessagesJson`), and injectable test writer / `run_headless_event_loop` helper.
+- [x] 6. Add deterministic regression tests in `crates/grow-runtime/src/events.rs`, `crates/grow-runtime/tests/e2e_runtime.rs` (plus fixing the 5 `await_holding_lock` test sites), and `crates/codegen/pager/src/headless_tests.rs` proving:
+  - Heavy delta bursts coalesce without dropping lifecycle/control events or reordering `TurnCompleted` ahead of trailing deltas.
+  - Forced delta-budget overflow sheds ONLY streaming deltas, preserves every control event in exact FIFO order, bounds memory/tombstones, and prunes dropped receivers.
+  - Headless recovers cleanly without hanging or corrupting output under receiver `Lagged`, Solaris `slow-observer` `Snapshot`, `--resume` prior-turn isolation, and cancel-drain lag.
+- [x] 7. Run `cargo test -p grow-runtime`, `cargo test -p pager --lib`, Clippy (`-D clippy::await_holding_lock -D clippy::large_enum_variant`), and `openspec validate --all --strict --no-interactive`; check off verified tasks and commit in share workspace.
+- [x] 8. Integrated verification & polish: add `drained += 1` inside `event_loop.rs` `RuntimeTryRecvError::Lagged` drain arm to enforce strict `RUNTIME_DRAIN_BATCH_MAX` bounding, wire `contract_harness.rs` to `RuntimeEventReceiver`/`RuntimeRecvError`, add cross-stream burst contract test `high_frequency_delta_burst_preserves_turn_completed_and_delta_ordering`, and verify full workspace `cargo clippy --workspace --all-targets` (`await_holding_lock = "deny"`).

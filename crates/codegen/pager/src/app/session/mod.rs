@@ -39,6 +39,170 @@ impl McpInitProgress {
     }
 }
 
+/// Single per-session projection of the runtime's authoritative `DraftQueue`
+/// merged with any unconfirmed client-side optimistic echoes keyed by `prompt_id`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ServerQueueProjection {
+    /// Merged queue items in display/drain order: authoritative server snapshot
+    /// items first, followed by still-unconfirmed optimistic echoes.
+    items: Vec<DraftQueueItem>,
+    /// Client `prompt_id`s currently present in `items` solely as unconfirmed
+    /// optimistic echoes awaiting `QueueUpdated`, `UserPromptAccepted`,
+    /// `TurnStarted`, or `PromptResponse(Err)`.
+    unconfirmed_ids: HashSet<String>,
+    /// Prompt ID of an unconfirmed optimistic echo for which the user already
+    /// triggered "Send now"; promoted to `Effect::QueueInterject` once an
+    /// authoritative `QueueUpdated` / live `Snapshot` confirms its version.
+    send_now_awaiting_confirm: Option<String>,
+}
+
+impl ServerQueueProjection {
+    pub(crate) fn items(&self) -> &[DraftQueueItem] {
+        &self.items
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.items.iter().any(|entry| entry.id == id)
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<&DraftQueueItem> {
+        self.items.iter().find(|entry| entry.id == id)
+    }
+
+    pub(crate) fn has_non_running(&self, running_prompt_id: Option<&str>) -> bool {
+        self.items
+            .iter()
+            .any(|entry| Some(entry.id.as_str()) != running_prompt_id)
+    }
+
+    pub(crate) fn is_unconfirmed(&self, prompt_id: &str) -> bool {
+        self.unconfirmed_ids.contains(prompt_id)
+    }
+
+    /// Push a client-side optimistic echo for an in-flight immediate send.
+    pub(crate) fn push_optimistic(
+        &mut self,
+        prompt_id: impl Into<String>,
+        text: impl Into<String>,
+    ) {
+        let prompt_id = prompt_id.into();
+        if self.items.iter().any(|entry| entry.id == prompt_id) {
+            return;
+        }
+        self.items.push(DraftQueueItem {
+            id: prompt_id.clone(),
+            version: 1,
+            text: text.into(),
+            attachments: Vec::new(),
+            skill_information: None,
+            held_by_edit_id: None,
+        });
+        self.unconfirmed_ids.insert(prompt_id);
+    }
+
+    /// Park a Send-Now intent against an unconfirmed optimistic echo until
+    /// `QueueUpdated` confirms its authoritative server version.
+    pub(crate) fn park_send_now(&mut self, prompt_id: String) {
+        self.send_now_awaiting_confirm = Some(prompt_id);
+    }
+
+    /// Reconcile an authoritative `RuntimeEvent::QueueUpdated` snapshot,
+    /// retaining still-unconfirmed optimistic echoes at the tail and returning
+    /// any parked Send-Now `(id, version)` that just became confirmed.
+    pub(crate) fn apply_server_update(
+        &mut self,
+        server_items: Vec<DraftQueueItem>,
+        running_prompt_id: Option<&str>,
+    ) -> Option<(String, u64)> {
+        let interject = self.resolve_parked_send_now(&server_items, running_prompt_id);
+        let surviving_unconfirmed: Vec<DraftQueueItem> = self
+            .items
+            .drain(..)
+            .filter(|entry| {
+                self.unconfirmed_ids.contains(&entry.id)
+                    && running_prompt_id != Some(entry.id.as_str())
+                    && !server_items.iter().any(|item| item.id == entry.id)
+            })
+            .collect();
+        self.unconfirmed_ids = surviving_unconfirmed
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect();
+        self.items = server_items;
+        self.items.extend(surviving_unconfirmed);
+        interject
+    }
+
+    /// Replace the authoritative queue items directly (clears optimistic state).
+    pub(crate) fn replace_authoritative(&mut self, server_items: Vec<DraftQueueItem>) {
+        self.items = server_items;
+        self.unconfirmed_ids.clear();
+        self.send_now_awaiting_confirm = None;
+    }
+
+    /// Retire an item (typically an optimistic echo or just-accepted draft) by
+    /// `prompt_id`. Returns `true` if `items` changed.
+    pub(crate) fn retire(&mut self, prompt_id: &str) -> bool {
+        self.unconfirmed_ids.remove(prompt_id);
+        if self.send_now_awaiting_confirm.as_deref() == Some(prompt_id) {
+            self.send_now_awaiting_confirm = None;
+        }
+        let before = self.items.len();
+        self.items.retain(|entry| entry.id != prompt_id);
+        self.items.len() != before
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        self.unconfirmed_ids.clear();
+        self.send_now_awaiting_confirm = None;
+    }
+
+    fn resolve_parked_send_now(
+        &mut self,
+        server_items: &[DraftQueueItem],
+        running_prompt_id: Option<&str>,
+    ) -> Option<(String, u64)> {
+        let awaiting = self.send_now_awaiting_confirm.as_deref()?;
+        if running_prompt_id == Some(awaiting) {
+            self.send_now_awaiting_confirm = None;
+            return None;
+        }
+        if let Some(confirmed) = server_items.iter().find(|item| item.id == awaiting) {
+            let resolved = (confirmed.id.clone(), confirmed.version);
+            self.send_now_awaiting_confirm = None;
+            return Some(resolved);
+        }
+        if !self.unconfirmed_ids.contains(awaiting) {
+            self.send_now_awaiting_confirm = None;
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn items_mut(&mut self) -> &mut Vec<DraftQueueItem> {
+        &mut self.items
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_unconfirmed_for_test(&mut self, prompt_id: impl Into<String>) {
+        self.unconfirmed_ids.insert(prompt_id.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unconfirmed_count(&self) -> usize {
+        self.unconfirmed_ids.len()
+    }
+}
+
 /// Unique local identifier for an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AgentId(pub usize);
@@ -743,8 +907,6 @@ pub struct AgentSession {
     pub(crate) pending_permission_count: usize,
     pub(crate) question_pending: bool,
     pending_extensions_fetch: bool,
-    optimistic_queue_ids: HashSet<String>,
-    send_now_awaiting_confirm: Option<String>,
     mcp_init_progress: Option<McpInitProgress>,
     session_agent_name: Option<String>,
     controls: SessionControlState,
@@ -753,10 +915,6 @@ pub struct AgentSession {
     pending_authoritative_model_change: Option<(String, Option<String>)>,
     pending_authoritative_agent_change: Option<String>,
     agent_metadata_revision: u64,
-    prompt_status_query_for: Option<(Option<String>, u64)>,
-    prompt_status_query_generation: u64,
-    pub(crate) prompt_status_retry_at: Option<Instant>,
-    pub(crate) prompt_status_control_epoch: Option<(String, String)>,
     pub prompt_history: Vec<String>,
     pub prompt_history_loading: bool,
     pub loading_replay: bool,
@@ -780,19 +938,18 @@ pub struct AgentSession {
     pub in_flight_prompt: Option<InFlightPrompt>,
     pub compact_held_prompt: Option<InFlightPrompt>,
     pub current_prompt_id: Option<String>,
+    /// Solaris `turn_id` currently bound to `current_prompt_id` on live streaming events.
+    pub(crate) active_runtime_turn_id: Option<String>,
     pub turn_start_ms: Option<i64>,
     pub turn_start_ms_prompt: Option<String>,
     pub turn_started_at: Option<Instant>,
-    pub(crate) last_prompt_event_at: Option<Instant>,
-    pub(crate) last_status_observed_at: Option<Instant>,
-    pub(crate) prompt_status_waiting_reason: Option<crate::stream::tracker::WaitingReason>,
     pub first_activity_logged_for: Option<Instant>,
     pub turn_paused_duration: Duration,
     pub turn_paused_wall: Duration,
     pub last_active_at: Option<Instant>,
     pub activity_started_at: Option<Instant>,
     pub(crate) last_activity: Option<TurnActivity>,
-    pub(crate) shared_queue: Vec<DraftQueueItem>,
+    pub(crate) server_queue: ServerQueueProjection,
     pub(crate) attached_as_viewer: bool,
     pub(crate) self_originated_prompt_ids: VecDeque<String>,
     pub(crate) rewound_prompt_ids: VecDeque<String>,
@@ -862,8 +1019,6 @@ impl AgentSession {
             pending_permission_count: 0,
             question_pending: false,
             pending_extensions_fetch: false,
-            optimistic_queue_ids: HashSet::new(),
-            send_now_awaiting_confirm: None,
             mcp_init_progress: None,
             session_agent_name: None,
             controls: SessionControlState::default(),
@@ -872,10 +1027,6 @@ impl AgentSession {
             pending_authoritative_model_change: None,
             pending_authoritative_agent_change: None,
             agent_metadata_revision: 0,
-            prompt_status_query_for: None,
-            prompt_status_query_generation: 0,
-            prompt_status_retry_at: None,
-            prompt_status_control_epoch: None,
             prompt_history: Vec::new(),
             prompt_history_loading: false,
             loading_replay: false,
@@ -899,19 +1050,17 @@ impl AgentSession {
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            active_runtime_turn_id: None,
             turn_start_ms: None,
             turn_start_ms_prompt: None,
             turn_started_at: None,
-            last_prompt_event_at: None,
-            last_status_observed_at: None,
-            prompt_status_waiting_reason: None,
             first_activity_logged_for: None,
             turn_paused_duration: Duration::ZERO,
             turn_paused_wall: Duration::ZERO,
             last_active_at: Some(Instant::now()),
             activity_started_at: None,
             last_activity: None,
-            shared_queue: Vec::new(),
+            server_queue: ServerQueueProjection::default(),
             attached_as_viewer: false,
             self_originated_prompt_ids: VecDeque::new(),
             rewound_prompt_ids: VecDeque::new(),
@@ -1595,114 +1744,6 @@ impl AgentSession {
             .token
     }
 
-    #[cfg(test)]
-    pub(crate) fn prompt_status_query_matches(&self, prompt_id: &str) -> bool {
-        self.prompt_status_query_matches_for(Some(prompt_id))
-    }
-
-    pub(crate) fn prompt_status_query_matches_for(&self, prompt_id: Option<&str>) -> bool {
-        self.prompt_status_query_for
-            .as_ref()
-            .is_some_and(|(query_prompt, _)| query_prompt.as_deref() == prompt_id)
-    }
-
-    pub(crate) fn begin_prompt_status_query(&mut self, prompt_id: impl Into<String>) -> u64 {
-        self.prompt_status_query_generation = self.prompt_status_query_generation.wrapping_add(1);
-        let generation = self.prompt_status_query_generation;
-        self.prompt_status_query_for = Some((Some(prompt_id.into()), generation));
-        self.prompt_status_retry_at = None;
-        generation
-    }
-
-    pub(crate) fn begin_lifecycle_status_query(&mut self) -> u64 {
-        self.prompt_status_query_generation = self.prompt_status_query_generation.wrapping_add(1);
-        let generation = self.prompt_status_query_generation;
-        self.prompt_status_query_for = Some((None, generation));
-        self.prompt_status_retry_at = None;
-        generation
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prompt_status_query_matches_generation(
-        &self,
-        prompt_id: &str,
-        generation: u64,
-    ) -> bool {
-        self.prompt_status_query_matches_generation_for(Some(prompt_id), generation)
-    }
-
-    pub(crate) fn prompt_status_query_matches_generation_for(
-        &self,
-        prompt_id: Option<&str>,
-        generation: u64,
-    ) -> bool {
-        self.prompt_status_query_for
-            .as_ref()
-            .is_some_and(|(query_prompt, query_generation)| {
-                query_prompt.as_deref() == prompt_id && *query_generation == generation
-            })
-    }
-
-    pub(crate) fn defer_prompt_status_retry(&mut self, now: Instant) {
-        self.prompt_status_retry_at = now.checked_add(Duration::from_secs(5));
-    }
-
-    pub(crate) fn clear_prompt_status_query(&mut self) {
-        self.prompt_status_query_for = None;
-        self.prompt_status_retry_at = None;
-    }
-
-    pub(crate) fn clear_prompt_status_observation(&mut self) {
-        self.prompt_status_waiting_reason = None;
-        self.clear_prompt_status_query();
-    }
-
-    pub(crate) fn mark_optimistic_queue_echo(&mut self, prompt_id: impl Into<String>) {
-        self.optimistic_queue_ids.insert(prompt_id.into());
-    }
-
-    pub(crate) fn has_optimistic_queue_echo(&self, prompt_id: &str) -> bool {
-        self.optimistic_queue_ids.contains(prompt_id)
-    }
-
-    pub(crate) fn park_send_now_until_queue_confirmation(&mut self, prompt_id: String) {
-        self.send_now_awaiting_confirm = Some(prompt_id);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resolve_send_now_awaiting_confirm(
-        &mut self,
-        broadcast_entries: &[(String, u64)],
-        running_prompt_id: Option<&str>,
-    ) -> Option<(String, u64)> {
-        self.optimistic_queue_ids.retain(|id| {
-            running_prompt_id != Some(id.as_str())
-                && !broadcast_entries.iter().any(|(eid, _)| eid == id)
-        });
-        let awaiting = self.send_now_awaiting_confirm.as_deref()?;
-        if running_prompt_id == Some(awaiting) {
-            self.send_now_awaiting_confirm = None;
-            return None;
-        }
-        if let Some((id, version)) = broadcast_entries.iter().find(|(eid, _)| eid == awaiting) {
-            self.send_now_awaiting_confirm = None;
-            return Some((id.clone(), *version));
-        }
-        None
-    }
-
-    pub(crate) fn note_queue_echo_retired(&mut self, prompt_id: &str) {
-        self.optimistic_queue_ids.remove(prompt_id);
-        if self.send_now_awaiting_confirm.as_deref() == Some(prompt_id) {
-            self.send_now_awaiting_confirm = None;
-        }
-    }
-
-    pub(crate) fn clear_queue_echo_state(&mut self) {
-        self.optimistic_queue_ids.clear();
-        self.send_now_awaiting_confirm = None;
-    }
-
     pub(crate) fn apply_full_context_info(&mut self, next: ContextInfo) {
         self.context_state = Some(next);
     }
@@ -1804,6 +1845,7 @@ impl AgentSession {
         self.model_failure_reported = false;
         self.tracker.finish_turn(scrollback);
         self.compact_held_prompt = None;
+        self.active_runtime_turn_id = None;
         self.tracker.set_session_cwd(&self.cwd);
         self.state = AgentState::TurnRunning;
         self.in_flight_prompt = None;
@@ -1817,6 +1859,7 @@ impl AgentSession {
         self.in_flight_prompt = None;
         self.compact_held_prompt = None;
         self.current_prompt_id = None;
+        self.active_runtime_turn_id = None;
     }
 
     pub fn has_running_bg_tasks(&self) -> bool {
@@ -1836,7 +1879,6 @@ impl AgentSession {
     pub fn cancel_turn(&mut self, _scrollback: &mut ScrollbackState) {
         if self.state.is_turn_running() {
             self.state = AgentState::TurnCancelling;
-            self.last_status_observed_at = Some(Instant::now());
         }
     }
 

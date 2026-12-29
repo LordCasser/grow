@@ -13,9 +13,11 @@
 //! The durable rail may only finalize a *terminal* turn state
 //! (`TurnRunning`/`TurnCancelling`). While a turn is still `TurnSubmitting`
 //! (the prompt RPC is in flight and the server has not confirmed the
-//! foreground) a durable terminal is **Ignored** — recovery from a lost
-//! submission is the prompt-status watchdog's job (Phase C). The PR rail is
-//! the driver's own RPC terminal and may finalize from `TurnSubmitting`.
+//! foreground) a durable terminal is **Ignored** so an unrelated prior/wake
+//! turn completion cannot kill the newly submitting prompt; submission errors
+//! settle via `PromptResponse`, and live `RuntimeEvent::Snapshot` resyncs
+//! settle via `TurnReconciled`. The PR rail is the driver's own RPC terminal
+//! and may finalize from `TurnSubmitting`.
 
 use std::time::Duration;
 
@@ -107,7 +109,7 @@ pub(in crate::app) struct TerminalMeta {
     /// Whether this signal may finalize from `TurnSubmitting`. The PR rail
     /// may (the driver's own RPC terminal is authoritative); the durable
     /// rail may not — a durable terminal during `TurnSubmitting` is Ignored
-    /// and recovery is the prompt-status watchdog's job (Phase C).
+    /// so an unrelated prior turn cannot close a newly submitting prompt.
     pub accepts_submitting: bool,
 }
 
@@ -149,7 +151,8 @@ pub(in crate::app) enum TerminalApply {
 /// either a driver or a viewer immediately. A later `PromptResponse`
 /// contributes only its extra metadata (see [`merge_finalized_pr_meta`]).
 /// A durable terminal while the turn is still `TurnSubmitting` is Ignored
-/// (the prompt-status watchdog owns that recovery; Phase C).
+/// until `TurnStarted` confirms foreground ownership (or `TurnReconciled`
+/// recovers from a live `Snapshot` resync).
 impl AgentView {
     pub(in crate::app) fn finalize_turn_from_durable_terminal(
         &mut self,
@@ -218,8 +221,8 @@ impl AgentView {
         }
         if !meta.accepts_submitting && !self.session.state.is_terminal_turn() {
             // Durable rail contract: while `TurnSubmitting` the server has not
-            // confirmed the foreground, so a durable terminal cannot be trusted
-            // to end the right turn; the prompt-status watchdog owns recovery.
+            // confirmed the foreground, so a durable terminal cannot close the
+            // newly submitting prompt.
             return TerminalOutcome::ignored();
         }
 

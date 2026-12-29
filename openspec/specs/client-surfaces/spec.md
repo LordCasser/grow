@@ -3627,28 +3627,6 @@ Resume SHALL 从同一 Timeline 截点恢复通信与普通正文，保留稳定
 - **WHEN** 当前 cursor 不能证明同一 Timeline 截点的 receipt 已完整应用
 - **THEN** 按原完整替换规则重建，不能因 display anchor 较早跳过该事实，重复 reload 不重复显示。
 
-### Requirement: Agent tree status reconciliation preserves freshness and binding
-
-Pager SHALL 对根和嵌套子代理执行有界状态核对，包括尚无当前 prompt identity 的 child lifecycle。每个目标最多一个实际在途查询，整体并发及重试速率有界。查询结果 SHALL 核对 session、适用的 child/prompt identity、当前视图绑定及运行实例；查询失败不得刷新最后确认存活或工作进展的时间。页面 SHALL 明确展示过期或无法确认的观察，不能仅因原状态是 Running 就持续声称正在等待模型响应。
-
-#### Scenario: Nested child loses its completion notification
-- **WHEN** 嵌套子页面只有 spawn 展示，完成通知丢失或其当前 prompt identity 不可得
-- **THEN** 失活检查、打开页面或重连按 child identity 发起有界核对，并展示已确认状态或状态未知。
-
-#### Scenario: Repeated failed probes
-- **WHEN** 多次查询失败且没有新的权威观察
-- **THEN** 最后确认时间保持不变，页面显示持续的观察缺口，重试按有界退避执行，不无限堆积请求。
-
-#### Scenario: Reply belongs to an earlier binding or incarnation
-- **WHEN** 原查询回复到达时，页面已重新绑定或目标执行实例已换代
-- **THEN** 原回复不改变新目标状态、不清除新目标查询标记，也不关闭新 turn。
-
-#### Scenario: Observation reports progress without terminal evidence
-- **WHEN** 查询确认执行仍活跃或正在结算，但没有该目标的持久终态
-- **THEN** 页面显示对应阶段，不因耗时长自动杀死子任务或伪造完成。
-
-证据与实施入口：`crates/codegen/pager/src/app/root/dispatch/turn.rs::poll_stalled_prompt_submissions`、`task_result.rs::PromptStatusResolved`、`crates/codegen/pager/src/app/root/effects/mod.rs`、`crates/codegen/pager/src/app/agent_view/session.rs`。
-
 ### Requirement: Unconfirmed drafts retain their original submission identity
 
 Pager 对未确认发送恢复的草稿 SHALL 保留原 session/prompt identity、请求摘要、可用的不可变快照及接纳未知 disposition，并遵守既有草稿单源与大小限制。自动恢复不得生成新身份派发。原请求重试 SHALL 核对原输入且使用精确原快照；快照不可得时只能核对状态或显式新发送。编辑内容的新发送必须是显式新意图。迟到 ACK 不得覆盖新绑定或删除用户的新编辑内容。
@@ -5854,21 +5832,6 @@ Pager 的顶栏 Goal 详情窗口 SHALL 提供可点击的复制入口与对应�
 - **WHEN** 用户在包含归档完成报告的 `Complete` Goal 详情窗口按下 `r`
 - **THEN** 将归档完成报告原文写入共享剪贴板并展示复制反馈；在未完成或无归档报告时按 `r` 不覆盖剪贴板。
 
-### Requirement: In-process runtime tool artifacts, prompt status, and structured tool outputs
-The runtime SHALL create the per-session files directory before initializing `ResourcesPersistence` so terminal logs write inside the session directory rather than `/dev`. `Effect::QueryPromptStatus` SHALL query live in-process runtime turn state and return a stable `"in-process"` control epoch so long-running turns do not trigger false identity-mismatch warnings. Watch-projected tool events SHALL carry cached tool arguments and structured `ToolOutput` payloads for UI rendering without polluting LLM tool outputs or logging spurious diff deserialization warnings on plain-text strings.
-
-#### Scenario: New session initializes terminal resource persistence in its own directory
-- **WHEN** `build_session_toolset` runs for a fresh session whose `session_files_dir` does not yet exist
-- **THEN** `session_files_dir` is created before `ResourcesPersistence::local` initializes and resource/terminal paths stay inside `session_files_dir`
-
-#### Scenario: Watchdog queries prompt status during an active in-process turn
-- **WHEN** Pager issues `Effect::QueryPromptStatus` against a resident in-process session
-- **THEN** the response carries `observation_source = "runtime"`, a stable `response_control_epoch`, and the live `Running`/`Queued`/`Terminal`/`Absent` status from Solaris
-
-#### Scenario: Edit tool completes and renders structured diff hunks cleanly
-- **WHEN** an edit tool (`search_replace` or `write`) completes via `grow-runtime`
-- **THEN** `RuntimeEvent::ToolCallState` supplies `raw_input` and structured `raw_output` so Pager extracts edit hunks without warning, and non-object `raw_output` values are ignored cleanly by `extract_edit_hunks`
-
 ### Requirement: Pager exit drains cleanup and lag recovery reconciles snapshot and history
 Exiting Pager from runtime-drained effects MUST run post-loop draft checkpointing and notification shutdown, lag recovery MUST reconcile both runtime snapshots and latest transcript history, and Hashline/`write` tools MUST map to their semantic `ToolKind` and edit approval layout.
 
@@ -5897,17 +5860,6 @@ Submitting a prompt or interjection containing pasted images MUST retain RAM-onl
 #### Scenario: Placeholder subagent receives authoritative metadata later
 - **WHEN** a subagent view was initially created from a live event before metadata arrived and subsequently receives `RuntimeEvent::SubagentUpdated` or `RuntimeEvent::Snapshot`
 - **THEN** Pager upgrades `subagent_type`, `description`, `model`, and `prompt` in place and marks the parent `SubagentBlock` dirty for redraw
-
-### Requirement: Live turn activity refreshes watchdog heartbeats and resolves child prompt status
-Pager MUST refresh `last_prompt_event_at` and clear stale unconfirmed waiting status whenever live runtime turn events arrive for either root or child conversations, and `RuntimeController::query_prompt_status_for` MUST resolve open child `conversation_id`s to their owning session and child turn state.
-
-#### Scenario: Active subagent streams tokens and tools past the watchdog window
-- **WHEN** a subagent emits `TurnStarted`, `ReasoningDelta`, `TextDelta`, `ToolCallState`, or `ToolProgress` events
-- **THEN** the child view updates `last_prompt_event_at` and clears any stale `ObservationUnknown` status instead of reporting `"Status unconfirmed..."`
-
-#### Scenario: Prompt status watchdog queries a running or completed child conversation
-- **WHEN** `RuntimeController::query_prompt_status_for` is invoked with an open child `conversation_id`
-- **THEN** the controller locates the owning session, inspects that child conversation's turns and active lifecycle, and returns authoritative `Running` or `Terminal` status rather than `None` (`Unavailable`)
 
 ### Requirement: Parent-to-subagent initial prompt renders as a distinct delegated prompt block
 Child conversations MUST render the initial prompt delegated by their parent conversation as a distinct delegated user-prompt block (accent stripe, `Delegated from <parent>` header, elevated prompt band, foldable and copyable) across both live execution and history replay without duplication. Multi-line delegated prompts SHALL default to a compact two-line collapsed layout: a header carrying a `▸` disclosure indicator and the exact hidden visual line count (`· +N lines`), followed by a single-line body preview; expanded foldable delegated prompts SHALL display `▾` in the header and all body lines, while single-line non-foldable delegated prompts SHALL display `↳` without a fold count.
@@ -6610,3 +6562,81 @@ Grow 启动时（除无副作用只读子命令 `--version`、`grow doctor`、`g
 #### Scenario: 内置 `/docs` 与 `/tutorial` 目录及文档对齐 Grow v3 配置与路径契约
 - **WHEN** 加载编译期嵌入的 `USER_GUIDE` 与 `TUTORIAL_TOPICS` 元数据和正文
 - **THEN** 标题摘要与正文均使用 `config.toml` 中的 `[pager]`、`[permissions]`、`[web_fetch]`、`[retry]`、`[recall]` 与 `$GROW_HOME/{state,cache,logs}/` 分层路径，不包含对独立 `pager.toml`、`sandbox.toml`、`.grow/commands/`、跨会话 `memory` 或失效章节链接的引用，且所有教程章节满足单篇不超过 50 行的精简约束。
+
+### Requirement: Headless wait-for-background retains event streaming until background work and root summary turns settle
+When `grow -p --wait-for-background` is enabled, the headless event loop SHALL NOT terminate stdout/JSON emission on the initial `"main"` `TurnCompleted` while detached non-monitor background tasks, active child conversations, or `"main"` wake/summary turns remain in progress (up to `background_wait_timeout`), and `RuntimeController::wait_for_background_work` SHALL also wait for `"main"` to settle out of `active` lifecycle before shutdown.
+
+#### Scenario: Subagent or background task triggers a main summary turn under --wait-for-background
+- **WHEN** `grow -p --wait-for-background` finishes Turn 1 while a child subagent or background command is still running, and that work finishes and wakes `"main"` for a final summary Turn 2
+- **THEN** headless continues streaming Turn 2 deltas and tool events to the emitter, waits until Turn 2 settles (or `background_wait_timeout` expires), and emits the final completion result without truncating Turn 2 during shutdown
+
+### Requirement: Headless event loop reconciles terminal state and output on lag or watch snapshot reconnect
+In `crates/codegen/pager/src/headless.rs`, the headless event loop and cancel drain loop SHALL handle both `RuntimeRecvError::Lagged` and `RuntimeEvent::Snapshot` (emitted on Solaris `WatchStream` `slow-observer` reconnect) by draining any already-queued events in order and reconciling `"main"` turn status strictly after the run's pre-submission baseline turn/message watermark against authoritative runtime state (`reconcile_main_turn_for` and `has_pending_background_or_root_work`). Headless SHALL NOT hang waiting for a missed terminal event, SHALL NOT misattribute a prior turn's terminal state on `--resume`, and SHALL backfill missing assistant text, reasoning, tool calls, usage, and structured output cleanly across `Plain`, `Json`, `StreamingJson`, and `StreamingMessagesJson` without duplicating already-emitted prefixes or corrupting JSON/NDJSON output.
+
+#### Scenario: Headless recovers cleanly when receiver delta budget overflows
+- **WHEN** a headless run hits `RuntimeRecvError::Lagged` during a heavy streaming burst
+- **THEN** headless continues draining non-droppable control/tool/terminal events, reconciles missing buffered output against persisted transcript state, emits valid terminal output (`Json` / `StreamingJson` / `StreamingMessagesJson` / `Plain`), and exits cleanly without hanging
+
+#### Scenario: Headless reconciles when Solaris watch reconnects via Snapshot after turn completion
+- **WHEN** Solaris `WatchStream` drops with `slow-observer` across turn completion and `spawn_watch_driver` emits `RuntimeEvent::Snapshot` without replaying `TurnCompleted`
+- **THEN** headless detects the durable terminal state via `reconcile_main_turn_for`, populates final text, usage, and structured output without hanging, and honors `--wait-for-background` before exiting
+
+#### Scenario: Resumed headless session does not exit early on a prior completed turn during lag reconciliation
+- **WHEN** `grow -p --resume <session_id>` already has completed historical turns and encounters `Lagged` or `Snapshot` while the new turn is still active
+- **THEN** reconciliation evaluates only turns created after the pre-submission baseline watermark, sees the run as still active, and waits for the new turn to settle
+
+### Requirement: In-process agent tree reconciliation preserves freshness and binding without timer polling
+
+In the in-process v3 runtime, Pager SHALL reconcile root and child turn lifecycle state via lossless live runtime events (`TurnStarted`, `TurnCompleted`, `TurnFailed`, `TurnCancelled`, `SubagentUpdated`), deterministic completion paths (`PromptResponse`, `TurnCancelResolved`, `PromptWithdrawalComplete`), and event-driven authoritative `RuntimeEvent::Snapshot` resyncs—without periodic timer-based `QueryPromptStatus` polling or synthetic `"in-process"` control epochs. Every asynchronous turn-reconciliation or cancel-resolution reply SHALL validate `agent_id`, `session_id`, `session_binding_epoch`, and `prompt_id` so a reply from an earlier binding never mutates a rebound view or closes a newer turn.
+
+#### Scenario: Live snapshot settles a stuck child view and reconciles an open root turn
+- **WHEN** a `WatchStream` `slow-observer` reconnect or lag recovery delivers a live `RuntimeEvent::Snapshot` while a child view still appears busy (with `SubagentEntry.lifecycle` terminal) and the root view has an open turn
+- **THEN** Pager immediately settles the finished child view from the snapshot and emits a single binding-checked `Effect::ReconcileTurnOnSnapshot` for the root turn rather than polling on a timer
+
+#### Scenario: Cancel during TurnSubmitting or failed withdrawal settles without hanging
+- **WHEN** the user cancels while a prompt is still `TurnSubmitting` (before Solaris creates a turn) or `withdraw_prompt_for` fails after cancellation already settled
+- **THEN** `TurnCancelResolved` or `PromptWithdrawalComplete` reconciles the authoritative in-process `PromptStatusSnapshot` once and transitions `TurnCancelling` cleanly to `Idle` (or reverts to `TurnRunning` with an error toast if cancellation failed while the turn is still running)
+
+#### Scenario: Reply belongs to an earlier binding or prompt
+- **WHEN** a `TurnReconciled` or `TurnCancelResolved` reply arrives after the agent view has rebound to a different session, incremented `session_binding_epoch`, or moved to a newer `prompt_id`
+- **THEN** Pager discards the stale reply without altering the new view's state or closing the active turn
+
+### Requirement: In-process runtime tool artifacts, event-driven turn reconciliation, and structured tool outputs
+
+The runtime SHALL create the per-session files directory before initializing `ResourcesPersistence` so terminal logs write inside the session directory rather than `/dev`. Pager SHALL NOT emit periodic `Effect::QueryPromptStatus` probes or synthetic `response_control_epoch = "in-process"` identity checks; instead, in-process turn reconciliation on cancel completion, withdrawal failure, and live `RuntimeEvent::Snapshot` resyncs SHALL query `RuntimeController::query_prompt_status_for` directly and consume its typed `PromptStatusSnapshot`. Watch-projected tool events SHALL carry cached tool arguments and structured `ToolOutput` payloads for UI rendering without polluting LLM tool outputs or logging spurious diff deserialization warnings on plain-text strings.
+
+#### Scenario: New session initializes terminal resource persistence in its own directory
+- **WHEN** `build_session_toolset` runs for a fresh session whose `session_files_dir` does not yet exist
+- **THEN** `session_files_dir` is created before `ResourcesPersistence::local` initializes and resource/terminal paths stay inside `session_files_dir`
+
+#### Scenario: Slow submission stays cleanly in TurnSubmitting without synthetic epoch warnings
+- **WHEN** a submitted prompt remains in `TurnSubmitting` while a `UserPromptSubmit` hook runs beyond 2 seconds in the in-process runtime
+- **THEN** Pager fires no periodic `QueryPromptStatus` probe and displays no `"Status unconfirmed…"` or control-epoch mismatch warning, settling deterministically when `TurnStarted`, `QueueUpdated`, or `PromptResponse(Err)` arrives
+
+#### Scenario: Edit tool completes and renders structured diff hunks cleanly
+- **WHEN** an edit tool (`search_replace` or `write`) completes via `grow-runtime`
+- **THEN** `RuntimeEvent::ToolCallState` supplies `raw_input` and structured `raw_output` so Pager extracts edit hunks without warning, and non-object `raw_output` values are ignored cleanly by `extract_edit_hunks`
+
+### Requirement: Child conversation status queries and snapshot hydration settle without watchdog heartbeats
+
+In the in-process v3 runtime, Pager SHALL NOT maintain polling watchdog heartbeat timers (`last_prompt_event_at` / `ObservationUnknown`) that mark long-running root or child turns as unconfirmed; `RuntimeController::query_prompt_status_for` MUST continue resolving open child `conversation_id`s to their owning session and child turn state, and authoritative `RuntimeEvent::Snapshot` hydration MUST settle finished child views cleanly.
+
+#### Scenario: Active subagent streams tokens and tools for an arbitrary duration without watchdog warnings
+- **WHEN** a subagent runs and streams `TurnStarted`, `ReasoningDelta`, `TextDelta`, `ToolCallState`, or `ToolProgress` events past 30 seconds
+- **THEN** Pager arms no watchdog timer and never displays `"Status unconfirmed…"` for the child view
+
+#### Scenario: Prompt status query resolves a running or completed child conversation
+- **WHEN** `RuntimeController::query_prompt_status_for` is invoked with an open child `conversation_id`
+- **THEN** the controller locates the owning session, inspects that child conversation's turns and active lifecycle, and returns authoritative `Running` or `Terminal` status rather than `None`
+
+### Requirement: Pager projects server queue state through a single per-session prompt_id source of truth
+
+Pager SHALL project server-authoritative queue state and unconfirmed in-flight optimistic echoes through a single per-session `ServerQueueProjection` owned by `AgentSession` keyed by `prompt_id`, without maintaining duplicate `AppView`-level `shared_prompt_queues` or `optimistic_prompt_echoes` hash maps. Authoritative `RuntimeEvent::QueueUpdated` and live same-session `RuntimeEvent::Snapshot` broadcasts SHALL confirm matching optimistic echoes, preserve still-unconfirmed tail echoes (so an in-flight checkpointed send is never silently dropped), and automatically dispatch any parked Send-Now `Effect::QueueInterject` with the confirmed item's version. Session rebind (`bind_session_id` / `unbind_session_id`), replay entry (`begin_replay_window`), full replay `Snapshot` hydration, and explicit `/rewind` (`dispatch_rewind_success`) SHALL clear stale optimistic echoes so queue state never leaks across sessions or `/rewind`.
+
+#### Scenario: Partial confirmation preserves still-unconfirmed echoes and dispatches parked Send-Now
+- **WHEN** the user submits two plain prompts `P1` and `P2` while a turn is running (creating unconfirmed echoes `[P1, P2]`), triggers Send-Now on `P1` before confirmation, and then receives `RuntimeEvent::QueueUpdated([P1(v1)])`
+- **THEN** `ServerQueueProjection` marks `P1` confirmed, retains `P2` as unconfirmed at the tail (`[P1(v1), P2]`), clears `P1` from the unconfirmed set, and emits `Effect::QueueInterject { id: P1, expected_version: 1 }`
+
+#### Scenario: Switching sessions or receiving a rewind snapshot clears stale server queue state
+- **WHEN** an `AgentView` holds queued items or an unconfirmed optimistic echo for session A and either binds to session B (`bind_session_id`), unbinds (`unbind_session_id`), or receives a `/rewind` `RuntimeEvent::Snapshot` with an empty `draft_queue`
+- **THEN** `ServerQueueProjection` clears all items, unconfirmed markers, and parked Send-Now state from session A and re-syncs the QueuePane

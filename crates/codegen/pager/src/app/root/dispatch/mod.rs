@@ -66,7 +66,6 @@ pub(crate) fn dispatch(
 pub(crate) use session::load::reconcile_controls_after_reconnect;
 pub(crate) use settings::ui::refresh_open_settings_modals;
 pub(crate) use status::commit_minimal_update_notice;
-pub(crate) use turn::{next_prompt_watchdog_deadline, poll_stalled_prompt_submissions};
 
 // Test-only consumers (cfg(test) mods elsewhere in the crate); a plain
 // re-export trips -D unused-imports in the lib build.
@@ -74,12 +73,6 @@ pub(crate) use turn::{next_prompt_watchdog_deadline, poll_stalled_prompt_submiss
 pub(crate) use ctx::{SwitchCause, switch_to_agent};
 #[cfg(test)]
 pub(crate) use settings::ui::{ROLLBACK_NO_ARM_TOAST, build_pager_snapshot};
-#[cfg(test)]
-pub(crate) use turn::PROMPT_STATUS_CANCEL_WATCHDOG_DELAY;
-#[cfg(test)]
-pub(crate) use turn::PROMPT_STATUS_RUNNING_WATCHDOG_DELAY;
-#[cfg(test)]
-pub(crate) use turn::PROMPT_STATUS_WATCHDOG_DELAY;
 
 #[cfg(test)]
 pub(crate) mod tests;

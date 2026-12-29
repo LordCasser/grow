@@ -72,7 +72,37 @@ pub struct PendingPlanReview {
 }
 
 const MAX_CACHED_TOOL_CALL_IO: usize = 128;
+/// Soft cumulative payload budget for `call_io_cache` so large text/byte outputs
+/// cannot accumulate across 128 turns while keeping the latest concurrent batch intact.
+const MAX_CACHED_TOOL_CALL_IO_BYTES: usize = 8 * 1024 * 1024;
+const MIN_RETAINED_TOOL_CALL_IO: usize = 8;
 const MAX_CACHED_MODEL_ERROR_DIAGS: usize = 64;
+
+fn estimate_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len(),
+        Value::Array(arr) => {
+            // Fast path for byte arrays (e.g. `BashOutput.output: Vec<u8>`), avoiding
+            // O(N) traversal over hundreds of thousands of numeric JSON nodes under lock.
+            if arr.first().is_some_and(Value::is_number) {
+                return arr.len().saturating_mul(std::mem::size_of::<Value>());
+            }
+            arr.iter()
+                .fold(0usize, |acc, item| acc.saturating_add(estimate_json_bytes(item)))
+        }
+        Value::Object(map) => map.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_json_bytes(v))
+        }),
+    }
+}
+
+fn estimate_call_io_bytes(io: &CachedToolCallIo) -> usize {
+    io.raw_input.as_ref().map_or(0, estimate_json_bytes)
+        .saturating_add(io.raw_output.as_ref().map_or(0, estimate_json_bytes))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CachedToolCallIo {
@@ -108,12 +138,14 @@ pub struct LiveToolGateState {
     pub model_error_diags: Mutex<indexmap::IndexMap<(String, String), CachedModelErrorDiag>>,
     pub turn_error_diags: Mutex<indexmap::IndexMap<(String, String), CachedModelErrorDiag>>,
     pub background_tasks: RwLock<HashMap<String, MonitorTaskEntry>>,
+    pub pending_bg_wakes: std::sync::atomic::AtomicUsize,
     pub scheduled_tasks: RwLock<HashMap<String, ScheduledTask>>,
     pub retained_plan: RwLock<Option<RetainedPlanState>>,
     pub pending_plan_review: parking_lot::Mutex<Option<PendingPlanReview>>,
     pub root_tool_activity_seq: std::sync::atomic::AtomicU64,
     pub last_seen_goal_activity_seq: std::sync::atomic::AtomicU64,
     pub goal_verify_completion: std::sync::atomic::AtomicBool,
+    pub combine_queued_prompts: std::sync::atomic::AtomicBool,
     /// Summarized or explicit short titles for child conversations (`conversation_id -> title`).
     pub child_titles: RwLock<HashMap<String, String>>,
     /// Guard set ensuring at most one background sideband title summary runs per child conversation.
@@ -148,12 +180,14 @@ impl LiveToolGateState {
             model_error_diags: Mutex::new(indexmap::IndexMap::new()),
             turn_error_diags: Mutex::new(indexmap::IndexMap::new()),
             background_tasks: RwLock::new(HashMap::new()),
+            pending_bg_wakes: std::sync::atomic::AtomicUsize::new(0),
             scheduled_tasks: RwLock::new(HashMap::new()),
             retained_plan: RwLock::new(None),
             pending_plan_review: parking_lot::Mutex::new(None),
             root_tool_activity_seq: std::sync::atomic::AtomicU64::new(0),
             last_seen_goal_activity_seq: std::sync::atomic::AtomicU64::new(0),
             goal_verify_completion: std::sync::atomic::AtomicBool::new(false),
+            combine_queued_prompts: std::sync::atomic::AtomicBool::new(false),
             child_titles: RwLock::new(HashMap::new()),
             child_title_claimed: Mutex::new(std::collections::HashSet::new()),
             last_published_usage_tokens: std::sync::atomic::AtomicU64::new(0),
@@ -185,6 +219,29 @@ impl LiveToolGateState {
             cache.shift_remove_index(0);
         }
         update(cache.entry(call_ref.to_owned()).or_default());
+        while cache.len() > MAX_CACHED_TOOL_CALL_IO {
+            let Some(evict_idx) = cache.keys().position(|k| k != call_ref) else {
+                break;
+            };
+            cache.shift_remove_index(evict_idx);
+        }
+        if cache.len() > MIN_RETAINED_TOOL_CALL_IO {
+            let mut total_bytes: usize = cache
+                .values()
+                .fold(0usize, |acc, io| acc.saturating_add(estimate_call_io_bytes(io)));
+            while cache.len() > MIN_RETAINED_TOOL_CALL_IO
+                && total_bytes > MAX_CACHED_TOOL_CALL_IO_BYTES
+            {
+                let Some(evict_idx) = cache.keys().position(|k| k != call_ref) else {
+                    break;
+                };
+                if let Some((_, removed)) = cache.shift_remove_index(evict_idx) {
+                    total_bytes = total_bytes.saturating_sub(estimate_call_io_bytes(&removed));
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     pub fn record_call_input(&self, call_ref: &str, raw_input: Value) {
@@ -217,6 +274,33 @@ impl LiveToolGateState {
             .lock()
             .get(call_ref)
             .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Take and release only `raw_output` for `call_ref` after terminal UI projection,
+    /// retaining `raw_input` (used later by `read_artifact` source-label resolution) and
+    /// `error` (used later by live transcript replay). Removes the map entry once empty.
+    pub fn take_call_output(&self, call_ref: &str) -> Option<Value> {
+        if call_ref.is_empty() {
+            return None;
+        }
+        let mut cache = self.call_io_cache.lock();
+        let entry = cache.get_mut(call_ref)?;
+        let out = entry.raw_output.take();
+        if entry.raw_input.is_none() && entry.error.is_none() {
+            cache.shift_remove(call_ref);
+        }
+        out
+    }
+
+    /// Pop and return the complete cached I/O entry for `call_ref`, evicting it immediately.
+    pub fn take_call_io(&self, call_ref: &str) -> CachedToolCallIo {
+        if call_ref.is_empty() {
+            return CachedToolCallIo::default();
+        }
+        self.call_io_cache
+            .lock()
+            .shift_remove(call_ref)
             .unwrap_or_default()
     }
 
@@ -369,6 +453,16 @@ impl LiveToolGateState {
         self.goal_verify_completion
             .load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    pub fn set_combine_queued_prompts(&self, enabled: bool) {
+        self.combine_queued_prompts
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn combine_queued_prompts_enabled(&self) -> bool {
+        self.combine_queued_prompts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 pub struct BuiltSessionToolset {
@@ -405,6 +499,14 @@ fn hashline_file_tool_configs(
 
 /// Build the local coding `Agent` + `ToolBridge` and wrap static core built-in tools
 /// (`group = "default"`) into Solaris `ToolDefinition`s.
+///
+/// Architectural boundary (audited 2026-12-29): we intentionally construct the local
+/// `ToolBridge` via `agent::AgentBuilder` instead of calling `ToolBridge::finalize_builder`
+/// directly here. `AgentBuilder::build()` is the single authority for preset toolset
+/// assembly, conditional `WebFetchTool`/`LspTool`/`WriteTool`/`PlanControlTool` injection,
+/// `web_fetch` parameter merging, `gate_background_bash_without_lifecycle`, provider tool-name
+/// filtering, and worktree git-root `.gitignore` seeding; bypassing it would duplicate that
+/// registration logic across `agent` and `grow-runtime`.
 ///
 /// Dynamic MCP tools are registered separately per-server via [`build_mcp_tool_group_update`]
 /// and `AgentServer::update_surface` under Solaris v0.8.0 `ToolPoolConfig::dynamic`.
@@ -815,7 +917,10 @@ fn wrap_native_tool(
 
             let outcome = match call_res {
                 Ok(run_res) => {
-                    gate.record_call_output(&ctx.call_ref, serde_json::to_value(&run_res.output).ok());
+                    gate.record_call_output(
+                        &ctx.call_ref,
+                        project_tool_output_for_cache(&run_res.output),
+                    );
 
                     let images = extract_multimodal_images(&run_res.output);
                     let result_json = json!({
@@ -840,7 +945,12 @@ fn wrap_native_tool(
             };
             if ctx.conversation_id == "main"
                 && !*ctx.cancel.borrow()
-                && crate::controller::drain_next_ready_draft_as_steer_from_gate(&gate).await
+                && crate::controller::drain_next_ready_draft_as_steer_from_gate(
+                    &gate,
+                    &ctx.turn_id,
+                    &ctx.call_ref,
+                )
+                .await
             {
                 gate.mark_step_boundary_drained(&ctx.call_ref);
             }
@@ -947,6 +1057,7 @@ fn wrap_mcp_tool(
             };
             let outcome = match call_res {
                 Ok(mcp_out) => {
+                    let cached_val = project_mcp_output_for_cache(&mcp_out);
                     let images: Vec<Value> = mcp_out
                         .images
                         .into_iter()
@@ -962,7 +1073,7 @@ fn wrap_mcp_tool(
                         "images": images,
                         "isError": mcp_out.is_error,
                     });
-                    gate.record_call_output(&ctx.call_ref, Some(val.clone()));
+                    gate.record_call_output(&ctx.call_ref, Some(cached_val));
                     let eff_cwd = ctx
                         .conversation_metadata
                         .as_ref()
@@ -993,7 +1104,12 @@ fn wrap_mcp_tool(
             };
             if ctx.conversation_id == "main"
                 && !*ctx.cancel.borrow()
-                && crate::controller::drain_next_ready_draft_as_steer_from_gate(&gate).await
+                && crate::controller::drain_next_ready_draft_as_steer_from_gate(
+                    &gate,
+                    &ctx.turn_id,
+                    &ctx.call_ref,
+                )
+                .await
             {
                 gate.mark_step_boundary_drained(&ctx.call_ref);
             }
@@ -1070,6 +1186,64 @@ fn build_model_parts_from_tool_val(val: &Value) -> Vec<ContentPart> {
         parts.push(ContentPart::text(""));
     }
     parts
+}
+
+/// Serialize a native [`ToolOutput`] for `LiveToolGateState::call_io_cache` without copying
+/// or retaining multi-MB Base64 image blobs, while keeping `ToolOutput` 100% deserializable
+/// for Pager UI projections (e.g. `ReadFileOutput::ImageContent(_)` and `FileContent`).
+fn project_tool_output_for_cache(output: &ToolOutput) -> Option<Value> {
+    match output {
+        ToolOutput::ReadFile(ReadFileOutput::ImageContent(img)) => {
+            let redacted = ToolOutput::ReadFile(ReadFileOutput::ImageContent(
+                tools::types::output::ImageContent {
+                    data: String::new(),
+                    mime_type: img.mime_type.clone(),
+                    annotations: img.annotations.clone(),
+                    uri: img.uri.clone(),
+                    meta: img.meta.clone(),
+                },
+            ));
+            serde_json::to_value(&redacted).ok()
+        }
+        ToolOutput::ReadFile(ReadFileOutput::FileContent(fc))
+            if !fc.extracted_images.is_empty() =>
+        {
+            let redacted = ToolOutput::ReadFile(ReadFileOutput::FileContent(
+                tools::types::output::FileContent {
+                    content: fc.content.clone(),
+                    absolute_path: fc.absolute_path.clone(),
+                    offset: fc.offset,
+                    limit: fc.limit,
+                    raw_output: fc.raw_output.clone(),
+                    total_lines: fc.total_lines,
+                    extracted_images: Vec::new(),
+                },
+            ));
+            serde_json::to_value(&redacted).ok()
+        }
+        other => serde_json::to_value(other).ok(),
+    }
+}
+
+/// Project an [`mcp::McpCallResult`] for `LiveToolGateState::call_io_cache`, preserving text,
+/// error status, and lightweight image metadata while omitting raw Base64 image payloads
+/// (Solaris's returned `val` retains full Base64 for `to_model_parts`).
+fn project_mcp_output_for_cache(mcp_out: &mcp::McpCallResult) -> Value {
+    let image_summaries: Vec<Value> = mcp_out
+        .images
+        .iter()
+        .map(|img| {
+            json!({
+                "mediaType": img.media_type,
+                "bytes": img.data_base64.len(),
+            })
+        })
+        .collect();
+    json!({
+        "promptText": mcp_out.content_text,
+        "images": image_summaries,
+        "isError": mcp_out.is_error,
+    })
 }
 
 fn extract_multimodal_images(output: &ToolOutput) -> Vec<Value> {
@@ -1785,10 +1959,18 @@ pub fn spawn_tool_notification_pump(
                     let _ = event_tx.send(RuntimeEvent::BackgroundTasksUpdated(snapshot));
                 }
                 ToolNotification::TaskCompleted(snap) => {
-                    let mut unexpected_service_failure = None;
+                    struct BgTaskWakePayload {
+                        task_id: String,
+                        cmd: String,
+                        is_monitor: bool,
+                        exit_code: Option<i32>,
+                        signal: Option<String>,
+                        output_file: String,
+                    }
+                    let mut wake_payload: Option<BgTaskWakePayload> = None;
                     let snapshot = {
                         let mut map = gate.background_tasks.write();
-                        if let Some(entry) = map.get_mut(&snap.task_id) {
+                        let (cmd, is_monitor, output_file) = if let Some(entry) = map.get_mut(&snap.task_id) {
                             entry.running = false;
                             entry.exit_code = snap.exit_code;
                             if snap.signal.is_some() || snap.exit_code.is_some() {
@@ -1799,26 +1981,90 @@ pub fn spawn_tool_notification_pump(
                             {
                                 entry.command = display_cmd.to_owned();
                             }
-                            if !entry.is_monitor && snap.exit_code.is_some_and(|c| c != 0) {
-                                unexpected_service_failure = Some((
-                                    snap.task_id.clone(),
-                                    entry.command.clone(),
-                                    snap.exit_code.unwrap_or(-1),
-                                ));
-                            }
+                            (
+                                entry.command.clone(),
+                                entry.is_monitor,
+                                entry.output_file.display().to_string(),
+                            )
+                        } else {
+                            let cmd = snap
+                                .display_command
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| snap.command.clone());
+                            let is_monitor = matches!(
+                                snap.kind,
+                                tools::computer::types::TaskKind::Monitor
+                            );
+                            (cmd, is_monitor, snap.output_file.display().to_string())
+                        };
+                        if !snap.block_waited && !snap.explicitly_killed {
+                            gate.pending_bg_wakes
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            wake_payload = Some(BgTaskWakePayload {
+                                task_id: snap.task_id.clone(),
+                                cmd,
+                                is_monitor,
+                                exit_code: snap.exit_code,
+                                signal: snap.signal.clone(),
+                                output_file,
+                            });
                         }
                         map.values().cloned().collect::<Vec<_>>()
                     };
                     let _ = event_tx.send(RuntimeEvent::BackgroundTasksUpdated(snapshot));
-                    if let Some((task_id, cmd, code)) = unexpected_service_failure {
-                        let mut opts = PostToInboxOptions::new(
-                            "service",
-                            format!(
-                                "Detached background task '{task_id}' (`{cmd}`) exited unexpectedly with code {code}."
-                            ),
-                        );
+                    if let Some(BgTaskWakePayload {
+                        task_id,
+                        cmd,
+                        is_monitor,
+                        exit_code,
+                        signal,
+                        output_file,
+                    }) = wake_payload
+                    {
+                        struct PendingWakeGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                        impl Drop for PendingWakeGuard<'_> {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            }
+                        }
+                        let _wake_guard = PendingWakeGuard(&gate.pending_bg_wakes);
+                        let status_desc = match (exit_code, signal.as_deref()) {
+                            (Some(0), None) => "completed with exit code 0".to_owned(),
+                            (Some(code), None) => format!("exited with code {code}"),
+                            (_, Some(sig)) => format!("terminated by signal {sig}"),
+                            (None, None) => "completed".to_owned(),
+                        };
+                        let (source, message) = if is_monitor {
+                            (
+                                "monitor",
+                                format!(
+                                    "Background monitor '{task_id}' (`{cmd}`) {status_desc}. Output log: {output_file}"
+                                ),
+                            )
+                        } else if exit_code.is_some_and(|c| c != 0) || signal.is_some() {
+                            (
+                                "service",
+                                format!(
+                                    "Detached background task '{task_id}' (`{cmd}`) {status_desc}. Output log: {output_file}"
+                                ),
+                            )
+                        } else {
+                            (
+                                "background_task",
+                                format!(
+                                    "Detached background task '{task_id}' (`{cmd}`) {status_desc}. Output log: {output_file}"
+                                ),
+                            )
+                        };
+                        let mut opts = PostToInboxOptions::new(source, message);
                         opts.conversation_id = Some("main".to_owned());
-                        opts.data = Some(json!({ "taskId": task_id, "exitCode": code }));
+                        opts.data = Some(json!({
+                            "taskId": task_id,
+                            "exitCode": exit_code,
+                            "signal": signal,
+                            "outputFile": output_file,
+                        }));
                         opts.wake = Some("always".to_owned());
                         let _ = session.post_to_inbox(opts).await;
                     }
@@ -2244,6 +2490,161 @@ mod tests {
         assert_eq!(
             schema["properties"]["nested"]["anyOf"][1],
             json!({ "enum": [1, 2] })
+        );
+    }
+
+    #[test]
+    fn call_io_cache_strips_native_image_base64_while_preserving_tool_output_deserialization() {
+        let huge_b64 = "A".repeat(64 * 1024);
+
+        // 1. ReadFileOutput::ImageContent keeps its exact `ToolOutput` deserializable variant
+        //    (required by Pager's ReadToolCallBlock projection) with `data` stripped to `""`,
+        //    while `extract_multimodal_images` still yields full Base64 for Solaris.
+        let image_output = ToolOutput::ReadFile(ReadFileOutput::ImageContent(
+            tools::types::output::ImageContent {
+                data: huge_b64.clone(),
+                mime_type: "image/png".to_owned(),
+                annotations: None,
+                uri: Some("file:///tmp/screenshot.png".to_owned()),
+                meta: None,
+            },
+        ));
+        let cached_image = project_tool_output_for_cache(&image_output)
+            .expect("ImageContent cache projection must succeed");
+        assert!(
+            !cached_image.to_string().contains(&huge_b64),
+            "raw Base64 image data must not enter call_io_cache"
+        );
+        let decoded: ToolOutput = serde_json::from_value(cached_image)
+            .expect("sanitized ImageContent must remain deserializable as ToolOutput");
+        match decoded {
+            ToolOutput::ReadFile(ReadFileOutput::ImageContent(img)) => {
+                assert!(img.data.is_empty());
+                assert_eq!(img.mime_type, "image/png");
+                assert_eq!(img.uri.as_deref(), Some("file:///tmp/screenshot.png"));
+            }
+            other => panic!("expected ReadFile(ImageContent), got {other:?}"),
+        }
+        let solaris_images = extract_multimodal_images(&image_output);
+        assert_eq!(solaris_images.len(), 1);
+        assert_eq!(solaris_images[0]["data"], json!(huge_b64));
+
+        // 2. ReadFileOutput::FileContent strips `extracted_images` while keeping text fields intact.
+        let pdf_output = ToolOutput::ReadFile(ReadFileOutput::FileContent(
+            tools::types::output::FileContent {
+                content: "Page 1 text".to_owned(),
+                absolute_path: PathBuf::from("/tmp/doc.pdf"),
+                offset: Some(0),
+                limit: Some(10),
+                raw_output: "Page 1 raw".to_owned(),
+                total_lines: 42,
+                extracted_images: vec![tools::util::base64_images::ExtractedImage {
+                    data: huge_b64.clone(),
+                    mime_type: "image/jpeg".to_owned(),
+                }],
+            },
+        ));
+        let cached_pdf = project_tool_output_for_cache(&pdf_output)
+            .expect("FileContent cache projection must succeed");
+        assert!(
+            !cached_pdf.to_string().contains(&huge_b64),
+            "extracted_images Base64 must not enter call_io_cache"
+        );
+        let decoded_pdf: ToolOutput = serde_json::from_value(cached_pdf)
+            .expect("sanitized FileContent must remain deserializable as ToolOutput");
+        match decoded_pdf {
+            ToolOutput::ReadFile(ReadFileOutput::FileContent(fc)) => {
+                assert_eq!(fc.raw_output, "Page 1 raw");
+                assert_eq!(fc.total_lines, 42);
+                assert_eq!(fc.offset, Some(0));
+                assert_eq!(fc.limit, Some(10));
+                assert!(fc.extracted_images.is_empty());
+            }
+            other => panic!("expected ReadFile(FileContent), got {other:?}"),
+        }
+        let solaris_pdf_images = extract_multimodal_images(&pdf_output);
+        assert_eq!(solaris_pdf_images.len(), 1);
+        assert_eq!(solaris_pdf_images[0]["data"], json!(huge_b64));
+    }
+
+    #[test]
+    fn call_io_cache_strips_mcp_image_base64_and_preserves_metadata() {
+        let huge_b64 = "B".repeat(32 * 1024);
+        let mcp_out = mcp::McpCallResult {
+            content_text: "Captured screenshot".to_owned(),
+            images: vec![mcp::McpImageContent {
+                media_type: "image/webp".to_owned(),
+                data_base64: huge_b64.clone(),
+            }],
+            is_error: false,
+        };
+        let cached = project_mcp_output_for_cache(&mcp_out);
+        assert!(!cached.to_string().contains(&huge_b64));
+        assert_eq!(cached["promptText"], json!("Captured screenshot"));
+        assert_eq!(cached["isError"], json!(false));
+        assert_eq!(
+            cached["images"],
+            json!([{ "mediaType": "image/webp", "bytes": huge_b64.len() }])
+        );
+    }
+
+    #[test]
+    fn call_io_cache_enforces_byte_budget_and_take_helpers() {
+        let gate = LiveToolGateState::new(
+            PermissionMode::Ask,
+            None,
+            PermissionRules::default(),
+            None,
+        );
+        // 12 entries x 1 MiB each exceeds MAX_CACHED_TOOL_CALL_IO_BYTES (8 MiB),
+        // so oldest entries are evicted down to the retained window while newest survive.
+        let one_mib = "x".repeat(1024 * 1024);
+        for i in 0..12 {
+            let key = format!("call:{i}");
+            gate.record_call_input(&key, json!({ "idx": i }));
+            gate.record_call_output(&key, Some(json!({ "text": one_mib })));
+        }
+        assert_eq!(
+            gate.call_io_cache.lock().len(),
+            MIN_RETAINED_TOOL_CALL_IO,
+            "byte-budget eviction must trim oldest oversized entries down to the retained window"
+        );
+        assert!(gate.get_call_io("call:0").raw_output.is_none());
+        assert!(gate.get_call_io("call:11").raw_output.is_some());
+
+        // `take_call_output` releases raw_output while retaining raw_input for later lookups.
+        let popped_out = gate.take_call_output("call:11");
+        assert!(popped_out.is_some());
+        let after_out = gate.get_call_io("call:11");
+        assert!(after_out.raw_output.is_none());
+        assert_eq!(after_out.raw_input, Some(json!({ "idx": 11 })));
+
+        // `take_call_io` consumes and removes the entry completely.
+        let popped_all = gate.take_call_io("call:11");
+        assert_eq!(popped_all.raw_input, Some(json!({ "idx": 11 })));
+        assert!(gate.get_call_io("call:11").raw_input.is_none());
+
+        // Entry with only `raw_output` is removed outright by `take_call_output`.
+        gate.record_call_output("call:only-out", Some(json!({"ok": true})));
+        assert_eq!(gate.take_call_output("call:only-out"), Some(json!({"ok": true})));
+        assert!(!gate.call_io_cache.lock().contains_key("call:only-out"));
+
+        // Updating the oldest cached entry with a payload exceeding the byte budget must
+        // never evict that entry itself (evicts newer non-target entries if needed instead).
+        let oldest_gate = LiveToolGateState::new(
+            PermissionMode::Ask,
+            None,
+            PermissionRules::default(),
+            None,
+        );
+        for i in 0..10 {
+            oldest_gate.record_call_input(&format!("c:{i}"), json!({ "idx": i }));
+        }
+        let nine_mib = "y".repeat(9 * 1024 * 1024);
+        oldest_gate.record_call_output("c:0", Some(json!({ "text": nine_mib })));
+        assert!(
+            oldest_gate.get_call_io("c:0").raw_output.is_some(),
+            "updating the oldest call_ref must never self-evict it"
         );
     }
 }
