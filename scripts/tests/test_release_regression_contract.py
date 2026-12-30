@@ -421,6 +421,43 @@ class ReleaseRegressionContractTests(unittest.TestCase):
                 with self.subTest(path=path.name, needle=needle):
                     self.assertNotIn(needle, text)
 
+    def test_local_coordination_avoids_macos_arm64_release_pool_contention(self) -> None:
+        native = job_block(LOCAL_COORD, "native")
+        matrix_match = re.search(r"^\s+os:\s*\[([^\]]+)\]", native, re.MULTILINE)
+        self.assertIsNotNone(matrix_match, "local-coordination native os matrix is missing")
+        assert matrix_match is not None
+        runners = [item.strip() for item in matrix_match.group(1).split(",")]
+        self.assertEqual(runners, ["macos-15-intel", "ubuntu-24.04", "windows-2025"])
+        self.assertNotIn("macos-15", runners)
+
+        catalog_match = re.search(
+            r"cat <<'JSONEOF'[^\n]*\n(?P<catalog>.*?)\n\s*JSONEOF",
+            RELEASE,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(catalog_match, "release platform catalog heredoc is missing")
+        assert catalog_match is not None
+        catalog = json.loads(catalog_match.group("catalog"))
+        macos_arm = next(entry for entry in catalog if entry["asset_platform"] == "macos-aarch64")
+        self.assertEqual(macos_arm["runner"], "macos-15")
+        self.assertTrue(macos_arm["smoke"])
+
+    def test_release_push_guard_deduplicates_only_release_pushes_and_keeps_workflow_call_unconditional(
+        self,
+    ) -> None:
+        expected_guard = (
+            "    if: ${{ github.event_name != 'push' || "
+            "!startsWith(github.event.head_commit.message, 'chore(release):') }}"
+        )
+        for name, source, job in (
+            ("local-coordination.yml", LOCAL_COORD, "native"),
+            ("core-regression.yml", CORE, "core"),
+            ("windows-session-storage.yml", WINDOWS, "session-creation"),
+        ):
+            with self.subTest(workflow=name, job=job):
+                block = job_block(source, job)
+                self.assertIn(expected_guard, block.splitlines())
+
     def test_all_workflow_yamls_parse_cleanly(self) -> None:
         try:
             import yaml  # type: ignore[import-not-found]

@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-30
+skip_specs: true
+skip_specs_reason: 仅调整 GitHub Actions CI 工作流 runner 调度与 release push 去重，不改变产品运行时行为或发布产物契约。

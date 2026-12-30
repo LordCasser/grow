@@ -56,6 +56,7 @@ concurrency:
 jobs:
   session-creation:
     name: Create and reopen a session
+    if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):') }}
     runs-on: windows-2025
     timeout-minutes: 90
     env:
