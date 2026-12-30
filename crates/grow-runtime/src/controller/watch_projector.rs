@@ -1422,12 +1422,25 @@ pub(super) async fn project_watch_event(
                     .get("effort")
                     .and_then(Value::as_str)
                     .and_then(parse_reasoning_effort);
+                let matched_staged_model = {
+                    let mut pending = state.pending_controls.lock();
+                    if pending
+                        .model
+                        .as_ref()
+                        .is_some_and(|(m, e)| m == &next_model && *e == next_effort)
+                    {
+                        pending.model = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
                 let changed = {
                     let cur_model = state.current_model.read();
                     let cur_effort = state.current_effort.read();
                     *cur_model != next_model || *cur_effort != next_effort
                 };
-                if changed {
+                if changed || matched_staged_model {
                     *state.current_model.write() = next_model.clone();
                     *state.current_effort.write() = next_effort;
                     let meta_snap = {
@@ -1437,6 +1450,11 @@ pub(super) async fn project_watch_event(
                         m.clone()
                     };
                     persist_session_metadata(session, &meta_snap).await;
+                    let _ = event_tx.send(RuntimeEvent::ModelChanged {
+                        session_id: state.session_id.clone(),
+                        model_id: next_model.clone(),
+                        effort: next_effort,
+                    });
                     let available_models: Vec<ModelInfo> = state
                         .live_models
                         .read()
@@ -1446,7 +1464,12 @@ pub(super) async fn project_watch_event(
                     let mut model_state = SessionModelState::new(next_model, available_models);
                     model_state.current_effort = next_effort;
                     let _ = event_tx.send(RuntimeEvent::ModelsUpdated(model_state));
-                    let _ = event_tx.send(RuntimeEvent::ContextUpdated(read_context_info(session)));
+                    let ctx = read_context_info(session);
+                    state
+                        .gate
+                        .last_published_context_tokens
+                        .store(ctx.used, Ordering::Release);
+                    let _ = event_tx.send(RuntimeEvent::ContextUpdated(ctx));
                 }
             }
         }

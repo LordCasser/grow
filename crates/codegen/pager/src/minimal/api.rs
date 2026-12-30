@@ -233,6 +233,12 @@ pub fn agent_current_model_name(agent: &AgentView) -> Option<String> {
     agent.session.models_for_display().current_model_name()
 }
 
+pub fn agent_prompt_model_label(agent: &AgentView) -> Option<String> {
+    agent
+        .session
+        .prompt_model_label(crate::appearance::cache::load_show_model_provider())
+}
+
 pub fn agent_reasoning_effort(agent: &AgentView) -> Option<grow_runtime::ReasoningEffort> {
     agent.session.models_for_display().reasoning_effort
 }
@@ -1744,6 +1750,36 @@ pub fn insert_scheduled_task_for_test(
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_show_thinking_blocks(enabled: bool) {
     crate::appearance::cache::set_show_thinking_blocks(enabled);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_show_model_provider_for_test(enabled: bool) {
+    crate::appearance::cache::set_show_model_provider(enabled);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn enqueue_model_control_for_test(
+    v: &mut AgentView,
+    model_id: grow_runtime::types::ModelId,
+    effort: Option<grow_runtime::ReasoningEffort>,
+) {
+    let _ = v.session.enqueue_control(
+        crate::app::session::PendingSessionControl::Model {
+            model_id,
+            effort,
+            effort_patch: false,
+        },
+    );
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn resolve_model_control_for_test(
+    v: &mut AgentView,
+    model_id: &grow_runtime::types::ModelId,
+    effort: Option<grow_runtime::ReasoningEffort>,
+) -> bool {
+    v.session.models.set_current(model_id.clone(), effort);
+    v.session.resolve_sampling_control(model_id, effort)
 }
 
 /// App-owned history deletion uses the same confirmation in both renderers.

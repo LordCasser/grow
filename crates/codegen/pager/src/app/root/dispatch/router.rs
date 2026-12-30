@@ -877,7 +877,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 && (agent.session.models.current.as_ref() != Some(&model_id)
                     || agent.session.models.reasoning_effort != effort)
             {
-                agent.show_toast(&format!("Model queued for next turn: {label}"));
+                agent.show_toast(&format!("Model switching at next step: {label}"));
             }
             queue::enqueue_model_control(
                 id,
@@ -912,7 +912,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 && (agent.session.models.current.as_ref() != Some(&model_id)
                     || agent.session.models.reasoning_effort != Some(effort))
             {
-                agent.show_toast(&format!("Model queued for next turn: {label}"));
+                agent.show_toast(&format!("Model switching at next step: {label}"));
             }
             queue::enqueue_effort_control(
                 id,

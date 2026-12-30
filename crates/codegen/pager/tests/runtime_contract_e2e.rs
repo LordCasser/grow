@@ -1638,3 +1638,146 @@ async fn high_frequency_delta_burst_preserves_turn_completed_and_delta_ordering(
 
     h.shutdown().await;
 }
+
+/// 13. Mid-turn model switch in a multi-step tool turn persistently displays `<old> → <new>`
+/// in the footer and `model → <new> (next step)` in `live_status`, then commits via Solaris
+/// `steer` at `BoundaryCommit` so Step 2 of the SAME turn executes on the new model and TUI
+/// settles with a confirmation toast (zero phantom turns).
+#[tokio::test]
+async fn mid_turn_model_switch_displays_transition_and_applies_on_next_step() {
+    let step1_started = Arc::new(Notify::new());
+    let step1_release = Arc::new(Notify::new());
+
+    let list_args = serde_json::to_string(&json!({"target_directory": "."})).unwrap();
+    let proto = ScriptedProtocol::new(vec![
+        ScriptedStep::HoldBeforeStream {
+            started: Arc::clone(&step1_started),
+            release: Arc::clone(&step1_release),
+            response: json!({
+                "text": "",
+                "toolCalls": [{
+                    "id": "call_switch_ls",
+                    "name": "list_dir",
+                    "arguments": list_args
+                }],
+                "stop": "tools",
+            }),
+        },
+        ScriptedStep::Complete(json!({
+            "text": "Finished step 2 on GPT-5 Pro.",
+            "stop": "stop",
+        })),
+    ]);
+
+    let mut cfg = test_runtime_config(PermissionMode::AlwaysApprove);
+    cfg.models.insert(
+        "openai/gpt-5-pro".to_owned(),
+        ResolvedModelEntry {
+            key: "openai/gpt-5-pro".to_owned(),
+            provider_id: "openai".to_owned(),
+            wire_model: "gpt-5-pro".to_owned(),
+            display_name: "GPT-5 Pro".to_owned(),
+            protocol: ProviderProtocol::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some("sk-test-openai".to_owned()),
+            env_key: None,
+            extra_headers: IndexMap::new(),
+            context_window: 256_000,
+            max_output_tokens: 16_384,
+            supports_images: true,
+            reasoning_efforts: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+        },
+    );
+
+    let mut h = ContractHarness::new(cfg, Arc::clone(&proto) as Arc<dyn Protocol>);
+    let _sid = h.new_session().await;
+
+    h.dispatch(Action::SendPrompt("Inspect repo then summarize".into()));
+    let started_fut = step1_started.notified();
+    tokio::pin!(started_fut);
+    let mut started = false;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !started || !h.is_turn_running() {
+        assert!(tokio::time::Instant::now() < deadline, "step 1 did not start");
+        tokio::select! {
+            _ = &mut started_fut, if !started => started = true,
+            _ = h.pump_once(Duration::from_millis(25)) => {}
+        }
+    }
+
+    // Switch model mid-turn while step 1 is in flight.
+    h.dispatch(Action::SwitchModel {
+        model_id: grow_runtime::types::ModelId::new("openai/gpt-5-pro"),
+        effort: Some(ReasoningEffort::High),
+    });
+
+    // Persistent TUI indicators must be visible immediately while step 1 is still active.
+    assert_eq!(
+        h.prompt_model_label(false).as_deref(),
+        Some("GPT-5 → GPT-5 Pro (high)")
+    );
+    assert_eq!(
+        h.live_status(120).as_deref(),
+        Some("model → GPT-5 Pro (high) (next step)")
+    );
+    assert!(
+        h.active_toast()
+            .is_some_and(|t| t.contains("switching at next step"))
+    );
+
+    // Wait for SwitchModel effect task to finish sending Solaris steer before releasing step 1.
+    h.pump_until(TIMEOUT, |h| !h.has_pending_tasks()).await;
+    // Still visibly transitioning until BoundaryCommit commits it!
+    assert_eq!(
+        h.prompt_model_label(false).as_deref(),
+        Some("GPT-5 → GPT-5 Pro (high)")
+    );
+
+    // Release step 1 -> tool executes -> BoundaryCommit applies GPT-5 Pro -> step 2 runs on it.
+    step1_release.notify_waiters();
+    h.pump_until(TIMEOUT, |h| {
+        h.is_idle() && h.turn_completed_blocks().len() == 1 && !h.has_pending_tasks()
+    })
+    .await;
+
+    // Verify Step 1 ran on `gpt-5` and Step 2 of the SAME turn ran on `gpt-5-pro`.
+    let reqs = proto.recorded_requests();
+    let models: Vec<&str> = reqs
+        .iter()
+        .filter_map(|r| {
+            r.pointer("/model/id")
+                .or_else(|| r.pointer("/payload/model"))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert_eq!(
+        models,
+        vec!["gpt-5", "gpt-5-pro"],
+        "step 2 inside the same turn must execute on gpt-5-pro: {reqs:?}"
+    );
+
+    // Footer and live_status must have settled cleanly with confirmation toast and no phantom turn.
+    assert_eq!(
+        h.prompt_model_label(false).as_deref(),
+        Some("GPT-5 Pro (high)")
+    );
+    assert_eq!(h.live_status(120), None);
+    assert!(
+        h.active_toast()
+            .is_some_and(|t| t.contains("Model switched") && t.contains("GPT-5 Pro (high)")),
+        "expected switched confirmation toast, got {:?}",
+        h.active_toast()
+    );
+    assert_eq!(h.turn_completed_blocks().len(), 1);
+    assert!(
+        h.assistant_texts()
+            .last()
+            .is_some_and(|t| t.contains("Finished step 2 on GPT-5 Pro."))
+    );
+
+    h.shutdown().await;
+}

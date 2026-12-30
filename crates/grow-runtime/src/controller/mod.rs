@@ -319,6 +319,10 @@ struct PendingControlUpdates {
     model: Option<(String, Option<ReasoningEffort>)>,
     agent: Option<AgentDefinition>,
     behavior: Option<BehaviorId>,
+    /// Preserves an explicit mid-turn `/model` or `/effort` choice against a
+    /// concurrently staged `/agent` frontmatter default when the model switch
+    /// commits early via Solaris `steer` and the agent switch flushes at `idle`.
+    preserve_explicit_effort: bool,
 }
 
 impl PendingControlUpdates {

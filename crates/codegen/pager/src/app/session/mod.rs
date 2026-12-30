@@ -1573,12 +1573,125 @@ impl AgentSession {
         }
     }
 
+    fn pending_sampling_transition(
+        &self,
+        show_provider: bool,
+    ) -> Option<(bool, String, Option<ReasoningEffort>, String)> {
+        self.session_id.as_ref()?;
+        let PendingSessionControl::Model {
+            model_id,
+            effort,
+            effort_patch,
+        } = &self.controls.sampling.in_flight.as_ref()?.control
+        else {
+            return None;
+        };
+        let target_effort = (*effort).or_else(|| {
+            (!*effort_patch)
+                .then(|| {
+                    self.models
+                        .available
+                        .get(model_id)
+                        .and_then(|info| parse_reasoning_effort_meta(info.meta.as_ref()))
+                })
+                .flatten()
+        });
+        let same_model = self.models.current.as_ref() == Some(model_id);
+        if same_model && self.models.reasoning_effort == target_effort {
+            return None;
+        }
+        let target_name = if show_provider {
+            model_id.0.to_string()
+        } else {
+            self.models
+                .available
+                .get(model_id)
+                .map(|info| info.name.clone())
+                .unwrap_or_else(|| model_id.0.to_string())
+        };
+        let target_label = match target_effort {
+            Some(eff) => format!("{target_name} ({eff})"),
+            None => target_name.clone(),
+        };
+        Some((same_model, target_name, target_effort, target_label))
+    }
+
+    /// Prompt footer model label shared by Full TUI and Minimal TUI.
+    ///
+    /// Preserves the authoritative committed model while a mid-turn sampling
+    /// switch is pending, appending `→ <target>` (or `(<from> → <to>)` for an
+    /// effort-only switch) until `RuntimeEvent::ModelChanged` resolves it.
+    pub(crate) fn prompt_model_label(&self, show_provider: bool) -> Option<String> {
+        let committed = self.models_for_display().prompt_label(show_provider);
+        let Some((same_model, target_name, target_effort, target_label)) =
+            self.pending_sampling_transition(show_provider)
+        else {
+            return committed;
+        };
+        if same_model {
+            let from = self
+                .models
+                .reasoning_effort
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "default".to_string());
+            let to = target_effort
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "default".to_string());
+            return Some(format!("{target_name} ({from} → {to})"));
+        }
+        match committed {
+            Some(cur) => Some(format!("{cur} → {target_label}")),
+            None => Some(format!("→ {target_label}")),
+        }
+    }
+
+    /// Compact summary of pending session controls for the turn-status line.
+    pub(crate) fn pending_control_status(&self) -> Option<String> {
+        self.session_id.as_ref()?;
+        let running = self.state.is_turn_running();
+        let mut parts: Vec<String> = Vec::new();
+        if let Some((_, _, _, target_label)) =
+            self.pending_sampling_transition(crate::appearance::cache::load_show_model_provider())
+        {
+            if running {
+                parts.push(format!("model → {target_label} (next step)"));
+            } else {
+                parts.push(format!("model → {target_label}"));
+            }
+        }
+        if let Some(PendingSessionControl::Agent { agent_name }) = self
+            .controls
+            .agent
+            .in_flight
+            .as_ref()
+            .map(|pending| &pending.control)
+            && self.agent_name() != Some(agent_name.as_str())
+        {
+            if running {
+                parts.push(format!("agent → {agent_name} (next turn)"));
+            } else {
+                parts.push(format!("agent → {agent_name}"));
+            }
+        }
+        if let Some(mode) = self.behavior_control_target()
+            && mode != self.behavior_mode
+        {
+            let label = mode.display_label().to_ascii_lowercase();
+            if running {
+                parts.push(format!("mode → {label} (next turn)"));
+            } else {
+                parts.push(format!("mode → {label}"));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
     pub(crate) fn agent_control_pending(&self) -> bool {
         self.controls.agent.in_flight.is_some()
     }
 
     pub(crate) fn control_feedback_active(&self) -> bool {
-        self.live_feedback.is_some()
+        self.live_feedback.is_some() || self.pending_control_status().is_some()
     }
 
     pub(crate) fn set_live_feedback(
@@ -1604,14 +1717,17 @@ impl AgentSession {
     }
 
     pub(crate) fn live_status(&self, width: usize) -> Option<String> {
-        let progress = self
-            .live_feedback
-            .as_ref()
-            .map(|(_, feedback)| feedback.as_str())?;
+        let owned;
+        let progress = if let Some((_, feedback)) = self.live_feedback.as_ref() {
+            feedback.as_str()
+        } else {
+            owned = self.pending_control_status()?;
+            owned.as_str()
+        };
         if UnicodeWidthStr::width(progress) <= width {
             Some(progress.to_owned())
         } else {
-            Some(progress.chars().take(width).collect())
+            Some(crate::render::line_utils::truncate_str(progress, width))
         }
     }
 

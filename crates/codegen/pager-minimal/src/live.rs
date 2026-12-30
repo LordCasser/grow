@@ -682,11 +682,7 @@ fn render_prompt_info(
     if let Some(label) = minimal_api::agent_prompt_input_mode(agent).prompt_info_override() {
         segs.push((label.to_string(), base));
     } else {
-        if let Some(model) = minimal_api::agent_current_model_name(agent) {
-            let label = match minimal_api::agent_reasoning_effort(agent) {
-                Some(eff) => format!("{model} ({eff})"),
-                None => model,
-            };
+        if let Some(label) = minimal_api::agent_prompt_model_label(agent) {
             segs.push((label, base));
         }
         let behavior = minimal_api::effective_behavior_mode(agent);
@@ -1391,6 +1387,82 @@ mod tests {
             Some("quit"),
             std::time::Duration::ZERO,
         ));
-        assert!(minimal_pending_hint(&expired).is_none());
+        assert_eq!(
+            minimal_pending_hint(&expired).as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn prompt_info_and_status_show_pending_mid_turn_model_switch() {
+        use grow_runtime::ReasoningEffort;
+        use grow_runtime::types::{ModelId, ModelInfo};
+
+        minimal_api::set_show_model_provider_for_test(false);
+        let mut a = agent();
+        let m1 = ModelId::new("test/flash");
+        let m2 = ModelId::new("test/pro");
+        a.session.session_id = Some(pager::event_model::SessionId::new("s-min-model"));
+        a.session
+            .models
+            .available
+            .insert(m1.clone(), ModelInfo::new(m1.clone(), "Flash"));
+        a.session
+            .models
+            .available
+            .insert(m2.clone(), ModelInfo::new(m2.clone(), "Pro"));
+        a.session.models.current = Some(m1);
+        minimal_api::set_agent_state_for_test(
+            &mut a,
+            pager::app::session::AgentState::TurnRunning,
+        );
+        minimal_api::enqueue_model_control_for_test(&mut a, m2.clone(), Some(ReasoningEffort::High));
+
+        let theme = Theme::current();
+        let area = Rect::new(0, 0, 100, 1);
+        let mut info_buf = Buffer::empty(area);
+        render_prompt_info(&mut info_buf, area, &a, 0, "ctrl+o transcript", &theme);
+        let info_text: String = (0..area.width)
+            .filter_map(|x| info_buf.cell((x, 0)).map(|c| c.symbol().to_string()))
+            .collect();
+        assert!(
+            info_text.contains("Flash → Pro (high)"),
+            "minimal prompt info must show pending transition: {info_text:?}"
+        );
+
+        let mut status_buf = Buffer::empty(area);
+        let activity = Some(pager::stream::tracker::TurnActivity::Thinking);
+        render_minimal_status(
+            &mut status_buf,
+            area,
+            &a,
+            &activity,
+            None,
+            &theme,
+            pager::motion::FrameStamp::capture(std::time::Instant::now()),
+        );
+        let status_text: String = (0..area.width)
+            .filter_map(|x| status_buf.cell((x, 0)).map(|c| c.symbol().to_string()))
+            .collect();
+        assert!(
+            status_text.contains("model → Pro (high) (next step)"),
+            "minimal status line must surface pending model switch: {status_text:?}"
+        );
+
+        // Authoritative resolution clears the transition.
+        assert!(minimal_api::resolve_model_control_for_test(
+            &mut a,
+            &m2,
+            Some(ReasoningEffort::High)
+        ));
+        let mut settled_buf = Buffer::empty(area);
+        render_prompt_info(&mut settled_buf, area, &a, 0, "ctrl+o transcript", &theme);
+        let settled_text: String = (0..area.width)
+            .filter_map(|x| settled_buf.cell((x, 0)).map(|c| c.symbol().to_string()))
+            .collect();
+        assert!(
+            settled_text.contains("Pro (high)") && !settled_text.contains("→"),
+            "minimal prompt info must settle cleanly: {settled_text:?}"
+        );
     }
 }

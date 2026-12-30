@@ -993,6 +993,242 @@ reasoning_efforts = ["low", "high"]
 }
 
 #[tokio::test]
+async fn mid_turn_model_switch_applies_at_next_step_boundary_inside_same_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MultiStepToolProtocol {
+        step_idx: AtomicUsize,
+        step1_entered: Arc<tokio::sync::Notify>,
+        step1_release: Arc<tokio::sync::Notify>,
+        seen_models: Arc<parking_lot::Mutex<Vec<String>>>,
+        seen_efforts: Arc<parking_lot::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl solaris_agent::Protocol for MultiStepToolProtocol {
+        async fn stream(&self, req: Value) -> solaris_agent::Result<solaris_agent::ModelStream> {
+            let serialized = req.to_string();
+            if serialized.contains("generating the session title") {
+                return Ok(Box::pin(futures::stream::iter(vec![Ok(json!({
+                    "type": "result",
+                    "text": "{\"session_title\":\"Step switch test\"}",
+                    "stop": "stop",
+                    "usage": {"input": 0, "output": 0}
+                }))])));
+            }
+            let idx = self.step_idx.fetch_add(1, Ordering::SeqCst);
+            let model = req
+                .pointer("/model/id")
+                .or_else(|| req.pointer("/payload/model"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let effort = req
+                .pointer("/payload/reasoningEffort")
+                .or_else(|| req.pointer("/payload/effort"))
+                .or_else(|| req.pointer("/payload/reasoning/effort"))
+                .or_else(|| req.pointer("/payload/reasoning_effort"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            self.seen_models.lock().push(model);
+            self.seen_efforts.lock().push(effort);
+
+            if idx == 0 {
+                let entered = Arc::clone(&self.step1_entered);
+                let release = Arc::clone(&self.step1_release);
+                let s = futures::stream::unfold(Some((entered, release)), |state| async move {
+                    let (e, r) = state?;
+                    e.notify_waiters();
+                    r.notified().await;
+                    let list_args =
+                        serde_json::to_string(&json!({"target_directory": "."})).unwrap();
+                    Some((
+                        Ok(json!({
+                            "type": "result",
+                            "text": "",
+                            "toolCalls": [{
+                                "id": "call_step1_ls",
+                                "name": "list_dir",
+                                "arguments": list_args
+                            }],
+                            "stop": "tools",
+                            "usage": {"input": 10, "output": 5}
+                        })),
+                        None,
+                    ))
+                });
+                return Ok(Box::pin(s));
+            }
+
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(json!({"type": "delta", "kind": "text", "text": "Step 2 finished on pro."})),
+                Ok(json!({
+                    "type": "result",
+                    "text": "Step 2 finished on pro.",
+                    "stop": "stop",
+                    "usage": {"input": 10, "output": 5}
+                })),
+            ])))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let grow_home = tmp.path().join("grow-home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&grow_home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let cfg_toml = r#"
+[models]
+default = "test/flash"
+
+[ui]
+permission_mode = "always-approve"
+
+[provider.test]
+api_backend = "chat_completions"
+
+[provider.test.options]
+base_url = "http://127.0.0.1:9/v1"
+api_key = "sk-test"
+
+[provider.test.models.flash]
+display_name = "Flash"
+context_window = 64000
+reasoning_efforts = ["low", "medium", "high"]
+
+[provider.test.models.pro]
+display_name = "Pro"
+context_window = 128000
+reasoning_efforts = ["low", "medium", "high"]
+"#;
+    std::fs::write(grow_home.join("config.toml"), cfg_toml).unwrap();
+    let cfg = RuntimeConfig::load_in(&grow_home, Some(&ws)).unwrap();
+
+    let step1_entered = Arc::new(tokio::sync::Notify::new());
+    let step1_release = Arc::new(tokio::sync::Notify::new());
+    let seen_models = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen_efforts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let proto = Arc::new(MultiStepToolProtocol {
+        step_idx: AtomicUsize::new(0),
+        step1_entered: Arc::clone(&step1_entered),
+        step1_release: Arc::clone(&step1_release),
+        seen_models: Arc::clone(&seen_models),
+        seen_efforts: Arc::clone(&seen_efforts),
+    });
+    let ctrl = RuntimeController::new(ws.clone(), Some(grow_home.clone()), cfg, Some(proto));
+    let mut rx = ctrl.subscribe();
+    let snap = ctrl
+        .new_session(NewSessionParams {
+            cwd: Some(ws.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.session_id.clone();
+
+    ctrl.submit_prompt_for(Some(&sid), vec![ContentPart::text("inspect workspace")], false)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), step1_entered.notified())
+        .await
+        .expect("step 1 must enter protocol stream");
+
+    // Mid-turn reversal `flash -> pro -> flash` before BoundaryCommit must emit
+    // an immediate ModelChanged ack for `flash` so Pager doesn't wait forever.
+    ctrl.switch_model_for(Some(&sid), "test/pro", Some(ReasoningEffort::Medium))
+        .await
+        .unwrap();
+    ctrl.switch_model_for(Some(&sid), "test/flash", None)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && matches!(
+                    &env.event,
+                    RuntimeEvent::ModelChanged { model_id, effort: None, .. }
+                        if model_id == "test/flash"
+                )
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mid-turn reversal back to committed model must emit authoritative ModelChanged ack");
+
+    // Now switch to `test/pro` (high) while step 1 is still active.
+    ctrl.switch_model_for(Some(&sid), "test/pro", Some(ReasoningEffort::High))
+        .await
+        .unwrap();
+    {
+        let st = ctrl.session_state(Some(&sid)).await.unwrap();
+        assert_eq!(
+            st.current_model.read().as_str(),
+            "test/flash",
+            "committed model must not mutate before BoundaryCommit"
+        );
+    }
+
+    // Release step 1 -> tool executes -> BoundaryCommit applies `test/pro (high)` BEFORE step 2!
+    step1_release.notify_waiters();
+
+    let mut saw_mid_turn_model_changed_before_completed = false;
+    let mut saw_turn_completed = false;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !saw_turn_completed {
+            if let Ok(env) = rx.recv().await {
+                match env.event {
+                    RuntimeEvent::ModelChanged {
+                        model_id, effort, ..
+                    } if model_id == "test/pro" && effort == Some(ReasoningEffort::High) => {
+                        if !saw_turn_completed {
+                            saw_mid_turn_model_changed_before_completed = true;
+                        }
+                    }
+                    RuntimeEvent::TurnCompleted { .. } => {
+                        saw_turn_completed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("turn 1 must complete after step 2");
+
+    assert!(
+        saw_mid_turn_model_changed_before_completed,
+        "ModelChanged for test/pro (high) must arrive at step boundary BEFORE TurnCompleted"
+    );
+    assert_eq!(
+        seen_models.lock().as_slice(),
+        &["flash", "pro"],
+        "step 2 inside the SAME turn must run on `pro`"
+    );
+    assert_eq!(
+        seen_efforts.lock().as_slice(),
+        &[None, Some("high".to_owned())],
+        "step 2 inside the SAME turn must carry `high` effort"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    {
+        let st = ctrl.session_state(Some(&sid)).await.unwrap();
+        assert_eq!(
+            st.session.turns(Some("main")).unwrap().len(),
+            1,
+            "step-boundary steer must NOT spawn a phantom second turn"
+        );
+        assert_eq!(st.current_model.read().as_str(), "test/pro");
+        assert_eq!(*st.current_effort.read(), Some(ReasoningEffort::High));
+    }
+
+    ctrl.shutdown().await;
+}
+
+#[tokio::test]
 async fn permission_downgrade_clears_session_edits_and_subagent_profiles_enforce_boundaries() {
     let tmp = tempfile::tempdir().unwrap();
     let grow_home = tmp.path().join("grow-home");

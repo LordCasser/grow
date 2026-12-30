@@ -29,15 +29,15 @@ use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 use crate::slash::mru::SlashMru;
 
-static PRIME_TEST_DEFAULTS: Once = Once::new();
+static INSTALL_TLS_ONCE: Once = Once::new();
 
-fn prime_default_appearance_once() {
-    PRIME_TEST_DEFAULTS.call_once(|| {
+fn prime_default_appearance_for_thread() {
+    INSTALL_TLS_ONCE.call_once(|| {
         diagnostics::tls::install_ring_provider_once();
-        let ui = client_support::ui_config::UiConfig::default();
-        let empty = toml::Value::Table(toml::map::Map::new());
-        crate::appearance::cache::prime_from_toml(&ui, &empty);
     });
+    let ui = client_support::ui_config::UiConfig::default();
+    let empty = toml::Value::Table(toml::map::Map::new());
+    crate::appearance::cache::prime_from_toml(&ui, &empty);
 }
 
 /// Observable summary of a rendered `UserPrompt` scrollback block.
@@ -83,7 +83,7 @@ impl ContractHarness {
         config: RuntimeConfig,
         protocol: Arc<dyn solaris_agent::Protocol>,
     ) -> Self {
-        prime_default_appearance_once();
+        prime_default_appearance_for_thread();
         let workspace_dir = tempfile::tempdir().expect("create contract test workspace");
         let grow_home_dir = tempfile::tempdir().expect("create contract test grow_home");
 
@@ -364,6 +364,21 @@ impl ContractHarness {
 
     pub fn behavior(&self) -> grow_runtime::BehaviorId {
         self.active_agent().session.behavior_mode
+    }
+
+    pub fn prompt_model_label(&self, show_provider: bool) -> Option<String> {
+        self.active_agent().session.prompt_model_label(show_provider)
+    }
+
+    pub fn live_status(&self, width: usize) -> Option<String> {
+        self.active_agent().session.live_status(width)
+    }
+
+    pub fn active_toast(&self) -> Option<String> {
+        self.active_agent()
+            .toast
+            .as_ref()
+            .map(|(t, _)| t.as_str().to_owned())
     }
 
     pub fn rewind_phase(&self) -> Option<&crate::views::rewind::RewindPhase> {

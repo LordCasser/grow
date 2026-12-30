@@ -983,8 +983,10 @@ fn pre_session_model_switch_updates_display_projection_toast_and_project_picker_
 
 #[test]
 fn mid_turn_model_switch_shows_queued_toast_without_mutating_committed_model() {
+    crate::appearance::cache::set_show_model_provider(false);
     let mut app = test_app_with_agent();
     let id = AgentId(0);
+    let sid = app.agents[&id].session.session_id.clone().unwrap();
     let current_id = grow_runtime::types::ModelId::new("deepseek/deepseek-flash");
     let grok_id = grow_runtime::types::ModelId::new("magpie/grok-4.7-fast");
     let agent = app.agents.get_mut(&id).unwrap();
@@ -997,8 +999,33 @@ fn mid_turn_model_switch_shows_queued_toast_without_mutating_committed_model() {
         grow_runtime::types::ModelInfo::new(grok_id.clone(), "Grok 4.7 Fast"),
     );
     agent.session.models.current = Some(current_id.clone());
+    agent.session.models.reasoning_effort = Some(grow_runtime::ReasoningEffort::Medium);
     agent.session.state = crate::app::session::AgentState::TurnRunning;
 
+    // 1. Effort-only switch mid-turn shows `<model> (<from> → <to>)` and live_status.
+    let effort_effects = dispatch(
+        Action::PatchEffort {
+            model_id: current_id.clone(),
+            effort: grow_runtime::ReasoningEffort::High,
+        },
+        &mut app,
+    );
+    assert_eq!(effort_effects.len(), 1);
+    {
+        let agent = &app.agents[&id];
+        assert_eq!(
+            agent.session.prompt_model_label(false).as_deref(),
+            Some("deepseek-flash (medium → high)")
+        );
+        assert_eq!(
+            agent.session.live_status(120).as_deref(),
+            Some("model → deepseek-flash (high) (next step)")
+        );
+        assert!(agent.session.control_feedback_active());
+    }
+
+    // 2. Model switch mid-turn preserves committed model while rendering `old → new`
+    // persistently in footer + turn_status and updating toast copy.
     let effects = dispatch(
         Action::SwitchModel {
             model_id: grok_id.clone(),
@@ -1007,19 +1034,63 @@ fn mid_turn_model_switch_shows_queued_toast_without_mutating_committed_model() {
         &mut app,
     );
     assert_eq!(effects.len(), 1);
-    let agent = &app.agents[&id];
-    assert_eq!(
-        agent.session.models.current,
-        Some(current_id),
-        "committed model must remain unchanged until authoritative ModelChanged"
+    {
+        let agent = &app.agents[&id];
+        assert_eq!(
+            agent.session.models.current,
+            Some(current_id),
+            "committed model must remain unchanged until authoritative ModelChanged"
+        );
+        assert_eq!(
+            agent.session.prompt_model_label(false).as_deref(),
+            Some("deepseek-flash (medium) → Grok 4.7 Fast (high)")
+        );
+        assert_eq!(
+            agent.session.prompt_model_label(true).as_deref(),
+            Some("deepseek/deepseek-flash (medium) → magpie/grok-4.7-fast (high)")
+        );
+        assert_eq!(
+            agent.session.live_status(120).as_deref(),
+            Some("model → Grok 4.7 Fast (high) (next step)")
+        );
+        assert!(
+            agent
+                .toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.as_str().contains("switching at next step")
+                    && t.as_str().contains("magpie/grok-4.7-fast (high)")),
+            "expected next-step switch toast during running turn, got {:?}",
+            agent.toast.as_ref().map(|(t, _)| t.as_str())
+        );
+    }
+
+    // 3. Authoritative ModelChanged arriving mid-turn settles footer, clears
+    // live_status, and displays a confirmation toast.
+    crate::app::runtime_handler::handle_runtime_event(
+        grow_runtime::RuntimeEventEnvelope::session(
+            sid.0.to_string(),
+            grow_runtime::RuntimeEvent::ModelChanged {
+                session_id: sid.0.to_string(),
+                model_id: grok_id.0.to_string(),
+                effort: Some(grow_runtime::ReasoningEffort::High),
+            },
+        ),
+        &mut app,
     );
+    let agent = &app.agents[&id];
+    assert_eq!(agent.session.models.current, Some(grok_id));
+    assert_eq!(
+        agent.session.prompt_model_label(false).as_deref(),
+        Some("Grok 4.7 Fast (high)")
+    );
+    assert_eq!(agent.session.live_status(120), None);
     assert!(
         agent
             .toast
             .as_ref()
-            .is_some_and(|(t, _)| t.as_str().contains("queued for next turn")
-                && t.as_str().contains("magpie/grok-4.7-fast (high)")),
-        "expected queued toast during running turn, got {:?}",
+            .is_some_and(|(t, _)| t.as_str().contains("Model switched")
+                && t.as_str().contains("Grok 4.7 Fast (high)")),
+        "expected switched confirmation toast, got {:?}",
         agent.toast.as_ref().map(|(t, _)| t.as_str())
     );
 }

@@ -3022,10 +3022,19 @@ pub(crate) fn handle_runtime_event(envelope: RuntimeEventEnvelope, app: &mut App
             };
             let mut updated = false;
             if let Some(root) = app.agents.get_mut(&root_id) {
+                let was_running = root.session.state.is_turn_running();
                 let mid = ModelId::new(model_id);
                 root.session.models.set_current(mid.clone(), effort);
-                root.session.resolve_sampling_control(&mid, effort);
+                let resolved_pending = root.session.resolve_sampling_control(&mid, effort);
                 apply_deferred_authoritative_controls(root);
+                if was_running && resolved_pending {
+                    let label = root
+                        .session
+                        .models
+                        .prompt_label(crate::appearance::cache::load_show_model_provider())
+                        .unwrap_or_else(|| mid.0.to_string());
+                    root.show_toast(&format!("\u{2713} Model switched: {label}"));
+                }
                 updated = true;
             }
             if updated {

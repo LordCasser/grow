@@ -822,9 +822,9 @@ impl AgentView {
         let appearance = self.scrollback.appearance().clone();
         let layout_cfg = &appearance.scrollback.layout;
         let scrollbar_cfg = &appearance.scrollback.scrollbar;
-        let display_models = self.session.models_for_display();
-        let model_label = display_models
-            .prompt_label(crate::appearance::cache::load_show_model_provider())
+        let model_label = self
+            .session
+            .prompt_model_label(crate::appearance::cache::load_show_model_provider())
             .unwrap_or_else(|| "unknown".to_string());
         let effective_plan = self.session.effective_plan_mode();
         let effective_behavior = self.session.effective_behavior();

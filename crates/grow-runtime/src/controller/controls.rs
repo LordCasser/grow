@@ -41,14 +41,123 @@ impl RuntimeController {
         }
 
         // Write staged target BEFORE inspecting active state to close the idle-transition race.
-        state.pending_controls.lock().model = Some((model_key.to_owned(), effort));
+        let prev_model_slot = {
+            let mut pending = state.pending_controls.lock();
+            let prev = (pending.model.clone(), pending.preserve_explicit_effort);
+            pending.model = Some((model_key.to_owned(), effort));
+            pending.preserve_explicit_effort = true;
+            prev
+        };
 
         if !is_root_conversation_active(&state.session) {
             let staged = std::mem::take(&mut *state.pending_controls.lock());
-            if let Err(err) =
-                commit_control_updates_locked(&state, &self.event_tx, staged, None, false).await
+            commit_control_updates_locked(&state, &self.event_tx, staged, None, false).await?;
+            return Ok(ControlApplyOutcome::AppliedOrStaged);
+        }
+
+        // Active root turn: dispatch a binding-only Solaris `steer` directive so the new
+        // model/effort takes effect at the very next ReAct step boundary (`BoundaryCommit`)
+        // instead of waiting for the entire turn to reach `idle` (or absorbs cleanly at
+        // `idle` with zero phantom turns if no further step runs). `pending_controls.model`
+        // stays staged until `conversation_binding` confirms commit so `Esc` cancellation
+        // still preserves the requested switch.
+        let live_before = read_main_committed_binding(&state.session);
+        let had_staged_model = prev_model_slot.0.is_some();
+        let matches_live_before = live_before
+            .as_ref()
+            .is_some_and(|(m, e)| m == model_key && *e == effort);
+
+        if matches_live_before && !had_staged_model {
+            let mut pending = state.pending_controls.lock();
+            if pending
+                .model
+                .as_ref()
+                .is_some_and(|(m, e)| m == model_key && *e == effort)
             {
-                return Err(err);
+                pending.model = None;
+            }
+            drop(pending);
+            *state.current_model.write() = model_key.to_owned();
+            *state.current_effort.write() = effort;
+            let _ = self.event_tx.send_for(
+                &state.session_id,
+                RuntimeEvent::ModelChanged {
+                    session_id: state.session_id.clone(),
+                    model_id: model_key.to_owned(),
+                    effort,
+                },
+            );
+            return Ok(ControlApplyOutcome::AppliedOrStaged);
+        }
+
+        let effort_val = effort.map(|e| json!(e.as_str())).unwrap_or(Value::Null);
+        let actions = vec![
+            json!({"type": "model", "model": model_key}),
+            json!({"type": "effort", "effort": effort_val}),
+        ];
+        let mut opts = DirectiveOptions::new();
+        opts.conversation_id = Some("main".to_owned());
+        if let Err(err) = state.session.directive("steer", actions, opts).await {
+            let mut pending = state.pending_controls.lock();
+            pending.model = prev_model_slot.0;
+            pending.preserve_explicit_effort = prev_model_slot.1;
+            return Err(anyhow::anyhow!("session control directive failed: {err}"));
+        }
+
+        // Handle two immediate-convergence cases where Solaris won't emit a future
+        // `conversation_binding` delta:
+        // 1. Mid-turn reversal (`A -> B -> A` before `BoundaryCommit`): our `steer(A)`
+        //    overrides the earlier queued `steer(B)` while live binding stayed `A`.
+        // 2. Active-to-idle / boundary race: Solaris applied our binding synchronously
+        //    before `directive("steer", ...)` returned.
+        let live_after = read_main_committed_binding(&state.session);
+        if live_after
+            .as_ref()
+            .is_some_and(|(m, e)| m == model_key && *e == effort)
+        {
+            {
+                let mut pending = state.pending_controls.lock();
+                if pending
+                    .model
+                    .as_ref()
+                    .is_some_and(|(m, e)| m == model_key && *e == effort)
+                {
+                    pending.model = None;
+                }
+            }
+            let changed = {
+                let cur_model = state.current_model.read();
+                let cur_effort = state.current_effort.read();
+                *cur_model != model_key || *cur_effort != effort
+            };
+            if changed {
+                *state.current_model.write() = model_key.to_owned();
+                *state.current_effort.write() = effort;
+                let meta_snapshot = {
+                    let mut meta = state.meta.write();
+                    meta.model = Some(model_key.to_owned());
+                    meta.reasoning_effort = effort;
+                    meta.clone()
+                };
+                persist_session_metadata(&state.session, &meta_snapshot).await;
+            }
+            let _ = self.event_tx.send_for(
+                &state.session_id,
+                RuntimeEvent::ModelChanged {
+                    session_id: state.session_id.clone(),
+                    model_id: model_key.to_owned(),
+                    effort,
+                },
+            );
+            if changed {
+                let ctx = read_context_info(&state.session);
+                state
+                    .gate
+                    .last_published_context_tokens
+                    .store(ctx.used, Ordering::Release);
+                let _ = self
+                    .event_tx
+                    .send_for(&state.session_id, RuntimeEvent::ContextUpdated(ctx));
             }
         }
         Ok(ControlApplyOutcome::AppliedOrStaged)
@@ -1195,6 +1304,8 @@ pub(super) async fn commit_control_updates_locked(
     // clobbering it); standalone `/agent` switch honors frontmatter `effort` when supported.
     let (next_effort, emit_effort) = if let Some((_, explicit_effort)) = &updates.model {
         (*explicit_effort, true)
+    } else if updates.preserve_explicit_effort {
+        (cur_effort, false)
     } else if let Some(ref def) = updates.agent {
         let mut frontmatter_effort = None;
         if let Some(agent_effort) = def.effort {
@@ -1430,13 +1541,36 @@ pub(super) async fn commit_control_updates_locked(
     Ok(())
 }
 
+fn read_main_committed_binding(
+    session: &Arc<Session>,
+) -> Option<(String, Option<ReasoningEffort>)> {
+    let rec = session.conversation("main").ok()?.record().ok()?;
+    let model = rec
+        .pointer("/activeBinding/model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let effort = rec
+        .pointer("/activeBinding/effort")
+        .and_then(Value::as_str)
+        .and_then(parse_reasoning_effort);
+    Some((model, effort))
+}
+
 /// Flush any mid-turn staged `PendingControlUpdates` atomically once `main` reaches `idle`.
 pub(super) async fn flush_pending_controls_if_idle(
     state: &ActiveSessionState,
     event_tx: &RuntimeEventSender,
 ) -> anyhow::Result<()> {
-    if state.pending_controls.lock().is_empty() {
-        return Ok(());
+    {
+        let mut slot = state.pending_controls.lock();
+        if slot.is_empty() {
+            if !is_root_conversation_active(&state.session) {
+                slot.preserve_explicit_effort = false;
+            }
+            return Ok(());
+        }
     }
     let _guard = state.control_mutex.lock().await;
     if is_root_conversation_active(&state.session) {
@@ -1445,6 +1579,7 @@ pub(super) async fn flush_pending_controls_if_idle(
     let mut staged = {
         let mut slot = state.pending_controls.lock();
         if slot.is_empty() {
+            slot.preserve_explicit_effort = false;
             return Ok(());
         }
         std::mem::take(&mut *slot)
